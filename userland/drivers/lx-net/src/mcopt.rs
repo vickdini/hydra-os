@@ -173,7 +173,7 @@ pub fn send_ctl(c: &[u8], v6: bool) -> Result<SendCtl, i64> {
     let mut o = 0;
     while o + 16 <= c.len() {
         let len = u64::from_le_bytes(c[o..o + 8].try_into().unwrap()) as usize;
-        if len < 16 || o + len > c.len() {
+        if len < 16 || len > c.len() - o {
             return Err(EINVAL);
         }
         let (level, ty) = (u32_at(c, o + 8), u32_at(c, o + 12));

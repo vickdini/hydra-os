@@ -197,9 +197,17 @@ pub fn input4(c: usize, ip: &Ipv4Packet, my_ip: [u8; 4], mask: [u8; 4]) {
     }
 }
 
-/// A multicast or broadcast UDP datagram to the sockets.
+/// A multicast or broadcast UDP datagram to the sockets (review 1: through the
+/// prerouting and input hooks when the namespace has rules, as Linux's; nothing copied
+/// when no socket has the port).
 fn deliver4(ifindex: u32, ip: &Ipv4Packet) {
     let Some(u) = crate::net::udp::UdpPacket::parse(ip.payload) else { return };
+    if !stack::udp_port_bound(u.dst_port) {
+        return;
+    }
+    if crate::nft::hooks(0) && !crate::fwd::local_accept(ip.src_ip, ip.dst_ip, ip.protocol, ip.payload, ifindex, ip.ttl) {
+        return;
+    }
     let rx = Rx { src: ip.src_ip, sport: u.src_port, data: u.payload.to_vec(), stamp: stack::arrival_stamp(), dst: ip.dst_ip, iif: ifindex, ttl: ip.ttl, src6: None, dst6: None };
     stack::udp_deliver(rx, u.dst_port, true);
 }
@@ -238,7 +246,8 @@ pub fn send_udp4(ns: u32, oif: u32, src: [u8; 4], dst: [u8; 4], sport: u16, dpor
     if ifindex != 1 && card.is_none() && ns == 0 {
         return Err(ENETUNREACH);
     }
-    if let Some(c) = card {
+    // (review 1: a multicast TTL of 0 reaches local members only, as on Linux)
+    if let Some(c) = card.filter(|_| ttl != 0 || bcast) {
         let mut udp = Vec::with_capacity(8 + data.len());
         udp.extend_from_slice(&sport.to_be_bytes());
         udp.extend_from_slice(&dport.to_be_bytes());
@@ -285,6 +294,8 @@ pub fn send_udp6(ns: u32, oif: u32, dst: [u8; 16], sport: u16, dport: u16, data:
     let p = ip6::build(&src, &dst, ip6::NH_UDP, hops, false, &udp);
     let mac = if multicast { Some(ip6::mcast_mac(&dst)) } else { NEIGH.lock().lookup(c, &dst) };
     match mac {
+        // (review 1: hop limit 0 to a group: local members only)
+        Some(_) if multicast && hops == 0 => {}
         Some(m) => {
             send_eth(c, m, EtherType::Unknown(ip6::ETHERTYPE_IPV6), &p);
         }
@@ -300,6 +311,7 @@ pub fn send_udp6(ns: u32, oif: u32, dst: [u8; 16], sport: u16, dport: u16, data:
 
 /// A neighbour solicitation for `target` on card `c`.
 fn solicit(c: usize, target: &[u8; 16]) {
+    NEIGH.lock().ask(c, *target, hydra_rt::sys::uptime_ticks());
     let src = link_local(c);
     let dst = mcast::solicited_node(*target);
     let m = ip6::icmp6(&src, &dst, ip6::ns(target, nic::mac_address(c)));
@@ -318,9 +330,7 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
         return;
     }
     let now = hydra_rt::sys::uptime_ticks();
-    if p.src != [0; 16] && p.src[0] != 0xff && ip6::is_link_local(&p.src) {
-        NEIGH.lock().learn(c, p.src, src_mac, now);
-    }
+    // (review 1: neighbours are learnt only from valid neighbour discovery, below: RFC 4861)
     match p.next {
         ip6::NH_ICMPV6 => {
             let m = p.payload;
@@ -329,9 +339,14 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
             }
             match m[0] {
                 135 if p.hop_limit == 255 => {
-                    let Some((target, _)) = ip6::parse_ns(m) else { return };
+                    let Some((target, sll)) = ip6::parse_ns(m) else { return };
                     if target != ll {
                         return;
+                    }
+                    // (a solicitation from an address with its link-layer option: the
+                    // sender is a neighbour, RFC 4861 7.2.3)
+                    if let (Some(mac), false) = (sll, p.src == [0; 16]) {
+                        NEIGH.lock().learn(c, p.src, mac, now);
                     }
                     let (to, solicited) = if p.src == [0; 16] { (mcast::ALL_NODES6, false) } else { (p.src, true) };
                     let a = ip6::icmp6(&ll, &to, ip6::na(&ll, nic::mac_address(c), solicited));
@@ -340,11 +355,15 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
                     send_eth(c, mac, EtherType::Unknown(ip6::ETHERTYPE_IPV6), &out);
                 }
                 136 if p.hop_limit == 255 => {
+                    // (review 1: solicited targets are learnt, a known one changes only with
+                    // the override flag: RFC 4861 7.2.5)
                     if let Some((target, Some(mac))) = ip6::parse_na(m) {
-                        NEIGH.lock().learn(c, target, mac, now);
+                        NEIGH.lock().advert(c, target, mac, m[4] & 0x20 != 0, now);
                     }
                 }
-                130 => MC.lock().mld_input(ifindex, m, now, rand()),
+                // (review 1: a query comes from a link-local address with hop limit 1:
+                // RFC 3810 5.1.14)
+                130 if p.hop_limit == 1 && ip6::is_link_local(&p.src) => MC.lock().mld_input(ifindex, m, now, rand()),
                 128 if p.src[0] != 0xff && p.src != [0; 16] => {
                     let mut r = m.to_vec();
                     r[0] = 129;
@@ -357,6 +376,14 @@ pub fn input6(c: usize, src_mac: [u8; 6], payload: &[u8]) {
         }
         ip6::NH_UDP => {
             let Some((sport, dport, data)) = ip6::parse_udp6(&p.src, &p.dst, p.payload) else { return };
+            if !stack::udp_port_bound(dport) {
+                return;
+            }
+            // (review 1: the input hook of the IPv6 and inet tables first)
+            let dst4 = if multicast { stack::V6_MCAST } else { stack::V6_LINKLOCAL };
+            if !crate::fwd::local_accept6(c, stack::V6_WIRE, dst4, ip6::NH_UDP, p.payload, p.hop_limit) {
+                return;
+            }
             let rx = Rx {
                 src: stack::V6_WIRE,
                 sport,

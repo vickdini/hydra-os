@@ -448,7 +448,15 @@ int main(int argc, char **argv)
     int st = -1;
     waitpid(c, &st, 0);
     check("namespace side passed", WIFEXITED(st) && WEXITSTATUS(st) == 0, "");
-    check("RTM_DELLINK fxv0", link_del(idx) == 0 && link_index("fxv0") < 0, "");
+    /* (w27-m review 1: the child's namespace goes asynchronously after its last process,
+     * and with it the veth pair, as on Linux: the pair may be gone already (ENODEV) or
+     * going; it must be gone within a second) */
+    int del = link_del(idx);
+    int gone = 0;
+    for (int i = 0; i < 20 && !(gone = link_index("fxv0") < 0); i++)
+        usleep(50000);
+    snprintf(buf, sizeof buf, "del=%d", del);
+    check("RTM_DELLINK fxv0", (del == 0 || del == -ENODEV) && gone, buf);
     if (with_many)
         many();
     printf("FXNETNS-DONE fails=%d\n", fails);

@@ -221,14 +221,48 @@ pub fn ns(target: &[u8; 16], mac: [u8; 6]) -> Vec<u8> {
 /// A small neighbour cache: `(card, address, MAC, tick learnt)`, the oldest replaced.
 pub struct Neighbours {
     pub n: Vec<(usize, [u8; 16], [u8; 6], u64)>,
+    /// Review 1: the addresses solicited lately `(card, address, tick asked)`: only their
+    /// advertisements make new entries (RFC 4861 7.2.5; Linux: an INCOMPLETE entry).
+    pub asked: Vec<(usize, [u8; 16], u64)>,
 }
+
+/// How long a solicitation waits for its advertisement (ticks: 3 s at 100 Hz).
+pub const ASK_TICKS: u64 = 300;
 
 /// How many neighbours are kept.
 pub const NEIGHBOURS: usize = 32;
 
 impl Neighbours {
     pub const fn new() -> Self {
-        Neighbours { n: Vec::new() }
+        Neighbours { n: Vec::new(), asked: Vec::new() }
+    }
+
+    /// `ip` was solicited on `card` at `now`.
+    pub fn ask(&mut self, card: usize, ip: [u8; 16], now: u64) {
+        self.asked.retain(|a| !(a.0 == card && a.1 == ip) && now.saturating_sub(a.2) <= ASK_TICKS);
+        if self.asked.len() >= 8 {
+            self.asked.remove(0);
+        }
+        self.asked.push((card, ip, now));
+    }
+
+    /// A neighbour advertisement for `ip` at `mac` (`override_`: its O flag): a solicited
+    /// address is learnt; a known one changes its MAC only with O (or keeps the same MAC);
+    /// any other is ignored. Whether the cache took it.
+    pub fn advert(&mut self, card: usize, ip: [u8; 16], mac: [u8; 6], override_: bool, now: u64) -> bool {
+        if let Some(i) = self.asked.iter().position(|a| a.0 == card && a.1 == ip && now.saturating_sub(a.2) <= ASK_TICKS) {
+            self.asked.remove(i);
+            self.learn(card, ip, mac, now);
+            return true;
+        }
+        match self.n.iter_mut().find(|e| e.0 == card && e.1 == ip) {
+            Some(e) if override_ || e.2 == mac => {
+                e.2 = mac;
+                e.3 = now;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Learns (or refreshes) `ip` at `mac` on `card`.
@@ -254,6 +288,7 @@ impl Neighbours {
 
     pub fn forget_card(&mut self, card: usize) {
         self.n.retain(|e| e.0 != card);
+        self.asked.retain(|e| e.0 != card);
     }
 }
 // w27-m end

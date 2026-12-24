@@ -661,3 +661,39 @@ fn xt_eval(x: &Xt, pkt: &Pkt, env: &dyn Env, st: &mut State) -> XtR {
         Xt::Reject => XtR::Verdict(NF_DROP),
     }
 }
+
+// w27-m begin (review 1)
+/// Runs hook `pkt.hook` of the IPv6 and inet tables for an IPv6 packet: whether it passes.
+/// The packet's addresses are the stack's stand-ins (IPv6 headers are not evaluated: rules
+/// on IPv6 addresses do not match, protocol, port, interface and mark rules and the chains'
+/// policies do). No nat chains, no connection (the view `pkt.ct` given).
+pub fn hook6(rs: &mut Ruleset, pkt: &Pkt, env: &dyn Env) -> bool {
+    let mut chains: Vec<(i32, usize, usize)> = Vec::new();
+    for (ti, t) in rs.tables.iter().enumerate() {
+        if !(t.family == NFPROTO_IPV6 || t.family == NFPROTO_INET) || t.flags & NFT_TABLE_F_DORMANT != 0 {
+            continue;
+        }
+        for (ci, c) in t.chains.iter().enumerate() {
+            if let Some(h) = &c.hook {
+                if h.num == pkt.hook && h.kind != "nat" {
+                    chains.push((h.prio, ti, ci));
+                }
+            }
+        }
+    }
+    chains.sort_by_key(|c| c.0);
+    let mut mark = pkt.mark;
+    for (_, ti, ci) in chains {
+        let mut st = State { mark, nat: None, ct_mark: None };
+        let v = run_base(rs, ti, ci, pkt, env, &mut st);
+        mark = st.mark;
+        let c = &mut rs.tables[ti].chains[ci];
+        c.packets += 1;
+        c.bytes += pkt.len() as u64;
+        if v == NF_DROP {
+            return false;
+        }
+    }
+    true
+}
+// w27-m end

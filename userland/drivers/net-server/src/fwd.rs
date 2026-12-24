@@ -236,3 +236,33 @@ pub fn gc() {
     nft::gc(now_ms());
 }
 
+
+// w27-m begin (review 1): multicast, broadcast and IPv6 datagrams through the hooks
+/// Whether an IPv4 multicast or broadcast packet that came in by `iif` passes the current
+/// namespace's prerouting and input hooks (as Linux's `ip_local_deliver` for them; the
+/// destination stays the group or broadcast address: no translation applies to it).
+pub fn local_accept(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif: u32, ttl: u8) -> bool {
+    let ns = netns::cur();
+    let now = now_ms();
+    let in_if = match nic::card_of_index(iif) {
+        Some(c) => card_if(c),
+        None => link_if(iif),
+    };
+    let mut p = Packet { src, dst, proto: proto.as_u8(), ttl, l4: payload.to_vec(), iif: Some(in_if), ..Default::default() };
+    hooked(ns, |f| f.prerouting(&mut p, &StackEnv, now)) && hooked(ns, |f| f.input(&mut p, &StackEnv, now))
+}
+
+/// Whether an IPv6 packet (stand-in addresses `src`, `dst`, next header `proto`, its
+/// transport `l4`) that came in by card `c` passes the input hook of the IPv6 and inet
+/// tables of namespace 0 (`nft::eval::hook6`; IPv6 is not tracked: the view says new).
+pub fn local_accept6(c: usize, src: [u8; 4], dst: [u8; 4], proto: u8, l4: &[u8], hops: u8) -> bool {
+    let mut m = nft::FW.lock();
+    let Some(fw) = m.get_mut(&0) else { return true };
+    if fw.rules.tables.is_empty() {
+        return true;
+    }
+    let ct = ev::CtView { state: nft::expr::CT_NEW, ..Default::default() };
+    let pkt = ev::Pkt { hook: nft::wire::HOOK_INPUT, src, dst, proto, ttl: hops, l4, iif: Some(card_if(c)), oif: None, mark: 0, ct };
+    ev::hook6(&mut fw.rules, &pkt, &StackEnv)
+}
+// w27-m end

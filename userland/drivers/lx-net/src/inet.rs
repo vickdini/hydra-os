@@ -49,6 +49,8 @@ const EAGAIN: i64 = -11;
 const EACCES: i64 = -13;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
+/// w27-m review 1: `::1`.
+const V6_LOOPBACK16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const ENOTTY: i64 = -25;
 const EPIPE: i64 = -32;
 const ENOTSOCK: i64 = -88;
@@ -113,6 +115,11 @@ pub struct Sock {
     mc: Vec<crate::mcopt::Member>,
     backlog: usize,
     no_revive: bool,
+    /// Review 1: its last descriptor went ([`closed`]): never made again.
+    closed: bool,
+    /// Review 1: memberships a revival could not make yet (their interface not back):
+    /// tried again by [`revive_due`] until [`REJOIN_TICKS`] after the restart.
+    rejoin: Vec<crate::mcopt::Member>,
 }
 
 /// w27-m: where a datagram came in.
@@ -249,6 +256,8 @@ impl Sock {
             mc: crate::mcopt::decode(opts_mc.as_deref().unwrap_or(&[])),
             backlog: 128,
             no_revive: false,
+            closed: false,
+            rejoin: Vec::new(),
         })
     }
 
@@ -290,6 +299,7 @@ pub fn restore(slot: u32, rec: u32, alive: bool) -> bool {
     let Some(mut s) = Sock::from_image(rec, &d) else { return false };
     if !alive {
         s.gen = u64::MAX;
+        GONES.fetch_add(1, Ordering::AcqRel);
         REVIVE.store(true, Ordering::Release); // w27-m: made again once net-server answers
     }
     if !crate::obj::reserve(slot, LX_OBJ_KIND_INET) {
@@ -475,6 +485,7 @@ pub fn refresh(slot: u32, event: bool) {
 pub fn closed(slot: u32) {
     let Some(s) = SOCKS.lock().remove(&slot) else { return };
     let mut s = s.lock();
+    s.closed = true; // (review 1: a revival that took it before this must not make it again)
     {
         let mut m = HMAP.lock();
         for h in s.handles().into_iter().flatten() {
@@ -949,14 +960,25 @@ static REVIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::
 /// net-server went away (lx-net's notification): its sockets are made again once the new
 /// one answers ([`revive_due`]).
 pub fn net_gone() {
+    GONES.fetch_add(1, Ordering::AcqRel);
     REVIVE.store(true, Ordering::Release);
 }
+
+/// Review 1: how many times net-server went away (a revival round clears [`REVIVE`] only
+/// if none came during it).
+static GONES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Review 1: when sockets with memberships still to make again were found (ticks; 0 none).
+static REJOIN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How long a revival keeps trying memberships whose interface is not back (ticks: 30 s).
+const REJOIN_TICKS: u64 = 3000;
 
 impl Sock {
     /// Whether a net-server restart makes it again: listening and bound TCP sockets, UDP
     /// and ICMP sockets (a TCP connection is gone: its peer saw it reset).
     fn revivable(&self) -> bool {
-        !self.no_revive && (self.handles().iter().all(Option::is_none) && self.stream || self.listener.is_some() || (self.bind_id.is_some() && self.tcp.is_none()) || (!self.stream && self.icmp.is_none() && !(self.raw && self.icmp.is_none())) || self.icmp.is_some())
+        !self.closed && !self.no_revive && (self.handles().iter().all(Option::is_none) && self.stream || self.listener.is_some() || (self.bind_id.is_some() && self.tcp.is_none()) || (!self.stream && self.icmp.is_none() && !(self.raw && self.icmp.is_none())) || self.icmp.is_some())
     }
 
     /// Dead but waiting to be made again (calls wait, polls see nothing yet).
@@ -1024,12 +1046,8 @@ impl Sock {
                 }
             }
             sync_mc(self, h);
-            for m in self.mc.clone() {
-                let _ = match m.group {
-                    crate::mcopt::Group::V4(a) => stack::udp_mcast4(h, true, a, m.ifindex, [0; 4]),
-                    crate::mcopt::Group::V6(a) => stack::udp_mcast6(h, true, a, m.ifindex),
-                };
-            }
+            // (review 1: a join that fails, its interface not back yet, is tried again)
+            self.rejoin = self.mc.iter().copied().filter(|m| !rejoin_one(h, m)).collect();
             let _ = sync_hint(self, h);
             return true;
         }
@@ -1041,12 +1059,17 @@ impl Sock {
 /// again (`cupsd`'s listeners, `avahi-daemon`'s multicast sockets), the others stay dead;
 /// their waiters are tried again. Called by the main thread.
 pub fn revive_due() {
+    if REJOIN.load(Ordering::Acquire) != 0 {
+        rejoin_due();
+    }
     if !REVIVE.load(Ordering::Acquire) || !stack::up() {
         return;
     }
-    REVIVE.store(false, Ordering::Release);
+    // (review 1: REVIVE stays set while the round runs: the sockets not reached yet wait
+    // instead of failing; it is cleared after, unless net-server went away again meanwhile)
+    let gones = GONES.load(Ordering::Acquire);
     let socks: Vec<(u32, Arc<YLock<Sock>>)> = SOCKS.lock().iter().map(|(&k, v)| (k, v.clone())).collect();
-    let (mut ok, mut failed) = (0, 0);
+    let (mut ok, mut failed, mut waiting) = (0, 0, 0);
     let mut slots = Vec::new();
     for (slot, s) in socks {
         let mut g = s.lock();
@@ -1055,6 +1078,9 @@ pub fn revive_due() {
         }
         if g.revive(slot) {
             ok += 1;
+            if !g.rejoin.is_empty() {
+                waiting += 1;
+            }
         } else {
             g.no_revive = true;
             g.gen = u64::MAX;
@@ -1063,12 +1089,65 @@ pub fn revive_due() {
         drop(g);
         slots.push(slot);
     }
+    if GONES.load(Ordering::Acquire) == gones {
+        REVIVE.store(false, Ordering::Release);
+    }
+    if waiting > 0 {
+        let _ = REJOIN.compare_exchange(0, hydra_rt::sys::uptime_ticks().max(1), Ordering::AcqRel, Ordering::Acquire);
+    }
     if ok + failed > 0 {
-        hydra_rt::println!("[lx-net] net-server restarted: {} sockets made again, {} could not be", ok, failed);
+        hydra_rt::println!("[lx-net] net-server restarted: {} sockets made again, {} could not be, {} waiting for an interface to join their groups", ok, failed, waiting);
     }
     for slot in slots {
         crate::socket::poke(slot);
         refresh(slot, true);
+    }
+}
+
+/// Joins `m` again on UDP handle `h`: whether it holds (made, or there already).
+fn rejoin_one(h: u32, m: &crate::mcopt::Member) -> bool {
+    let r = match m.group {
+        crate::mcopt::Group::V4(a) => stack::udp_mcast4(h, true, a, m.ifindex, [0; 4]),
+        crate::mcopt::Group::V6(a) => stack::udp_mcast6(h, true, a, m.ifindex),
+    };
+    matches!(r, Ok(_) | Err(-98)) // (-98: EADDRINUSE, joined already)
+}
+
+/// Review 1: tries the memberships a revival could not make again; after [`REJOIN_TICKS`]
+/// the sockets still missing some count as not made again (logged).
+fn rejoin_due() {
+    let since = REJOIN.load(Ordering::Acquire);
+    let late = hydra_rt::sys::uptime_ticks().saturating_sub(since) > REJOIN_TICKS;
+    let socks: Vec<Arc<YLock<Sock>>> = SOCKS.lock().values().cloned().collect();
+    let (mut left, mut lost) = (0, 0);
+    for s in socks {
+        let mut g = s.lock();
+        if g.rejoin.is_empty() || g.closed {
+            continue;
+        }
+        let h = match g.udp {
+            Some(h) if !g.dead() => h,
+            _ => {
+                g.rejoin.clear();
+                continue;
+            }
+        };
+        let pending = core::mem::take(&mut g.rejoin);
+        g.rejoin = pending.into_iter().filter(|m| !rejoin_one(h, m)).collect();
+        if !g.rejoin.is_empty() {
+            if late {
+                g.rejoin.clear();
+                lost += 1;
+            } else {
+                left += 1;
+            }
+        }
+    }
+    if lost > 0 {
+        hydra_rt::println!("[lx-net] net-server restarted: {} sockets could not join their groups again", lost);
+    }
+    if left == 0 {
+        REJOIN.store(0, Ordering::Release);
     }
 }
 // w27-m end
@@ -1138,6 +1217,8 @@ pub fn socket(cx: &Cx) -> i64 {
         mc: Vec::new(),
         backlog: 128,
         no_revive: false,
+        closed: false,
+        rejoin: Vec::new(),
     };
     if let Some(h) = sock.icmp {
         track(h, slot);
@@ -1675,6 +1756,8 @@ fn accept(cx: &Cx, sock: &Arc<YLock<Sock>>, prog: &mut Prog) -> Out {
         mc: Vec::new(),
         backlog: 128,
         no_revive: false,
+        closed: false,
+        rejoin: Vec::new(),
     };
     track(cid, slot);
     let bits = conn.poll_events();
@@ -1826,9 +1909,16 @@ fn send(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, segs: &[(u64, u64)], flags:
         Ok(d) => d,
         Err(e) => return Out::Done(e),
     };
+    // (review 1: sent with the socket locked and its handle checked: a revival after a
+    // net-server restart may have swapped it meanwhile)
+    let g = sock.lock();
+    if g.dead() || g.udp != Some(id) {
+        return Out::Done(if nonblock { EAGAIN } else { stack::ENETDOWN });
+    }
     crate::socket::resend_safe(cx, false); // wave8 GX2: the datagram goes now
     // w27-m: IPv6 on the link, IP_PKTINFO / IPV6_PKTINFO, a TTL for this datagram
     let r = if ext == stack::SendExt::default() { stack::udp_send(id, ip, port, &data) } else { stack::udp_send2(id, ip, port, &data, ext) };
+    drop(g);
     Out::Done(match r {
         Ok(n) => n as i64,
         Err(e) => e,
@@ -1909,7 +1999,14 @@ fn recv(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, cap: usize, flags: u64, pro
         }
         return Err(stack::ENETDOWN);
     }
-    let id = sock.lock().udp_id(slot)?;
+    // (review 1: the socket stays locked over the request: a net-server restart's revival
+    // cannot swap its handle in between, so a handle of the old instance never reaches the
+    // new one, where its number may be another socket's)
+    let mut s = sock.lock();
+    if s.dead() {
+        return if s.reviving() { wait() } else { Err(stack::ENETDOWN) };
+    }
+    let id = s.udp_id(slot)?;
     let snap = stack::word_raw(id);
     prog.wait_on = Some((id, snap));
     if !peek {
@@ -1917,7 +2014,6 @@ fn recv(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, cap: usize, flags: u64, pro
     }
     match stack::udp_recv2(id, peek) {
         Some(rx) => {
-            let mut s = sock.lock();
             s.rx_stamp = Some(rx.stamp);
             // w27-m: where it came in (control messages, IPv6 sources on the link)
             s.rx_meta = Some(RxMeta { dst: rx.dst, iif: rx.iif, ttl: rx.ttl, wire6: rx.wire6 });
@@ -1976,6 +2072,19 @@ fn sendmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
                     // (a v6 source on a v4-mapped send: its v4 address)
                     if s6[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
                         ext.src = s6[12..].try_into().unwrap();
+                    }
+                }
+                // (review 1: the source must be one of the namespace's own addresses, as
+                // Linux's ip_cmsg_send/ip6_datagram_send_ctl: EINVAL, no spoofing)
+                let ns = sock.lock().ns;
+                if ext.src != [0; 4] && !stack::is_local_in(ns, ext.src) {
+                    return Out::Done(EINVAL);
+                }
+                if let Some(s6) = k.src6 {
+                    let mapped = s6[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+                    let ok = s6 == [0; 16] || mapped || s6 == V6_LOOPBACK16 || (ns == 0 && stack::link_local6() == Some(s6));
+                    if !ok {
+                        return Out::Done(EINVAL);
                     }
                 }
             }

@@ -146,8 +146,9 @@ struct Compat {
 pub struct Table {
     pub m: Vec<Membership>,
     compat: Vec<Compat>,
-    /// Leave messages still to send again: `(ifindex, group, count left, due)`.
-    leaving: Vec<(u32, Group, u8, u64)>,
+    /// Leave messages still to send again: `(namespace, ifindex, group, count left, due)`
+    /// (review 1: the namespace too; only namespace 0's go out, as its reports).
+    leaving: Vec<(u32, u32, Group, u8, u64)>,
 }
 
 /// A pseudo-random delay in `0..max` ticks from `rand`.
@@ -196,7 +197,7 @@ impl Table {
             return false;
         }
         // (a leave still being repeated for it stops)
-        self.leaving.retain(|l| !(l.0 == ifindex && l.1 == g));
+        self.leaving.retain(|l| !(l.0 == ns && l.1 == ifindex && l.2 == g));
         let _ = rand;
         let unsolicited = if g.reported() { ROBUSTNESS } else { 0 };
         self.m.push(Membership { ns, ifindex, group: g, users: 1, unsolicited, next_at: now, query_due: None });
@@ -212,8 +213,8 @@ impl Table {
             return false;
         }
         self.m.remove(i);
-        if g.reported() {
-            self.leaving.push((ifindex, g, ROBUSTNESS, now));
+        if g.reported() && ns == 0 {
+            self.leaving.push((ns, ifindex, g, ROBUSTNESS, now));
         }
         true
     }
@@ -222,7 +223,7 @@ impl Table {
     /// no leaves are sent.
     pub fn drop_interface(&mut self, ns: u32, ifindex: u32) {
         self.m.retain(|m| !(m.ns == ns && m.ifindex == ifindex));
-        self.leaving.retain(|l| l.0 != ifindex || ns != 0);
+        self.leaving.retain(|l| !(l.0 == ns && l.1 == ifindex));
     }
 
     /// Every membership of namespace `ns` goes (the namespace went).
@@ -239,7 +240,8 @@ impl Table {
         let group = [msg[4], msg[5], msg[6], msg[7]];
         // Version (RFC 3376 7.1): 8 bytes with code 0 = v1, 8 bytes = v2, 12 and more = v3
         let (v3, max_ticks) = if msg.len() >= 12 {
-            (true, code_ticks(msg[1] as u32, 7, 3) / 10)
+            // (review 1: tenths of a second, the exponent form from 128: RFC 3376 4.1.1)
+            (true, code_ticks(msg[1] as u32, 4, 3) * HZ / 10)
         } else if msg[1] == 0 {
             (false, 10 * HZ)
         } else {
@@ -395,9 +397,9 @@ impl Table {
         }
         // Leaves (state change TO_IN {}, or v2 leave / MLDv1 done), sent ROBUSTNESS times
         let mut keep = Vec::new();
-        for (ifindex, g, left, due) in core::mem::take(&mut self.leaving) {
+        for (ns, ifindex, g, left, due) in core::mem::take(&mut self.leaving) {
             if due > now {
-                keep.push((ifindex, g, left, due));
+                keep.push((ns, ifindex, g, left, due));
                 continue;
             }
             match g {
@@ -409,7 +411,7 @@ impl Table {
             // (an IGMPv2 leave goes once, as Linux's)
             let once = matches!(g, Group::V4(_)) && v2_on(ifindex) || matches!(g, Group::V6(_)) && v1_on(ifindex);
             if left > 1 && !once {
-                keep.push((ifindex, g, left - 1, now + 1 + delay(next(), HZ)));
+                keep.push((ns, ifindex, g, left - 1, now + 1 + delay(next(), HZ)));
             }
         }
         self.leaving = keep;
@@ -420,7 +422,7 @@ impl Table {
     pub fn next_due(&self) -> Option<u64> {
         let a = self.m.iter().filter(|m| m.ns == 0).flat_map(|m| [(m.unsolicited > 0).then_some(m.next_at), m.query_due]).flatten().min();
         let b = self.compat.iter().flat_map(|c| [c.general4_due, c.general6_due]).flatten().min();
-        let c = self.leaving.iter().map(|l| l.3).min();
+        let c = self.leaving.iter().map(|l| l.4).min();
         [a, b, c].into_iter().flatten().min()
     }
 }

@@ -585,3 +585,81 @@ fn kept_memberships_round_trip() {
     assert_eq!(mcopt::decode(&b).len(), 12);
     assert_eq!(mcopt::decode(&b[..b.len() - 1]).len(), 11, "a cut record is dropped");
 }
+
+// ----------------------------------------------------------------------
+// Review 1
+// ----------------------------------------------------------------------
+
+#[test]
+fn igmpv3_max_response_code_tenths_and_exponent() {
+    // code 100 = 10 s: some seed is due late in the window, none after it
+    let mut late = false;
+    for seed in [1u32, 77, 9999, 123_456, u32::MAX] {
+        let mut t = Table::new();
+        t.join(0, ETH, Group::V4(MDNS4), 0, 1);
+        let _: usize = (0..300).map(|n| t.due(n, 1).len()).sum();
+        t.igmp_input(ETH, &[0x11, 100, 0, 0, 224, 0, 0, 251, 0, 0, 0, 0], 1000, seed);
+        let due = t.next_due().unwrap();
+        assert!((1000..=1000 + 10 * mcast::HZ).contains(&due), "seed {} due {}", seed, due);
+        late |= due > 1000 + mcast::HZ;
+    }
+    assert!(late, "reports are spread over the 10 s, not due within 1 s");
+    // code 0x8f: exponent form, (0xf | 0x10) << 3 = 248 tenths = 24.8 s
+    let mut most = 0;
+    for seed in 0..64u32 {
+        let mut t = Table::new();
+        t.join(0, ETH, Group::V4(MDNS4), 0, 1);
+        let _: usize = (0..300).map(|n| t.due(n, 1).len()).sum();
+        t.igmp_input(ETH, &[0x11, 0x8f, 0, 0, 224, 0, 0, 251, 0, 0, 0, 0], 1000, seed.wrapping_mul(2_654_435_761));
+        most = most.max(t.next_due().unwrap() - 1000);
+    }
+    assert!(most > 10 * mcast::HZ && most <= 248 * mcast::HZ / 10, "{}", most);
+}
+
+#[test]
+fn leaves_belong_to_their_namespace() {
+    let mut t = Table::new();
+    // another namespace's leave sends nothing (only namespace 0 reports)
+    t.join(5, ETH, Group::V4(MDNS4), 0, 1);
+    t.leave(5, ETH, Group::V4(MDNS4), 10);
+    assert!((10..400).all(|n| t.due(n, 1).is_empty()));
+    // namespace 0's leave is not cancelled by another namespace joining the group
+    t.join(0, ETH, Group::V4(MDNS4), 500, 1);
+    let _: usize = (500..800).map(|n| t.due(n, 1).len()).sum();
+    t.leave(0, ETH, Group::V4(MDNS4), 900);
+    t.join(5, ETH, Group::V4(MDNS4), 900, 1);
+    let out: Vec<Out> = (900..1200).flat_map(|n| t.due(n, 1)).collect();
+    assert!(!out.is_empty(), "the leave still goes");
+    assert_eq!(igmp(&out[0]).2[8], 3, "CHANGE_TO_INCLUDE");
+}
+
+#[test]
+fn send_control_message_length_cannot_wrap() {
+    let mut c = mcopt::cmsg_int(0, mcopt::IP_TTL, 5);
+    let mut bad = vec![0u8; 24];
+    bad[..8].copy_from_slice(&0xFFFF_FFFF_FFFF_FFF0u64.to_le_bytes());
+    c.extend_from_slice(&bad);
+    assert_eq!(mcopt::send_ctl(&c, false), Err(mcopt::EINVAL));
+    let mut one = vec![0u8; 16];
+    one[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(mcopt::send_ctl(&one, true), Err(mcopt::EINVAL));
+}
+
+#[test]
+fn neighbour_advertisements_as_rfc_4861() {
+    let mut n = ip6::Neighbours::new();
+    let a = ip6::link_local([2, 0, 0, 0, 0, 1]);
+    let (m1, m2) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+    assert!(!n.advert(0, a, m1, true, 1), "unsolicited, unknown: ignored");
+    assert_eq!(n.lookup(0, &a), None);
+    n.ask(0, a, 10);
+    assert!(n.advert(0, a, m1, false, 20), "solicited: learnt");
+    assert_eq!(n.lookup(0, &a), Some(m1));
+    assert!(!n.advert(0, a, m2, false, 30), "no override: kept");
+    assert_eq!(n.lookup(0, &a), Some(m1));
+    assert!(n.advert(0, a, m2, true, 40), "override: changed");
+    assert_eq!(n.lookup(0, &a), Some(m2));
+    let b = ip6::link_local([2, 0, 0, 0, 0, 3]);
+    n.ask(0, b, 100);
+    assert!(!n.advert(0, b, m1, false, 100 + ip6::ASK_TICKS + 1), "a solicitation too old");
+}

@@ -1766,6 +1766,11 @@ pub fn udp_setopt(id: u32, kind: u64, v: u64, v2: u64) -> Result<(), i64> {
     Ok(())
 }
 
+/// Review 1: whether a UDP socket of the current stack has port `port`.
+pub fn udp_port_bound(port: u16) -> bool {
+    STACK.lock().udp.values().any(|u| u.rule.port == port)
+}
+
 /// Delivers received datagram `rx` for port `dport` to the current stack's sockets: a
 /// multicast or broadcast one (`multi`) to every socket the rules let in, a unicast one to
 /// the best (`mcast.rs`). Queues hold 64 datagrams each.
@@ -1773,7 +1778,11 @@ pub fn udp_deliver(rx: Rx, dport: u16, multi: bool) {
     let v6 = rx.src6.is_some() || is_v6(rx.dst);
     let d = crate::mcast::Dgram { src: rx.src, sport: rx.sport, dst: rx.dst, dport, iif: rx.iif, v6 };
     let mut stack = STACK.lock();
-    let socks: Vec<crate::mcast::Sock> = stack.udp.values().map(|u| u.rule).collect();
+    // (review 1: only the sockets on the port are looked at)
+    let socks: Vec<crate::mcast::Sock> = stack.udp.values().filter(|u| u.rule.port == dport).map(|u| u.rule).collect();
+    if socks.is_empty() {
+        return;
+    }
     let ids: Vec<u32> = if multi {
         let group = match rx.dst6 {
             Some(g) => Some(crate::mcast::Group::V6(g)),
@@ -1822,6 +1831,11 @@ pub fn udp_send_ext(id: u32, ip: [u8; 4], port: u16, data: &[u8], x: SendExt) ->
         Some(u) => (u.local_port, u.hint, u.mc.clone(), u.ttl, u.rule.ip),
         None => return Err(-9),
     };
+    // (review 1: a chosen source must be one of this namespace's addresses, as Linux's
+    // IP_PKTINFO: EINVAL; lx-net checks too)
+    if x.src != [0; 4] && (is_v6(x.src) || !is_local(x.src)) {
+        return Err(-22);
+    }
     if let Some(d6) = x.dst6 {
         let oif = if x.oif != 0 { x.oif } else if hint.oif != 0 { hint.oif } else { mc.if6 };
         let hops = if x.ttl != 0 { x.ttl } else if d6[0] == 0xff { mc.hops6 } else if ttl != 0 { ttl } else { 64 };

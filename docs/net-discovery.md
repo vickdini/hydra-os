@@ -21,6 +21,16 @@ gave `ENETDOWN`.
 | NIC filters | drivers | e1000/e1000e were already promiscuous with all-multicast (`RCTL UPE MPE BAM`), usbnet already asked for all multicast; the Wi-Fi driver (rtw88) had `BIT_AM` but an empty multicast hash (`REG_MAR` 0): now all ones. So no per-group filter is programmed: every card takes all multicast and net-server filters by membership |
 | Protocol | `src/ipc/protocol.rs` 0x9080..=0x908F | `MSG_NETS_UDP_BIND` (address, port, sharing flags, families, owner, device), `_UDP_MCAST` (join/leave either family; the interface used comes back), `_UDP_SETOPT` (multicast options, connected peer), `_UDP_RECV2` (destination, arrival interface, TTL, the IPv6 source/destination on the link), `_UDP_SEND2` (an IPv6 destination on the link, source, interface, TTL) |
 
+### Firewall hooks (review 1)
+
+Multicast and broadcast IPv4 datagrams go through the namespace's prerouting and input
+hooks before delivery (`fwd::local_accept`, the destination the group or broadcast address),
+as unicast ones do. IPv6 datagrams on the link go through the input chains of `ip6` and
+`inet` tables (`nft::eval::hook6`): net-server evaluates IPv4 headers only, so rules on IPv6
+addresses do not match them, while protocol, port, interface and mark rules and the chains'
+policies apply (an `ip6` filter with policy drop drops them; the connection state is "new").
+IGMP, MLD and neighbour discovery are not run through the hooks.
+
 ### In lx-net
 
 `lx-net/src/mcopt.rs` (pure) reads the option structures as Linux does (`ip_mreq` and
@@ -53,6 +63,18 @@ peer's window) the new net-server cannot have. So:
   be made again (its port taken meanwhile) stays dead as before (`ENETDOWN`).
 * **TCP connections fail**: `ECONNRESET` / `EPIPE`, `POLLERR|POLLHUP`, as a reset peer. The
   program reconnects (CUPS' clients, the browsers) or drops the client (cupsd).
+
+Details (review 1): a socket closed while the round runs is never made again (a `closed`
+flag set under its lock); sockets the round has not reached yet keep waiting (the pending
+flag is cleared after the round, unless net-server went away again meanwhile); UDP sends and
+receives hold the socket's lock over their request, so a handle of the old instance never
+reaches the new one (where its number may belong to another socket). A membership whose
+interface is not back yet (`ENODEV`) is tried again from lx-net's main loop for 30 s; the
+log line counts the sockets waiting for one (`N waiting for an interface to join their
+groups`) and, after 30 s, those that could not join again. Not covered: between the restart
+and the round (lx-net's next main-loop turn after the new net-server answers, normally well
+under a second) another program may bind a port a revived socket had; that socket then
+stays dead (`ENETDOWN`, counted as "could not be"). The ports are not reserved meanwhile.
 
 ## Test network
 
@@ -132,3 +154,9 @@ members: no reports, no timers due).
   is not done: those options are still stored without effect, as before this wave; reports
   always say "exclude nothing".
 * TCP connections do not survive a net-server restart (by design, above).
+* Sending: `IP_PKTINFO`/`IPV6_PKTINFO` sources must be the namespace's own addresses
+  (`EINVAL` otherwise, checked by lx-net and net-server). A multicast TTL or hop limit of 0
+  reaches local members only. Neighbour discovery learns from solicitations with a source
+  link-layer option and from advertisements to its own solicitations (a known neighbour
+  changes its MAC only with the override flag); MLD queries must come from a link-local
+  address with hop limit 1.
