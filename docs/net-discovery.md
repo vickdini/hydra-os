@@ -112,7 +112,7 @@ namespace).
 ## Results
 
 Linux test `tests/linux/mcast_test.c` (Linux's answers in `mcast_expect.h`, WSL2 5.15
-root): 123 cases, 123 pass on WSL2 and on Hydra (in the VM, both on the tap LAN).
+root): 126 cases, 126 pass on WSL2 and on Hydra (in the VM, both on the tap LAN).
 
 VM test (`vm-discovery.sh disc`, 2 CPUs, 4 GiB, KVM; one run 257 s):
 

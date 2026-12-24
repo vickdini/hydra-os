@@ -1312,7 +1312,7 @@ printers by DNS-SD. Design, restart decision, test network and results:
   `tests/host-t27/src/fake.rs` stub. Wi-Fi: `wifi-rtw88/src/mac.rs` opens the multicast
   hash (REG_MAR all ones). `tools/hydra_run.py --tap IFNAME` (e1000 on a tap).
 - Host tests: new crate `tests/host-w27-m` (29 tests).
-- New test `tests/linux/mcast_test.c` + `mcast_expect.h` (Linux's answers, WSL2 root, 123
+- New test `tests/linux/mcast_test.c` + `mcast_expect.h` (Linux's answers, WSL2 root, 126
   cases). Merge: `gcc -O1 -w -o esp/bin/mcast.elf tests/linux/mcast_test.c && strip
   esp/bin/mcast.elf`, and in scratch/run_suite.py add "mcast" to EXTRA_TESTS and (before the
   dm line) `cmds.append("linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat mcast.elf>mcast;chmod 755 mcast;timeout 200 ./mcast>mcast.out 2>&1;echo \"== mcast rc=$?\";grep -a FAIL mcast.out;tail -1 mcast.out'")`.

@@ -68,6 +68,8 @@ for name in "$@"; do
         chroot $R qemu-img create -q -f qcow2 -F qcow2 -b /root/pool/hydrapool.qcow2 $BASE
         chroot $R bash -c "cd /tmp/$TAG/www && exec python3 -m http.server $PORT --bind 127.0.0.1" >$D/http.log 2>&1 &
         PIDS="$PIDS $!"
+        for i in $(seq 1 20); do chroot $R curl -sf -o /dev/null http://127.0.0.1:$PORT/vm-guest.sh && break; sleep 0.5; done
+        chroot $R curl -sf -o /dev/null http://127.0.0.1:$PORT/vm-guest.sh || { echo "W27M-HOST the HTTP server on $PORT does not answer: $(tail -3 $D/http.log)"; exit 1; }
         RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout ${VM_TIMEOUT:-3000} python3 tools/hydra_run.py --accel kvm --smp ${SMP:-2} --mem ${MEM:-4G} --shared-host --disk $BASE --log /tmp/$TAG/vm-$name.log --wait ${VM_WAIT:-2800} $UNTIL"
         C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh base http://10.0.2.2:$PORT 2>&1|grep --line-buffered W27M;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
         chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $(printf '%q' "$C") > /tmp/$TAG/harness-$name.txt 2>&1"
