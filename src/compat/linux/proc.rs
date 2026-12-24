@@ -2502,6 +2502,17 @@ pub fn die_by_signal(sig: u32) -> ! {
     die(sig)
 }
 
+/// A seccomp `KILL_THREAD`: ends the calling thread if its process has others, else the
+/// process dies by `SIGSYS` (Linux `do_exit(SIGSYS)` / the last thread's group exit).
+pub fn seccomp_kill_thread() -> ! {
+    let (_, pid) = current_ids();
+    let others = PROCS.lock().get(&pid).map_or(false, |p| p.threads_alive() > 1);
+    if others {
+        crate::task::exit();
+    }
+    die(31)
+}
+
 /// Raises `SIGSYS` for a call a seccomp filter trapped, the way the kernel forces it: the
 /// signal is unblocked and an ignored disposition is reset, and its `siginfo` names the
 /// call. It is delivered as the skipped call returns.

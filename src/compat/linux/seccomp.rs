@@ -402,9 +402,9 @@ fn check_with(frame: &mut SyscallFrame, after_trace: bool) -> Verdict {
             None => Verdict::Return(ENOSYS),
         },
         RET_USER_NOTIF => Verdict::Return(ENOSYS),
-        _ => {
+        a => {
             crate::kprintln!("[seccomp] killed on syscall {}", nr);
-            crate::compat::linux::proc::die_by_signal(31);
+            kill(a)
         }
     }
 }
@@ -454,11 +454,21 @@ pub fn check_ia32(nr: u32, a: [u32; 6], ip: u32) -> Verdict {
             Verdict::Return(nr as i64)
         }
         RET_TRACE | RET_USER_NOTIF => Verdict::Return(ENOSYS),
-        _ => {
+        a => {
             crate::kprintln!("[seccomp] killed on i386 syscall {}", nr);
-            crate::compat::linux::proc::die_by_signal(31);
+            kill(a)
         }
     }
+}
+
+/// Carries out a kill action: `KILL_THREAD` ends only the calling thread while others are
+/// left (Linux `do_exit(SIGSYS)`), otherwise the process dies by `SIGSYS` (also for unknown
+/// actions, as Linux since 4.14).
+fn kill(action: u32) -> ! {
+    if action == RET_KILL_THREAD {
+        crate::compat::linux::proc::seccomp_kill_thread()
+    }
+    crate::compat::linux::proc::die_by_signal(31)
 }
 
 /// `struct seccomp_data` for an i386 call: the number, `AUDIT_ARCH_I386`, the 32-bit

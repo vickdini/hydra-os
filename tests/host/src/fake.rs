@@ -299,6 +299,11 @@ pub fn die_by_signal(sig: u32) -> ! {
     panic!("killed by signal {sig}")
 }
 
+/// `proc::seccomp_kill_thread`: one thread here, so the process dies by SIGSYS.
+pub fn seccomp_kill_thread() -> ! {
+    die_by_signal(31)
+}
+
 pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
     SIGSYS.with_borrow_mut(|v| v.push((nr, ip, errno)));
 }

@@ -55,7 +55,9 @@ the live waiter) and t31 (no thread signal state for retired threads).
 `SECCOMP_GET_ACTION_AVAIL`; classic BPF checked with Linux's verifier rules (jumps forward
 and inside the program, `RET` last, scratch words read only where stored on every path,
 constant shifts below 32, no `NEG X`, division by a constant 0 refused, only the
-`seccomp_data` loads Linux allows). Actions: `KILL_PROCESS`, `KILL_THREAD`, `TRAP`
+`seccomp_data` loads Linux allows). Actions: `KILL_PROCESS`, `KILL_THREAD` (ends only the
+calling thread while the process has others, as Linux; the first suite run of seccomptest
+caught it killing the whole process, fixed), `TRAP`
 (SIGSYS with `si_syscall`, `si_arch`, `si_errno` = data), `ERRNO`, `TRACE` (ENOSYS
 without a tracer, as Linux), `LOG`, `ALLOW`. The lowest-precedence-wins rule over all
 attached filters, filters inherited by fork/clone and kept over execve, `NO_NEW_PRIVS`
@@ -149,8 +151,13 @@ dockerd into the new namespace, so after the first layer the daemon saw the laye
 register layer: lstat .../diff: no such file or directory"). Now a thread with its own fs
 state gets a mount namespace of its own (`ns::sys_unshare`, `mount::copy_ns_for_thread`),
 pivot_root moves that thread's root (`ns::thread_reroot` matches by root object), and its
-chdir to its own root leaves the process's working directory alone. Test:
-`tests/containers/pivotthread.c` (14 checks, phase `pivot`).
+chdir to its own root leaves the process's working directory alone. As on Linux,
+`unshare(CLONE_NEWNS)` now implies `CLONE_FS` in a process with other threads (only the
+caller moves), and a `chroot` by such a thread moves only its own root. Before, `docker cp`
+from a container (Moby's `unshare.Go(CLONE_NEWNS)` + chroot) moved dockerd's root into the
+container: every later `docker run` failed with "failed to create temp dir: stat /tmp: no
+such file or directory". Test: `tests/containers/pivotthread.c` (20 checks, phase `pivot`;
+also the chroot case).
 
 Tests: host `tests/host-w27-c` (12 overlay tests), VM `tests/containers/overlay.sh` (54
 checks incl. non-root callers and mounts on overlay directories through descriptors), Docker with `"storage-driver": "overlay2"` (dockerovl.sh).
@@ -200,9 +207,22 @@ three times in mountinfo (harmless for lookups; to check with pool trees too).
   ENOTCONN like a FUSE mount whose daemon died); set-user-ID files on an overlay were not
   tested.
 
-## 6. Deploy and NUC
+## 6. Final numbers (VM, 4 CPUs, KVM, native snapshotter, all fixes in)
+
+`tests/containers/vm-docker.sh dockerloop` with `W27C_DOCKER_EXTRA="dockerovl cgroups pivot"`:
+dockerd up 7.9 s; pulls hello-world 6.0 s, busybox 6.1 s; `docker run --rm hello-world`
+20/20, mean 1968 ms, max 2864 ms (default seccomp profile: a container's status shows
+`Seccomp: 2`); busybox wget through NAT rc 0, 3.2 s; `docker diff` after copy-up and
+whiteout `A /newdir A /newdir/f C /bin C /etc C /etc/passwd D /bin/sed`; `docker cp` out of
+the container works and dockerd keeps working; `--memory 64m` kills a 200 MB allocation
+(rc 137), `--cpus 0.5` gives cpu.max `50000 100000`, cpu.weight 59. One `--pids-limit 10`
+run failed in containerd-shim ("failed to start io pipe copy ... DeadlineExceeded"); the
+earlier run with the same kernel code for pids passed ("can't fork: Resource temporarily
+unavailable"); to watch.
+
+## 7. Deploy and NUC
 
 Nothing new is installed by default. Docker stays opt-in: `install-services.sh docker`
-as in step 1. With overlayfs, `/etc/docker/daemon.json` may set
-`"storage-driver": "overlay2"` (see section 4); without it Docker keeps the native
-snapshotter.
+as in step 1 (its `daemon.json` keeps the native snapshotter). overlay2 is not for use yet
+(section 4). The kernel, drivers and test ELF (`esp/bin/seccomptest.elf`) come with the
+normal deploy.

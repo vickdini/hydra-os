@@ -2766,7 +2766,8 @@ pub struct LxTaskInfo {
     pub ids: [u32; 6],
     /// `no_new_privs`.
     pub nnp: u32,
-    /// Seccomp mode (0, 1 strict, 2 filter).
+    /// Seccomp mode (0, 1 strict, 2 filter) in the low byte; w27-c: the number of attached
+    /// filters above it (`Seccomp_filters:`).
     pub seccomp: u32,
     /// How many of `ns_inits` are used.
     pub ns_depth: u64,

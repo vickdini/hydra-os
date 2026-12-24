@@ -616,7 +616,7 @@ fn task() -> LxTaskInfo {
         locked_kib: 12,
         ids: [1000, 1001, 1002, 100, 101, 102],
         nnp: 1,
-        seccomp: 2,
+        seccomp: 2 | 3 << 8,
         ..Default::default()
     };
     i.comm[..4].copy_from_slice(b"bash");
@@ -661,7 +661,7 @@ fn pid_status_lines() {
     assert_eq!(get("RssFile").unwrap(), "200 kB");
     assert_eq!(get("NoNewPrivs").unwrap(), "1");
     assert_eq!(get("Seccomp").unwrap(), "2");
-    assert!(t.ends_with("Seccomp:\t2\n"));
+    assert!(t.ends_with("Seccomp:\t2\nSeccomp_filters:\t3\n"));
 }
 
 #[test]

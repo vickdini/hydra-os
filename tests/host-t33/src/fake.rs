@@ -327,6 +327,11 @@ pub fn die_by_signal(sig: u32) -> ! {
     panic!("killed by signal {sig}")
 }
 
+/// `proc::seccomp_kill_thread`: one thread here, so the process dies by SIGSYS.
+pub fn seccomp_kill_thread() -> ! {
+    die_by_signal(31)
+}
+
 pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
     SIGSYS.with_borrow_mut(|v| v.push((nr, ip, errno)));
 }
@@ -767,7 +772,7 @@ pub mod linux_stubs {
     /// *stub* The process table and signals.
     pub mod proc {
         use super::*;
-        pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, Process, PROCS};
+        pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, seccomp_kill_thread, Process, PROCS};
 
         pub const ERESTARTSYS: i64 = -512;
         pub const SIGPIPE: u32 = 13;

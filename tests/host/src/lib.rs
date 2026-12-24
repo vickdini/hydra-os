@@ -447,7 +447,7 @@ pub mod compat {
 
         /// *stub*
         pub mod proc {
-            pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, Process, PROCS};
+            pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, seccomp_kill_thread, Process, PROCS};
             pub fn sigkill_pending() -> bool {
                 crate::fake::SIGKILL_PENDING.get()
             }
@@ -1050,6 +1050,10 @@ pub mod task {
         crate::fake::TICKS.set(crate::fake::TICKS.get() + ticks);
     }
     /// *stub* A thread group's exit ends the test with a panic it can catch.
+    pub fn exit() -> ! {
+        panic!("exit")
+    }
+
     pub fn exit_group() -> ! {
         panic!("exit_group")
     }
