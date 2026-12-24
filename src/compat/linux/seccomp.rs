@@ -677,3 +677,15 @@ pub fn status_of(pid: u64) -> (bool, u8) {
         .with_process(pid, |t| (t.seccomp.no_new_privs, t.seccomp.mode))
         .unwrap_or((false, 0))
 }
+
+/// w27-c: the number of filters process `pid` has (`Seccomp_filters:` of `/proc/<pid>/status`).
+pub fn filters_of(pid: u64) -> usize {
+    let f = crate::task::SCHEDULER.lock().with_process(pid, |t| t.seccomp.filter.clone()).flatten();
+    let mut n = 0;
+    let mut cur = f.as_deref();
+    while let Some(c) = cur {
+        n += 1;
+        cur = c.prev.as_deref();
+    }
+    n
+}

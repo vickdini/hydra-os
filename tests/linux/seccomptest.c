@@ -1,5 +1,7 @@
 // seccomp test: ERRNO / TRAP (SIGSYS siginfo + ucontext result) / argument matching /
 // stacking / fork inheritance / TSYNC / strict mode / KILL_PROCESS / validation.
+// w27-c: TRACE without a tracer (ENOSYS), LOG, KILL_THREAD (the thread only), no loosening
+// by a later ALLOW filter, no_new_privs for good, execve inheritance, Seccomp_filters.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/audit.h>
@@ -49,6 +51,28 @@ static void *worker(void *a) {
     return 0;
 }
 
+static void *kill_thread_worker(void *a) {
+    (void)a;
+    struct sock_filter f[] = {LD_NR, BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpid, 0, 1),
+                              RET(SECCOMP_RET_KILL_THREAD), RET(SECCOMP_RET_ALLOW)};
+    struct sock_fprog p = {4, f};
+    syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p);
+    syscall(SYS_getpid);
+    thread_result = 1; // never reached
+    return 0;
+}
+
+static int status_field(const char *name) {
+    FILE *fp = fopen("/proc/self/status", "r");
+    char line[256];
+    int v = -1;
+    size_t n = strlen(name);
+    while (fp && fgets(line, sizeof line, fp))
+        if (!strncmp(line, name, n)) v = atoi(line + n);
+    if (fp) fclose(fp);
+    return v;
+}
+
 static int child_sig(void (*fn)(void)) {
     pid_t c = fork();
     if (c == 0) { fn(); _exit(0); }
@@ -68,7 +92,14 @@ static void kill_child(void) {
     syscall(SYS_getpid);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "exec-child")) {
+        // after execve: the filters stay (getppid still EIO), no_new_privs too
+        errno = 0;
+        syscall(SYS_getppid);
+        int e = errno;
+        return (e == EIO && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 && prctl(PR_GET_SECCOMP) == 2) ? 0 : 10 + e;
+    }
     CHECK(prctl(PR_GET_SECCOMP) == 0, "PR_GET_SECCOMP initially 0");
     CHECK(child_sig(strict_child) == SIGKILL, "strict mode kills on getpid");
     struct sock_filter allow[] = {RET(SECCOMP_RET_ALLOW)};
@@ -156,6 +187,41 @@ int main(void) {
         if (!strncmp(line, "Seccomp:", 8)) seen = atoi(line + 8);
     if (fp) fclose(fp);
     CHECK(seen == 2, "/proc/self/status Seccomp: %d", seen);
+
+    // w27-c begin
+    CHECK(status_field("Seccomp_filters:") == 3, "Seccomp_filters: %d", status_field("Seccomp_filters:"));
+    CHECK(status_field("NoNewPrivs:") == 1, "NoNewPrivs: 1");
+    errno = 0;
+    CHECK(prctl(PR_SET_NO_NEW_PRIVS, 0, 0, 0, 0) == -1 && errno == EINVAL, "no_new_privs cannot be cleared");
+    // an ALLOW-everything filter on top loosens nothing
+    CHECK(install(allow, 1, 0) == 0, "allow-all filter on top");
+    errno = 0;
+    syscall(SYS_getppid);
+    CHECK(errno == EIO, "earlier filter still applies (errno %d)", errno);
+    // TRACE with no tracer fails the call with ENOSYS; LOG allows it
+    struct sock_filter f4[] = {LD_NR, BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getsid, 0, 1),
+                               RET(SECCOMP_RET_TRACE | 5),
+                               BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getpgid, 0, 1),
+                               RET(SECCOMP_RET_LOG), RET(SECCOMP_RET_ALLOW)};
+    CHECK(install(f4, 6, 0) == 0, "TRACE/LOG filter");
+    errno = 0;
+    CHECK(syscall(SYS_getsid, 0) == -1 && errno == ENOSYS, "TRACE without a tracer -> ENOSYS (errno %d)", errno);
+    CHECK(syscall(SYS_getpgid, 0) >= 0, "LOG -> allowed");
+    // KILL_THREAD in a second thread ends that thread only
+    thread_result = 0;
+    pthread_t kt;
+    pthread_create(&kt, 0, kill_thread_worker, 0);
+    pthread_join(kt, 0);
+    CHECK(thread_result == 0 && getpid() > 0, "KILL_THREAD ended the thread, the process lives");
+    // execve keeps the filters
+    pid_t ec = fork();
+    if (ec == 0) {
+        execl("/proc/self/exe", argv[0], "exec-child", (char *)0);
+        _exit(99);
+    }
+    waitpid(ec, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "execve keeps the filters (status %#x)", st);
+    // w27-c end
 
     CHECK(child_sig(kill_child) == SIGSYS, "KILL_PROCESS -> SIGSYS");
 

@@ -1062,6 +1062,10 @@ pub mod seccomp {
     pub fn status_of(_pid: u64) -> (bool, u8) {
         (true, 2)
     }
+    /// w27-c: `Seccomp_filters:`.
+    pub fn filters_of(_pid: u64) -> usize {
+        1
+    }
 }
 
 pub mod admin {

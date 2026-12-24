@@ -2011,6 +2011,10 @@ fn do_clone(frame: &mut SyscallFrame, mut args: [u64; 5], pidfd_ptr: Option<u64>
             return -EAGAIN;
         }
     }
+    // w27-c: a control group's pids.max (threads count too)
+    if !cgroup::may_clone() {
+        return -EAGAIN;
+    }
     // w18-d: the child's tables are made before the scheduler's lock (H2)
     let mut prep = match crate::task::scheduler::clone_prepare(args[0]) {
         Ok(p) => p,

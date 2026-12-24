@@ -24,7 +24,9 @@ fn names_of_interface_files() {
     assert_eq!(file_of("/sys/fs/cgroup/a/cgroup.controllers"), Some(("/a", Kind::Controllers)));
     assert_eq!(file_of("/sys/fs/cgroup/a/cgroup.threads"), Some(("/a", Kind::Threads)));
     assert_eq!(file_of("/sys/fs/cgroup/a/cgroup.type"), Some(("/a", Kind::Type)));
-    assert_eq!(file_of("/sys/fs/cgroup/a/memory.current"), None);
+    // (w27-c: the memory controller's file now; whether the group has it is the kernel's question)
+    assert_eq!(file_of("/sys/fs/cgroup/a/memory.current"), Some(("/a", Kind::MemoryCurrent)));
+    assert_eq!(file_of("/sys/fs/cgroup/a/memory.bogus"), None);
     assert_eq!(file_of("/sys/fs/cgroupx/cgroup.procs"), None);
     assert_eq!(file_of("/sys/fs/cgroup/a/../cgroup.procs"), None);
     assert_eq!(file_of("/sys/fs/cgroup//cgroup.procs"), None);
@@ -176,10 +178,11 @@ fn pids_and_controllers() {
     assert_eq!(parse_pid(b"x"), Err(EINVAL));
     assert_eq!(parse_pid(b"-1"), Err(EINVAL));
     assert_eq!(parse_pid(b""), Err(EINVAL));
-    assert_eq!(subtree_control_write(b""), Ok(()));
-    assert_eq!(subtree_control_write(b"\n"), Ok(()));
-    assert_eq!(subtree_control_write(b"-memory"), Ok(()));
-    assert_eq!(subtree_control_write(b"+cpu +memory"), Err(ENOENT));
-    assert_eq!(subtree_control_write(b"cpu"), Err(EINVAL));
-    assert_eq!(subtree_control_write(b"+"), Err(EINVAL));
+    // (w27-c: with the group's controllers and its children's: none here)
+    assert_eq!(subtree_control_write(b"", 0, 0), Ok((0, 0)));
+    assert_eq!(subtree_control_write(b"\n", 0, 0), Ok((0, 0)));
+    assert_eq!(subtree_control_write(b"-memory", 0, 0), Ok((0, 2)));
+    assert_eq!(subtree_control_write(b"+cpu +memory", 0, 0), Err(ENOENT));
+    assert_eq!(subtree_control_write(b"cpu", 0, 0), Err(EINVAL));
+    assert_eq!(subtree_control_write(b"+", 0, 0), Err(EINVAL));
 }

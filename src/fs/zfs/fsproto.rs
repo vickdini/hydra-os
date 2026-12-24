@@ -246,8 +246,35 @@ pub const PLUS_NOT_HERE: i64 = -(1 << 40);
 // path cache (`lx::pcache`) and vfs-server (`calls/served.rs`)
 /// The interface files of a control group directory (the kernel's cgroup files,
 /// `src/compat/linux/cgroup_rules.rs` `FILES`).
-pub const CGROUP_FILES: [&[u8]; 6] =
-    [b"cgroup.procs", b"cgroup.threads", b"cgroup.events", b"cgroup.controllers", b"cgroup.subtree_control", b"cgroup.type"];
+pub const CGROUP_FILES: [&[u8]; 26] = [
+    b"cgroup.procs",
+    b"cgroup.threads",
+    b"cgroup.events",
+    b"cgroup.controllers",
+    b"cgroup.subtree_control",
+    b"cgroup.type",
+    // w27-c: the controllers' files (the kernel's `cgroup_rules::FILES`, same order)
+    b"cgroup.kill",
+    b"cgroup.stat",
+    b"memory.current",
+    b"memory.max",
+    b"memory.high",
+    b"memory.low",
+    b"memory.min",
+    b"memory.peak",
+    b"memory.events",
+    b"memory.stat",
+    b"memory.swap.current",
+    b"memory.swap.max",
+    b"memory.oom.group",
+    b"pids.current",
+    b"pids.max",
+    b"pids.peak",
+    b"pids.events",
+    b"cpu.max",
+    b"cpu.weight",
+    b"cpu.stat",
+];
 
 /// Whether `name` is a control group's interface file.
 pub fn is_cgroup_file(name: &[u8]) -> bool {

@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w27_c"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 27-C's host unit tests (wave 27): cgroup v2 controllers (src/compat/linux/cgroup_rules.rs) and the overlay file system's logic"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

@@ -732,6 +732,11 @@ impl Process {
         self.threads.keys().copied().collect()
     }
 
+    /// w27-c: its tasks (the threads it records; one at least), for `pids.current`.
+    pub fn thread_count(&self) -> u64 {
+        self.threads.len().max(1) as u64
+    }
+
     /// w26-k: whether `tid` is one of its live threads.
     pub fn has_thread(&self, tid: u64) -> bool {
         self.threads.contains_key(&tid)

@@ -94,9 +94,9 @@ pub fn plain_for_all(be: &dyn Backend, dir: Node, name: &[u8]) -> bool {
 /// Whether directory `dir` is the caller's root's `sys/fs/cgroup` or below it (climbing `..`
 /// from the caches, 32 levels at most; wave13 SA: at once no for a directory of another mount).
 pub fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {
-    let Some(cg) = cgroup_root(be, cx) else { return false };
+    let Some(cg) = cgroup_root(be, cx) else { return in_real_cgroup(be, dir) };
     if dir.mnt != cg.mnt || !be.pool_object(dir) {
-        return false;
+        return in_real_cgroup(be, dir);
     }
     let mut d = dir;
     for _ in 0..32 {
@@ -105,6 +105,30 @@ pub fn in_cgroup(be: &dyn Backend, cx: &Ctx, dir: Node) -> bool {
         }
         if d == cx.root {
             return false;
+        }
+        match be.lookup(d, b"..") {
+            Ok(p) if p != d => d = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// w27-c: whether pool directory `dir` is in the one real cgroup tree however the caller
+/// reached it: a container's own `/sys/fs/cgroup` (a cgroup2 mount in its mount namespace,
+/// under another root) shows the real tree, whose interface files are the kernel's too
+/// (the kernel names them from the caller's cgroup namespace's root). Climbs `..` to the
+/// real top ([`CG_ROOT_INO`]; only with [`CG_STRICT`], the service).
+fn in_real_cgroup(be: &dyn Backend, dir: Node) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let real = CG_ROOT_INO.load(Relaxed);
+    if !CG_STRICT.load(Relaxed) || real == 0 || !be.pool_object(dir) {
+        return false;
+    }
+    let mut d = dir;
+    for _ in 0..32 {
+        if d.ino == real {
+            return true;
         }
         match be.lookup(d, b"..") {
             Ok(p) if p != d => d = p,

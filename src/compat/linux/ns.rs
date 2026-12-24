@@ -212,7 +212,7 @@ impl Ns {
 /// w26-k: also of a thread (a thread id names the thread's process, with the thread's own
 /// network namespace: `/proc/<pid>/task/<tid>/ns/net`), and of a pinned namespace set
 /// ([`PIN_BASE`] and above: a bind mount of a namespace file keeps it).
-fn ns_of(pid: u64) -> Option<Ns> {
+pub(super) fn ns_of(pid: u64) -> Option<Ns> {
     // w26-k: an opened network namespace file: that namespace (the caller's others)
     if pid >= NETREF_BASE {
         let net = pid - NETREF_BASE;
@@ -424,6 +424,10 @@ fn plan_new(ns: &Ns, flags: u64, unshare: bool) -> alloc::vec::Vec<NsChange> {
             if flag == CLONE_NEWUTS {
                 // A new UTS namespace starts with the old one's names
                 super::extra::uts_copy(old, id);
+            }
+            if flag == CLONE_NEWCGROUP {
+                // w27-c: rooted at the maker's group
+                super::cgroup::ns_made(id);
             }
             out.push(NsChange::Id(kind, id));
         }
