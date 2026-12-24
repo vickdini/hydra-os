@@ -46,6 +46,11 @@ mod netns;
 mod vnet;
 mod nft; // w26-k: nf_tables, conntrack, NAT
 mod fwd; // w26-k: the hooks on the packet path, forwarding
+#[allow(dead_code)]
+mod mcast; // w27-m: multicast memberships, IGMP/MLD, the UDP delivery and bind rules
+mod mcnet; // w27-m: their glue, multicast output and input
+#[allow(dead_code)]
+mod ip6; // w27-m: IPv6 on the link (link-local, neighbour discovery, MLD)
 
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -452,7 +457,7 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
             None => result(EINVAL),
         },
         MSG_NETS_UDP_RECV => match stack::udp_recv(h, a[2] != 0) {
-            Some((ip, port, data, stamp)) => {
+            Some(stack::Rx { src: ip, sport: port, data, stamp, .. }) => {
                 // At most `capacity` bytes (wave 5: a client's part of the data area)
                 let n = if a[3] != 0 { data.len().min(a[3] as usize) } else { data.len() };
                 match st.data(a[1], n as u64) {
@@ -466,6 +471,61 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
             None if stack::udp_exists(h) => result(EAGAIN),
             None => result(EBADF),
         },
+        // w27-m begin
+        MSG_NETS_UDP_BIND => {
+            let f = a[2];
+            result(stack::udp_bind(h, ip_of(a[1] >> 16), a[1] as u16, f & NETS_UBIND_REUSEADDR != 0, f & NETS_UBIND_REUSEPORT != 0, f & NETS_UBIND_V4 != 0, f & NETS_UBIND_V6 != 0, a[3] as u32, (a[3] >> 32) as u32).map_or_else(|e| e, |p| p as i64))
+        }
+        MSG_NETS_UDP_MCAST => {
+            let g = match a[1] {
+                NETS_MC_JOIN4 | NETS_MC_LEAVE4 => Some(mcast::Group::V4(ip_of(a[2]))),
+                NETS_MC_JOIN6 | NETS_MC_LEAVE6 => st.data(a[2], 16).map(|d| mcast::Group::V6(d.try_into().unwrap())),
+                _ => None,
+            };
+            match g {
+                Some(g) => result(stack::udp_mcast(h, g, a[3] as u32, ip_of(a[3] >> 32), matches!(a[1], NETS_MC_JOIN4 | NETS_MC_JOIN6)).map_or_else(|e| e, |i| i as i64)),
+                None => result(EINVAL),
+            }
+        }
+        MSG_NETS_UDP_SETOPT => result(stack::udp_setopt(h, a[1], a[2], a[3]).map_or_else(|e| e, |()| 0)),
+        MSG_NETS_UDP_RECV2 => match stack::udp_recv(h, a[2] != 0) {
+            Some(rx) => {
+                let wire = rx.src6.is_some();
+                let room = if wire { (a[3] as usize).saturating_sub(32) } else { a[3] as usize };
+                let n = rx.data.len().min(room);
+                match st.data(a[1], (n + if wire { 32 } else { 0 }) as u64) {
+                    Some(d) => {
+                        d[..n].copy_from_slice(&rx.data[..n]);
+                        if wire {
+                            d[n..n + 16].copy_from_slice(&rx.src6.unwrap_or([0; 16]));
+                            d[n + 16..n + 32].copy_from_slice(&rx.dst6.unwrap_or([0; 16]));
+                        }
+                        let w3 = n as u64 | if wire { NETS_RX_V6WIRE } else { 0 } | (rx.ttl as u64) << 24 | (rx.iif as u64) << 32;
+                        reply([rx.data.len() as u64 | addr(rx.dst) << 32, addr(rx.src) << 16 | rx.sport as u64, rx.stamp, w3])
+                    }
+                    None => result(EINVAL),
+                }
+            }
+            None if stack::udp_exists(h) => result(EAGAIN),
+            None => result(EBADF),
+        },
+        MSG_NETS_UDP_SEND2 => match st.data(a[2], a[3]) {
+            Some(d) if d.len() >= NETS_SEND2_HDR && stack::udp_exists(h) => {
+                let hd = &d[..NETS_SEND2_HDR];
+                let wire = hd[25] & NETS_SEND2_V6WIRE != 0;
+                let x = stack::SendExt {
+                    dst6: wire.then(|| hd[..16].try_into().unwrap()),
+                    src: hd[16..20].try_into().unwrap(),
+                    oif: u32::from_le_bytes(hd[20..24].try_into().unwrap()),
+                    ttl: hd[24],
+                };
+                let ip: [u8; 4] = if wire { stack::V6_WIRE } else { hd[12..16].try_into().unwrap() };
+                result(stack::udp_send_ext(h, ip, a[1] as u16, &d[NETS_SEND2_HDR..], x).map_or_else(|e| e, |n| n as i64))
+            }
+            Some(_) if !stack::udp_exists(h) => result(EBADF),
+            _ => result(EINVAL),
+        },
+        // w27-m end
         MSG_NETS_UDP_CLOSE => {
             stack::udp_close(h);
             disown(h);
@@ -1217,6 +1277,7 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     }
     // w26-d review 1: frames waiting for ARP answers (sent again, or dropped after 1 s)
     crate::iface::arp_tick(now);
+    crate::mcnet::tick(now); // w27-m: IGMP/MLD reports due
     // wave10 GN: closed connections nobody holds go now, not at the next timer round (every
     // lookup scans the connections)
     netns::each_busy(|_| stack::forget_closed());
@@ -1285,7 +1346,7 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
     let mut i = 0;
     while i < st.lookups.len() {
         let mut done = None;
-        while let Some((src, _, data, _)) = stack::udp_recv(st.lookups[i].sock, false) {
+        while let Some(stack::Rx { src, data, .. }) = stack::udp_recv(st.lookups[i].sock, false) {
             if let Some(r) = st.lookups[i].lookup.answer(src, &data) {
                 done = Some(r);
                 break;
@@ -1395,7 +1456,7 @@ fn wait_ticks(st: &State) -> u64 {
     if stack::loopback_pending() || netns::others_busy() {
         return 1;
     }
-    if stack::timers_armed() || dhcp_busy() || !st.lookups.is_empty() || crate::iface::ARP_PENDING.lock().busy() {
+    if stack::timers_armed() || dhcp_busy() || !st.lookups.is_empty() || crate::iface::ARP_PENDING.lock().busy() || crate::mcnet::busy() {
         return TIMER_TICKS;
     }
     if nic::any_present() || nic::HOTPLUG.iter().any(|&(c, _)| nic::failing(c)) {

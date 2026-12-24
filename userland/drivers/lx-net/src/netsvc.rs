@@ -85,6 +85,7 @@ pub fn tick(now: u64) -> Option<u64> {
 /// net-server gone): readiness relayed, blocked calls tried again.
 pub fn main_work(bits: u64) {
     crate::socket::notified(bits);
+    crate::inet::revive_due(); // w27-m: after a net-server restart
     // w24-t: the Bluetooth service's doorbell
     if bits & NOTIFY_LX_BT != 0 {
         crate::bt::notified();
