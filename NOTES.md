@@ -1323,10 +1323,12 @@ printers by DNS-SD. Design, restart decision, test network and results:
 - Deploy: nothing new to install; avahi-daemon, libnss-mdns and cups-browsed stay opt-in
   through `tools/printing/install-printing.sh` (26-D). New binaries only (net-server, lx-net,
   Wi-Fi driver inside the kernel image).
-- Seen in the checks, open (not from 27-M as far as found): fbsdrun's fxnetns under
-  `--iommu` failed `RTM_DELLINK fxv0` 3 times in 9 fbsdrun runs (passes alone, 0 of 5 direct
-  runs, never in the plain KVM suite). Likely a race of w26-k's "a veth pair goes with its
-  dying namespace" (`vnet.rs` `ns_gone`) against the test's DELLINK right after `waitpid`
-  of the namespace's last process: when the child's stack is empty at once the pair is
-  already gone (ENODEV). The session test's autolock case passed every desktop check, but
-  "QEMU exited on its own" was NO (hydra_run waits 1 s after `[power] Restarting (`).
+- Review 1: shared files touched again: net-server `fwd.rs` (`local_accept`,
+  `local_accept6`), `nft/eval.rs` (`hook6`: input chains of ip6/inet tables for IPv6 on the
+  link), `stack.rs` (`udp_port_bound`, PKTINFO source check), `tests/linux/fxnetns_test.c`
+  (the DELLINK check accepts ENODEV when the pair already went with the child's namespace,
+  which w26-k's `vnet.rs ns_gone` does asynchronously after `waitpid`, and waits up to 1 s
+  for the link to be gone). Merge: rebuild `esp/bin/fxnetns.elf` (`gcc -O1 -w -o
+  esp/bin/fxnetns.elf tests/linux/fxnetns_test.c && strip esp/bin/fxnetns.elf`).
+- The session test's autolock case passed every desktop check, but "QEMU exited on its
+  own" was NO (hydra_run waits 1 s after `[power] Restarting (`; not compared with a base).

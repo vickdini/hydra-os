@@ -546,6 +546,37 @@ int main(int argc, char **argv) {
         ((struct in_pktinfo *)CMSG_DATA(c))->ipi_ifindex = ifindex;
         res("sendmsg.pktinfo", "%s", rv(sendmsg(t, &m, 0)));
         res("sendmsg.pktinfo_recv", "%s", got(r));
+        // (review 1: a source that is not ours: no spoofing)
+        inet_pton(AF_INET, "192.0.2.77", &((struct in_pktinfo *)CMSG_DATA(c))->ipi_spec_dst);
+        res("sendmsg.pktinfo_foreign_src", "%s", rv(sendmsg(t, &m, 0)));
+        {
+            struct sockaddr_in lo = {.sin_family = AF_INET, .sin_port = htons(port)};
+            inet_pton(AF_INET, "127.0.0.1", &lo.sin_addr);
+            struct msghdr m2 = m;
+            m2.msg_name = &lo;
+            ((struct in_pktinfo *)CMSG_DATA(c))->ipi_ifindex = 0;
+            res("sendmsg.pktinfo_foreign_src_unicast", "%s", rv(sendmsg(t, &m2, 0)));
+            ((struct in_pktinfo *)CMSG_DATA(c))->ipi_ifindex = ifindex;
+        }
+        ((struct in_pktinfo *)CMSG_DATA(c))->ipi_spec_dst.s_addr = 0;
+        drain(r);
+        {
+            // (review 1: a second control message whose length runs past the buffer)
+            char big[64] = {0};
+            struct cmsghdr *c1 = (struct cmsghdr *)big;
+            c1->cmsg_level = IPPROTO_IP;
+            c1->cmsg_type = IP_TTL;
+            c1->cmsg_len = CMSG_LEN(sizeof(int));
+            *(int *)CMSG_DATA(c1) = 5;
+            struct cmsghdr *c2 = (struct cmsghdr *)(big + CMSG_SPACE(sizeof(int)));
+            c2->cmsg_level = IPPROTO_IP;
+            c2->cmsg_type = IP_TTL;
+            c2->cmsg_len = (size_t)0xFFFFFFFFFFFFFFF0ull;
+            struct msghdr m3 = m;
+            m3.msg_control = big;
+            m3.msg_controllen = sizeof big;
+            res("sendmsg.cmsg_len_wraps", "%s", rv(sendmsg(t, &m3, 0)));
+        }
         c->cmsg_len = CMSG_LEN(8);
         res("sendmsg.pktinfo_short", "%s", rv(sendmsg(t, &m, 0)));
         c->cmsg_type = IP_TTL;

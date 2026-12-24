@@ -2074,11 +2074,12 @@ fn sendmsg(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, msg: u64, flags: u64, pr
                         ext.src = s6[12..].try_into().unwrap();
                     }
                 }
-                // (review 1: the source must be one of the namespace's own addresses, as
-                // Linux's ip_cmsg_send/ip6_datagram_send_ctl: EINVAL, no spoofing)
+                // (review 1: the source must be one of the namespace's own addresses, no
+                // spoofing: IPv4 as Linux's route lookup with a foreign source, ENETUNREACH
+                // (measured), IPv6 as ip6_datagram_send_ctl, EINVAL)
                 let ns = sock.lock().ns;
                 if ext.src != [0; 4] && !stack::is_local_in(ns, ext.src) {
-                    return Out::Done(EINVAL);
+                    return Out::Done(ENETUNREACH);
                 }
                 if let Some(s6) = k.src6 {
                     let mapped = s6[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];

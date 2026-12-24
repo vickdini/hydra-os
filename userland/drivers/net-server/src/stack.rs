@@ -1832,9 +1832,9 @@ pub fn udp_send_ext(id: u32, ip: [u8; 4], port: u16, data: &[u8], x: SendExt) ->
         None => return Err(-9),
     };
     // (review 1: a chosen source must be one of this namespace's addresses, as Linux's
-    // IP_PKTINFO: EINVAL; lx-net checks too)
+    // IP_PKTINFO: ENETUNREACH from its route lookup; lx-net checks too)
     if x.src != [0; 4] && (is_v6(x.src) || !is_local(x.src)) {
-        return Err(-22);
+        return Err(ENETUNREACH);
     }
     if let Some(d6) = x.dst6 {
         let oif = if x.oif != 0 { x.oif } else if hint.oif != 0 { hint.oif } else { mc.if6 };
