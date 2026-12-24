@@ -4130,7 +4130,8 @@ pub const LX_TTY_OP_CTTY: u64 = 48;
 /// Interfaces of namespace `[ns, offset, capacity]` -> count; [`NETS_IF_RECORD`] bytes each:
 /// `index u32, flags u32 (IFF_*), mtu u32, peer index u32, name[16], mac[8], naddr u32,
 /// kind u32 (NETS_LINK_*), 4 x (addr u32 as in the other words, prefix u32), rx bytes u64,
-/// rx packets u64, tx bytes u64, tx packets u64, peer namespace u32, pad u32`.
+/// rx packets u64, tx bytes u64, tx packets u64, peer namespace u32, bridge master u32
+/// (w26-k), transmit queue length u32 (w27-m), pad u32`.
 pub const MSG_NETS_IFLIST: u32 = 0x9040;
 /// Bytes per [`MSG_NETS_IFLIST`] record.
 pub const NETS_IF_RECORD: usize = 128;

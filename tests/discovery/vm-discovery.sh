@@ -20,7 +20,7 @@
 # The pool itself is never booted or written. One VM at a time (vmslot).
 R=/opt/u2604
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
-TAG=os155disc
+TAG=$(basename "$TREE" | tr -d -c 'a-z0-9')disc
 D=$R/tmp/$TAG
 PORT=${PORT:-18955}
 OUT=$TREE/scratch/w27m
@@ -35,6 +35,11 @@ mountpoint -q $R/proc || mount -t proc proc $R/proc
 for m in sys dev dev/pts; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
 for m in e; do mkdir -p $R/mnt/$m; mountpoint -q $R/mnt/$m || mount --bind /mnt/$m $R/mnt/$m; done
 mkdir -p $D/www $D/spool
+# The printer: ippeveprinter from Ubuntu's cups-ipp-utils, unpacked (not installed) once
+if [ ! -x $R$PEERDIR/usr/sbin/ippeveprinter ]; then
+    chroot $R bash -c "cd /tmp/$TAG && apt-get download cups-ipp-utils >/dev/null && mkdir -p $PEERDIR && dpkg-deb -x cups-ipp-utils_*.deb $PEERDIR && rm -f cups-ipp-utils_*.deb" ||
+        { echo "W27M-HOST cannot unpack cups-ipp-utils into $PEERDIR"; exit 1; }
+fi
 cp "$TREE/dist/x86_64/kernel.iso" $D/kernel.iso
 cp "$TREE/tests/discovery/vm-guest.sh" "$TREE/tests/discovery/peer.py" "$TREE/tools/printing/install-printing.sh" $D/www/
 PIDS=""
