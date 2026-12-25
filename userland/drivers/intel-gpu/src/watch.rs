@@ -44,6 +44,10 @@ pub enum Verdict {
     /// The line has been down and steady (no monitor, or it is switched off): nothing the
     /// driver can fix; not a failure.
     NoMonitor,
+    /// DisplayPort: the line is up but no sink answers on AUX (a monitor in standby, or slow
+    /// to wake): not the driver's failure either; the kernel's display check waits for it
+    /// within its window and then counts it as no monitor, never restarts for it (review 2).
+    NoSink,
     /// Not settled yet.
     Pending,
     /// The display did not come back (why).
@@ -52,12 +56,13 @@ pub enum Verdict {
 
 impl Verdict {
     /// The status word of `MSG_POWER_DISPLAY`'s answer: 0 ok, 1 pending, 2 no monitor,
-    /// -5 failed.
+    /// 3 no DisplayPort sink answering, -5 failed.
     pub fn code(&self) -> i64 {
         match self {
             Verdict::Ok => 0,
             Verdict::Pending => 1,
             Verdict::NoMonitor => 2,
+            Verdict::NoSink => 3,
             Verdict::Failed(_) => -5,
         }
     }
@@ -112,8 +117,9 @@ impl Watch {
     /// What to do at `now` (called every ~50 ms): a mode set when the line came back and
     /// stayed up [`DEBOUNCE_US`] since an edge after the last mode set, within the budget.
     pub fn poll(&mut self, now: u64) -> Action {
-        if self.failed.is_some() && self.up && now.saturating_sub(self.last_edge.max(self.last_set)) >= QUIET_US {
-            // quiet for a minute with the line up: the budget is whole again
+        if self.failed.is_some() && self.settled(now) {
+            // quiet for a minute with the line up, or down and steady (unplugged, switched
+            // off): the budget is whole again
             self.failed = None;
             self.sets = 0;
         }
@@ -137,6 +143,12 @@ impl Watch {
     /// link) at `now`: whether the budget allows it (taken then); a spent budget is a
     /// failure, as for edges.
     pub fn take_set(&mut self, now: u64) -> bool {
+        // (review 2: the quiet rule as for edges: link losses days apart never add up)
+        let last = self.last_edge.max(self.last_set);
+        if last != 0 && now.saturating_sub(last) >= QUIET_US {
+            self.sets = 0;
+            self.failed = None;
+        }
         if self.failed.is_some() {
             return false;
         }
@@ -159,17 +171,32 @@ impl Watch {
         self.last_set = self.last_set.max(now.max(1));
     }
 
+    /// The line has settled at `now` after a spent budget: up and quiet for [`QUIET_US`], or
+    /// down and steady for [`STABLE_US`].
+    fn settled(&self, now: u64) -> bool {
+        let since = now.saturating_sub(self.last_edge.max(self.last_set));
+        if self.up {
+            since >= QUIET_US
+        } else {
+            since >= STABLE_US
+        }
+    }
+
     /// The state at `now`; `pipe_ok`: the pipeline runs and drives the port (`resume::check`).
     pub fn verdict(&self, now: u64, pipe_ok: bool) -> Verdict {
+        let since = now.saturating_sub(self.start.max(self.last_edge).max(self.last_set));
         if let Some(f) = self.failed {
+            // (review 2: a flapped-then-unplugged monitor is no monitor, not a failure)
+            if !self.up && since >= STABLE_US {
+                return Verdict::NoMonitor;
+            }
             return Verdict::Failed(f);
         }
-        let since = now.saturating_sub(self.start.max(self.last_edge).max(self.last_set));
         if self.bring_up_failed && self.no_sink {
             // DisplayPort with no sink answering (switched off, slow to wake): never a
-            // failure of the driver; the line down and steady is no monitor, else wait
+            // failure of the driver; the line down and steady is no monitor, else no sink
             // (the link check trains again once the sink answers)
-            return if !self.up && since >= STABLE_US { Verdict::NoMonitor } else { Verdict::Pending };
+            return if !self.up && since >= STABLE_US { Verdict::NoMonitor } else { Verdict::NoSink };
         }
         if !pipe_ok || self.bring_up_failed {
             if now.saturating_sub(self.start.max(self.last_set)) >= PIPE_GRACE_US && (self.sets >= MAX_SETS || !self.up || self.last_edge <= self.last_set) {

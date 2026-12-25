@@ -797,6 +797,19 @@ impl Drv {
             return;
         }
         self.last_link_check = now;
+        // w27-a review 2: a sink silent at the bring-up (the DPCD zeroed) is asked again here;
+        // while it stays silent nothing is retrained and no budget is spent (a mode set
+        // without its DPCD can only fail)
+        if self.dpcd[0] == 0 {
+            let port = self.cur.port;
+            self.dpcd_for(port, Kind::Dp);
+            if self.dpcd[0] == 0 {
+                return;
+            }
+            println!("[intel-gpu] DisplayPort sink on port {} answers now: DPCD {:02x?}", (b'A' + port as u8) as char, &self.dpcd[..4]);
+            let lcpll = self.lcpll();
+            self.aux = aux_of(port, lcpll);
+        }
         let Some(a) = self.aux else { return };
         let mut st = [0u8; 3];
         if probe::dpcd_read(&mut self.hw, a.ctl, a.div, dp::DPCD_LANE0_1_STATUS, &mut st).is_err() {
@@ -907,7 +920,12 @@ impl Drv {
         let before = self.plugged;
         let snap = self.snap.clone();
         let out = resume::bring_up(&mut Up { d: self, cur }, &snap, port, cur.kind, why, 2);
-        let mut ok = out.ok;
+        // (review 2: buffer translations that read back wrong are logged loudly and failed
+        // the tries, but a pipeline that runs is not a dark screen to restart for)
+        let mut ok = out.pipeline;
+        if out.buf_trans_bad {
+            println!("[intel-gpu] {}: WARNING: port {}'s DDI buffer translations do not read back as written (pipeline {})", why, (b'A' + port as u8) as char, if ok { "runs" } else { "does not run" });
+        }
         self.enable_irqs();
         let now = self.plugged_now();
         self.plugged = now;
@@ -1036,9 +1054,16 @@ impl Drv {
 }
 
 impl Current {
-    /// The surface the plane shows now.
+    /// The surface the plane shows now; w27-a review 2: 0 (S3 left the plane's registers
+    /// at reset and the mode set after the wake failed before its plane step): the one
+    /// saved at the suspend, never graphics address 0.
     fn surface_now(&self, hw: &mut Mmio) -> u32 {
-        hw.mmio_r32(dspsurf(self.pipe))
+        let s = hw.mmio_r32(dspsurf(self.pipe));
+        if s & !0xFFF == 0 {
+            self.surface
+        } else {
+            s
+        }
     }
 }
 

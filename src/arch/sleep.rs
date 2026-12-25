@@ -465,6 +465,7 @@ fn display_check_task() {
                     match ans {
                         DisplayAnswer::Ok => "OK, the picture is out and steady",
                         DisplayAnswer::NoMonitor => "no monitor on the port (switched off or unplugged): nothing to fix",
+                        DisplayAnswer::NoSink => "the DisplayPort monitor does not answer (in standby or still waking) for the whole time: counted as no monitor, nothing to fix",
                         _ => "no display driver to ask (the firmware framebuffer): nothing to check",
                     },
                     ms_since(start),
@@ -489,7 +490,7 @@ fn display_check_task() {
             }
             DisplayNext::Restart => {
                 crate::kprintln!("[sleep] display check: still no display {} s after the re-init ({:?}{}): RESTARTING the machine", limit_s, ans, forced);
-                CHECKING.store(false, Ordering::SeqCst);
+                // (CHECKING stays set: no new sleep may start before the restart; review 2)
                 // (at most 10 s for the log: the restart is the point; `at_power` writes
                 // again with its own short limit)
                 write_log_bounded(10_000);

@@ -386,10 +386,11 @@ fn any_mode_set_handles_an_edge_before_it() {
 fn displayport_without_a_sink_answering_is_never_a_failure() {
     // review 1 (S2): a DisplayPort monitor switched off or slow to wake fails link training
     let w = Watch::start(0, true, false, true);
-    assert_eq!(w.verdict(3 * S, false), Verdict::Pending);
-    assert_eq!(w.verdict(60 * S, false), Verdict::Pending, "the check's window decides, not the driver");
+    assert_eq!(w.verdict(3 * S, false), Verdict::NoSink);
+    assert_eq!(w.verdict(60 * S, false), Verdict::NoSink, "the check's window decides, not the driver");
+    assert_eq!(Verdict::NoSink.code(), 3);
     let w = Watch::start(0, false, false, true);
-    assert_eq!(w.verdict(S, false), Verdict::Pending);
+    assert_eq!(w.verdict(S, false), Verdict::NoSink);
     assert_eq!(w.verdict(3 * S, false), Verdict::NoMonitor);
     // the sink answers later: the link check trains again, and it works
     let mut w = Watch::start(0, true, false, true);
@@ -602,7 +603,7 @@ fn the_bring_up_runs_its_steps_in_order_once_when_it_works() {
     for l in &d.lines {
         println!("{}", l);
     }
-    assert_eq!(out, resume::Outcome { ok: true, tries: 1, no_sink: false });
+    assert_eq!(out, resume::Outcome { ok: true, pipeline: true, buf_trans_bad: false, tries: 1, no_sink: false });
     assert!(d.pauses.is_empty());
     let at = |p: &str| d.lines.iter().position(|l| l.starts_with(&format!("resume (try 1): resume step {}", p))).unwrap_or_else(|| panic!("no step {}", p));
     let order = ["1 ", "1b ", "2 ", "3 ", "4 ", "5 ", "6 ", "7 ", "8 ", "9 "];
@@ -622,7 +623,7 @@ fn a_failed_mode_set_is_tried_once_more_after_a_pause() {
     let mut d = TestDriver::new(m, Kind::Hdmi);
     d.fail_sets = 1;
     let out = resume::bring_up(&mut d, &snap, 2, Kind::Hdmi, "resume", 2);
-    assert_eq!(out, resume::Outcome { ok: true, tries: 2, no_sink: false });
+    assert_eq!(out, resume::Outcome { ok: true, pipeline: true, buf_trans_bad: false, tries: 2, no_sink: false });
     assert_eq!(d.pauses, vec![resume::RETRY_PAUSE_MS]);
     assert!(d.lines.iter().any(|l| l.starts_with("resume (try 1): resume step 8 mode set") && l.contains("Err(Timeout)")));
     assert!(d.lines.iter().any(|l| l.starts_with("resume (try 2): resume step 9 check: OK")));
@@ -631,20 +632,27 @@ fn a_failed_mode_set_is_tried_once_more_after_a_pause() {
     let mut d = TestDriver::new(m, Kind::Hdmi);
     d.fail_sets = 5;
     let out = resume::bring_up(&mut d, &snap, 2, Kind::Hdmi, "re-init", 2);
-    assert_eq!(out, resume::Outcome { ok: false, tries: 2, no_sink: false });
+    assert_eq!(out, resume::Outcome { ok: false, pipeline: false, buf_trans_bad: false, tries: 2, no_sink: false });
     assert_eq!((d.sets, d.pauses.len()), (2, 1));
 }
 
 #[test]
 fn buffer_translations_that_do_not_read_back_fail_the_step() {
-    // review 1 (m1): the suspected cause: a failed step, logged, tried again
+    // review 1 (m1): the suspected cause: a failed try, logged loudly, tried again;
+    // review 2 (r5): the mode set is still made (a false mismatch never leaves it dark),
+    // and a running pipeline is told apart
     let (m, snap) = after_s3();
     let mut d = TestDriver::new(Stuck(m), Kind::Hdmi);
     let out = resume::bring_up(&mut d, &snap, 2, Kind::Hdmi, "resume", 2);
-    assert_eq!(out, resume::Outcome { ok: false, tries: 2, no_sink: false });
-    assert_eq!(d.sets, 0, "no mode set on a port without its buffer translations");
+    for l in &d.lines {
+        println!("{}", l);
+    }
+    assert_eq!(out, resume::Outcome { ok: false, pipeline: true, buf_trans_bad: true, tries: 2, no_sink: false });
+    assert_eq!(d.sets, 2, "the mode set on every try");
+    assert_eq!(d.pauses, vec![resume::RETRY_PAUSE_MS]);
     assert!(d.lines.iter().any(|l| l.contains("PORT C'S TABLE READ BACK WRONG")));
-    assert!(d.lines.iter().any(|l| l == "resume (try 2): FAILED at BufTrans"));
+    assert!(d.lines.iter().any(|l| l.starts_with("resume (try 2): FAILED at BufTrans (the mode set was made: pipeline runs)")));
+    assert!(d.lines.iter().any(|l| l.starts_with("resume (try 1): resume step 6 hot plug")), "the steps after it still run");
 }
 
 #[test]
@@ -654,14 +662,88 @@ fn displayport_with_no_sink_answering_is_told_apart() {
     d.fail_sets = 5;
     d.sink_answers = false;
     let out = resume::bring_up(&mut d, &snap, 2, Kind::Dp, "resume", 2);
-    assert_eq!(out, resume::Outcome { ok: false, tries: 2, no_sink: true });
-    // the watch it starts says Pending, never Failed
-    let w = Watch::start(0, true, out.ok, out.no_sink);
-    assert_eq!(w.verdict(30 * S, false), Verdict::Pending);
+    assert_eq!(out, resume::Outcome { ok: false, pipeline: false, buf_trans_bad: false, tries: 2, no_sink: true });
+    // the watch it starts says no sink, never Failed
+    let w = Watch::start(0, true, out.pipeline, out.no_sink);
+    assert_eq!(w.verdict(30 * S, false), Verdict::NoSink);
     // a sink that answers but fails training: a failure
     let (m, snap) = after_s3();
     let mut d = TestDriver::new(m, Kind::Dp);
     d.fail_sets = 5;
     let out = resume::bring_up(&mut d, &snap, 2, Kind::Dp, "resume", 2);
     assert!(!out.ok && !out.no_sink);
+}
+
+// ---- review 2 ----
+
+/// The kernel's display check driven by the watch's answers, one question a second, the
+/// re-init starting the watch afresh as the driver does: what it ends with.
+fn run_check(mut w: Watch, pipe_ok: bool, reinit: impl Fn(u64) -> Watch, limit_s: u64) -> (DisplayNext, u64, bool) {
+    let limit_ms = limit_s * 1000;
+    let mut second = false;
+    let mut t0 = 0u64;
+    let mut reinited = false;
+    for k in 0..10 * limit_s {
+        let now = k * S;
+        w.poll(now);
+        let ans = display_answer(w.verdict(now, pipe_ok).code());
+        match display_next(ans, (now - t0) / 1000, limit_ms, second, DisplayFail::No) {
+            DisplayNext::Wait => {}
+            DisplayNext::ReInit => {
+                w = reinit(now);
+                second = true;
+                reinited = true;
+                t0 = now;
+            }
+            n => return (n, now, reinited),
+        }
+    }
+    panic!("the check never ended");
+}
+
+#[test]
+fn a_displayport_monitor_in_standby_never_restarts_the_machine() {
+    // review 2 (R1): HPD high, no AUX answer for the whole check (and after the re-init)
+    let start = Watch::start(0, true, false, true);
+    let (n, at, reinited) = run_check(start, false, |t| Watch::start(t, true, false, true), 30);
+    assert_eq!(n, DisplayNext::Done, "counted as no monitor at the window's end");
+    assert!(!reinited, "no re-init for a sink that does not answer");
+    assert_eq!(at, 30 * S);
+    assert_eq!(display_answer(3), DisplayAnswer::NoSink);
+    assert_eq!(display_next(DisplayAnswer::NoSink, 29_999, 30_000, false, DisplayFail::No), DisplayNext::Wait);
+    assert_eq!(display_next(DisplayAnswer::NoSink, 30_000, 30_000, true, DisplayFail::No), DisplayNext::Done);
+    // the test switch still forces the restart path
+    assert_eq!(display_next(DisplayAnswer::NoSink, 0, 30_000, false, DisplayFail::Always), DisplayNext::ReInit);
+    // a failing HDMI pipeline (no such excuse): re-init, then restart
+    let (n, _, reinited) = run_check(Watch::start(0, true, false, false), false, |t| Watch::start(t, true, false, false), 30);
+    assert_eq!((n, reinited), (DisplayNext::Restart, true));
+    // a healthy display: done after 3 s steady
+    let (n, at, _) = run_check(Watch::start(0, true, true, false), true, |t| Watch::start(t, true, true, false), 30);
+    assert_eq!((n, at), (DisplayNext::Done, 3 * S));
+}
+
+#[test]
+fn link_losses_days_apart_never_spend_the_budget() {
+    // review 2 (r6)
+    let mut w = Watch::start(0, true, true, false);
+    for day in 0..10u64 {
+        let t = (day + 1) * 86_400 * S;
+        assert!(w.take_set(t), "day {}", day);
+        w.mode_set_done(t, true, false);
+    }
+    assert!(w.failed.is_none());
+}
+
+#[test]
+fn a_flapped_then_unplugged_monitor_is_no_monitor() {
+    // review 2 (r7)
+    let (mut w, t) = spend_the_budget();
+    w.edge(t + S, false);
+    assert!(matches!(w.verdict(t + 2 * S, true), Verdict::Failed(_)), "not steady yet");
+    assert_eq!(w.verdict(t + 4 * S + 1, true), Verdict::NoMonitor);
+    assert_eq!(w.poll(t + 4 * S + 1), Action::None);
+    assert!(w.failed.is_none(), "the steady down line ended the failure");
+    // plugged in again later: a mode set for it
+    w.edge(t + 10 * S, true);
+    assert_eq!(w.poll(t + 11 * S + 1), Action::ModeSet);
 }

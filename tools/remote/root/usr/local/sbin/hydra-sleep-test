@@ -131,6 +131,11 @@ if [ "$LOGIND" = 1 ]; then
     printf '%s\n' "$WORDS" > /run/hydra/sleep-words.new && chmod 644 /run/hydra/sleep-words.new && mv /run/hydra/sleep-words.new /run/hydra/sleep-words
     out=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager Suspend b false 2>&1)
     rc=$?
+    # (review 2: logind reads the words only after its delay locks and a sync, up to ~10 s
+    # after it accepted the Suspend: once accepted, an interrupted test waits for logind to
+    # consume them (it deletes the file) rather than letting the sleep start without the
+    # alarm and the display check)
+    [ $rc = 0 ] && trap 'for _ in $(seq 20); do [ -e /run/hydra/sleep-words ] || break; sleep 1; done; rm -f /run/hydra/sleep-words /run/hydra/sleep-words.new' EXIT
     # logind returns at once; the kernel's suspend runs in it: wait for the wake
     [ $rc = 0 ] && for _ in $(seq $((SECS + 120))); do
         [ -n "$(cycle_end)" ] && break
@@ -163,7 +168,7 @@ verdict=
 if [ "$res" = 0 ] && [ "$NOS3" = 0 ] && [ "$CHECK" -gt 0 ]; then
     end=$(( $(date +%s) + 2 * CHECK + 60 ))
     while [ "$(date +%s)" -lt $end ]; do
-        verdict=$(klog_cycle "$MARK" | grep -a '\[sleep\] display check: \(OK\|no monitor\|no display driver\|still no display\)' | tail -n 1)
+        verdict=$(klog_cycle "$MARK" | grep -a '\[sleep\] display check: \(OK\|no monitor\|no display driver\|still no display\|the DisplayPort monitor does not answer\)' | tail -n 1)
         [ -n "$verdict" ] && break
         sleep 1
     done

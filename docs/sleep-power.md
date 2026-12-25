@@ -501,7 +501,7 @@ NAME: ...` with its register values:
 | 2 LCPLL | locked, CDCLK from it: nothing; else power-down not allowed, PLL on, lock waited for (5 ms), CDCLK back from FCLK | the WRPLL's reference and CDCLK come from it; CDCLK's frequency is left (the PCU's mailbox would be needed; logged if it differs from the firmware's) |
 | 3 power well | the driver's request, waited for (20 ms) | transcoders A-C and DDI B-E are in it; S3 lost GOP's request and the driver's |
 | 4 saved set-up | every `KEEP` register that differs written back (status bits never), the VGA plane off and the PCH reset handshake on in any case | VGA plane, watermarks, arbiter, clock gating, chicken bits, SHOTPLUG_CTL, the raw clock: what the mode set does not write |
-| 5 DDI buffer translations | ports B-E: the firmware's saved table (its swing for this board's VBT), else the Haswell PRM's defaults (9 DisplayPort levels, HDMI at 800 mV / 0 dB); read back: the current port's table wrong is a failed step (`PORT C'S TABLE READ BACK WRONG`, the try again) | without them the port drives no usable signal |
+| 5 DDI buffer translations | ports B-E: the firmware's saved table (its swing for this board's VBT), else the Haswell PRM's defaults (9 DisplayPort levels, HDMI at 800 mV / 0 dB); read back: the current port's table wrong is logged loudly (`PORT C'S TABLE READ BACK WRONG`) and the try counts as failed (one more), but the mode set is still made and a pipeline that runs counts as running (review 2: a false mismatch must not leave the screen dark or restart the machine) | without them the port drives no usable signal |
 | 6 hot plug detect | SHOTPLUG_CTL's enables for B-D, old status cleared | |
 | 7 DP++ adapter (HDMI on C/D) / DP sink | the type 2 adapter's TMDS output enable (I2C 0x40, offset 0x20) read and turned on if off; for DisplayPort the DPCD read again (`no sink answers on AUX` noted) | the adapter lost power in S3 |
 | 8 mode set | the stale pipeline off, then the full mode set of the current mode on the current port with the surface shown at the suspend (DisplayPort: link training); an X-tiled picture gets its tiling and offset back after it | |
@@ -539,8 +539,14 @@ The display's state (`MSG_POWER_DISPLAY` 0, `[intel-gpu] display state: ...` whe
 3 s: switched off or unplugged, not a failure), **Pending**, **Failed** (the budget spent with
 the line still flapping, or the pipe not running 2 s after the start/last mode set). A
 DisplayPort mode set that failed with no sink answering on AUX (a monitor switched off or
-slow to wake) is never Failed: Pending, or NoMonitor once the line is down and steady; the
-link check trains again when the sink answers (review 1).
+slow to wake) is never Failed: **NoSink** (code 3), or NoMonitor once the line is down and
+steady. The link check asks a silent sink for its DPCD again every 2 s and trains the link
+once it answers; while it is silent nothing is retrained and no budget is spent. The kernel
+waits for NoSink until its window ends, then counts it as no monitor: no re-init and never
+a restart for a sink that does not answer (review 2). A spent budget ends when the line is
+down and steady for 3 s (unplugged after flapping: NoMonitor) or up and quiet for 60 s;
+retrainings follow the same 60 s rule. After a failed mode set the plane's surface reads 0:
+later mode sets show the surface saved at the suspend, never graphics address 0.
 
 ### 12.4 The display check and its safety net (kernel, `arch/sleep.rs`)
 
@@ -561,7 +567,7 @@ Test words (also for `hydra-sleep-test`):
   live session: nobody is at the dark screen). intel-gpu there before the sleep and gone
   after it (it ended, or the supervisor started it afresh and the fresh one found no
   pipeline) is a failure, not "nothing to check" (`... is gone now ...`; review 1). A new
-  sleep is refused while the check runs.
+  sleep is refused while the check runs, up to the safety net's restart (review 2).
 - `displayfail` / `displayfail=once`: the check acts as if the display did not come back,
   every time (the restart path's test) or only the first time (the re-init path's).
 
@@ -572,7 +578,10 @@ and stays in the memory log, which the next warm start saves), after the display
 (not before it: a disk slow after the wake must not hold the check up) and before a
 safety-net restart. The log writer no longer stops for good when the boot stick is
 missing for a moment after the wake (the USB driver restarting): it writes again later, to
-the stick's new disk entry when the partition (its GUID, start and size) is the same.
+the stick's new disk entry when the partition (its GUID, start and size) is the same and
+on exactly one disk; there the log file is looked up afresh (its FAT read again, written
+from its start). Sticks written from the same image share the GUID: with more than one such
+disk present the log is not written at all (review 2).
 
 ### 12.5 `hydra-sleep-test` (the lead's test over SSH)
 
@@ -594,6 +603,8 @@ compared. Exit status 0 on PASS. PASS needs the kernel log to show this cycle's 
 kernel sleeps, so its answer alone proves nothing. With `--logind` the words file
 (`/run/hydra/sleep-words`) is removed when the tool ends in any way, and hydra-logind
 deletes it once it has read it: words left behind never reach the next ordinary sleep.
+Once logind accepted the Suspend an interrupted tool first waits (20 s at most) for logind
+to consume the words, so the sleep never starts without its alarm (review 2).
 `--check` is 0 (no check) or 5..600. (Review 1.)
 
 ### 12.6 ACPI tables and AML

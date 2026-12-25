@@ -1437,3 +1437,7 @@ sysfs. Design and results: `docs/sleep-power.md` section 12.
   `/run/hydra/sleep-words` after reading it), `resume::bring_up` + `resume::Driver` (the
   bring-up as one host-tested sequence), `watch::moved_to`, `Watch::{take_set, mode_set_done}`,
   `acpi_s5::{display_answer_of, DISPLAY_CHECK_MIN_S}`.
+- Review 2: `Verdict::NoSink` / `DisplayAnswer::NoSink` (status 3: a DisplayPort sink not answering
+  is waited for, then counted as no monitor; never a restart), `bootlog::boot_partitions`
+  (one disk with the boot partition's GUID, else no log writes; a new disk entry is looked up
+  afresh).

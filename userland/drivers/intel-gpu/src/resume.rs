@@ -525,12 +525,18 @@ pub fn prepare(hw: &mut dyn Hw, snap: &Snapshot, port: usize, log: &mut Vec<Stri
     lcpll(hw, snap, log)?;
     power_well(hw, log)?;
     restore(hw, snap, log);
-    if !buf_trans(hw, snap, port, log) {
-        log.push(format!("resume step 5 DDI buffer translations: PORT {}'S TABLE READ BACK WRONG: the step failed", (b'A' + port as u8) as char));
-        return Err(Step::BufTrans);
+    let trans_ok = buf_trans(hw, snap, port, log);
+    if !trans_ok {
+        // (review 2: loud, and the try counts as failed, but the steps go on: a read-back
+        // that differs on real hardware for another reason must not leave the screen dark)
+        log.push(format!("resume step 5 DDI buffer translations: PORT {}'S TABLE READ BACK WRONG: this try counts as failed; the mode set goes on", (b'A' + port as u8) as char));
     }
     hot_plug(hw, log);
-    Ok(())
+    if trans_ok {
+        Ok(())
+    } else {
+        Err(Step::BufTrans)
+    }
 }
 
 /// Step 1b: the PCH reset handshake on (NDE_RSTWRN_OPT), before the clocks and the power
@@ -563,8 +569,13 @@ pub trait Driver {
 /// The bring-up's outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// The pipeline runs and drives the port.
+    /// Every step worked and the pipeline runs and drives the port.
     pub ok: bool,
+    /// The last try's mode set worked and its check saw the pipeline drive the port (also
+    /// when the buffer translations read back wrong: review 2).
+    pub pipeline: bool,
+    /// The last try's buffer translations of the port read back wrong.
+    pub buf_trans_bad: bool,
     /// Tries made.
     pub tries: u32,
     /// The last try failed with no DisplayPort sink answering.
@@ -577,7 +588,7 @@ pub const RETRY_PAUSE_MS: u64 = 200;
 /// Steps 1-9, at most `tries` times (a failed step or a failed check: again after
 /// [`RETRY_PAUSE_MS`]); every line prefixed `WHY (try N): `.
 pub fn bring_up(d: &mut dyn Driver, snap: &Snapshot, port: usize, kind: Kind, why: &str, tries: u32) -> Outcome {
-    let mut out = Outcome { ok: false, tries: 0, no_sink: false };
+    let mut out = Outcome { ok: false, pipeline: false, buf_trans_bad: false, tries: 0, no_sink: false };
     for attempt in 1..=tries.max(1) {
         out.tries = attempt;
         let mut log = Vec::new();
@@ -585,13 +596,15 @@ pub fn bring_up(d: &mut dyn Driver, snap: &Snapshot, port: usize, kind: Kind, wh
         for l in log.drain(..) {
             d.emit(&format!("{} (try {}): {}", why, attempt, l));
         }
+        out.buf_trans_bad = prep == Err(Step::BufTrans);
         match prep {
-            Err(e) => {
+            Err(e) if e != Step::BufTrans => {
                 d.emit(&format!("{} (try {}): FAILED at {:?}", why, attempt, e));
                 out.ok = false;
+                out.pipeline = false;
                 out.no_sink = false;
             }
-            Ok(()) => {
+            _ => {
                 let answered = d.sink(&mut log);
                 let t0 = d.hw().now_us();
                 let r = d.mode_set();
@@ -602,8 +615,12 @@ pub fn bring_up(d: &mut dyn Driver, snap: &Snapshot, port: usize, kind: Kind, wh
                 for l in log.drain(..) {
                     d.emit(&format!("{} (try {}): {}", why, attempt, l));
                 }
-                out.ok = r.is_ok() && c.ok();
-                out.no_sink = !out.ok && kind == Kind::Dp && !answered;
+                out.pipeline = r.is_ok() && c.ok();
+                out.ok = out.pipeline && !out.buf_trans_bad;
+                out.no_sink = !out.pipeline && kind == Kind::Dp && !answered;
+                if out.buf_trans_bad {
+                    d.emit(&format!("{} (try {}): FAILED at BufTrans (the mode set was made: pipeline {})", why, attempt, if out.pipeline { "runs" } else { "does not run" }));
+                }
             }
         }
         if out.ok {

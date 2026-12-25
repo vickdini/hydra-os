@@ -909,6 +909,10 @@ pub enum DisplayAnswer {
     NoMonitor,
     /// Not settled yet.
     Pending,
+    /// DisplayPort: the hot plug line is up but no sink answers on AUX (a monitor in
+    /// standby or slow to wake): waited for within the window, then like `NoMonitor`;
+    /// never a reason to restart (review 2).
+    NoSink,
     /// It did not come back.
     Failed,
     /// No display driver that can be asked (QEMU's display, the firmware framebuffer).
@@ -922,6 +926,7 @@ pub fn display_answer(status: i64) -> DisplayAnswer {
         0 => DisplayAnswer::Ok,
         1 => DisplayAnswer::Pending,
         2 => DisplayAnswer::NoMonitor,
+        3 => DisplayAnswer::NoSink,
         s if s < 0 => DisplayAnswer::Failed,
         _ => DisplayAnswer::Pending,
     }
@@ -970,6 +975,8 @@ pub fn display_next(ans: DisplayAnswer, elapsed_ms: u64, limit_ms: u64, second: 
     let ans = if forced { DisplayAnswer::Failed } else { ans };
     match ans {
         DisplayAnswer::Ok | DisplayAnswer::NoMonitor | DisplayAnswer::NoCheck => DisplayNext::Done,
+        DisplayAnswer::NoSink if elapsed_ms < limit_ms => DisplayNext::Wait,
+        DisplayAnswer::NoSink => DisplayNext::Done,
         DisplayAnswer::Pending if elapsed_ms < limit_ms => DisplayNext::Wait,
         // review 1: after the re-init the display gets its whole time (a monitor waking
         // late) before the machine restarts

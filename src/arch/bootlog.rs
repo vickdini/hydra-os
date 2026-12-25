@@ -443,6 +443,15 @@ pub fn start_writer() {
     }
 }
 
+/// w27-a review 2: the disks (not pulled out) with the boot partition's GUID.
+fn boot_partitions() -> usize {
+    let Some(guid) = crate::arch::bootdisk::info().boot_part else { return 0 };
+    crate::fs::blockdev::disks().iter().filter(|d| !d.gone && d.parts.iter().any(|p| p.entry.as_ref().is_some_and(|e| e.part_guid == guid))).count()
+}
+
+/// A retarget to another disk was refused (said once).
+static RETARGET_REFUSED: AtomicBool = AtomicBool::new(false);
+
 /// The disk (`fs::blockdev` index) holding the partition Hydra started from, and the
 /// partition's first byte and length.
 fn boot_partition() -> Option<(usize, u64, u64)> {
@@ -468,6 +477,10 @@ pub fn boot_disk() -> Option<usize> {
 fn find_target() -> Result<Target, &'static str> {
     let seq = snapshot().map(|(_, h)| h.seq).unwrap_or(0);
     let (idx, start, len) = boot_partition().ok_or("the boot partition is on no disk the drivers found")?;
+    // (w27-a review 2: sticks written from the same image share the GUID: never guess)
+    if boot_partitions() > 1 {
+        return Err("the boot partition's GUID is on more than one disk");
+    }
     let mut read = |off: u64, buf: &mut [u8]| off + buf.len() as u64 <= len && crate::fs::blockdev::read_at(idx, start + off, buf) == Ok(buf.len());
     let name = logring::file_name(seq);
     let map = fat32::locate(&mut read, len, &[DIR, &name])?;
@@ -485,7 +498,7 @@ fn find_target() -> Result<Target, &'static str> {
 fn write_out(end: &str, last: bool, wait_ms: u64) -> bool {
     // (the lock is held across disk calls: never spin for it, wait with a deadline; with one
     // processor a spinning high-priority task would starve the holder)
-    let Some(mut t) = lock_target(wait_ms) else {
+    let Some(mut guard) = lock_target(wait_ms) else {
         if last {
             STOPPED.store(true, Ordering::Release);
         }
@@ -498,11 +511,11 @@ fn write_out(end: &str, last: bool, wait_ms: u64) -> bool {
     if last {
         STOPPED.store(true, Ordering::Release);
     }
-    if t.is_none() {
+    if guard.is_none() {
         match find_target() {
             Ok(found) => {
                 crate::kprintln!("[bootlog] writing the log into its file on {} every {} s", crate::fs::blockdev::disk(found.disk).map_or(alloc::string::String::from("?"), |d| d.name), PERIOD_MS / 1000);
-                *t = Some(found)
+                *guard = Some(found)
             }
             Err(e) => {
                 crate::kprintln!("[bootlog] the log file cannot be written: {}", e);
@@ -510,7 +523,7 @@ fn write_out(end: &str, last: bool, wait_ms: u64) -> bool {
             }
         }
     }
-    let t = t.as_mut().unwrap();
+    let t = guard.as_mut().unwrap();
     // The disk the drivers have under that index must still hold the boot partition where
     // it was (a stick replaced by another disk must never get the log)
     match boot_partition() {
@@ -518,11 +531,21 @@ fn write_out(end: &str, last: bool, wait_ms: u64) -> bool {
         // w27-a review 1: not there right now (a USB driver restarting after a wake finds
         // the stick again under a new disk entry): later, not never
         None => return false,
-        // the same partition (its GUID, start and size) on the disk entry of the stick found
-        // again: written there
+        // the same partition (its GUID, start and size) on another disk entry (the stick
+        // found again): review 2: only when exactly one disk has it (sticks written from the
+        // same image share the GUID), and found afresh there (its FAT read again, the file
+        // written from its start): never the old disk's clusters on another disk
         Some((idx, start, len)) if start == t.part_start && len == t.part_len => {
-            crate::kprintln!("[bootlog] the boot partition is on disk {} now (was {}): writing there", idx, t.disk);
-            t.disk = idx;
+            if boot_partitions() != 1 {
+                if !RETARGET_REFUSED.swap(true, Ordering::Relaxed) {
+                    crate::kprintln!("[bootlog] the boot partition's GUID is on {} disks now (sticks from the same image): no log writes until one is left", boot_partitions());
+                }
+                return false;
+            }
+            crate::kprintln!("[bootlog] the boot partition is on disk {} now (was {}): its log file is looked up there again", idx, t.disk);
+            RETARGET_REFUSED.store(false, Ordering::Relaxed);
+            *guard = None;
+            return false;
         }
         Some(_) => {
             crate::kprintln!("[bootlog] the boot partition is not where it was: no more log writes");
