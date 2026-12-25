@@ -136,7 +136,8 @@ memory: one page fault per 4 KiB page (Linux maps 2 MiB at once with transparent
   zeroed pages of the same page table at once. Only real user faults (`handle_current_fault`),
   not `prefault`/`write_bytes`; never into shared, userfaultfd or read-only mappings; stops
   at the first page already there and when memory is low. The pages count for the cgroup's
-  memory.max like faulted ones.
+  memory.max like faulted ones, and as page faults for perf's software counters (a program
+  touching N fresh pages sees N faults, as on Linux: the suite's perf test checks that).
 - A fault that fills an entry that held no frame flushes only the local TLB entry: no CPU can
   cache a translation of a not-present entry, so the shootdown IPIs to every CPU running
   another thread of the process (on each first touch of a page) were not needed.

@@ -1616,7 +1616,10 @@ impl Mm {
         AROUND_ALLOC_NS.fetch_add(alloc_ns, Ordering::Relaxed);
         // (w27-c: the pages count for a control group's memory.max like faulted ones)
         #[cfg(target_os = "uefi")]
-        crate::compat::linux::cgroup::note_populated(added);
+        {
+            crate::compat::linux::cgroup::note_populated(added);
+            crate::compat::linux::perf::faults_ahead(added);
+        }
     }
 
     /// Copies `data` into this address space at `addr`, faulting pages in as needed.

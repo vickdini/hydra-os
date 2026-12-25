@@ -125,6 +125,16 @@ pub fn tick(tgid: u64) {
     }
 }
 
+/// w27-f: `pages` more pages the fault handler mapped ahead of a fault of the calling
+/// process (`vm::anon_fault_around`): counted as the faults they took the place of, as a
+/// program touching N fresh pages sees N page faults on Linux (perf, getrusage).
+pub fn faults_ahead(pages: u64) {
+    if active() && pages != 0 {
+        let tgid = crate::compat::linux::proc::current_ids().1;
+        bump(tgid, |c| c.faults += pages);
+    }
+}
+
 /// Process `tgid` was switched away from (scheduler).
 pub fn switched(tgid: u64) {
     if active() {
