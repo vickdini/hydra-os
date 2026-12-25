@@ -25,10 +25,17 @@
 #           after each: the screen redrew (a screendump that is not one colour), keyboard and
 #           tablet events reach /dev/input, a file write + sync, ping, the stick in lsblk;
 #           logind's PrepareForSleep and the screen locker's delay lock
+#   rtc     (w27-a) the Hydra shell: 2 cycles of `suspend rtcwake=6`: no system_wakeup, the
+#           battery clock's alarm must wake the guest ("woken by the RTC alarm"), then the
+#           shell's checks; then hydra-sleep-test (tools/remote/root/usr/local/sbin) end to
+#           end from the Linux side: `hydra-sleep-test 6 --check 10` must PASS
+#   net     (w27-a) the display check's safety net, through hydra-sleep-test: `--fail once`
+#           (the first check fails: one re-init, then OK: PASS), then `--fail always` (still
+#           failing after the re-init: the machine must restart: a second boot)
 # Results: scratch/w26p/vm-MODE.log (serial), vm-MODE.txt (the W26P lines) and the summary.
 R=/opt/u2604
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
-TAG=os150sleep
+TAG=$(basename "$TREE" | tr -dc a-z0-9)sleep
 D=$R/tmp/$TAG
 PORT=${PORT:-18960}
 CYCLES=${CYCLES:-5}
@@ -43,6 +50,7 @@ rm -rf $D
 mkdir -p $D/www
 cp "$TREE/dist/x86_64/kernel.iso" $D/kernel.iso
 cp "$TREE/tests/sleep/vm-guest.sh" $D/www/
+cp "$TREE/tools/remote/root/usr/local/sbin/hydra-sleep-test" $D/www/ # w27-a
 gcc -O2 -static -pthread -o $D/www/w26p-clock "$TREE/tests/sleep/w26p-clock.c" -lrt || echo "w26p-clock not built"
 WAKE_DELAY=${WAKE_DELAY:-3}
 chroot $R qemu-img create -q -f raw /tmp/$TAG/stick.img 64M
@@ -169,12 +177,15 @@ for mode in "$@"; do
     : >$SUMMARY
     N=0
     echo "== $mode ($(date +%T))"
+    # the shell's answer to `suspend` (not just any "error": usb-printer's "error -110"
+    # while the xHCI is down matched before and the checks ran in the middle of the sleep)
+    SHELL_DONE='\[\*\] Resumed|\[\*\] The sleep was given up|Suspend failed'
     case $mode in
     shell)
         shell_boot shell || continue
         m=$(size)
         step "suspend nos3" >/dev/null
-        wait_log '\[\*\] Resumed|failed|error' 120 $m
+        wait_log "$SHELL_DONE" 120 $m
         sleep 2
         W "nos3: $(since $m | grep -a '\[sleep\] BACK' | tail -1 | sed 's/.*\[sleep\]/[sleep]/')"
         shell_checks 0
@@ -198,7 +209,7 @@ for mode in "$@"; do
         shell_boot fault || continue
         m=$(size)
         step "suspend fail=ahci_driver" >/dev/null
-        wait_log '\[\*\] Resumed|Suspend failed|error' 120 $m
+        wait_log "$SHELL_DONE" 120 $m
         since $m | grep -a '\[sleep\]\|suspend refused' | sed 's/.*\(\[sleep\]\|\[ahci\)/\1/' | head -20 | tee -a $SUMMARY
         st=$(qstatus)
         since $m | grep -aq 'ABORTED: ahci_driver' && [ "$st" = running ] && W "fault: aborted cleanly (status $st)" || W "fault: NOT aborted as expected (status $st)"
@@ -207,7 +218,7 @@ for mode in "$@"; do
         for t in "fail=usb_driver usb_driver" "flushfail=ahci_driver ahci_driver"; do
             m=$(size)
             step "suspend ${t% *}" >/dev/null
-            wait_log '\[\*\] Resumed|Suspend failed|error' 120 $m
+            wait_log "$SHELL_DONE" 120 $m
             since $m | grep -a 'ABORTED\|refused\|flush' | sed 's/.*\(\[sleep\]\|\[ahci\|\[usb\)/\1/' | head -4 | tee -a $SUMMARY
             st=$(qstatus)
             since $m | grep -aq "ABORTED: ${t#* } did not suspend" && [ "$st" = running ] && W "fault ${t% *}: aborted cleanly (status $st)" || W "fault ${t% *}: NOT aborted as expected (status $st)"
@@ -222,7 +233,7 @@ for mode in "$@"; do
         since $m | grep -a 'suspend ahci_driver:' | sed 's/.*\[sleep\]/[sleep]/' | head -2 | tee -a $SUMMARY
         m=$(size)
         step "suspend slowsuspend=ahci_driver:30000" >/dev/null
-        wait_log '\[\*\] Resumed|Suspend failed|error' 150 $m
+        wait_log "$SHELL_DONE" 150 $m
         sleep 3
         since $m | grep -a 'ABORTED\|resumed ahci_driver\|suspend ahci_driver' | sed 's/.*\[sleep\]/[sleep]/' | head -4 | tee -a $SUMMARY
         st=$(qstatus)
@@ -255,6 +266,76 @@ for mode in "$@"; do
         W "  monotonic: ${l:-?} ms after T (the time asleep is not counted)"
         W "clock: $([ $ok = 1 ] && echo PASS || echo FAIL)"
         ;;
+    # w27-a begin
+    rtc)
+        shell_boot rtc || continue
+        pass=0
+        for c in 1 2; do
+            m=$(size)
+            step "suspend rtcwake=6" >/dev/null
+            t_s=0
+            for _ in $(seq 240); do
+                [ "$(qstatus)" = suspended ] && { t_s=$(now_ms); break; }
+                sleep 0.25
+            done
+            woke=0
+            if [ $t_s != 0 ]; then
+                for _ in $(seq 160); do
+                    [ "$(qstatus)" = running ] && { woke=1; break; }
+                    sleep 0.25
+                done
+            fi
+            t_w=$(now_ms)
+            wait_log '\[sleep\] RESUMED' 60 $m
+            wait_log '\[\*\] Resumed' 30 $m
+            sleep 2
+            since $m | grep -a 'RTC alarm\|\[sleep\] RESUMED' | sed 's/.*\[sleep\]/[sleep]/' | tee -a $SUMMARY
+            if [ $woke = 1 ] && since $m | grep -aq 'woken by the RTC alarm'; then
+                W "rtc cycle $c: in S3 about $((t_w - t_s)) ms (alarm at 6 s), woken by the RTC alarm"
+                # the keyboard is typed into only once it answers: a 5 s service stall just
+                # after the wake (usb-printer's call into the restarted usb-driver) once ate
+                # the keys of the pool check's command
+                for i in 1 2 3 4; do
+                    m=$(size); step "echo alive-$c-$i" >/dev/null
+                    wait_log "^alive-$c-$i" 8 $m && break
+                done
+                shell_checks $c && pass=$((pass + 1))
+            else
+                W "rtc cycle $c: FAIL (reached S3: $([ $t_s != 0 ] && echo yes || echo no), woke by itself: $woke)"
+                [ "$(qstatus)" = suspended ] && step '?{"execute":"system_wakeup"}' >/dev/null
+            fi
+        done
+        W "rtc: $pass/2 cycles passed"
+        m=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/hydra-sleep-test -o /tmp/hst && echo hydra | sudo -S bash /tmp/hst 6 --check 10 >/tmp/hst.out 2>&1; echo HST-RC \$?; cat /tmp/hst.out'" >/dev/null
+        wait_log 'HST-RC [0-9]' 240 $m
+        wait_log 'RESULT: ' 20 $m
+        since $m | grep -a 'HST-RC\|^kernel: \|^wake: \|^display check\|^RESULT\|the suspend call' | sed 's/^/W26P   /' | tee -a $SUMMARY
+        since $m | grep -aq 'HST-RC 0' && since $m | grep -aq 'RESULT: PASS' && W "rtc: hydra-sleep-test PASS" || W "rtc: hydra-sleep-test FAIL"
+        ;;
+    net)
+        start_vm net "--allow-reboot"
+        wait_log '\[\*\] Hydra shell \(|Logged in as' 300 0 || { W "net: no shell"; continue; }
+        wait_log 'Logged in as' 90 0
+        sleep 5
+        m=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/hydra-sleep-test -o /tmp/hst && echo hydra | sudo -S bash /tmp/hst 6 --check 5 --fail once >/tmp/hst.out 2>&1; echo HST-RC \$?; cat /tmp/hst.out'" >/dev/null
+        wait_log 'HST-RC [0-9]' 240 $m
+        wait_log 'RESULT: ' 20 $m
+        since $m | grep -a '\[sleep\] display check\|HST-RC\|^RESULT' | sed 's/.*\[sleep\]/[sleep]/' | tee -a $SUMMARY
+        since $m | grep -aq 'display check: the display did not come back within 5 s.*displayfail' && since $m | grep -aq 'display check: no display driver.*after the re-init' && since $m | grep -aq 'RESULT: PASS' \
+            && W "net once: the re-init path: PASS" || W "net once: FAIL"
+        shell_checks 1 && W "net once: everything works after it"
+        m=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo hydra | sudo -S bash /tmp/hst 6 --check 5 --fail always >/tmp/hst.out 2>&1; echo HST-RC \$?'" >/dev/null
+        wait_log 'display check: still no display.*RESTARTING' 240 $m
+        r1=$?
+        wait_log '\[\*\] Hydra shell \(|Logged in as' 400 $m
+        r2=$?
+        since $m | grep -a '\[sleep\] display check\|\[power\] restart plan\|Hydra has stopped\|\[\*\] Hydra shell (' | sed 's/.*\(\[sleep\]\|\[power\]\)/\1/' | head -8 | tee -a $SUMMARY
+        [ $r1 = 0 ] && [ $r2 = 0 ] && W "net always: the restart path: the machine restarted and came up again: PASS" || W "net always: FAIL (restart line: $r1, new boot: $r2)"
+        ;;
+    # w27-a end
     kde)
         start_vm kde "--no-cancel --login="
         wait_log 'Starting KDE Plasma|sddm-greeter|hydra-logind: session [0-9]+ for sddm' 300 0

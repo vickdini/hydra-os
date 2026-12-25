@@ -174,7 +174,7 @@ for it to register). A driver whose resume fails is started afresh too.
 | usbnet, wifi-rtw88, bt-hci | answer, then wait (`power_wait`): no USB transfers while asleep | **started afresh** (their devices are new devices after the USB driver's enumeration) |
 | hda-driver (`sound_driver`) | streams and command rings stopped, controller held in reset | **started afresh** (the codec set-up is the start's) |
 | virtio-gpu (`gpu_driver`) | answers (no command is sent while asleep, so no DMA) | after S3 started afresh; display-server replays its resources to a new driver |
-| intel-gpu (`intel_gpu`) | display interrupts off, pipe disabled; the render engine (opt-in) is given up | the GTT entries of every resource written again, the same mode set again on the same port, interrupts on (untested: NUC) |
+| intel-gpu (`intel_gpu`) | display interrupts off, the shown surface noted, pipe disabled; the render engine (opt-in) is given up | w27-a: the GTT entries again, then the whole bring-up of section 12 (what S3 lost of the firmware's set-up, LCPLL, power well, buffer translations, hot plug, the DP++ adapter, the mode set, a check; once more on failure), interrupts on; answers 0 also when the display did not come back (the watch and the display check go on) |
 
 The kernel's own devices: the PIT, PIC, LAPIC, PS/2 controller, EHCI hand-off, the IOMMU and
 the Bochs display mode are restored by `platform_sleep` itself. COM1 keeps working in the VM
@@ -342,7 +342,8 @@ s2idle (suspend to idle) and hibernation are not built: S3 is available on the t
   32 entries).
 - **Status after the wake**: PM1a/PM1b and GPE0/GPE1 status are cleared; the SCI's PIC line
   stays masked; the boot CPU's MTRRs are set again if they differ.
-- **The display**: intel-gpu must set the mode again after S3 (written, not tested: no
+- **The display** (w27-a: see section 12; the first NUC S3 of 2026-12-25 left the monitor
+  dark): intel-gpu must set the mode again after S3 (written, not tested: no
   Haswell in the VM). If the screen stays black after the wake, SSH still works
   (`[intel-gpu] resumed` / `resume:` lines in the log); `service restart intel_gpu` in the Hydra shell or a restart
   brings it back.
@@ -443,4 +444,224 @@ an SSH shell on the running system: `sudo bash tools/services/install-services.s
 | 8. Idle blanking | person | with powerdevil installed: System Settings → Power Management → turn off screen after 1 min; wait; the monitor goes to standby; a key brings it back |
 
 Not tested anywhere yet: intel-gpu's resume (no Haswell display in the VM), the TSC
-behaviour of real firmware, the NUC's firmware without `_PTS`/`_WAK`.
+behaviour of real firmware, the NUC's firmware without `_PTS`/`_WAK`. (2026-12-25: the NUC's
+first S3 woke with no picture; section 12 has the cause, the fix and the new test.)
+
+## 12. Wave 27 (27-A): the display after S3, the sleep test, the ACPI tables
+
+### 12.1 The NUC's first real S3 (2026-12-25) and its cause
+
+The user chose Sleep in KDE and pressed the power button 10 s later. The boot log (rescued
+from memory after a forced power-off) showed the whole kernel path working: drivers
+suspended, `entering S3`, `platform back` (8 PCI functions restored, woken by the power
+button), `resume ahci_driver`, `resume intel_gpu (49 ms)`, the network link back. KWin kept
+drawing (`[intel-gpu] 60s: presents N, flips N`), USB, keyboard and network worked. The
+monitor (port C: HDMI through the NUC's Mini DisplayPort socket and a type 2 DP++ adapter)
+stayed without signal, and its hot plug line went off and on for minutes
+(`hot plug: monitors on ports 110 -> 100`, `100 -> 110`).
+
+**Cause (from the code and the hardware's documented behaviour; only the NUC can confirm
+which register mattered):** S3 powers the display engine off and the UEFI firmware does not
+run its GOP driver on an S3 resume, so everything GOP had set up at the cold start is at its
+reset value after the wake. w26-p's resume only wrote the GTT and made a mode set, which
+writes the pipeline's own registers (WRPLL, port clock, DDI_BUF_CTL, transcoder timings and
+function, pipe, plane) and nothing else. Left out:
+
+- the **DDI buffer translations** (DDI_BUF_TRANS, the voltage swing and pre-emphasis of each
+  DDI port): zero after reset, i.e. no usable output swing: the pipe runs (the frame counter
+  moves, flips complete, the driver saw nothing wrong) but the port drives no signal the
+  monitor locks to. A monitor without signal drops its hot plug line, wakes, looks again:
+  the flapping of the log. This is the most likely cause;
+- the **power well request** (HSW_PWR_WELL_CTL2; the driver asked for it only at its start);
+- the **VGA plane** disable (VGACNTRL's reset value turns the VGA plane on over pipe A);
+- the **watermarks and the display arbiter** (a plane with watermark 0 underruns);
+- clock gating and chicken bits, the PCH reset handshake, the hot plug detect set-up.
+
+The hot plug handling made it no worse (an HDMI line coming back only re-read the EDID), but
+also could not help: no mode set followed, and the driver had no way to say "no picture".
+
+**Proven in the VM:** the kernel side (the RTC wake, the display check, the re-init and
+restart paths, the log writes), the driver's logic against the register model (host
+tests). **Only the NUC can show:** that the restored registers bring the picture back, and
+which ones S3 really lost (step 1's line lists them).
+
+### 12.2 The bring-up after S3 (intel-gpu: `resume.rs`, `Drv::bring_up`)
+
+At its first start the driver reads the firmware's set-up while GOP's picture is on the
+screen (`resume::snapshot`: the registers of `resume::KEEP` and the buffer translations of
+ports A-E; `[intel-gpu] firmware set-up saved for the resume: ...`). On `MSG_POWER_RESUME`
+(and on the display check's re-init) it runs these steps, in the order Linux's i915 uses on
+resume (read for the order only), each logged as `[intel-gpu] resume (try N): resume step K
+NAME: ...` with its register values:
+
+| Step | What | Why |
+|---|---|---|
+| 1 state after S3 | PWR_WELL_BIOS/DRIVER, LCPLL_CTL (and the firmware's), D_COMP, SFUSE_STRAP, SDEISR; every saved register that differs (`NAME now was old`); the ports whose buffer translations differ (`(all 0)`) | one NUC try tells exactly what S3 lost |
+| 2 LCPLL | locked, CDCLK from it: nothing; else power-down not allowed, PLL on, lock waited for (5 ms), CDCLK back from FCLK | the WRPLL's reference and CDCLK come from it; CDCLK's frequency is left (the PCU's mailbox would be needed; logged if it differs from the firmware's) |
+| 3 power well | the driver's request, waited for (20 ms) | transcoders A-C and DDI B-E are in it; S3 lost GOP's request and the driver's |
+| 4 saved set-up | every `KEEP` register that differs written back (status bits never), the VGA plane off and the PCH reset handshake on in any case | VGA plane, watermarks, arbiter, clock gating, chicken bits, SHOTPLUG_CTL, the raw clock: what the mode set does not write |
+| 5 DDI buffer translations | ports B-E: the firmware's saved table (its swing for this board's VBT), else the Haswell PRM's defaults (9 DisplayPort levels, HDMI at 800 mV / 0 dB); read back | without them the port drives no usable signal |
+| 6 hot plug detect | SHOTPLUG_CTL's enables for B-D, old status cleared | |
+| 7 DP++ adapter (HDMI on C/D) / DP sink | the type 2 adapter's TMDS output enable (I2C 0x40, offset 0x20) read and turned on if off; for DisplayPort the DPCD read again | the adapter lost power in S3 |
+| 8 mode set | the stale pipeline off, then the full mode set of the current mode on the current port with the surface shown at the suspend (DisplayPort: link training) | |
+| 9 check | PIPECONF's state, frames counted in 50 ms, the scan line moving, the port's buffer active (DDI_BUF_CTL not idle), the plane on | what the driver can see (HDMI gives no feedback from the monitor) |
+
+A failed step 2/3 or a failed check: the whole sequence once more after 200 ms. The end:
+`[intel-gpu] resume: the pipeline runs in N ms; monitors on ports ... port C has its
+monitor` (or `FAILED ...`). The driver answers 0 either way: a driver started afresh after
+S3 would find no pipeline to take over and leave the screen dark for good; the hot plug
+watch and the kernel's display check go on from the logged state. A driver started afresh
+(no snapshot of the firmware's state) uses the PRM's default buffer translations.
+
+### 12.3 Hot plug: debounced, bounded (`watch.rs`)
+
+The current port's hot plug edges go to a watch: a mode set (step 7-9 of the table for the
+current mode) only after the line came back and stayed up 1 s, at most 3 of them; the count
+starts over only after 60 s without an edge. When the budget is spent and the line still
+goes off and on: `[intel-gpu] display: the monitor's hot plug line keeps going off and on
+after the mode sets ...` and no more mode sets (no loop). DisplayPort's training after a
+replug goes the same way (it was immediate before). Each edge: `hot plug: monitors on ports
+... port C edges N since the last start/resume, mode sets M`.
+
+The display's state (`MSG_POWER_DISPLAY` 0, `[intel-gpu] display state: ...` when it changes):
+**Ok** (pipe ok and the line up and steady for 3 s), **NoMonitor** (the line down and steady
+3 s: switched off or unplugged, not a failure), **Pending**, **Failed** (the budget spent with
+the line still flapping, or the pipe not running 2 s after the start/last mode set).
+
+### 12.4 The display check and its safety net (kernel, `arch/sleep.rs`)
+
+Test words (also for `hydra-sleep-test`):
+
+- `rtcwake=S` (1..86399): the battery clock's alarm (seconds, minutes, hours; date alarm "any
+  day"; status B's AIE) is set just before S3 and RTC_EN is set in PM1 enable next to the
+  power button's: the alarm wakes the machine. After the wake both are off again;
+  `platform back: ...; RTC alarm was set for HH:MM:SS: woken by the RTC alarm` (RTC_STS).
+- `displaycheck=S` (1..600): after the drivers' resume a kernel task asks intel-gpu every
+  second for the display's state. Ok / no monitor / no display driver to ask (VMs):
+  `[sleep] display check: OK ...`. Not within S s (or Failed): `the display did not come back
+  within S s (...): one full re-init` (`MSG_POWER_DISPLAY` 1: the whole bring-up), then S s
+  more; still not: `[sleep] display check: still no display S s after the re-init (...):
+  RESTARTING the machine` and `power::reboot` (pool commit, the boot log written). A new
+  sleep is refused while the check runs.
+- `displayfail` / `displayfail=once`: the check acts as if the display did not come back,
+  every time (the restart path's test) or only the first time (the re-init path's).
+
+The boot log on the EFI partition (`\logs\bootNNN.txt`) is now also written right after
+the pool commit before the drivers suspend (a machine that never wakes leaves everything up
+to `suspending to RAM`; the `entering S3` line itself comes after the disks are suspended
+and stays in the memory log, which the next warm start saves), after the wake, after a
+re-init and before a safety-net restart.
+
+### 12.5 `hydra-sleep-test` (the lead's test over SSH)
+
+`sudo hydra-sleep-test [--check S] [--fail once|always] [--logind] [--nos3] [--shot]
+[--words "..."] [SECONDS]` (`tools/remote/root/usr/local/sbin/hydra-sleep-test`; on a
+machine: `tools/remote/nuc-sleep-test-install.sh HOST`, or the remote payload). Default:
+20 s asleep, `--check 30`. It calls the kernel's suspend directly (`reboot(2)` with Hydra's
+suspend command and the words `rtcwake=SECONDS displaycheck=S ...`), which works while
+polkit forbids sleeping (the NUC's `49-hydra-no-sleep.rules`); KDE is then not told
+(no `PrepareForSleep`, the screen locker does not lock: the session shows as before the
+sleep). `--logind` goes through logind's `Suspend` instead (needs polkit's yes; KDE locks
+first). After the wake it waits for the display check's line (at most 2 S + 60 s), prints
+the cycle's `[sleep]` and `[intel-gpu]` lines (dmesg), the wake reason, `display check: ...`
+and `RESULT: PASS|FAIL`, and appends everything to `/var/log/hydra-sleep-test.log` and
+`\logs\sleeptst.txt` on the EFI partition (written before the sleep too, then synced).
+`--shot`: `hydra-shot` pictures before and after (`/var/lib/hydra-sleep-test/*.png`),
+compared. Exit status 0 on PASS.
+
+### 12.6 ACPI tables and AML
+
+The kernel keeps a copy of every ACPI table (the XSDT's, the DSDT, the FACS) from the boot
+(`hwsnap::capture_acpi`, `[hwsnap] ACPI: N tables`) and the Linux side has them as Linux
+does, root only: `/sys/firmware/acpi/tables/{DSDT,FACP,SSDT1,...}`. The dump for the AML work:
+`sudo tar -C /sys/firmware/acpi -cf - tables | ...` over SSH (or `acpidump` /
+`iasl -d` from `acpica-tools` on the host). **Not built in this wave: the AML interpreter**
+for `\_PTS(3)`, `\_SST`, `\_WAK(3)` and the GPE methods: it needs the NUC's DSDT first
+(nothing in the tree had it; it can now be dumped as above), then a bounded subset (step
+and time limits, unknown opcodes refused, the method skipped). Section 9's risk stays:
+the NUC's S3 worked without `_PTS`/`_WAK` (it slept and woke by the power button).
+
+### 12.7 Results (QEMU/KVM, q35, `disable_s3=0`, as in section 10)
+
+`tests/sleep/vm-sleep.sh` (the tag is now the tree's name, so two trees do not share
+overlays) has two new modes:
+
+- `rtc`: two cycles `suspend rtcwake=6` with no `system_wakeup` from the host: both woken by
+  the RTC alarm (in S3 about 4.8-6.1 s, `platform back: ...; RTC alarm was set for HH:MM:SS:
+  woken by the RTC alarm`), the shell checks (pool write+sync+read, ping, USB stick, keyboard)
+  ok after each (typed only once the shell echoes again: a 5 s service stall after the
+  wake once ate the keys); then `sudo hydra-sleep-test 6 --check 10` end to end inside the Linux side:
+  `RESULT: PASS` (asleep about 6 s; the display check says `no display driver to ask (the
+  firmware framebuffer)`, as a VM has no intel-gpu).
+- `net` (`--allow-reboot`): `hydra-sleep-test 6 --check 5 --fail once`: `one full re-init`,
+  `re-init done`, then OK: PASS, the shell checks ok after it; `--fail always`: `still no
+  display 5 s after the re-init ...: RESTARTING the machine`, `[power] restart plan: ...`, and
+  the machine booted to the shell again: PASS.
+
+The existing modes after the change: `shell` 5/5 cycles (+ nos3), `iommu` (`--iommu`) 2/2,
+`fault` all cases (refusals, flush failure, 4 s and 30 s late answers; the wait for the
+shell's answer no longer takes usb-printer's `error -110` while the xHCI is down for it).
+Host tests: `tests/host-w27-a` 15 (the bring-up's step order and register values against
+the register model, LCPLL relock, buffer translation choice, the watch's debounce, budget
+and verdicts, a stopped pipeline seen by the check, a GMBUS write NAKed without a device,
+the new boot words, the alarm time and CMOS encodings, the display check's decisions).
+
+What a VM cannot show: intel-gpu's bring-up itself (QEMU has no Haswell display); it is
+tested against the register model only.
+
+### 12.8 The NUC test plan (27-A)
+
+Deploy: the new kernel (`bootx64.efi`) and the ESP's `\bin\intel-gpu.elf` (the usual deploy
+and `nuc-stage-bin.sh`); the test tool from the host: `tools/remote/nuc-sleep-test-install.sh
+-k KEY HOST` (ends `SLEEP-TEST-INSTALL-OK`). Sleep stays off for KDE (the polkit rule);
+the test does not need it.
+
+| Step | Who | Command / what to see |
+|---|---|---|
+| 1. Snapshot taken | SSH | `sudo dmesg \| grep 'firmware set-up saved'` → `... N registers, buffer translations of port C kept` (`all 0` = GOP left them zero: the PRM's defaults are used) |
+| 2. Without S3 | SSH | `sudo hydra-sleep-test --nos3` → `RESULT: PASS` (drivers suspend and resume, the display check answers) |
+| 3. **First S3 with the RTC alarm** | SSH + **person watching the monitor** | `sudo hydra-sleep-test 20 --check 30 --shot`: the screen goes dark, the machine wakes by itself after 20 s; the person says whether the picture came back and when |
+| 4. If it does not wake in 60 s | **person** | the power button briefly; the tool goes on (`woken by ...` names the button) |
+| 5. Five cycles | SSH (+ person for the picture) | `for i in 1 2 3 4 5; do sudo hydra-sleep-test 20 --check 30 \|\| break; done` |
+| 6. ACPI tables for the AML work | SSH | `ssh ... 'sudo tar -C /sys/firmware/acpi -cf - tables' > nuc-acpi.tar` |
+
+The outcomes of step 3:
+
+- `RESULT: PASS`, `display check: OK, the picture is out and steady` and the person sees
+  the picture: the fix works. Step 1's line `resume step 1 state after S3: ...` names the
+  registers S3 lost.
+- `display check: ... one full re-init` then OK: the first bring-up was not enough, the
+  second was: read `resume (try N): resume step 9 check:` of both.
+- PASS in the log but the person sees no picture: the pipeline runs but the monitor does not
+  lock (HDMI gives no feedback): compare step 5's buffer translations and step 7's DP++
+  line with the cold start's; the hot plug lines (`port C edges N ..., mode sets M`) show
+  whether the monitor keeps looking.
+- `RESTARTING the machine`: the safety net; the machine boots again by itself. Then
+  `sudo tail -60 /var/log/hydra-sleep-test.log` (the same text is in `\logs\sleeptst.txt` on
+  the EFI partition) and the previous start's boot log, `\logs\bootNNN.txt` on the EFI partition (the newest but
+  one; `hydra-trial log` only finds trial boots' logs).
+- No wake and no SSH: the person holds the power button 4 s; the boot log of that start
+  ends at `suspending to RAM`.
+
+Lines to read (`sudo dmesg`, `/var/log/hydra-sleep-test.log`, `\logs\sleeptst.txt`):
+`[sleep] suspending to RAM ... rtcwake=20 displaycheck=30`, `[sleep] platform back: ...
+woken by the RTC alarm`, `[intel-gpu] resume (try 1): resume step 1 state after S3: ...`,
+`... resume step 5 DDI buffer translations: ...`, `... resume step 9 check: OK|FAILED ...`,
+`[intel-gpu] resume: the pipeline runs in N ms; ... port C has its monitor`,
+`[intel-gpu] display state: ...`, `[sleep] display check: ...`, `RESULT: PASS|FAIL`.
+
+### 12.9 Turning sleep back on on the NUC
+
+Only after step 3-5 passed with the picture back (the lead decides with the user). The NUC's
+`/etc/polkit-1/rules.d/49-hydra-no-sleep.rules` answers NO to `org.freedesktop.login1.suspend*`,
+`hibernate*` and `hybrid-sleep*`. To turn sleep on, over SSH:
+
+```
+sudo mv /etc/polkit-1/rules.d/49-hydra-no-sleep.rules /root/49-hydra-no-sleep.rules.off
+busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanSuspend
+```
+
+polkit reads its rules directory again when it changes; `CanSuspend` (as the desktop user)
+must say `"yes"`. If KDE's Leave menu still has no Sleep, log out and in (or restart). Then
+section 11's step 4 (KDE → Sleep, the power button) with a person. To turn it off again:
+`sudo mv /root/49-hydra-no-sleep.rules.off /etc/polkit-1/rules.d/49-hydra-no-sleep.rules`.

@@ -613,7 +613,9 @@ pub fn is_sleep_driver(name: &str) -> bool {
 ///   its suspend (the abort path's test);
 /// - `nos3`: everything but the S3 itself (drivers suspended and resumed, the other CPUs
 ///   parked and started again; like Linux's `pm_test=platform`);
-/// - `wake=S`: in a VM, nothing (QEMU's `system_wakeup` wakes it); kept for the record.
+/// - `wake=S`: in a VM, nothing (QEMU's `system_wakeup` wakes it); kept for the record;
+/// - w27-a: `rtcwake=S` (the RTC alarm wakes the machine), `displaycheck=S` (the display
+///   check and its safety net after the wake), `displayfail[=once]` (its test).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SleepOptions {
     /// The driver whose suspend must fail.
@@ -632,6 +634,19 @@ pub struct SleepOptions {
     /// suspends (the late-answer test: within its time limit the sleep goes on; past it the
     /// sleep is given up and the driver still gets its resume).
     pub slow: Option<(alloc::string::String, u64)>,
+    /// w27-a (`rtcwake=S`): the battery clock's alarm wakes the machine S seconds after it
+    /// went to sleep (1 to 86399; RTC_EN in PM1 enable): a sleep test without the power
+    /// button.
+    pub rtc_wake: Option<u32>,
+    /// w27-a (`displaycheck=S`): after the wake the display driver must report the picture
+    /// out within S seconds (1 to 600), else one full re-init of the display, and if that
+    /// does not bring it back within S seconds either, the machine restarts (the safety net
+    /// of a sleep test: a failed try never needs the power button).
+    pub display_check: Option<u32>,
+    /// w27-a (`displayfail`, `displayfail=once`): the display check acts as if the display
+    /// did not come back: every time (the restart path's test) or the first time only (the
+    /// re-init path's).
+    pub display_fail: DisplayFail,
     /// Words not understood.
     pub unknown: u32,
 }
@@ -660,6 +675,21 @@ impl SleepOptions {
             } else if w.eq_ignore_ascii_case(b"probe") {
                 o.probe = true;
             } else if starts_with_nocase(w, b"wake=") {
+            } else if starts_with_nocase(w, b"rtcwake=") {
+                // w27-a
+                match core::str::from_utf8(&w[8..]).ok().and_then(|v| v.parse::<u32>().ok()) {
+                    Some(s @ 1..=86_399) => o.rtc_wake = Some(s),
+                    _ => o.unknown += 1,
+                }
+            } else if starts_with_nocase(w, b"displaycheck=") {
+                match core::str::from_utf8(&w[13..]).ok().and_then(|v| v.parse::<u32>().ok()) {
+                    Some(s @ 1..=600) => o.display_check = Some(s),
+                    _ => o.unknown += 1,
+                }
+            } else if w.eq_ignore_ascii_case(b"displayfail") {
+                o.display_fail = DisplayFail::Always;
+            } else if w.eq_ignore_ascii_case(b"displayfail=once") {
+                o.display_fail = DisplayFail::Once;
             } else {
                 o.unknown += 1;
             }
@@ -802,3 +832,127 @@ pub fn msix_kept(count: usize, base: Option<u64>) -> (usize, usize, bool) {
     }
 }
 // w26-p end
+// w27-a begin: the sleep test's RTC wake and the display check after the wake
+/// The `displayfail` test word: the display check acts as if the display did not come back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DisplayFail {
+    /// The real answer counts.
+    #[default]
+    No,
+    /// The first check fails (the re-init path), the one after the re-init is real.
+    Once,
+    /// Both fail (the restart path).
+    Always,
+}
+
+/// PM1 status and enable bit 10: the RTC alarm (RTC_STS, RTC_EN).
+pub const PM1_RTC: u16 = 1 << 10;
+
+/// The time of day `secs` seconds after `h:m:s` (24-hour, binary), past midnight from 0.
+pub fn alarm_after(h: u8, m: u8, s: u8, secs: u32) -> (u8, u8, u8) {
+    let t = (h as u32 * 3600 + m as u32 * 60 + s as u32 + secs) % 86_400;
+    ((t / 3600) as u8, (t / 60 % 60) as u8, (t % 60) as u8)
+}
+
+/// A CMOS clock register's value for binary `v` (BCD when status register B's bit 2 is clear).
+pub fn rtc_encode(v: u8, bcd: bool) -> u8 {
+    if bcd {
+        (v / 10) << 4 | v % 10
+    } else {
+        v
+    }
+}
+
+/// A CMOS clock register's binary value.
+pub fn rtc_decode(v: u8, bcd: bool) -> u8 {
+    if bcd {
+        (v >> 4) * 10 + (v & 0x0F)
+    } else {
+        v
+    }
+}
+
+/// The hours register's 24-hour value: `h24` (status B bit 1) or 12-hour with bit 7 = PM
+/// (12 AM is 0 h, 12 PM is 12 h).
+pub fn rtc_hour_decode(raw: u8, bcd: bool, h24: bool) -> u8 {
+    if h24 {
+        return rtc_decode(raw, bcd);
+    }
+    let h12 = rtc_decode(raw & 0x7F, bcd) % 12;
+    if raw & 0x80 != 0 {
+        h12 + 12
+    } else {
+        h12
+    }
+}
+
+/// The hours register's value for 24-hour `h` (see [`rtc_hour_decode`]).
+pub fn rtc_hour_encode(h: u8, bcd: bool, h24: bool) -> u8 {
+    if h24 {
+        return rtc_encode(h, bcd);
+    }
+    let pm = h >= 12;
+    let h12 = match h % 12 {
+        0 => 12,
+        x => x,
+    };
+    rtc_encode(h12, bcd) | if pm { 0x80 } else { 0 }
+}
+
+/// The display driver's answer to `MSG_POWER_DISPLAY` 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayAnswer {
+    /// The picture is out and steady.
+    Ok,
+    /// No monitor on the port (switched off or unplugged): not the driver's to fix.
+    NoMonitor,
+    /// Not settled yet.
+    Pending,
+    /// It did not come back.
+    Failed,
+    /// No display driver that can be asked (QEMU's display, the firmware framebuffer).
+    NoCheck,
+}
+
+/// The status word of the driver's answer as a [`DisplayAnswer`] (0 ok, 1 pending, 2 no
+/// monitor, negative failed); an answer that is no `MSG_POWER_REPLY`: `NoCheck`.
+pub fn display_answer(status: i64) -> DisplayAnswer {
+    match status {
+        0 => DisplayAnswer::Ok,
+        1 => DisplayAnswer::Pending,
+        2 => DisplayAnswer::NoMonitor,
+        s if s < 0 => DisplayAnswer::Failed,
+        _ => DisplayAnswer::Pending,
+    }
+}
+
+/// What the display check does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayNext {
+    /// Ask again in a second.
+    Wait,
+    /// The display is back (or there is nothing to check): done.
+    Done,
+    /// One full re-init of the display, then check again.
+    ReInit,
+    /// Still not back after the re-init: restart the machine.
+    Restart,
+}
+
+/// The display check's next step after answer `ans`, `elapsed_ms` into a check of at most
+/// `limit_ms`; `second`: the check after the re-init; `fail`: the `displayfail` test.
+pub fn display_next(ans: DisplayAnswer, elapsed_ms: u64, limit_ms: u64, second: bool, fail: DisplayFail) -> DisplayNext {
+    let forced = match fail {
+        DisplayFail::No => false,
+        DisplayFail::Once => !second,
+        DisplayFail::Always => true,
+    };
+    let ans = if forced { DisplayAnswer::Failed } else { ans };
+    match ans {
+        DisplayAnswer::Ok | DisplayAnswer::NoMonitor | DisplayAnswer::NoCheck => DisplayNext::Done,
+        DisplayAnswer::Pending if elapsed_ms < limit_ms => DisplayNext::Wait,
+        _ if second => DisplayNext::Restart,
+        _ => DisplayNext::ReInit,
+    }
+}
+// w27-a end

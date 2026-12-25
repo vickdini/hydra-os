@@ -96,6 +96,11 @@ pub fn suspend(options: &[u8]) -> i64 {
         crate::kprintln!("[sleep] refused: a shutdown or restart is in progress");
         return EBUSY;
     }
+    // w27-a: not while the display check of the last wake runs
+    if CHECKING.load(Ordering::SeqCst) {
+        crate::kprintln!("[sleep] refused: the display check of the last wake still runs");
+        return EBUSY;
+    }
     if BUSY.swap(true, Ordering::SeqCst) {
         return EBUSY;
     }
@@ -261,10 +266,17 @@ fn run(opts: &SleepOptions) -> i64 {
         return EOPNOTSUPP;
     }
     crate::kprintln!(
-        "[sleep] suspending to RAM{}{}{}",
+        "[sleep] suspending to RAM{}{}{}{}{}{}",
         if opts.no_s3 { " (test: everything but S3)" } else { "" },
         opts.fail.as_deref().map_or(String::new(), |f| alloc::format!(" (test: {} refuses)", f)),
-        opts.flush_fail.as_deref().map_or(String::new(), |f| alloc::format!(" (test: {}'s flush fails)", f))
+        opts.flush_fail.as_deref().map_or(String::new(), |f| alloc::format!(" (test: {}'s flush fails)", f)),
+        opts.rtc_wake.map_or(String::new(), |s| alloc::format!(" (test: the RTC alarm wakes it after {} s)", s)),
+        opts.display_check.map_or(String::new(), |s| alloc::format!(" (display check after the wake: {} s, then a re-init, then a restart)", s)),
+        match opts.display_fail {
+            acpi_s5::DisplayFail::No => "",
+            acpi_s5::DisplayFail::Once => " (test: the first display check fails)",
+            acpi_s5::DisplayFail::Always => " (test: every display check fails: the machine restarts)",
+        }
     );
     crate::task::supervisor::SLEEP_HOLD.store(true, Ordering::SeqCst);
     // 1. The pool
@@ -274,6 +286,11 @@ fn run(opts: &SleepOptions) -> i64 {
         return EIO;
     }
     let t_commit = ms_since(t0);
+    // w27-a: the log so far onto the EFI partition (through the disk driver, before it is
+    // suspended): a machine that does not come back still leaves the lines up to here
+    if !opts.no_s3 {
+        crate::arch::bootlog::write_now();
+    }
     // 2. The drivers
     PHASE.store(POWER_PHASE_SUSPENDING, Ordering::SeqCst);
     let drivers = crate::task::supervisor::sleep_drivers();
@@ -313,7 +330,7 @@ fn run(opts: &SleepOptions) -> i64 {
     let t_park = ms_since(t0);
     // 4. The platform, interrupts off
     let mut stat = PlatformStat::default();
-    let slept = x86_64::instructions::interrupts::without_interrupts(|| platform_sleep(acpi, opts.no_s3, &mut stat));
+    let slept = x86_64::instructions::interrupts::without_interrupts(|| platform_sleep(acpi, opts.no_s3, opts.rtc_wake, &mut stat));
     let t_wake = super::pit::now_ns();
     // 5. The other CPUs again
     let cpus = if slept { super::smp::resume_aps() } else { super::smp::unpark() };
@@ -360,8 +377,115 @@ fn run(opts: &SleepOptions) -> i64 {
         stat.asleep_s,
         if stat.problems.is_empty() { String::new() } else { alloc::format!("; problems: {}", stat.problems) }
     );
-    finish(if slept || opts.no_s3 { 0 } else { EIO })
+    let r = finish(if slept || opts.no_s3 { 0 } else { EIO });
+    // w27-a: the log onto the EFI partition again, and the display check (`displaycheck=S`)
+    if slept {
+        display_check_start(opts.display_check.unwrap_or(0), opts.display_fail);
+    }
+    r
 }
+
+// w27-a begin: the display check after the wake and its safety net
+/// The check's time limit (s; 0: only the log write) and its test word, for the task.
+static CHECK: Mutex<Option<(u32, acpi_s5::DisplayFail)>> = Mutex::new(None);
+/// The display check runs (no new sleep meanwhile).
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// Starts the task that writes the log onto the EFI partition and, with a limit, checks
+/// that the display came back ([`display_check_task`]).
+fn display_check_start(limit_s: u32, fail: acpi_s5::DisplayFail) {
+    *CHECK.lock() = Some((limit_s, fail));
+    CHECKING.store(true, Ordering::SeqCst);
+    crate::task::spawn("sleep-display", display_check_task, crate::task::TaskPriority::High);
+}
+
+/// Asks the display driver at `ep` (`MSG_POWER_DISPLAY`): `op` 0 its state, 1 a full
+/// re-init. `None` if it did not answer in time.
+fn display_ask(ep: u32, op: u64) -> Option<i64> {
+    let msg = crate::ipc::Message::with_args(crate::ipc::protocol::MSG_POWER_DISPLAY, [op, 0, 0, 0]);
+    let limit = if op == 1 { 40_000 } else { 5_000 };
+    match crate::ipc::service::call_once_mode(ep, msg, ticks_of(limit), crate::ipc::service::CallMode::Queued) {
+        Ok(r) if r.label == MSG_POWER_REPLY => Some(r.args[0] as i64),
+        _ => None,
+    }
+}
+
+/// After a wake: the log onto the EFI partition; then, with `displaycheck=S`, the display
+/// driver (intel-gpu) is asked every second whether the picture is out and steady; not
+/// within S s: one full re-init of the display; not within S s after it either: the
+/// machine restarts (the sleep test's safety net: a failed try never needs the power
+/// button). Without a display driver that can answer (VMs) there is nothing to check.
+fn display_check_task() {
+    use acpi_s5::{DisplayAnswer, DisplayNext};
+    let (limit_s, fail) = CHECK.lock().take().unwrap_or((0, acpi_s5::DisplayFail::No));
+    crate::arch::bootlog::write_now();
+    if limit_s == 0 {
+        CHECKING.store(false, Ordering::SeqCst);
+        crate::task::exit();
+    }
+    let ep = crate::task::supervisor::sleep_drivers().iter().find(|d| d.0 == "intel_gpu").map(|d| d.1);
+    let limit_ms = limit_s as u64 * 1000;
+    let mut second = false;
+    let mut t0 = super::pit::now_ns();
+    let start = t0;
+    let mut asked = 0u32;
+    loop {
+        let ans = match ep {
+            None => DisplayAnswer::NoCheck,
+            Some(ep) => match display_ask(ep, 0) {
+                Some(s) => acpi_s5::display_answer(s),
+                None => DisplayAnswer::Pending,
+            },
+        };
+        asked += 1;
+        let forced = match fail {
+            acpi_s5::DisplayFail::No => "",
+            acpi_s5::DisplayFail::Once if second => "",
+            _ => " (test: displayfail)",
+        };
+        match acpi_s5::display_next(ans, ms_since(t0), limit_ms, second, fail) {
+            DisplayNext::Wait => crate::task::sleep_ms(1000),
+            DisplayNext::Done => {
+                crate::kprintln!(
+                    "[sleep] display check: {} after {} ms ({} questions){}",
+                    match ans {
+                        DisplayAnswer::Ok => "OK, the picture is out and steady",
+                        DisplayAnswer::NoMonitor => "no monitor on the port (switched off or unplugged): nothing to fix",
+                        _ => "no display driver to ask (the firmware framebuffer): nothing to check",
+                    },
+                    ms_since(start),
+                    asked,
+                    if second { ", after the re-init" } else { "" }
+                );
+                break;
+            }
+            DisplayNext::ReInit => {
+                crate::kprintln!("[sleep] display check: the display did not come back within {} s ({:?}{}): one full re-init", limit_s, ans, forced);
+                let r = match ep {
+                    Some(ep) => display_ask(ep, 1).map_or(String::from("no answer"), |s| alloc::format!("answer {}", s)),
+                    None => {
+                        let _ = crate::ipc::screen::redraw_after_sleep(true);
+                        String::from("no display driver: the desktop asked to draw again")
+                    }
+                };
+                crate::kprintln!("[sleep] display check: re-init done ({}); checking again for {} s", r, limit_s);
+                crate::arch::bootlog::write_now();
+                second = true;
+                t0 = super::pit::now_ns();
+            }
+            DisplayNext::Restart => {
+                crate::kprintln!("[sleep] display check: still no display {} s after the re-init ({:?}{}): RESTARTING the machine", limit_s, ans, forced);
+                CHECKING.store(false, Ordering::SeqCst);
+                crate::arch::bootlog::write_now();
+                super::power::reboot();
+            }
+        }
+    }
+    crate::arch::bootlog::write_now();
+    CHECKING.store(false, Ordering::SeqCst);
+    crate::task::exit();
+}
+// w27-a end
 
 /// The end of a sleep or of a given-up one: the phase, the watchdog, the heartbeats.
 fn finish(r: i64) -> i64 {
@@ -381,6 +505,8 @@ struct PlatformStat {
     problems: String,
     /// The frame buffer was blanked for the sleep (review 2: drawn again also when S3 failed).
     blanked: bool,
+    /// w27-a: the RTC alarm woke the machine (RTC_STS).
+    woken_by_rtc: bool,
 }
 
 // ----------------------------------------------------------------------
@@ -884,7 +1010,7 @@ extern "sysv64" fn s3_enter(arg: u64) {
 
 /// The platform part of the sleep (interrupts off): saves, sleeps (unless `no_s3`),
 /// restores. Returns whether the machine went through S3.
-fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepRegs, bool)>, no_s3: bool, stat: &mut PlatformStat) -> bool {
+fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepRegs, bool)>, no_s3: bool, rtc_wake: Option<u32>, stat: &mut PlatformStat) -> bool {
     use x86_64::instructions::port::Port;
     let t0 = super::pit::now_ns();
     let sci = acpi.as_ref().map_or(u16::MAX, |a| a.2.sci_int);
@@ -905,6 +1031,8 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
     let dispi = bochs_save();
     let mut slept = false;
     let mut by_button = false;
+    let mut by_rtc = false; // w27-a
+    let mut alarm = None; // w27-a
     let mut problems = String::new();
     if !no_s3 {
         if let Some((f, Some((a, b)), regs, true)) = acpi {
@@ -922,6 +1050,12 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
                             Port::<u16>::new(sts).write(acpi_s5::PM1_STS_CLEAR);
                             let e = Port::<u16>::new(en).read();
                             Port::<u16>::new(en).write(e | acpi_s5::PM1_PWRBTN);
+                            // w27-a: the sleep test's alarm (`rtcwake=S`): the battery
+                            // clock's alarm and its wake enable (RTC_EN)
+                            if let Some(secs) = rtc_wake {
+                                alarm = Some(super::rtc::alarm_in(secs));
+                                Port::<u16>::new(en).write(e | acpi_s5::PM1_PWRBTN | acpi_s5::PM1_RTC);
+                            }
                         }
                         if let Some((sts, _)) = acpi_s5::pm1_status_enable(regs.pm1b_evt, regs.pm1_evt_len) {
                             Port::<u16>::new(sts).write(acpi_s5::PM1_STS_CLEAR);
@@ -966,6 +1100,7 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
                             // its PCI set-up is back, and drawing a line into it cost 20 s of
                             // trapped writes in the VM)
                             by_button = s & acpi_s5::PM1_PWRBTN != 0;
+                            by_rtc = s & acpi_s5::PM1_RTC != 0; // w27-a
                             unsafe { Port::<u16>::new(sts).write(acpi_s5::PM1_STS_CLEAR) };
                         }
                         // PM1b and the general-purpose events' status cleared too (wake
@@ -1032,14 +1167,36 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
         super::keyboard::init();
         super::mouse::after_sleep();
     }
+    // w27-a: the alarm off again (RTC_EN cleared, the clock's alarm interrupt off)
+    let mut alarm_fired = false;
+    if let (Some(_), Some((_, _, regs, _))) = (alarm, acpi.as_ref()) {
+        alarm_fired = super::rtc::alarm_off();
+        if let Some((_, en)) = acpi_s5::pm1_status_enable(regs.pm1a_evt, regs.pm1_evt_len) {
+            unsafe {
+                let e = Port::<u16>::new(en).read();
+                Port::<u16>::new(en).write(e & !acpi_s5::PM1_RTC);
+            }
+        }
+    }
     stat.restore_ms = ms_since(t1);
     if slept {
         crate::kprintln!(
-            "[sleep] platform back: {} PCI functions had lost their configuration, restored{}",
+            "[sleep] platform back: {} PCI functions had lost their configuration, restored{}{}",
             lost,
-            if by_button { "; woken by the power button (QEMU's system_wakeup sets it too)" } else { "" }
+            if by_button { "; woken by the power button (QEMU's system_wakeup sets it too)" } else { "" },
+            match alarm {
+                Some((h, m, s)) => alloc::format!(
+                    "; RTC alarm was set for {:02}:{:02}:{:02}: {}",
+                    h,
+                    m,
+                    s,
+                    if by_rtc { "woken by the RTC alarm" } else if alarm_fired { "it fired (RTC_STS clear)" } else { "not woken by it" }
+                ),
+                None => String::new(),
+            }
         );
     }
+    stat.woken_by_rtc = by_rtc;
     stat.problems = problems;
     slept
 }

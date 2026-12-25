@@ -994,6 +994,13 @@ pub const POWER_PHASE_SUSPENDING: u64 = 1;
 /// Phase: the machine woke (or the sleep was given up); drivers are being resumed.
 pub const POWER_PHASE_RESUMING: u64 = 2;
 // w26-p end
+// w27-a begin: the display check after a sleep (docs/sleep-power.md section 12)
+/// Kernel -> display driver (intel-gpu), after the drivers' resume: `args[0]` 0 = the
+/// display's state: [`MSG_POWER_REPLY`] `[status, frames, hot plug edges, mode sets]`
+/// (status 0 the picture is out and steady, 1 not settled yet, 2 no monitor on the port,
+/// -5 it did not come back); 1 = one full re-init of the display: `[0]` or `[-5]`.
+pub const MSG_POWER_DISPLAY: u32 = 0x6A03;
+// w27-a end
 // w26-d begin: the USB printer class driver (docs/printing.md)
 /// Well-known endpoint of the USB printer class driver (`userland/drivers/usb-printer`,
 /// 0x3C): printers (interface class 7) for Linux programs. A client of [`ENDPOINT_USB_DEV`];

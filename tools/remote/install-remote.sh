@@ -68,7 +68,7 @@ tar -xzf "$W/p.tgz" -C "$W/x" || fail "unpacking the payload"
 [ -f "$W/x/root/etc/hydra/remote/sshd_config" ] || fail "the payload has no sshd_config"
 # (enabled, the keys and the sudoers file are add-lab-key's: never in the payload)
 cp -a "$W/x/root/." /
-chmod 755 /usr/local/sbin/hydra-trial /usr/local/sbin/hydra-watchdog /usr/local/sbin/hydra-shot /usr/local/sbin/hydra-remote-report /usr/local/sbin/add-lab-key /usr/local/libexec/hydra-remote-start
+chmod 755 /usr/local/sbin/hydra-trial /usr/local/sbin/hydra-watchdog /usr/local/sbin/hydra-shot /usr/local/sbin/hydra-sleep-test /usr/local/sbin/hydra-remote-report /usr/local/sbin/add-lab-key /usr/local/libexec/hydra-remote-start
 mkdir -p /etc/hydra/remote/authorized_keys /var/lib/hydra-trial
 chmod 755 /etc/hydra /etc/hydra/remote /etc/hydra/remote/authorized_keys
 # sudo looks the host name up: without it in /etc/hosts every sudo prints "unable to resolve host"
