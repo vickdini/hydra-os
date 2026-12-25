@@ -28,6 +28,9 @@ use alloc::vec::Vec;
 use hydra_rt::protocol::*;
 use hydra_rt::{println, Message, WINDOW_SIZE};
 
+// w27-f: four clients' parts fit in the window
+const _: () = assert!(4 * USBDEV_REGION <= WINDOW_SIZE);
+
 use crate::udesc::{self, span, Setup};
 use crate::{Dma, Ring, Xhci, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, DEV_CTL_BUF, DEV_IN_CTX, PAGE, TRB_CONFIGURE_EP, TRB_IOC, TRB_ISP, TRB_NORMAL};
 
@@ -52,6 +55,8 @@ const EVENTS_KEPT: usize = 64;
 pub struct InQueue {
     /// Buffer size (a power of two) and transfers queued.
     size: usize,
+    /// w27-f review 1: each transfer's length (whole packets; at most `size`).
+    xfer: usize,
     depth: usize,
     bufs: Dma,
     /// The allocation `bufs` lies in, and its pages (given back on release: [`DmaPool`]).
@@ -275,7 +280,7 @@ impl Xhci {
         if let Some(q) = ep.inq.as_mut() {
             if let Some(b) = q.trbs[..q.depth].iter().position(|&t| t == trb && t != 0) {
                 q.trbs[b] = 0;
-                let len = if ok { (q.size as u32).saturating_sub(residual) } else { 0 };
+                let len = if ok { (q.xfer as u32).saturating_sub(residual) } else { 0 };
                 q.finished += 1;
                 q.done[b] = Some((len, if ok { 0 } else if code == CC_STALL { 2 } else { 1 }, q.finished));
             }
@@ -301,9 +306,10 @@ impl Xhci {
         if self.udev.window.is_null() {
             return result(ENODEV);
         }
-        let w = unsafe { core::slice::from_raw_parts_mut(self.udev.window, WINDOW_SIZE) };
         let a = msg.args;
         let caller = (a[3] >> USBDEV_CALLER_SHIFT) as u32;
+        // w27-f: the caller's own part of the window (the clients share one mapping)
+        let w = unsafe { core::slice::from_raw_parts_mut(self.udev.window.add(usbdev_region(caller)), USBDEV_REGION) };
         // Only the controller's events: plugged and unplugged devices are handled between
         // requests (wave18 GB: a client asking for the events no longer waits for a new
         // device's set-up, which took about 30 s for a stick on the NUC; the events it asks for
@@ -440,6 +446,7 @@ impl Xhci {
         if info.eps.iter().any(|e| e.kind == 1 || e.kind == 0) {
             return EOPNOTSUPP; // isochronous endpoints: not yet
         }
+        let configured = cur != value; // w27-f
         if cur != value {
             if self.control(di, 0x00, 9, value as u16, 0, 0).is_err() {
                 return EIO;
@@ -455,7 +462,10 @@ impl Xhci {
                 }
                 return ENOMEM;
             };
-            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(8), ring: Ring::new(mem), inq: None, out: None, halted: None, tx_done: 0, tx_failed: 0 });
+            // (w27-f review 2: the descriptor's packet size as it is, at least 1: the endpoint
+            // context must carry the device's own (xHCI 6.2.3), and an interrupt IN queue's
+            // transfers are whole packets of it, udesc::in_buffer; it was raised to 8)
+            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(1), ring: Ring::new(mem), inq: None, out: None, halted: None, tx_done: 0, tx_failed: 0 });
         }
         let slot = self.devices[di].slot;
         let mut add = 1u32;
@@ -498,6 +508,18 @@ impl Xhci {
         }
         if info.has_alternates && self.control(di, 0x01, 11, alt as u16, iface as u16, 0).is_err() {
             println!("[usb-driver] {}: SET_INTERFACE {} alternate {} refused", self.loc(di), iface, alt);
+        }
+        // w27-f: the controller starts the new endpoints at DATA0; the device's toggles
+        // stay where its last transfers left them unless SET_CONFIGURATION or SET_INTERFACE
+        // just reset them. CLEAR_FEATURE(ENDPOINT_HALT) resets them (USB 2.0 9.4.5): without
+        // it a claimed-again interface (the Bluetooth service retrying its set-up) lost the
+        // device's next packet on each endpoint whose toggle was odd, its first HCI event.
+        if !configured && !info.has_alternates {
+            for e in &info.eps {
+                if self.control_ms(di, 0x02, 1, 0, e.addr as u16, 0, 200).is_err() {
+                    println!("[usb-driver] {}: CLEAR_FEATURE(ENDPOINT_HALT) of {:#04x} refused", self.loc(di), e.addr);
+                }
+            }
         }
         println!(
             "[usb-driver] {}: device {:04x}:{:04x} interface {} (alternate {}, class {:02x}/{:02x}/{:02x}, {} endpoint(s)) claimed by endpoint {:#x}",
@@ -625,7 +647,7 @@ impl Xhci {
                 ep.out = Some(OutSlots { bufs: mem.at(skew), base: mem, pages, trbs: [0; OUT_SLOTS] });
             }
         }
-        let entries = udesc::out_entries(&w[..WINDOW_SIZE], count, USBDEV_OUT_MAX);
+        let entries = udesc::out_entries(w, count, USBDEV_OUT_MAX); // w27-f (the caller's part)
         if entries.len() < count.min(1) {
             return EMSGSIZE;
         }
@@ -661,12 +683,14 @@ impl Xhci {
         if self.devices[di].claims[ci].eps[ei].inq.is_some() {
             return EBUSY; // (claim the interface again to start afresh)
         }
-        let size = udesc::pow2_buffer(size.max(self.devices[di].claims[ci].eps[ei].mps as usize));
+        let ep = &self.devices[di].claims[ci].eps[ei];
+        let xfer = udesc::in_buffer(size, ep.mps as usize, ep.kind == 3); // w27-f
+        let size = udesc::in_stride(xfer);
         let pages = (depth + 1) * size / PAGE + 1;
         let Ok(mem) = self.udev.pool.take(pages) else { return ENOMEM };
         let skew = (size - (mem.phys as usize % size)) % size;
         let ep = &mut self.devices[di].claims[ci].eps[ei];
-        ep.inq = Some(InQueue { size, depth, bufs: mem.at(skew), base: mem, pages, trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX], finished: 0 });
+        ep.inq = Some(InQueue { size, xfer, depth, bufs: mem.at(skew), base: mem, pages, trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX], finished: 0 });
         self.requeue_in(di, ci, ei);
         0
     }
@@ -680,7 +704,7 @@ impl Xhci {
         for b in 0..q.depth {
             if q.trbs[b] == 0 && q.done[b].is_none() {
                 let phys = q.bufs.phys + (b * q.size) as u64;
-                q.trbs[b] = ep.ring.push(phys, q.size as u32, TRB_NORMAL << 10 | TRB_ISP | TRB_IOC);
+                q.trbs[b] = ep.ring.push(phys, q.xfer as u32, TRB_NORMAL << 10 | TRB_ISP | TRB_IOC);
                 any = true;
             }
         }
@@ -756,7 +780,7 @@ impl Xhci {
                             break;
                         }
                         let Some((len, status, _)) = q.done[b] else { continue };
-                        let len = (len as usize).min(q.size);
+                        let len = (len as usize).min(q.xfer);
                         if udesc::next_record(at, len) > end {
                             break;
                         }

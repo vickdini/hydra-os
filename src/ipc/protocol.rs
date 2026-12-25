@@ -61,7 +61,11 @@ pub const MSG_BLOCK_GET_SIZE: u32 = 0x2004;
 ///
 /// Inline arguments:
 /// - `args[0]`: Number of runs `n` (1..=[`BLOCK_READV_MAX`]).
-/// - `args[1..3]`: Reserved (must be 0).
+/// - `args[1]`: Unit (drivers with several disks).
+/// - `args[2]`: w27-f review 2: the caller's deadline in uptime ticks (100 Hz), 0 none: a
+///   driver honouring it (ahci-driver) touches the window no more after it and answers
+///   `-ETIMEDOUT` (the caller may have reused the window); zfs-server sets it.
+/// - `args[3]`: Reserved.
 ///
 /// The run table is in the service window at [`BLOCK_READV_TABLE`]: `n` entries of three
 /// little-endian `u64`s, `[first block, block count, window byte offset]` (offsets are
@@ -69,6 +73,13 @@ pub const MSG_BLOCK_GET_SIZE: u32 = 0x2004;
 /// [`MSG_BLOCK_REPLY`] `[status, blocks read]`, all runs or none; a driver without it
 /// answers `-ENOSYS` (-38).
 pub const MSG_BLOCK_READV: u32 = 0x2005;
+
+/// w27-f: a vectored block device write: [`MSG_BLOCK_READV`]'s request and table, the
+/// runs' data in the window at their offsets; all in flight at once where the driver queues
+/// (AHCI NCQ). The blocks of one fsync's transaction group were written one request at a
+/// time, each waiting for the disk (docs/nuc-fixes-w27.md item 2). `-ENOSYS` from a driver
+/// without it (the caller writes the runs one by one).
+pub const MSG_BLOCK_WRITEV: u32 = 0x200A;
 
 /// Most runs in one [`MSG_BLOCK_READV`] request (the AHCI command slots).
 pub const BLOCK_READV_MAX: usize = 32;
@@ -720,6 +731,28 @@ pub const USBDEV_IN_MAX: usize = 32768;
 pub const MSG_USBDEV_POLL: u32 = 0xB109;
 /// The protocol's reply.
 pub const MSG_USBDEV_REPLY: u32 = 0xB1FF;
+// w27-f begin: one part of the window per client
+/// Bytes of the window each client of the USB device protocol has to itself
+/// ([`usbdev_region`]). The window is one shared mapping and the clients write their requests
+/// into it before they call, and read the answers after: with one part for all of them, the
+/// Wi-Fi driver's register transfers and received frames overwrote the Bluetooth service's
+/// HCI commands and descriptors in between (the RTL8821CU's two halves, NUC 2026-12-25).
+/// Every offset of a `MSG_USBDEV_*` request is within the caller's part, which usb-driver
+/// picks by the caller's stamped endpoint.
+pub const USBDEV_REGION: usize = 64 * 1024;
+/// Where in the window client `caller`'s part starts: the USB network driver, the Wi-Fi
+/// driver, the Bluetooth service and the printer driver have one each (any other client
+/// shares the last one).
+pub const fn usbdev_region(caller: u32) -> usize {
+    let i = match caller {
+        ENDPOINT_USB_NET => 0,
+        ENDPOINT_WIFI => 1,
+        ENDPOINT_BT => 2,
+        _ => 3,
+    };
+    i * USBDEV_REGION
+}
+// w27-f end
 
 /// Well-known endpoint of the USB network class driver (`usbnet-driver`, 0x38): CDC-ECM,
 /// CDC-NCM and RNDIS adapters (USB Ethernet, phone tethering) as net-server's `usb0`. It
@@ -3315,6 +3348,13 @@ pub const LX_TTY_PGRP_IN: u64 = 5;
 pub const LX_TTY_SIGGRP: u64 = 6;
 /// `(pid, sig)`: posts `SIGHUP` or `SIGCONT` to `pid` if it leads its session (a hang-up).
 pub const LX_TTY_SIGPROC: u64 = 7;
+/// w27-f: `(tid, sig)`, `sig` `SIGTTIN` or `SIGTTOU`: thread `tid` (a caller in a
+/// background group of a pseudo-terminal's session) reads or changes the terminal. 0: the
+/// thread blocks or ignores `sig` (the read fails with EIO, the change is made); 1: `sig`
+/// was posted to its group (the call answers ERESTARTSYS); 2: the thread is in a PID
+/// namespace of its own (no job-control check: the terminal's group numbers are not
+/// translated); `-EIO`: its group is orphaned.
+pub const LX_TTY_JOBSIG: u64 = 8;
 
 /// The console's state at the head of an [`LX_TTY_CONS_WAIT`] buffer.
 #[repr(C)]

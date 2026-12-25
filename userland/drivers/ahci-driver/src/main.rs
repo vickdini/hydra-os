@@ -41,7 +41,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use hydra_rt::protocol::{
     BLOCK_READV_MAX, BLOCK_READV_TABLE, ENDPOINT_BLOCK_DEV, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_READ, MSG_BLOCK_READV,
-    MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
+    MSG_BLOCK_REPLY, MSG_BLOCK_WRITE, MSG_BLOCK_WRITEV,
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
@@ -129,6 +129,18 @@ const ATA_FLUSH_CACHE: u8 = 0xE7;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
+const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61; // w27-f
+/// w27-f: vectored writes go out as queued commands (off: boot word `noncqwrite`).
+static NCQ_WRITE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// w27-f test hook: the queued batch that counts this down to 0 fails (0: off).
+static FAIL_Q: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// w27-f review 2 test hook `failqrep`: after the [`FAIL_Q`] batch every later queued write
+/// batch fails too (until the port stops queueing writes, [`QUEUED_FAILS_MAX`]).
+static FAIL_Q_REPEAT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// w27-f review 2 test hook `lateq=N`: the Nth queued write batch waits for its caller's
+/// deadline ([`CALLER_END`]) before it starts (the caller has then given up: the window is
+/// not touched again, the request fails).
+static LATE_Q: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 // DMA memory layout: the command list (32 headers of 32 bytes, 1 KiB aligned), the
 // received-FIS area (256 bytes, 256-byte aligned), the command tables of the 32 slots
@@ -165,6 +177,12 @@ const PASSTHROUGH_TIMEOUT_MS: u64 = 10_000;
 
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
+/// A vectored request that reached the driver after its caller's deadline (w27-f review 2).
+const ETIMEDOUT: i64 = -110;
+/// w27-f review 2: failed or timed-out queued batches of one kind (read, write) on a port
+/// after which that port stops queueing that kind (a bad drive or link does not pay a
+/// 30 s wait and a link reset on every commit).
+const QUEUED_FAILS_MAX: u8 = 2;
 /// A lent request this driver cannot do on the lent pages themselves (pages out of a
 /// 32-bit adapter's reach, odd addresses): the caller sends it again through the window.
 const EOPNOTSUPP: i64 = -95;
@@ -305,6 +323,9 @@ struct Disk {
     s64a: bool,
     /// Command slots usable for queued (NCQ) reads at once; 0 without NCQ.
     ncq_slots: usize,
+    /// w27-f review 2: failed queued batches so far, reads and writes; at
+    /// [`QUEUED_FAILS_MAX`] that kind is no longer queued on this port.
+    queued_fails: [u8; 2],
 }
 
 impl Disk {
@@ -386,6 +407,22 @@ impl Disk {
         Ok(())
     }
 
+    /// w27-f: recovery after a failed or timed-out queued command: the engine stopped (its
+    /// outstanding commands dropped) and always a COMRESET. A failed NCQ command leaves the
+    /// device in an error state where it aborts every command until log page 10h is read
+    /// or the link is reset (SATA 3.x 13.6.3.2); [`Disk::recover`] reset the link only
+    /// when the device stayed busy, so the redo of the batch failed too.
+    fn recover_queued(&mut self) {
+        self.recoveries += 1;
+        let _ = self.stop();
+        if !self.comreset() {
+            println!("[ahci-driver] port {}: the link did not come back after the reset", self.port);
+        }
+        if let Err(e) = self.start() {
+            println!("[ahci-driver] port {} did not come back after an error: {}", self.port, e);
+        }
+    }
+
     /// Recovers the port after a failed or timed-out command: stops it, clears the
     /// errors, resets the link if the device is stuck, and starts it again.
     fn recover(&mut self) {
@@ -440,7 +477,7 @@ impl Disk {
             f[8] = (lba >> 24) as u8;
             f[9] = (lba >> 32) as u8;
             f[10] = (lba >> 40) as u8;
-            if command == ATA_READ_FPDMA_QUEUED {
+            if command == ATA_READ_FPDMA_QUEUED || command == ATA_WRITE_FPDMA_QUEUED {
                 f[3] = count as u8;
                 f[11] = (count >> 8) as u8;
                 f[12] = (tag as u8) << 3;
@@ -737,6 +774,7 @@ impl Disk {
                 return Err("beyond the 28-bit address range");
             }
             if write {
+                window_open()?;
                 unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), self.at(BUF_OFF), chunk.len()) };
             }
             let cmd = match (write, self.lba48) {
@@ -748,6 +786,7 @@ impl Disk {
             // 256 sectors are encoded as 0 in the 28-bit commands' 8-bit count
             self.command(cmd, lba, sectors as u16, chunk.len(), Data::Bounce(0), if write { Dir::Write } else { Dir::Read })?;
             if !write {
+                window_open()?;
                 unsafe { core::ptr::copy_nonoverlapping(self.at(BUF_OFF), chunk.as_mut_ptr(), chunk.len()) };
             }
         }
@@ -802,35 +841,97 @@ impl Disk {
         self.command(cmd, 0, 0, 0, Data::Bounce(0), Dir::None)
     }
 
-    /// Reads the runs `[block, count, window offset]` into `window`: all in flight at
-    /// once as queued commands when the disk has NCQ (each run in the bounce buffer at its
-    /// window offset), otherwise one after the other. A queued read that fails is redone
-    /// without queueing after the port is recovered.
-    fn readv(&mut self, runs: &[[u64; 3]], window: &mut [u8]) -> Result<(), &'static str> {
-        let spb = self.sectors_per_block();
-        if self.ncq_slots >= runs.len() && runs.len() > 1 {
-            let mut mask = 0u32;
-            for (tag, r) in runs.iter().enumerate() {
-                let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
-                let sectors = count as u64 * spb;
-                self.build_slot(tag, ATA_READ_FPDMA_QUEUED, block * spb, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Read);
-                mask |= 1 << tag;
+    /// Reads (`write` false) the runs `[block, count, window offset]` into `window`, or
+    /// writes them from it: as queued commands when the disk has NCQ, as many at once as it
+    /// has slots for (each run in the bounce buffer at its window offset), otherwise one
+    /// after the other. After a queued command failed or timed out the link is reset (an
+    /// NCQ error leaves the device refusing every command until its error log is read or
+    /// the link is reset) and the batch and the rest are done one by one (a write is the
+    /// same data again). Queued writes are off with the boot word `noncqwrite` (w27-f), and a
+    /// kind of command is no longer queued on a port after [`QUEUED_FAILS_MAX`] failed
+    /// batches. Neither the window nor the disk is touched after the caller's deadline
+    /// ([`CALLER_END`], review 2): the request fails instead.
+    fn readv(&mut self, runs: &[[u64; 3]], window: &mut [u8], write: bool) -> Result<(), &'static str> {
+        let mut i = 0;
+        let kind = write as usize;
+        let queue = self.ncq_slots > 1 && (!write || NCQ_WRITE.load(Ordering::Relaxed)) && self.queued_fails[kind] < QUEUED_FAILS_MAX;
+        while queue && runs.len() - i >= 2 {
+            let n = (runs.len() - i).min(self.ncq_slots);
+            if !self.queued_batch(&runs[i..i + n], window, write)? {
+                self.queued_fails[kind] = self.queued_fails[kind].saturating_add(1);
+                if self.queued_fails[kind] == QUEUED_FAILS_MAX {
+                    println!(
+                        "[ahci-driver] port {}: {} failed queued {} batches: {}s are no longer queued on this port",
+                        self.port,
+                        QUEUED_FAILS_MAX,
+                        if write { "write" } else { "read" },
+                        if write { "write" } else { "read" }
+                    );
+                }
+                break;
             }
-            if self.issue_queued(mask).is_ok() {
+            i += n;
+        }
+        for r in &runs[i..] {
+            let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
+            self.blocks(block, count, &mut window[off..], write)?;
+        }
+        Ok(())
+    }
+
+    /// One batch of [`Disk::readv`] (at most `ncq_slots` runs) as queued commands: `false`
+    /// if it failed (the link was reset, nothing of the batch counts as done); `Err` when the
+    /// caller's deadline passed.
+    fn queued_batch(&mut self, runs: &[[u64; 3]], window: &mut [u8], write: bool) -> Result<bool, &'static str> {
+        if write && LATE_Q.load(Ordering::Relaxed) != 0 && LATE_Q.fetch_sub(1, Ordering::Relaxed) == 1 {
+            let end = CALLER_END.load(Ordering::Relaxed);
+            println!("[ahci-driver] a queued write batch waits for its caller's deadline (injected: lateq)");
+            while end != 0 && sys::uptime_ticks() < end {
+                sys::sleep_ms(100);
+            }
+        }
+        window_open()?;
+        let spb = self.sectors_per_block();
+        // (w27-f test hook: fw_cfg opt/hydra/ahci `failq=N`: the Nth queued write batch gets
+        // one command past the disk's end, which the disk refuses: the recovery path)
+        let inject = write && FAIL_Q.load(Ordering::Relaxed) != 0 && {
+            let left = FAIL_Q.fetch_sub(1, Ordering::Relaxed);
+            if left == 1 && FAIL_Q_REPEAT.load(Ordering::Relaxed) {
+                FAIL_Q.store(1, Ordering::Relaxed);
+            }
+            left == 1
+        };
+        let mut mask = 0u32;
+        for (tag, r) in runs.iter().enumerate() {
+            let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
+            let sectors = count as u64 * spb;
+            let lba = if inject && tag == 0 { self.sectors } else { block * spb };
+            if write {
+                unsafe { core::ptr::copy_nonoverlapping(window[off..].as_ptr(), self.at(BUF_OFF + off), count * BLOCK) };
+                self.build_slot(tag, ATA_WRITE_FPDMA_QUEUED, lba, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Write);
+            } else {
+                self.build_slot(tag, ATA_READ_FPDMA_QUEUED, lba, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Read);
+            }
+            mask |= 1 << tag;
+        }
+        if self.issue_queued(mask).is_ok() {
+            if !write {
+                window_open()?;
                 for r in runs {
                     let (off, len) = (r[2] as usize, r[1] as usize * BLOCK);
                     unsafe { core::ptr::copy_nonoverlapping(self.at(BUF_OFF + off), window[off..].as_mut_ptr(), len) };
                 }
-                return Ok(());
             }
-            println!("[ahci-driver] a queued read failed; resetting the port and reading without queueing");
-            self.recover();
+            return Ok(true);
         }
-        for r in runs {
-            let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
-            self.blocks(block, count, &mut window[off..], false)?;
-        }
-        Ok(())
+        println!(
+            "[ahci-driver] a queued {} of {} runs failed{}; resetting the link and going on without queueing",
+            if write { "write" } else { "read" },
+            runs.len(),
+            if inject { " (injected: failq)" } else { "" }
+        );
+        self.recover_queued();
+        Ok(false)
     }
 
     /// Issues the queued commands of the slots in `mask` and waits for all of them.
@@ -1016,6 +1117,20 @@ impl hydra_rt::blockunits::DiskSet for Set {
 /// Driver entry point: takes over the adapter, finds the disks, and serves block requests
 /// (units: see `hydra_rt::blockunits`).
 fn main(args: &[&str]) {
+    // w27-f: `noncqwrite` (boot word): writes one by one; `failq=N` (fw_cfg opt/hydra/ahci,
+    // tests): the Nth queued write batch fails (`failqrep`: and every later one); `lateq=N`:
+    // the Nth queued write batch starts after its caller's deadline
+    if args.iter().any(|a| *a == "noncqwrite") {
+        NCQ_WRITE.store(false, Ordering::Relaxed);
+        println!("[ahci-driver] queued writes off (boot word noncqwrite)");
+    }
+    if let Some(n) = arg(args, "failq") {
+        FAIL_Q.store(n, Ordering::Relaxed);
+    }
+    FAIL_Q_REPEAT.store(args.iter().any(|a| *a == "failqrep"), Ordering::Relaxed);
+    if let Some(n) = arg(args, "lateq") {
+        LATE_Q.store(n, Ordering::Relaxed);
+    }
     let Some(abar) = arg(args, "abar") else {
         println!("[ahci-driver] no adapter given (abar=...)");
         return;
@@ -1089,6 +1204,7 @@ fn main(args: &[&str]) {
             passthrough: false, // wave15 GD
             s64a: cap & CAP_S64A != 0,
             ncq_slots: 0,
+            queued_fails: [0; 2],
         };
         if let Err(e) = disk.start() {
             println!("[ahci-driver] port {}: {}", port, e);
@@ -1167,7 +1283,8 @@ fn main(args: &[&str]) {
         MSG_BLOCK_READ | MSG_BLOCK_WRITE => {
             let (block, count, offset) = (msg.args[0], msg.args[1] as usize, msg.args[2] as usize);
             let write = msg.label as u32 == MSG_BLOCK_WRITE;
-            if count == 0 || offset % BLOCK != 0 || offset + count * BLOCK > WINDOW_SIZE {
+            let end = count.checked_mul(BLOCK).and_then(|b| b.checked_add(offset)); // w27-f
+            if count == 0 || offset % BLOCK != 0 || end.map_or(true, |e| e > WINDOW_SIZE) {
                 return reply(EINVAL, 0);
             }
             let (d, at) = match units.map(msg.args[3], block, count as u64, write, &set) {
@@ -1185,7 +1302,8 @@ fn main(args: &[&str]) {
                 }
             }
         }
-        MSG_BLOCK_READV => {
+        MSG_BLOCK_READV | MSG_BLOCK_WRITEV => {
+            let write = msg.label as u32 == MSG_BLOCK_WRITEV; // w27-f
             let n = msg.args[0] as usize;
             if n == 0 || n > BLOCK_READV_MAX {
                 return reply(EINVAL, 0);
@@ -1200,10 +1318,12 @@ fn main(args: &[&str]) {
                     *v = u64::from_le_bytes(window[at..at + 8].try_into().unwrap());
                 }
                 let (block, count, offset) = (r[0], r[1] as usize, r[2] as usize);
-                if count == 0 || offset % BLOCK != 0 || offset + count * BLOCK > BLOCK_READV_TABLE {
+                // (w27-f: checked: the counts come from the caller)
+                let end = count.checked_mul(BLOCK).and_then(|b| b.checked_add(offset));
+                if count == 0 || offset % BLOCK != 0 || end.map_or(true, |e| e > BLOCK_READV_TABLE) {
                     return reply(EINVAL, 0);
                 }
-                match units.map(msg.args[1], block, count as u64, false, &set) {
+                match units.map(msg.args[1], block, count as u64, write, &set) {
                     Ok((d, at)) => {
                         disk = d;
                         r[0] = at;
@@ -1212,13 +1332,22 @@ fn main(args: &[&str]) {
                 }
                 total += count as u64;
             }
+            // (w27-f review 2: args[2] the caller's deadline, uptime ticks: past it the caller
+            // has given up and may use the window again; nothing here touches it after that)
+            let caller_end = msg.args[2];
+            if caller_end != 0 && sys::uptime_ticks() >= caller_end {
+                println!("[ahci-driver] a vectored {} came after its caller's deadline", if write { "write" } else { "read" });
+                return reply(ETIMEDOUT, 0);
+            }
+            CALLER_END.store(caller_end, Ordering::Relaxed);
             let t = stats.start();
-            let result = set.0[disk].readv(&runs[..n], window);
-            stats.done(t, total * BLOCK as u64, false);
+            let result = set.0[disk].readv(&runs[..n], window, write);
+            CALLER_END.store(0, Ordering::Relaxed);
+            stats.done(t, total * BLOCK as u64, write);
             match result {
                 Ok(()) => reply(0, total),
                 Err(e) => {
-                    println!("[ahci-driver] vectored read of {} runs failed: {}", n, e);
+                    println!("[ahci-driver] vectored {} of {} runs failed: {}", if write { "write" } else { "read" }, n, e);
                     reply(EIO, 0)
                 }
             }
@@ -1306,6 +1435,23 @@ pub const WAKE_BUDGET_MS: u64 = 30_000;
 /// The end (uptime ticks) of the sleep message's budget being worked through, 0 none:
 /// every [`Deadline`] ends by then.
 static BUDGET_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// w27-f review 2: the deadline (uptime ticks) of the vectored request being served, 0
+/// none: the caller (zfs-server) gives up then and may write its window again, so
+/// [`window_open`] refuses the window after it (checked before every copy to or from it:
+/// at most the one command in flight goes on after the deadline, from the bounce buffer;
+/// a link reset is not cut short).
+static CALLER_END: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `Err` once the deadline of the vectored request being served ([`CALLER_END`]) passed:
+/// its caller no longer waits and the window may hold other data.
+fn window_open() -> Result<(), &'static str> {
+    let end = CALLER_END.load(Ordering::Relaxed);
+    if end != 0 && sys::uptime_ticks() >= end {
+        return Err("the caller's deadline passed");
+    }
+    Ok(())
+}
 
 /// Sets the budget's end `ms` after `start` (uptime ticks), 0: none.
 fn budget_until(start: u64, ms: u64) {

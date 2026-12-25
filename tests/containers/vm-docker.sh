@@ -9,6 +9,7 @@
 #   docker   containerd + dockerd, docker pull/run hello-world, busybox wget (timed)
 #   runc     runc run of a minimal bundle 12 times (no Docker; timed)
 #   all      units then docker in one boot
+# (w27-f: VM_HARGS adds harness options, e.g. VM_HARGS='--disk-bus ahci --disk-opts cache=none')
 # Run as root in WSL with the tree built (dist/x86_64/kernel.iso):
 #   bash tests/containers/vm-docker.sh [PHASE...]      (default: base-if-missing all)
 # Results: scratch/w26k/vm-PHASE.txt (the W26K lines) and scratch/w26k/vm-PHASE.log.
@@ -53,7 +54,7 @@ for name in "$@"; do
             { rm -f $R$RUNOV; chroot $R qemu-img create -q -f qcow2 -F qcow2 -b $BASE $RUNOV; }
         DISK=$RUNOV
     fi
-    RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout ${VM_TIMEOUT:-3000} python3 tools/hydra_run.py --accel kvm --smp ${SMP:-2} --mem ${MEM:-6G} --shared-host --disk $DISK --log /tmp/$TAG/vm-$name.log --wait ${VM_WAIT:-2800} --until 'Powering off|CPU EXCEPTION|KERNEL PANIC'"
+    RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout ${VM_TIMEOUT:-3000} python3 tools/hydra_run.py --accel kvm --smp ${SMP:-2} --mem ${MEM:-6G} --shared-host --disk $DISK --log /tmp/$TAG/vm-$name.log --wait ${VM_WAIT:-2800} --until 'Powering off|CPU EXCEPTION|KERNEL PANIC' ${VM_HARGS:-}"
     C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh $phase http://10.0.2.2:$PORT 2>&1|grep --line-buffered W26K;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
     echo "== phase $name ($(date +%T))"
     t0=$(date +%s)

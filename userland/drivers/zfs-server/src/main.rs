@@ -77,6 +77,11 @@ pub mod arch {
             // wave8 GZ: frozen for the request being served (and replayed)
             crate::durable::frozen().unwrap_or_else(hydra_rt::sys::clock)
         }
+
+        /// w27-f: the clock itself, never frozen (durations inside a request).
+        pub fn real() -> (u64, u32) {
+            hydra_rt::sys::clock()
+        }
     }
 }
 
@@ -199,6 +204,10 @@ pub mod ipc {
             (is_online(endpoint)).then(|| unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, WINDOW_SIZE) })
         }
 
+        /// How long before this server's own timeout a vectored request's deadline ends
+        /// (5 s: the driver's check before each window copy and the reply's way back).
+        const WINDOW_MARGIN_TICKS: u64 = 500;
+
         /// Calls the disk driver.
         ///
         /// # Arguments
@@ -217,6 +226,14 @@ pub mod ipc {
                 // The pool's disk, wherever it is served
                 endpoint = DISK_ENDPOINT.load(Ordering::Acquire);
                 args[3] = DISK_NUMBER.load(Ordering::Acquire);
+                // w27-f review 2: a vectored request carries this call's deadline less a
+                // margin (args[2]): a driver serving it after that touches the window no more,
+                // since this server gives up then and may write the window again (its runs one
+                // by one) while the driver would still be in the request
+                let label = request.label as u32;
+                if label == hydra_rt::protocol::MSG_BLOCK_READV || label == hydra_rt::protocol::MSG_BLOCK_WRITEV {
+                    args[2] = hydra_rt::sys::uptime_ticks() + timeout_ticks.saturating_sub(WINDOW_MARGIN_TICKS).max(1);
+                }
             }
             let r = hydra_rt::sys::svc_call(endpoint, hydra_rt::Message::new(request.label as u64, args), timeout_ticks)?;
             Ok(Message::with_args(r.label as u32, r.args))
@@ -271,6 +288,7 @@ pub mod compat {
     }
 }
 
+pub mod commitstat; // w27-f
 pub mod durable;
 pub mod serve;
 pub mod zil;

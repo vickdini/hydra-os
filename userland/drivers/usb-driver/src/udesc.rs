@@ -282,6 +282,31 @@ pub fn pow2_buffer(size: usize) -> usize {
     size.clamp(512, 65536).next_power_of_two()
 }
 
+/// w27-f: the transfer (and buffer) size of an IN queue's transfers on an endpoint with
+/// packets of `mps` bytes, asked for `size`. Interrupt endpoints (`interrupt`) may have
+/// transfers as small as one packet: a transfer of several packets ends only at a short
+/// packet, so an HCI event of exactly a multiple of 16 bytes on the RTL8821CU's event
+/// endpoint (no zero-length packet follows it) stayed in its transfer until the next event
+/// (Linux's btusb queues one packet per transfer for the same reason). Bulk queues keep at
+/// least 512 bytes. The length is a whole number of packets (review 1: a power of two above
+/// a 10-byte packet size made a 16-byte transfer of two packets); the buffers themselves are
+/// [`in_stride`] apart.
+pub fn in_buffer(size: usize, mps: usize, interrupt: bool) -> usize {
+    if interrupt {
+        let mps = mps.clamp(1, 1024 * 3);
+        let packets = size.max(1).div_ceil(mps).clamp(1, 65536 / mps);
+        packets * mps
+    } else {
+        pow2_buffer(size.max(mps))
+    }
+}
+
+/// w27-f review 1: the distance between an IN queue's buffers for transfers of `len` bytes:
+/// a power of two, so that buffers aligned to it never cross a 64 KiB boundary (xHCI).
+pub fn in_stride(len: usize) -> usize {
+    len.clamp(8, 65536).next_power_of_two()
+}
+
 /// Devices that start as a USB "CD-ROM" with their Windows driver and switch to their real
 /// function after a SCSI eject (`usb_modeswitch -K`, usb-modeswitch-data's `StandardEject=1`
 /// entries for Realtek Wi-Fi: `0bda:1a2b` (RTL8821CU / RTL8811CU sticks, also D-Link

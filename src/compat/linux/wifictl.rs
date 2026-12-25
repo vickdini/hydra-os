@@ -19,6 +19,7 @@
 //! | `J` | `MSG_WIFI_CONNECT`: byte 1 the SSID's length (1..=32), byte 2 the passphrase's (0, or 8..=64), then both | none |
 //! | `D` | `MSG_WIFI_DISCONNECT` | none |
 //! | `K` | `MSG_WIFI_COUNTRY` (w25-w): bytes 1-2 the country (two letters, or `00`) | none |
+//! | `B` | `MSG_BT_STATUS` (w27-f): the Bluetooth service's status, not the Wi-Fi driver's | its status text |
 //!
 //! An answer starts with one line `A1 A2` (the driver's `args[1]` and `args[2]`: the
 //! text's length and the state, or the scan's milliseconds), then the text. A refused
@@ -70,6 +71,10 @@ fn request(data: &[u8]) -> Result<Vec<u8>, i64> {
     use crate::ipc::protocol::*;
     use crate::ipc::service;
     let op = *data.first().ok_or(EINVAL)?;
+    // w27-f: `B`: the Bluetooth service's status text (`MSG_BT_STATUS`), for a look over SSH
+    if op == b'B' {
+        return bt_status(data);
+    }
     let label = match op {
         b'I' => MSG_WIFI_INFO,
         b'L' => MSG_WIFI_LIST,
@@ -139,6 +144,32 @@ fn request(data: &[u8]) -> Result<Vec<u8>, i64> {
     }
     Ok(out)
 }
+
+// w27-f begin
+/// `B`: `MSG_BT_STATUS` -> `"<bytes> <adapter ready>\n"`, then the text.
+fn bt_status(data: &[u8]) -> Result<Vec<u8>, i64> {
+    use crate::ipc::protocol::*;
+    use crate::ipc::service;
+    if data.len() != 1 {
+        return Err(EINVAL);
+    }
+    if !service::is_online(ENDPOINT_BT) {
+        return Err(ENODEV);
+    }
+    let _w = service::hold_window(ENDPOINT_BT);
+    let r = service::call(ENDPOINT_BT, crate::ipc::Message::with_args(MSG_BT_STATUS, [0; 4]), 300).map_err(|_| EIO)?;
+    if r.label != MSG_BT_REPLY || (r.args[0] as i64) < 0 {
+        return Err(if r.label == MSG_BT_REPLY { r.args[0] as i64 } else { EIO });
+    }
+    let w = service::window(ENDPOINT_BT).ok_or(EIO)?;
+    let off = (r.args[3] as usize).min(w.len());
+    let n = (r.args[1] as usize).min(w.len() - off);
+    let mut out = Vec::new();
+    out.extend_from_slice(alloc::format!("{} {}\n", n, r.args[2]).as_bytes());
+    out.extend_from_slice(&w[off..off + n]);
+    Ok(out)
+}
+// w27-f end
 
 impl CharDevice for WifiCtl {
     fn read(&self, buf: &mut [u8]) -> i64 {

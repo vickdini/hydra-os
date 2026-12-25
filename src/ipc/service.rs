@@ -1269,6 +1269,8 @@ fn call_with_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
             super::protocol::MSG_BLOCK_READ => (DISK_READ, request.args[1]),
             // The reply says how many blocks the runs had
             super::protocol::MSG_BLOCK_READV => (DISK_READV, r.as_ref().map_or(0, |m| m.args[1])),
+            // w27-f: a vectored write with the other writes, its blocks from the reply
+            super::protocol::MSG_BLOCK_WRITEV => (DISK_OTHER, r.as_ref().map_or(0, |m| m.args[1])),
             _ => (DISK_OTHER, request.args[1]),
         };
         crate::compat::linux::prof::disk_call(kind, blocks, t0);

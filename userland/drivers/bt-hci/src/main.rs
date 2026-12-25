@@ -73,6 +73,8 @@ const ETIMEDOUT: i64 = -110;
 /// IN transfers kept queued per pipe, and their sizes (events are at most 257 bytes, ACL
 /// packets at most the controller's buffer, 1021 bytes for the RTL8821C).
 const IN_DEPTH: u64 = 8;
+/// w27-f: event transfers queued (one packet each: an event of 257 bytes is 17 packets of 16).
+const EV_DEPTH: u64 = 16;
 const EV_SIZE: u64 = 1024;
 const ACL_SIZE: u64 = 4096;
 /// Ticks between looks for a controller while there is none.
@@ -97,7 +99,8 @@ static ANY_FW: AtomicBool = AtomicBool::new(false);
 
 fn usb_win() -> &'static mut [u8] {
     settle();
-    unsafe { core::slice::from_raw_parts_mut(USB_WIN.load(Ordering::Relaxed), WINDOW_SIZE) }
+    // w27-f: its own part of the shared window (the Wi-Fi driver uses another)
+    unsafe { core::slice::from_raw_parts_mut(USB_WIN.load(Ordering::Relaxed).add(usbdev_region(ENDPOINT_BT)), USBDEV_REGION) }
 }
 
 fn own_win() -> &'static mut [u8] {
@@ -208,13 +211,13 @@ fn send_acl(h: u32, ep: u8, pkt: &[u8]) -> Result<bool, i64> {
 
 /// Finished IN transfers of our claims: `(endpoint, status, bytes)` each.
 fn poll_in() -> Result<(Vec<(u8, u8, Vec<u8>)>, u64), i64> {
-    let r = call(MSG_USBDEV_POLL, [0, WINDOW_SIZE as u64, 0, 0])?;
+    let r = call(MSG_USBDEV_POLL, [0, USBDEV_REGION as u64, 0, 0])?;
     let records = r[0] as usize;
     let mut out = Vec::new();
     if records == 0 {
         return Ok((out, r[3] >> 32));
     }
-    let w = usb_win()[..(r[1] as usize).min(WINDOW_SIZE)].to_vec();
+    let w = usb_win()[..(r[1] as usize).min(USBDEV_REGION)].to_vec();
     let mut at = 0usize;
     for _ in 0..records {
         if at + 12 > w.len() {
@@ -369,6 +372,10 @@ struct St {
     seq: u32,
     epoch: u64,
     ignored: Vec<u32>,
+    /// w27-f: the last reason a device was ignored, and the last reason a look found nothing
+    /// (each logged once).
+    ignored_why: String,
+    look_note: String,
     failed: Vec<(u32, u8, u64)>,
     next_look: u64,
     last_error: String,
@@ -397,10 +404,26 @@ impl St {
         }
     }
 
+    /// w27-f: logs `why` a look found no controller, once per new reason (a look runs every
+    /// second; the same reason again is only counted).
+    fn why_not(&mut self, why: String) {
+        if why != self.look_note {
+            println!("[bt] {}", why);
+            self.look_note = why;
+        }
+    }
+
     /// Looks for a Bluetooth controller nobody drives yet and sets it up.
     fn look(&mut self) {
-        let Ok(r) = call(MSG_USBDEV_LIST, [0, (WINDOW_SIZE / USBDEV_RECORD) as u64, 0, 0]) else { return };
-        let n = (r[0] as usize).min(WINDOW_SIZE / USBDEV_RECORD);
+        let r = match call(MSG_USBDEV_LIST, [0, (USBDEV_REGION / USBDEV_RECORD) as u64, 0, 0]) {
+            Ok(r) => r,
+            Err(e) => {
+                // w27-f: (was silent)
+                self.why_not(format!("cannot list the USB devices (error {}): looking again in a second", -e));
+                return;
+            }
+        };
+        let n = (r[0] as usize).min(USBDEV_REGION / USBDEV_RECORD);
         let now = sys::uptime_ticks();
         let mut cands = Vec::new();
         for i in 0..n {
@@ -418,9 +441,20 @@ impl St {
                 break;
             }
             // (its configurations: a device without an HCI interface is not looked at again)
-            let Ok(n) = call(MSG_USBDEV_DESCRIPTOR, [h as u64, 2 << 8, 0, 0]) else { continue };
+            // w27-f: every reason a device is passed over is logged (the NUC's boot showed
+            // nothing at all for the RTL8821CU)
+            let n = match call(MSG_USBDEV_DESCRIPTOR, [h as u64, 2 << 8, 0, 0]) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.why_not(format!("{:04x}:{:04x}: configuration descriptor not readable (error {}): trying again in a second", v, p, -e));
+                    continue;
+                }
+            };
             let desc = usb_win()[..(n[0] as usize).min(4096)].to_vec();
             let Some(f) = usb::find(&desc) else {
+                let why = usb::why_not(&desc);
+                println!("[bt] {:04x}:{:04x} (device {}) not used until it is plugged in again: {}", v, p, h, why);
+                self.ignored_why = format!("{:04x}:{:04x}: {}", v, p, why);
                 self.ignored.push(h);
                 continue;
             };
@@ -454,8 +488,10 @@ impl St {
             Err(-16) => return Err((format!("interface {} is claimed by another driver", f.iface), false)),
             Err(e) => return Err((format!("cannot claim interface {} (error {})", f.iface, -e), false)),
         }
-        for (ep, size) in [(f.ev_in, EV_SIZE), (f.acl_in, ACL_SIZE)] {
-            call(MSG_USBDEV_IN_START, [h as u64, ep as u64, size | IN_DEPTH << 32, 0]).map_err(|e| (format!("cannot start the IN queue of {:#x} (error {})", ep, -e), false))?;
+        // w27-f: events one packet per transfer (an event of a multiple of the packet size
+        // ends no longer transfer: it waited for the next event), so more of them queued
+        for (ep, size, depth) in [(f.ev_in, (f.ev_mps as u64).clamp(8, EV_SIZE), EV_DEPTH), (f.acl_in, ACL_SIZE, IN_DEPTH)] {
+            call(MSG_USBDEV_IN_START, [h as u64, ep as u64, size | depth << 32, 0]).map_err(|e| (format!("cannot start the IN queue of {:#x} (error {})", ep, -e), false))?;
         }
         let mut u = Usb { h, vid, pid, f, fw: String::from("none needed"), ev: hci::Reassembly::new(false), acl: hci::Reassembly::new(true), in_errors: 0, out_failed: 0 };
         // Realtek's (vendor 0bda, and the OEM sticks with its chips answer manufacturer 93)
@@ -624,6 +660,16 @@ impl St {
         }
         if !self.last_error.is_empty() {
             s.push_str(&format!("last error: {}\n", self.last_error));
+        }
+        // w27-f: why nothing was set up
+        if !self.ignored_why.is_empty() {
+            s.push_str(&format!("ignored: {}\n", self.ignored_why));
+        }
+        if self.usb.is_none() && !self.look_note.is_empty() {
+            s.push_str(&format!("last look: {}\n", self.look_note));
+        }
+        for &(h, k, _) in &self.failed {
+            s.push_str(&format!("device {}: {} failed set-up(s){}\n", h, k, if k >= SETUP_TRIES { " (given up until it is plugged in again)" } else { "" }));
         }
         s.push_str(&self.host.status_text());
         s
@@ -910,6 +956,8 @@ fn main(args: &[&str]) {
         seq: 0,
         epoch: 0,
         ignored: Vec::new(),
+        ignored_why: String::new(),
+        look_note: String::new(),
         failed: Vec::new(),
         next_look: 0,
         last_error: String::new(),

@@ -56,6 +56,9 @@ pub mod fs {
     pub mod client;
 }
 
+// w27-f: commit statistics (server.rs, spa.rs, serve.rs)
+#[path = "../../../userland/drivers/zfs-server/src/commitstat.rs"]
+pub mod commitstat;
 #[path = "../../../userland/drivers/zfs-server/src/serve.rs"]
 pub mod serve;
 #[path = "../../../userland/drivers/zfs-server/src/zil.rs"]

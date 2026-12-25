@@ -229,6 +229,10 @@ def main():
     ap.add_argument("--no-cd", action="store_true", help="no boot ISO: the firmware boots from the disks (an installed system)")
     ap.add_argument("--efivars", default=None, help="a writable UEFI variable store (copied from OVMF's template when missing): boot entries persist in it")
     ap.add_argument("--disk", default=os.path.join(ROOT, "dist", "x86_64", "hydrapool.qcow2"))
+    # w27-f: e.g. "cache=none" or "cache=directsync" (flushes reach the host's disk: a real
+    # disk's sync costs) or "throttling.iops-total=500"
+    ap.add_argument("--disk-opts", default="", help="extra -drive options for the pool disk (w27-f)")
+    ap.add_argument("--ahci-test", default="", help="w27-f: words for the AHCI driver's tests (fw_cfg opt/hydra/ahci), e.g. failq=5")
     ap.add_argument("--disk-bus", default="ide", choices=["ide", "ahci"],
                     help="how the pool disk is attached: the IDE controller (ata-driver) or an AHCI SATA adapter (ahci-driver)")
     ap.add_argument("--nic", default="e1000", choices=["e1000", "e1000e", "none"], help="network adapter model")
@@ -344,6 +348,8 @@ def main():
         args += ["-fw_cfg", "name=opt/hydra/high,string=" + a.high]
     if a.pcid_off:
         args += ["-fw_cfg", "name=opt/hydra/pcid,string=off"]
+    if a.ahci_test:
+        args += ["-fw_cfg", "name=opt/hydra/ahci,string=" + a.ahci_test]
     if a.gop:
         args += ["-fw_cfg", "name=opt/hydra/gop,string=" + a.gop]
     if a.global_off:
@@ -360,10 +366,10 @@ def main():
         pass  # no pool disk (e.g. the pool on a USB stick given through HYDRA_QEMU_EXTRA)
     elif a.disk_bus == "ahci":
         # An ICH9 AHCI adapter (as on real Intel chipsets) with the pool disk on port 0
-        args += ["-device", "ahci,id=ahci", "-drive", f"file={a.disk},format={disk_format},if=none,id=pooldisk",
+        args += ["-device", "ahci,id=ahci", "-drive", f"file={a.disk},format={disk_format},if=none,id=pooldisk" + ("," + a.disk_opts if a.disk_opts else ""),
                  "-device", "ide-hd,drive=pooldisk,bus=ahci.0"]
     else:
-        args += ["-drive", f"file={a.disk},format={disk_format},if=ide,index=0,media=disk"]
+        args += ["-drive", f"file={a.disk},format={disk_format},if=ide,index=0,media=disk" + ("," + a.disk_opts if a.disk_opts else "")]
     if a.nic == "none":
         args += ["-nic", "none"]
     elif a.tap:

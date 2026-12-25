@@ -40,6 +40,9 @@ use class::{Kind, NetFunc};
 
 hydra_rt::entry!(main);
 
+/// w27-f: records the last `MSG_USBDEV_POLL` returned (`poll`'s loop).
+static POLLED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 const EIO: i64 = -5;
 const ENODEV: i64 = -19;
 const ENOSYS: i64 = -38;
@@ -117,7 +120,7 @@ impl St {
     /// usb-driver's window (once no call that timed out may still be using it).
     fn usb(&self) -> &'static mut [u8] {
         self.settle();
-        unsafe { core::slice::from_raw_parts_mut(self.usb, WINDOW_SIZE) }
+        unsafe { core::slice::from_raw_parts_mut(self.usb.add(usbdev_region(ENDPOINT_USB_NET)), USBDEV_REGION) } // w27-f: its part
     }
 
     /// After a call that timed out: usb-driver serves one request at a time, so once a
@@ -270,8 +273,8 @@ impl St {
 
     /// Whether device `h` is in usb-driver's list (`None`: the list could not be read).
     fn listed(&self, h: u32) -> Option<bool> {
-        let r = self.call(MSG_USBDEV_LIST, [0, (WINDOW_SIZE / USBDEV_RECORD) as u64, 0, 0]).ok()?;
-        let n = (r[0] as usize).min(WINDOW_SIZE / USBDEV_RECORD);
+        let r = self.call(MSG_USBDEV_LIST, [0, (USBDEV_REGION / USBDEV_RECORD) as u64, 0, 0]).ok()?;
+        let n = (r[0] as usize).min(USBDEV_REGION / USBDEV_RECORD);
         let w = self.usb();
         Some((0..n).any(|i| u32::from_le_bytes([w[i * USBDEV_RECORD], w[i * USBDEV_RECORD + 1], w[i * USBDEV_RECORD + 2], w[i * USBDEV_RECORD + 3]]) == h))
     }
@@ -295,8 +298,8 @@ impl St {
 
     /// Looks at the devices nobody drives for a network adapter.
     fn look(&mut self) {
-        let Ok(r) = self.call(MSG_USBDEV_LIST, [0, (WINDOW_SIZE / USBDEV_RECORD) as u64, 0, 0]) else { return };
-        let n = (r[0] as usize).min(WINDOW_SIZE / USBDEV_RECORD);
+        let Ok(r) = self.call(MSG_USBDEV_LIST, [0, (USBDEV_REGION / USBDEV_RECORD) as u64, 0, 0]) else { return };
+        let n = (r[0] as usize).min(USBDEV_REGION / USBDEV_RECORD);
         let mut free = Vec::new();
         for i in 0..n {
             let rec = &self.usb()[i * USBDEV_RECORD..(i + 1) * USBDEV_RECORD];
@@ -483,9 +486,27 @@ impl St {
 
     /// Takes the finished transfers from usb-driver: frames to the receive queue, link
     /// notices; queued frames go out.
+    /// w27-f review 1 (f8): finished IN transfers until none are left: one poll returns
+    /// what fits in this driver's 64 KiB part of usb-driver's window (one or two full
+    /// transfers), and a burst's rest would otherwise wait for the next interrupt.
     fn poll(&mut self) {
+        for _ in 0..8 {
+            POLLED.store(0, core::sync::atomic::Ordering::Relaxed);
+            self.poll_once();
+            if POLLED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                break;
+            }
+            // (review 2: not while the receive queue is half full: a burst would drop
+            // frames at RX_MAX; the rest stays in usb-driver for later)
+            if self.rx.len() >= RX_MAX / 2 {
+                break;
+            }
+        }
+    }
+
+    fn poll_once(&mut self) {
         let Some(h) = self.ad.as_ref().map(|a| a.handle) else { return };
-        let r = match self.call(MSG_USBDEV_POLL, [0, WINDOW_SIZE as u64, 0, 0]) {
+        let r = match self.call(MSG_USBDEV_POLL, [0, USBDEV_REGION as u64, 0, 0]) {
             Ok(r) => r,
             Err(ENODEV) => {
                 self.drop_adapter("gone");
@@ -494,18 +515,19 @@ impl St {
             Err(_) => return,
         };
         let (records, seq) = (r[0] as usize, r[2] as u32);
+        POLLED.store(records, core::sync::atomic::Ordering::Relaxed);
         self.busy = if records > 0 || r[3] != 0 { 50 } else { self.busy.saturating_sub(1) };
         let w = self.usb();
         let mut at = 0usize;
         let had = self.rx.len();
         let mut response = false;
         for _ in 0..records {
-            if at + 12 > WINDOW_SIZE {
+            if at + 12 > USBDEV_REGION {
                 break;
             }
             let rh = u32::from_le_bytes([w[at], w[at + 1], w[at + 2], w[at + 3]]);
             let (ep, status) = (w[at + 4], w[at + 5]);
-            let len = (u32::from_le_bytes([w[at + 8], w[at + 9], w[at + 10], w[at + 11]]) as usize).min(WINDOW_SIZE - at - 12);
+            let len = (u32::from_le_bytes([w[at + 8], w[at + 9], w[at + 10], w[at + 11]]) as usize).min(USBDEV_REGION - at - 12);
             let data = &w[at + 12..at + 12 + len];
             at = (at + 12 + len + 3) & !3;
             let Some(a) = self.ad.as_mut() else { break };
@@ -621,7 +643,7 @@ impl St {
             let w = self.usb();
             let (mut at, mut n) = (0usize, 0usize);
             for t in self.tx.iter() {
-                if at + 4 + t.len() > WINDOW_SIZE || n == 32 {
+                if at + 4 + t.len() > USBDEV_REGION || n == 32 {
                     break;
                 }
                 w[at..at + 4].copy_from_slice(&(t.len() as u32).to_le_bytes());

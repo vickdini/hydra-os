@@ -499,6 +499,30 @@ fn flush(pml4: PhysAddr, addr: u64) {
     crate::arch::smp::shootdown(Some(pml4.as_u64()), Some(addr));
 }
 
+/// w27-f: this CPU's translation of `addr` only (an entry that was not present: no other
+/// CPU can hold one; this one is invalidated anyway, cheaply).
+fn local_flush(addr: u64) {
+    x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(addr));
+}
+
+/// w27-f: pages [`Mm::anon_fault_around`] maps after a first touch (128 KiB with the
+/// faulting one).
+pub const ANON_AROUND: u64 = 32;
+/// w27-f: pages mapped ahead by [`Mm::anon_fault_around`] (diagnostics: `linux prof show`).
+pub static AROUND_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// w27-f: time spent mapping pages ahead (ns), and of it in taking zeroed frames
+pub static AROUND_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// w27-f: of [`AROUND_NS`], the time taking zeroed frames (ns).
+pub static AROUND_ALLOC_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "uefi")]
+fn around_clock() -> u64 {
+    crate::arch::pit::now_ns()
+}
+#[cfg(not(target_os = "uefi"))]
+fn around_clock() -> u64 {
+    0
+}
+
 impl Mm {
     // wave10 GV1 begin
     /// Unmaps the pages of file `ino` from file page `first` on, in every area that maps it
@@ -1443,6 +1467,14 @@ impl Mm {
     /// - [`FaultError::Bus`]: Object page retrieval failed.
     /// - [`FaultError::OutOfMemory`]: Physical frame allocation failed.
     pub fn handle_fault(&mut self, addr: u64, write: bool, exec: bool) -> Result<(), FaultError> {
+        self.handle_fault_as(addr, write, exec, false)
+    }
+
+    /// w27-f: [`Self::handle_fault`] for a program's own access (the page fault handler):
+    /// `around` maps the next pages of an anonymous area walked forward too
+    /// ([`Self::anon_fault_around`]); the kernel's own touches (prefaults of system call
+    /// buffers, copies) map exactly their pages.
+    pub fn handle_fault_as(&mut self, addr: u64, write: bool, exec: bool, around: bool) -> Result<(), FaultError> {
         let vma = self.find_vma(addr).cloned().ok_or(FaultError::Segv)?;
         if (write && vma.prot & PROT_WRITE == 0)
             || (exec && vma.prot & PROT_EXEC == 0)
@@ -1493,6 +1525,14 @@ impl Mm {
             Backing::Anon => {
                 let frame = alloc_user_frame().ok_or(FaultError::OutOfMemory)?;
                 entry.set_addr(frame.start_address(), pte_flags_for(vma.prot, true));
+                // w27-f: an entry that held no frame is in no TLB (a CPU caches no
+                // translation of a not-present entry): no shootdown, whose IPIs reached every
+                // CPU running another thread of the process on each first touch of a page
+                local_flush(page);
+                if around {
+                    self.anon_fault_around(&vma, page);
+                }
+                return Ok(());
             }
             Backing::Object { obj, pgoff } => {
                 let index = pgoff + (page - vma.start) / PAGE_SIZE;
@@ -1524,8 +1564,69 @@ impl Mm {
                 }
             }
         }
-        flush(self.pml4, page);
+        // w27-f: (the entry held no frame: see the anonymous case)
+        local_flush(page);
         Ok(())
+    }
+
+    /// w27-f: after a first touch of page `page` of private anonymous area `vma`, the next
+    /// pages are mapped too when the area is walked forward (the page before is there):
+    /// up to [`ANON_AROUND`] pages, within the area, the page table and before the first
+    /// page that is there already. A big buffer filled from its start (an image decoder's
+    /// 59 MB of pixels, memset, a calloc) then takes one fault per 128 KiB instead of one per
+    /// 4 KiB: those faults cost about 9 us each, 150 ms per 64 MiB (Linux maps such areas
+    /// with 2 MiB pages: 6 ms). Random touches (the page before is missing) map one page as
+    /// before, so a sparse area does not grow. Not for areas a userfaultfd watches (their
+    /// handler supplies each missing page) or while memory is short.
+    fn anon_fault_around(&mut self, vma: &Vma, page: u64) {
+        if vma.shared || vma.uffd != 0 || vma.prot & PROT_WRITE == 0 || page < vma.start + PAGE_SIZE {
+            return;
+        }
+        if !self.pte(page - PAGE_SIZE, false).is_some_and(|e| pte_holds_frame(e)) {
+            return;
+        }
+        let table_end = (page | (2 * 1024 * 1024 - 1)) + 1;
+        let end = vma.end.min(table_end).min(page + ANON_AROUND * PAGE_SIZE);
+        if end <= page + PAGE_SIZE || crate::memory::frame_allocator::memory_low() {
+            return;
+        }
+        // (review 1, f9: while a control group has a memory.max, none: pages mapped ahead
+        // count for the group, and one near its limit could be OOM-killed for pages it
+        // never touched)
+        #[cfg(target_os = "uefi")]
+        if crate::compat::linux::cgroup::MEM_LIMITED.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut p = page + PAGE_SIZE;
+        let mut added = 0u64;
+        let t0 = around_clock();
+        let mut alloc_ns = 0;
+        // (the entries up to `end` are in one table: walked once)
+        let Some(first) = self.pte(p, false) else { return };
+        let first: *mut PageTableEntry = first;
+        while p < end {
+            // SAFETY: `p` is below `end`, within the 2 MiB that `first`'s table maps
+            let e = unsafe { &mut *first.add(((p - page - PAGE_SIZE) / PAGE_SIZE) as usize) };
+            if pte_holds_frame(e) || !e.is_unused() {
+                break;
+            }
+            let a0 = around_clock();
+            let frame = alloc_user_frame();
+            alloc_ns += around_clock() - a0;
+            let Some(frame) = frame else { break };
+            e.set_addr(frame.start_address(), pte_flags_for(vma.prot, true));
+            added += 1;
+            p += PAGE_SIZE;
+        }
+        AROUND_PAGES.fetch_add(added, Ordering::Relaxed);
+        AROUND_NS.fetch_add(around_clock() - t0, Ordering::Relaxed);
+        AROUND_ALLOC_NS.fetch_add(alloc_ns, Ordering::Relaxed);
+        // (w27-c: the pages count for a control group's memory.max like faulted ones)
+        #[cfg(target_os = "uefi")]
+        {
+            crate::compat::linux::cgroup::note_populated(added);
+            crate::compat::linux::perf::faults_ahead(added);
+        }
     }
 
     /// Copies `data` into this address space at `addr`, faulting pages in as needed.
@@ -1835,7 +1936,7 @@ pub fn handle_current_fault(addr: u64, write: bool, exec: bool) -> Option<Result
             let t0 = crate::compat::linux::prof::start();
             // For the profile: whether the page was there already (copy-on-write, upgrade)
             let present = t0 != 0 && guard.pte(page_down(addr), false).map_or(false, |e| pte_holds_frame(e));
-            let r = guard.handle_fault(addr, write, exec);
+            let r = guard.handle_fault_as(addr, write, exec, true); // w27-f
             if t0 != 0 {
                 use crate::compat::linux::prof::{FAULT_ANON, FAULT_FAILED, FAULT_OBJECT, FAULT_PRESENT};
                 let kind = match (&r, guard.find_vma(addr).map(|v| matches!(v.backing, Backing::Anon))) {
