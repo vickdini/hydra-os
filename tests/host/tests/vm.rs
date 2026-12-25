@@ -963,3 +963,70 @@ fn mem_object_frames_owned_and_borrowed() {
         assert_eq!(used(), before, "owned frames go with the object");
     });
 }
+
+// ----------------------------------------------------------------- w27-f: fault-around
+
+/// A program walking an anonymous area forward gets the next pages mapped with each fault
+/// (up to `ANON_AROUND`, within the area and the page table, before a page that is there);
+/// a random touch maps one page; the kernel's own faults (prefault) map exactly their pages.
+#[test]
+fn anon_fault_around_walks_forward_only() {
+    with_mm(|mm| {
+        let len = 4 * ANON_AROUND * P;
+        anon(mm, A, len, RW);
+        // the first touch: no page before it, one page
+        mm.handle_fault_as(A, true, false, true).unwrap();
+        assert!(mm.translate(A + P).is_none(), "first touch maps one page");
+        // the second page: walking forward, the next ones come with it
+        let before = used();
+        mm.handle_fault_as(A + P, true, false, true).unwrap();
+        assert_eq!(used() - before, ANON_AROUND * P, "the page and the ones after it");
+        for i in 1..=ANON_AROUND {
+            assert!(pte(mm, A + i * P).unwrap().contains(F::WRITABLE), "page {i}");
+        }
+        assert!(mm.translate(A + (ANON_AROUND + 1) * P).is_none(), "no more than ANON_AROUND");
+        // a random touch far ahead: one page
+        let far = A + 3 * ANON_AROUND * P;
+        mm.handle_fault_as(far, true, false, true).unwrap();
+        assert!(mm.translate(far + P).is_none(), "random touch: one page");
+        // stops before a page that is there
+        let at = A + 3 * ANON_AROUND * P - 3 * P;
+        mm.handle_fault_as(at - P, true, false, true).unwrap();
+        mm.handle_fault_as(at, true, false, true).unwrap();
+        assert!(mm.translate(at + 2 * P).is_some() && mm.translate(far + P).is_none(), "stops at the mapped page");
+        // never past the area
+        let b = A + len + 16 * P;
+        anon(mm, b, 3 * P, RW);
+        mm.handle_fault_as(b, true, false, true).unwrap();
+        mm.handle_fault_as(b + P, true, false, true).unwrap();
+        assert!(mm.translate(b + 2 * P).is_some());
+        assert!(mm.translate(b + 3 * P).is_none(), "the area's end");
+        // the kernel's touches map their own pages only
+        let c = b + 64 * P;
+        anon(mm, c, 8 * P, RW);
+        mm.prefault(c, 2 * P, true).unwrap();
+        assert!(mm.translate(c + 2 * P).is_none(), "prefault: exactly its range");
+        // reads of zero pages read zeros
+        assert_eq!(read(mm, A + 5 * P, 8), [0; 8]);
+    });
+}
+
+/// The pages fault-around maps stop at a page table's end (2 MiB), and are given back with
+/// the area (no leak).
+#[test]
+fn anon_fault_around_stays_in_its_page_table_and_frees() {
+    with_mm(|mm| {
+        let start = (A + 0x20_0000) & !0x1F_FFFF; // 2 MiB aligned
+        let base = used();
+        anon(mm, start, 0x40_0000, RW);
+        let near_end = start + 0x20_0000 - 4 * P;
+        mm.handle_fault_as(near_end - P, true, false, true).unwrap();
+        mm.handle_fault_as(near_end, true, false, true).unwrap();
+        assert!(mm.translate(start + 0x20_0000 - P).is_some(), "up to the table's last page");
+        assert!(mm.translate(start + 0x20_0000).is_none(), "not into the next table");
+        assert!(ANON_AROUND > 4);
+        mm.unmap(start, start + 0x40_0000);
+        // (the page tables themselves may stay)
+        assert!(used() - base <= 3 * P, "pages given back: {} bytes left", used() - base);
+    });
+}

@@ -41,7 +41,7 @@ use core::sync::atomic::{fence, Ordering};
 
 use hydra_rt::protocol::{
     BLOCK_READV_MAX, BLOCK_READV_TABLE, ENDPOINT_BLOCK_DEV, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_READ, MSG_BLOCK_READV,
-    MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
+    MSG_BLOCK_REPLY, MSG_BLOCK_WRITE, MSG_BLOCK_WRITEV,
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
@@ -129,6 +129,7 @@ const ATA_FLUSH_CACHE: u8 = 0xE7;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
+const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61; // w27-f
 
 // DMA memory layout: the command list (32 headers of 32 bytes, 1 KiB aligned), the
 // received-FIS area (256 bytes, 256-byte aligned), the command tables of the 32 slots
@@ -440,7 +441,7 @@ impl Disk {
             f[8] = (lba >> 24) as u8;
             f[9] = (lba >> 32) as u8;
             f[10] = (lba >> 40) as u8;
-            if command == ATA_READ_FPDMA_QUEUED {
+            if command == ATA_READ_FPDMA_QUEUED || command == ATA_WRITE_FPDMA_QUEUED {
                 f[3] = count as u8;
                 f[11] = (count >> 8) as u8;
                 f[12] = (tag as u8) << 3;
@@ -802,33 +803,41 @@ impl Disk {
         self.command(cmd, 0, 0, 0, Data::Bounce(0), Dir::None)
     }
 
-    /// Reads the runs `[block, count, window offset]` into `window`: all in flight at
-    /// once as queued commands when the disk has NCQ (each run in the bounce buffer at its
-    /// window offset), otherwise one after the other. A queued read that fails is redone
-    /// without queueing after the port is recovered.
-    fn readv(&mut self, runs: &[[u64; 3]], window: &mut [u8]) -> Result<(), &'static str> {
+    /// Reads (`write` false) the runs `[block, count, window offset]` into `window`, or
+    /// writes them from it: all in flight at once as queued commands when the disk has NCQ
+    /// (each run in the bounce buffer at its window offset), otherwise one after the other. A
+    /// queued command that fails is redone without queueing after the port is recovered (a
+    /// write is the same data again).
+    fn readv(&mut self, runs: &[[u64; 3]], window: &mut [u8], write: bool) -> Result<(), &'static str> {
         let spb = self.sectors_per_block();
         if self.ncq_slots >= runs.len() && runs.len() > 1 {
             let mut mask = 0u32;
             for (tag, r) in runs.iter().enumerate() {
                 let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
                 let sectors = count as u64 * spb;
-                self.build_slot(tag, ATA_READ_FPDMA_QUEUED, block * spb, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Read);
+                if write {
+                    unsafe { core::ptr::copy_nonoverlapping(window[off..].as_ptr(), self.at(BUF_OFF + off), count * BLOCK) };
+                    self.build_slot(tag, ATA_WRITE_FPDMA_QUEUED, block * spb, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Write);
+                } else {
+                    self.build_slot(tag, ATA_READ_FPDMA_QUEUED, block * spb, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Read);
+                }
                 mask |= 1 << tag;
             }
             if self.issue_queued(mask).is_ok() {
-                for r in runs {
-                    let (off, len) = (r[2] as usize, r[1] as usize * BLOCK);
-                    unsafe { core::ptr::copy_nonoverlapping(self.at(BUF_OFF + off), window[off..].as_mut_ptr(), len) };
+                if !write {
+                    for r in runs {
+                        let (off, len) = (r[2] as usize, r[1] as usize * BLOCK);
+                        unsafe { core::ptr::copy_nonoverlapping(self.at(BUF_OFF + off), window[off..].as_mut_ptr(), len) };
+                    }
                 }
                 return Ok(());
             }
-            println!("[ahci-driver] a queued read failed; resetting the port and reading without queueing");
+            println!("[ahci-driver] a queued {} failed; resetting the port and going on without queueing", if write { "write" } else { "read" });
             self.recover();
         }
         for r in runs {
             let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
-            self.blocks(block, count, &mut window[off..], false)?;
+            self.blocks(block, count, &mut window[off..], write)?;
         }
         Ok(())
     }
@@ -1185,7 +1194,8 @@ fn main(args: &[&str]) {
                 }
             }
         }
-        MSG_BLOCK_READV => {
+        MSG_BLOCK_READV | MSG_BLOCK_WRITEV => {
+            let write = msg.label as u32 == MSG_BLOCK_WRITEV; // w27-f
             let n = msg.args[0] as usize;
             if n == 0 || n > BLOCK_READV_MAX {
                 return reply(EINVAL, 0);
@@ -1203,7 +1213,7 @@ fn main(args: &[&str]) {
                 if count == 0 || offset % BLOCK != 0 || offset + count * BLOCK > BLOCK_READV_TABLE {
                     return reply(EINVAL, 0);
                 }
-                match units.map(msg.args[1], block, count as u64, false, &set) {
+                match units.map(msg.args[1], block, count as u64, write, &set) {
                     Ok((d, at)) => {
                         disk = d;
                         r[0] = at;
@@ -1213,12 +1223,12 @@ fn main(args: &[&str]) {
                 total += count as u64;
             }
             let t = stats.start();
-            let result = set.0[disk].readv(&runs[..n], window);
-            stats.done(t, total * BLOCK as u64, false);
+            let result = set.0[disk].readv(&runs[..n], window, write);
+            stats.done(t, total * BLOCK as u64, write);
             match result {
                 Ok(()) => reply(0, total),
                 Err(e) => {
-                    println!("[ahci-driver] vectored read of {} runs failed: {}", n, e);
+                    println!("[ahci-driver] vectored {} of {} runs failed: {}", if write { "write" } else { "read" }, n, e);
                     reply(EIO, 0)
                 }
             }

@@ -78,4 +78,51 @@ pub fn find(c: &[u8]) -> Option<Func> {
     finish(cur.take(), &mut best);
     best
 }
+
+// w27-f begin
+/// Why [`find`] found no HCI function in configuration descriptor `c`: one line for the log
+/// and the status (the descriptor's length, its interfaces with class and endpoint counts).
+pub fn why_not(c: &[u8]) -> alloc::string::String {
+    use alloc::format;
+    use alloc::string::String;
+    if c.len() < 9 || c[1] != 2 {
+        return format!("not a configuration descriptor ({} bytes read{})", c.len(), if c.len() >= 2 { format!(", type {}", c[1]) } else { String::new() });
+    }
+    let total = u16::from_le_bytes([c[2], c[3]]) as usize;
+    let mut s = format!("no interface e0/01/01 with interrupt IN, bulk IN and bulk OUT endpoints ({} of {} bytes read; interfaces:", c.len(), total);
+    let end = total.min(c.len());
+    let mut at = 0usize;
+    let mut cur: Option<(u8, u8, [u8; 3], u8)> = None;
+    let mut n = 0;
+    let flush = |s: &mut String, cur: &mut Option<(u8, u8, [u8; 3], u8)>| {
+        if let Some((i, alt, cl, eps)) = cur.take() {
+            s.push_str(&format!(" {}/{} {:02x}/{:02x}/{:02x} {} ep", i, alt, cl[0], cl[1], cl[2], eps));
+        }
+    };
+    while at + 2 <= end {
+        let len = c[at] as usize;
+        if len < 2 || at + len > end {
+            s.push_str(&format!(" [bad descriptor at byte {}]", at));
+            break;
+        }
+        let d = &c[at..at + len];
+        if d[1] == 4 && len >= 9 {
+            flush(&mut s, &mut cur);
+            cur = Some((d[2], d[3], [d[5], d[6], d[7]], 0));
+            n += 1;
+        } else if d[1] == 5 {
+            if let Some(x) = cur.as_mut() {
+                x.3 += 1;
+            }
+        }
+        at += len;
+    }
+    flush(&mut s, &mut cur);
+    if n == 0 {
+        s.push_str(" none");
+    }
+    s.push(')');
+    s
+}
+// w27-f end
 // w24-t end

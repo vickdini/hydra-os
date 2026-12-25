@@ -189,7 +189,8 @@ mod spin_text {
 
 fn usb_win() -> &'static mut [u8] {
     settle();
-    unsafe { core::slice::from_raw_parts_mut(USB_WIN.load(Ordering::Relaxed), WINDOW_SIZE) }
+    // w27-f: its own part of the shared window (the Bluetooth service uses another)
+    unsafe { core::slice::from_raw_parts_mut(USB_WIN.load(Ordering::Relaxed).add(usbdev_region(ENDPOINT_WIFI)), USBDEV_REGION) }
 }
 
 fn own_win() -> &'static mut [u8] {
@@ -334,7 +335,7 @@ impl Bus for UsbBus {
 
     fn bulk_out(&mut self, pipe: usize, data: &[u8]) -> Res<()> {
         self.tick();
-        if pipe >= self.n_out || data.len() > USBDEV_OUT_MAX || data.len() + 4 > WINDOW_SIZE {
+        if pipe >= self.n_out || data.len() > USBDEV_OUT_MAX || data.len() + 4 > USBDEV_REGION {
             return Err(Error::new("bad bulk OUT transfer", pipe as u32));
         }
         let ep = self.outs[pipe];
@@ -475,8 +476,8 @@ struct St {
 impl St {
     /// Looks for an RTL8821CU nobody drives yet and sets it up.
     fn look(&mut self) {
-        let Ok(r) = call(MSG_USBDEV_LIST, [0, (WINDOW_SIZE / USBDEV_RECORD) as u64, 0, 0]) else { return };
-        let n = (r[0] as usize).min(WINDOW_SIZE / USBDEV_RECORD);
+        let Ok(r) = call(MSG_USBDEV_LIST, [0, (USBDEV_REGION / USBDEV_RECORD) as u64, 0, 0]) else { return };
+        let n = (r[0] as usize).min(USBDEV_REGION / USBDEV_RECORD);
         let now = sys::uptime_ticks();
         let mut cands = Vec::new();
         for i in 0..n {
@@ -652,7 +653,7 @@ impl St {
     /// (w21-w) the station's frames to the link.
     fn poll(&mut self) {
         let Some(h) = self.ad.as_ref().map(|a| a.handle) else { return };
-        let r = match call(MSG_USBDEV_POLL, [0, WINDOW_SIZE as u64, 0, 0]) {
+        let r = match call(MSG_USBDEV_POLL, [0, USBDEV_REGION as u64, 0, 0]) {
             Ok(r) => {
                 count_out_done(r[3]); // w25-w review 2
                 r
@@ -665,7 +666,7 @@ impl St {
         };
         let (records, seq) = (r[0] as usize, r[2] as u32);
         // (w21-w: a copy, since sending a frame uses usb-driver's window)
-        let w = if records > 0 { usb_win()[..(r[1] as usize).min(WINDOW_SIZE)].to_vec() } else { Vec::new() };
+        let w = if records > 0 { usb_win()[..(r[1] as usize).min(USBDEV_REGION)].to_vec() } else { Vec::new() };
         let mut at = 0usize;
         let Some(a) = self.ad.as_mut() else { return };
         let rfe = a.chip.p.efuse.rfe_option;

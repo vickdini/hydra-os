@@ -128,6 +128,19 @@ set_obx() {
 $OBX_MARK
 # obexd for the session bus: without its phonebook plugins while evolution-data-server's
 # registry is missing (they would keep obexd from offering Object Push; docs/bluetooth-plan.md)
+# w27-f: bluedevil asks the session bus for obexd again as soon as it is gone, with no pause:
+# an obexd that dies at once (seen on the NUC: signal 6, dozens a second) was restarted in a
+# tight loop. More than 3 starts within 60 s wait 1, 4, 9 ... at most 30 s first (the bus
+# keeps one start pending meanwhile, so bluedevil's further asks do not add starts).
+st="\${XDG_RUNTIME_DIR:-/tmp}/hydra-obexd-starts"
+now=\$(date +%s)
+{ [ -f "\$st" ] && awk -v n="\$now" '\$1 > n - 60' "\$st"; echo "\$now"; } >"\$st.new" 2>/dev/null && mv "\$st.new" "\$st"
+n=\$(wc -l <"\$st" 2>/dev/null || echo 1)
+if [ "\$n" -gt 3 ]; then
+    d=\$(( (n - 3) * (n - 3) )); [ \$d -gt 30 ] && d=30
+    echo "hydra-obexd: start \$n within 60 s: waiting \$d s first" >&2
+    sleep \$d
+fi
 if [ -x /usr/libexec/evolution-source-registry ]; then
     exec /usr/libexec/bluetooth/obexd "\$@"
 fi

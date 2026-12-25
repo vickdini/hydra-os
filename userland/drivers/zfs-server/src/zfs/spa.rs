@@ -34,7 +34,7 @@ use x86_64::structures::paging::{PhysFrame, Size4KiB};
 use super::types::{Fletcher4, Uberblock, VdevLabel, BlockPointer, UBERBLOCK_RING, ZFS_BLOCK_SIZE};
 use crate::ipc::protocol::{
     BLOCK_READV_MAX, BLOCK_READV_TABLE, ENDPOINT_BLOCK_DEV, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_READ, MSG_BLOCK_READV,
-    MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
+    MSG_BLOCK_REPLY, MSG_BLOCK_WRITE, MSG_BLOCK_WRITEV,
 };
 use crate::ipc::service;
 use crate::memory::frame_allocator::{alloc_user_frame, frame_ref_dec, FRAME_ALLOCATOR};
@@ -213,6 +213,10 @@ fn grant_request(label: u32, block: u64, addr: u64, len: usize, write: bool) -> 
 /// The disk driver serves vectored reads (`MSG_BLOCK_READV`); cleared when it answers
 /// one with `ENOSYS` (an older driver).
 static READV_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// w27-f: the disk driver serves vectored writes (`MSG_BLOCK_WRITEV`); cleared when it
+/// answers one with `ENOSYS` (IDE, NVMe, USB storage, an older AHCI driver).
+static WRITEV_OK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
 /// The block device under the pool.
 pub struct Vdev {
@@ -452,6 +456,75 @@ impl Vdev {
         Ok(())
     }
 
+    /// w27-f: writes several runs of blocks, each `(first block, whole blocks)`: as many as
+    /// fit in one vectored driver request (`MSG_BLOCK_WRITEV`, the limits of
+    /// [`Vdev::read_runs`]) go in one request, in flight at once where the disk queues
+    /// (AHCI NCQ); the rest, and every run when the driver lacks vectored writes or one
+    /// failed, one by one ([`Vdev::write`]). The blocks of a transaction group were written
+    /// one request after the other, each waiting for the disk: with ~60 fsyncs in a
+    /// `docker run`, each a commit of ~8 scattered writes and 2 flushes, the waits added up
+    /// (docs/nuc-fixes-w27.md item 2).
+    ///
+    /// # Returns
+    /// `Ok(())` when every run was written, or the first error.
+    pub fn write_runs(&mut self, runs: &[(u64, Vec<u8>)]) -> Result<(), &'static str> {
+        let vectored = matches!(self.backend, Backend::Driver) && WRITEV_OK.load(core::sync::atomic::Ordering::Relaxed);
+        let mut i = 0;
+        while i < runs.len() {
+            let mut n = 0;
+            let mut bytes = 0;
+            while vectored && i + n < runs.len() && n < BLOCK_READV_MAX && bytes + runs[i + n].1.len() <= BLOCK_READV_TABLE {
+                bytes += runs[i + n].1.len();
+                n += 1;
+            }
+            if n < 2 {
+                let (block, buf) = &runs[i];
+                self.write(*block, buf)?;
+                i += 1;
+                continue;
+            }
+            let group = &runs[i..i + n];
+            for r in group {
+                if r.0 + (r.1.len() / ZFS_BLOCK_SIZE) as u64 > self.total_blocks {
+                    return Err("ZFS: block write past end of vdev");
+                }
+            }
+            let mut total = 0u64;
+            {
+                let window = driver_window()?;
+                let mut off = 0usize;
+                for (k, (block, buf)) in group.iter().enumerate() {
+                    let count = (buf.len() / ZFS_BLOCK_SIZE) as u64;
+                    window[off..off + buf.len()].copy_from_slice(buf);
+                    let entry = [*block, count, off as u64];
+                    for (j, v) in entry.iter().enumerate() {
+                        let at = BLOCK_READV_TABLE + (k * 3 + j) * 8;
+                        window[at..at + 8].copy_from_slice(&v.to_le_bytes());
+                    }
+                    off += buf.len();
+                    total += count;
+                }
+            }
+            let t0 = crate::commitstat::now_us();
+            let request = crate::ipc::Message::with_args(MSG_BLOCK_WRITEV, [n as u64, 0, 0, 0]);
+            match service::call(ENDPOINT_BLOCK_DEV, request, DISK_TIMEOUT_TICKS) {
+                Ok(r) if r.label == MSG_BLOCK_REPLY && r.args[0] == 0 && r.args[1] == total => {
+                    crate::commitstat::write(total, crate::commitstat::now_us().saturating_sub(t0));
+                }
+                r => {
+                    if matches!(r, Ok(ref m) if m.label == MSG_BLOCK_REPLY && m.args[0] as i64 == -38) {
+                        WRITEV_OK.store(false, core::sync::atomic::Ordering::Relaxed);
+                    }
+                    for (block, buf) in group {
+                        self.write(*block, buf)?;
+                    }
+                }
+            }
+            i += n;
+        }
+        Ok(())
+    }
+
     /// Writes `buf` (a whole number of blocks) starting at `block`.
     ///
     /// # Arguments
@@ -476,12 +549,15 @@ impl Vdev {
                 for (i, chunk) in buf.chunks(run).enumerate() {
                     let n = (chunk.len() / ZFS_BLOCK_SIZE) as u64;
                     let at = block + (i * run / ZFS_BLOCK_SIZE) as u64;
+                    let t0 = crate::commitstat::now_us(); // w27-f
                     if let Some(r) = grant_request(MSG_BLOCK_WRITE, at, chunk.as_ptr() as u64, chunk.len(), true) {
                         r?;
+                        crate::commitstat::write(n, crate::commitstat::now_us().saturating_sub(t0));
                         continue;
                     }
                     driver_window()?[..chunk.len()].copy_from_slice(chunk);
                     driver_request(MSG_BLOCK_WRITE, [at, n, 0, 0], "ZFS: disk write failed")?;
+                    crate::commitstat::write(n, crate::commitstat::now_us().saturating_sub(t0));
                 }
                 Ok(())
             }
@@ -494,7 +570,12 @@ impl Vdev {
     /// `Ok(())` on successful flush, or an error string if disk cache flush failed.
     pub fn flush(&mut self) -> Result<(), &'static str> {
         match &self.backend {
-            Backend::Driver => driver_request(MSG_BLOCK_FLUSH, [0; 4], "ZFS: disk cache flush failed").map(|_| ()),
+            Backend::Driver => {
+                let t0 = crate::commitstat::now_us(); // w27-f
+                let r = driver_request(MSG_BLOCK_FLUSH, [0; 4], "ZFS: disk cache flush failed").map(|_| ());
+                crate::commitstat::flush(crate::commitstat::now_us().saturating_sub(t0));
+                r
+            }
             Backend::Ram(_) | Backend::Mem(_) => Ok(()), // wave15 GR
         }
     }
@@ -1131,11 +1212,14 @@ impl Spa {
     /// `Ok(())` on successful writes, or an error string on I/O failure.
     pub fn write_blocks(&mut self, mut blocks: Vec<(u64, PhysFrame<Size4KiB>)>) -> Result<(), &'static str> {
         blocks.sort_unstable_by_key(|(b, _)| *b);
-        let mut run: Vec<u8> = Vec::with_capacity(ZFS_BLOCK_SIZE * MAX_RUN);
+        // (w27-f: the runs go to the disk together, Vdev::write_runs, a vectored request's
+        // worth at a time: at most that much is copied before it is written)
+        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut pending = 0usize;
         let mut i = 0;
         while i < blocks.len() {
             let start = blocks[i].0;
-            run.clear();
+            let mut run: Vec<u8> = Vec::new();
             let mut n = 0;
             while i < blocks.len() && blocks[i].0 == start + n as u64 && n < MAX_RUN {
                 run.extend_from_slice(frame_bytes(blocks[i].1));
@@ -1143,9 +1227,15 @@ impl Spa {
                 i += 1;
                 n += 1;
             }
-            self.vdev.write(start, &run)?;
+            if !runs.is_empty() && (runs.len() == BLOCK_READV_MAX || pending + run.len() > BLOCK_READV_TABLE) {
+                self.vdev.write_runs(&runs)?;
+                runs.clear();
+                pending = 0;
+            }
+            pending += run.len();
+            runs.push((start, run));
         }
-        Ok(())
+        self.vdev.write_runs(&runs)
     }
 
     /// Finishes a transaction group: persists dirty bitmap blocks, writes the uberblock,

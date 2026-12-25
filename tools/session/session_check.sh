@@ -24,6 +24,8 @@
 #              logout dialog's button
 #   shutdown   KDE's Shut Down (logoutAndShutdown)
 #   logout     KDE's Log Out (logout), as the logout dialog's button
+#   locked     (w27-f) after a logout and a login at the greeter: the new session is not
+#              locked (one password screen), and logind's PAM service of it is sddm
 U=${2:-hydra}
 root() {
     if sudo -n true 2>/dev/null; then
@@ -47,6 +49,11 @@ case $1 in
 setup | setup-login)
     if [ "$1" = setup ]; then
         root bash -c "hydra-rdp on $U >/dev/null && hydra-rdp autologin on"
+        # w27-f: the tree's session start script (the locked start only for the autologin
+        # session), served by test_session.py
+        if [ -n "${SC_URL:-}" ] && curl -sf "$SC_URL/rdp/etc/xdg/plasma-workspace/env/hydra-rdp.sh" -o /tmp/hydra-rdp-env.sh; then
+            root install -m 644 /tmp/hydra-rdp-env.sh /etc/xdg/plasma-workspace/env/hydra-rdp.sh && echo "env script: the tree's"
+        fi
     else
         root bash -c "hydra-rdp autologin off >/dev/null 2>&1; rm -f /etc/sddm.conf.d/zz-hydra-rdp-autologin.conf"
     fi
@@ -103,6 +110,19 @@ pkresult)
     for i in $(seq 20); do grep -q PKEXEC-RAN /tmp/pk.out 2>/dev/null && break; sleep 1; done
     grep -q "PKEXEC-RAN uid=0" /tmp/pk.out && ok pkexec-ran "$(cat /tmp/pk.out)" || bad pkexec-ran "$(cat /tmp/pk.out 2>/dev/null)"
     rm -f /tmp/pk.out
+    ;;
+locked)
+    # w27-f: after a logout and a login at SDDM's greeter: the new session is not locked (no
+    # second password screen); the session's PAM service as logind has it
+    S=$(grep -l "^USER=$U\$" /run/systemd/sessions/* 2>/dev/null | tail -1)
+    id=${S##*/}
+    svc=$(sed -n 's/^SERVICE=//p' "$S" 2>/dev/null)
+    echo "session $id service '$svc' LockOnStart=$(HOME=$(getent passwd "$U" | cut -d: -f6) kreadconfig6 --file kscreenlockerrc --group Daemon --key LockOnStart 2>/dev/null)"
+    mapfile -t E < <(session_env)
+    a=$(env "${E[@]}" dbus-send --session --print-reply --dest=org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver.GetActive 2>&1 | sed -n 's/.*boolean //p')
+    g=$(pgrep -u "$U" -x kscreenlocker_g | head -1)
+    if [ "$a" = false ] && [ -z "$g" ]; then ok unlocked-after-login "ScreenSaver active: $a"; else bad unlocked-after-login "ScreenSaver active: '${a}', kscreenlocker_greet '${g}'"; fi
+    [ "$svc" = sddm ] && ok login-service "$svc" || bad login-service "'$svc' (want sddm)"
     ;;
 restart | shutdown | logout)
     m=logoutAndReboot

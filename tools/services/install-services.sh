@@ -191,12 +191,14 @@ if [ -n "$old" ] && [ "$(cat /proc/$old/comm 2>/dev/null)" = containerd ]; then
     kill -9 "$old" 2>/dev/null
 fi
 rm -f $sock
-env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES containerd >/var/log/hydra-docker/containerd.log 2>&1 &
+# (w27-f: neither daemon reads the caller's stdin: started from an ssh heredoc it swallowed the
+# rest of the script)
+env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES containerd </dev/null >/var/log/hydra-docker/containerd.log 2>&1 &
 echo $! >$pidf
 i=0
 while [ ! -S $sock ] && [ $i -lt 120 ]; do sleep 0.25; i=$((i + 1)); done
 [ $# -gt 0 ] || set -- --containerd=$sock
-exec dockerd "$@"
+exec dockerd "$@" </dev/null
 HYDRA_DOCKER_START
     chmod 755 /usr/local/sbin/hydra-docker-start
     [ -f /etc/docker/daemon.json ] ||

@@ -282,6 +282,21 @@ pub fn pow2_buffer(size: usize) -> usize {
     size.clamp(512, 65536).next_power_of_two()
 }
 
+/// w27-f: the transfer (and buffer) size of an IN queue's transfers on an endpoint with
+/// packets of `mps` bytes, asked for `size`. Interrupt endpoints (`interrupt`) may have
+/// transfers as small as one packet: a transfer of several packets ends only at a short
+/// packet, so an HCI event of exactly a multiple of 16 bytes on the RTL8821CU's event
+/// endpoint (no zero-length packet follows it) stayed in its transfer until the next event
+/// (Linux's btusb queues one packet per transfer for the same reason). Bulk queues keep at
+/// least 512 bytes.
+pub fn in_buffer(size: usize, mps: usize, interrupt: bool) -> usize {
+    if interrupt {
+        size.max(mps).clamp(8, 65536).next_power_of_two()
+    } else {
+        pow2_buffer(size.max(mps))
+    }
+}
+
 /// Devices that start as a USB "CD-ROM" with their Windows driver and switch to their real
 /// function after a SCSI eject (`usb_modeswitch -K`, usb-modeswitch-data's `StandardEject=1`
 /// entries for Realtek Wi-Fi: `0bda:1a2b` (RTL8821CU / RTL8811CU sticks, also D-Link

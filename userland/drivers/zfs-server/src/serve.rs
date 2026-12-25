@@ -257,7 +257,12 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
                 Ok((0, 0))
             })
         }
-        FS_SYNC => with_server(|s| s.sync()).map(|t| (t, 0)),
+        FS_SYNC => {
+            crate::commitstat::set_fsync(true); // w27-f
+            let r = with_server(|s| s.sync()).map(|t| (t, 0));
+            crate::commitstat::set_fsync(false);
+            r
+        }
         FS_SYNC_IF_DIRTY => with_server(|s| {
             if s.dmu.has_pending_changes() {
                 s.sync().map(|_| (1, 0))

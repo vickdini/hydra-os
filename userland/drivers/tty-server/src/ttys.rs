@@ -529,6 +529,19 @@ impl Ttys {
     // ------------------------------------------------------------------
 
     /// `read` (or `readv`) on slot `slot` into `iov` of request `id`.
+    /// w27-f: a slave descriptor's terminal `(session, foreground group)` when job control
+    /// applies to it (a session holds it and has a foreground group): a caller of that
+    /// session in another group is in the background (`SIGTTIN` on read, `SIGTTOU` on
+    /// `tcsetpgrp`/`tcsetattr`). `None` for a master or a terminal no session holds.
+    pub fn slave_job(&self, slot: u32) -> Option<(u64, u64)> {
+        let s = self.slots.get(&slot)?;
+        if s.master {
+            return None;
+        }
+        let p = self.pairs.get(&s.pair)?;
+        (p.tty.session != 0 && p.tty.fg_pgrp != 0).then_some((p.tty.session, p.tty.fg_pgrp))
+    }
+
     pub fn read(&mut self, slot: u32, id: u64, tgid: u64, iov: Iov, nonblock: bool, io: &mut dyn Io) -> Ans {
         let Some(s) = self.slots.get(&slot).copied() else { return Ans::Now(EBADF) };
         let total = iov.total();

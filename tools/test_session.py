@@ -25,6 +25,8 @@ back). Then:
   logout     autologin, locked start: KDE's Log Out: logind ends the session and SDDM's greeter
              takes the seat (autologin's Relogin=false)
   login      autologin off, a normal login at SDDM's greeter: pkexec as in autolock, then Restart
+  relogin    (w27-f) autologin, locked start; Log Out; a login at the greeter: the new session
+             is not locked again (one password screen), logind's PAM service is sddm
 
 Each case takes 4-6 minutes, plus ~2 for each setup boot (one per change of autologin on/off).
 Exit status 0 when every case passed. The disk must be an overlay of the pool (made when
@@ -51,6 +53,8 @@ CASES = {
     "shutdown": (True, "shutdown"),
     "logout": (True, "logout"),
     "login": (False, "restart"),
+    # w27-f: autologin's locked start, Log Out, a login at the greeter: one password screen
+    "relogin": (True, "relogin"),
 }
 
 
@@ -59,7 +63,13 @@ def serve():
     class Quiet(http.server.SimpleHTTPRequestHandler):
         def log_message(self, *a):
             pass
-    handler = functools.partial(Quiet, directory=os.path.join(ROOT, "tools", "session"))
+    class Files(Quiet):
+        # w27-f: /rdp/... is tools/rdp/root/... (the tree's session start script)
+        def translate_path(self, path):
+            if path.startswith("/rdp/"):
+                return os.path.join(ROOT, "tools", "rdp", "root", *[p for p in path[5:].split("?")[0].split("/") if p not in ("", "..", ".")])
+            return super().translate_path(path)
+    handler = functools.partial(Files, directory=os.path.join(ROOT, "tools", "session"))
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv.server_address[1]
@@ -68,7 +78,7 @@ def serve():
 def phase(port, name, then=""):
     """The console command that runs one phase of session_check.sh as the desktop user."""
     return (f"linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:{port}/session_check.sh -o /tmp/sc.sh; "
-            f"SC_PW={PASSWORD} bash /tmp/sc.sh {name} {USER} 2>&1{then}'")
+            f"SC_URL=http://10.0.2.2:{port} SC_PW={PASSWORD} bash /tmp/sc.sh {name} {USER} 2>&1{then}'")
 
 
 def steps(port, case):
@@ -87,6 +97,10 @@ def steps(port, case):
         s += [phase(port, "restart")]
     elif action == "shutdown":
         s += [phase(port, "shutdown")]
+    elif action == "relogin":
+        # w27-f: Log Out, then the greeter (on the desktop's terminal): the password once
+        s += [phase(port, "logout"), "~60", "!sendkey ctrl-alt-f2", "~20", "%ret", "~3", "@" + PASSWORD, "%ret", "~150"]
+        s += ["!sendkey ctrl-alt-f1", "~4", phase(port, "locked"), "~15", phase(port, "nothing")]
     else:
         s += [phase(port, "logout"), "~60", phase(port, "nothing")]
     return s
@@ -112,6 +126,9 @@ def setup(common, port, out, autologin):
     """The setup boot, committed (poweroff -f after sync: the kernel commits the pool)."""
     log = os.path.join(out, f"session_setup_{'auto' if autologin else 'login'}.log")
     cmd = phase(port, "setup" if autologin else "setup-login", f"; sync; echo {PASSWORD} | sudo -S /sbin/poweroff -f")
+    if os.environ.get("SESSION_POOL_ENV"):
+        # w27-f: keep the pool's own session start script (to see the behaviour before a fix)
+        cmd = cmd.replace(f"SC_URL=http://10.0.2.2:{port} ", "SC_URL= ")
     _, serial = run(common + ["--wait", "300", "--until", r"\[power\] Powering off|" + FAULT, cmd], log)
     if "[power] Powering off" not in serial:
         sys.exit(f"FAIL setup: the setup boot did not power off (log {log})")
@@ -152,7 +169,7 @@ def main():
             mode = autologin
         log = os.path.join(a.out, f"session_{case}.log")
         until = {"restart": r"\[power\] Restarting \(", "shutdown": r"\[power\] Powering off\.",
-                 "logout": r"\nPHASE-nothing-DONE"}[action] + "|" + FAULT
+                 "logout": r"\nPHASE-nothing-DONE", "relogin": r"\nPHASE-nothing-DONE"}[action] + "|" + FAULT
         out, serial = run(common + ["--no-cancel", "--login=", "--wait", "600", "--until", until, *steps(port, case)], log)
         got = checks_of(serial)
         results = [(n, o) for n, o, _ in got]
@@ -175,6 +192,8 @@ def main():
             results.append(("session ended", bool(ended)))
             results.append(("greeter started", bool(greeter)))
             want += ["logout-asked"]
+            if action == "relogin":
+                want += ["unlocked-after-login", "login-service"]
         names = [n for n, _ in results]
         results += [(w + " (missing)", False) for w in want if w not in names]
         results.append(("no kernel fault", not re.search(FAULT, serial)))

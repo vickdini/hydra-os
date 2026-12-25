@@ -77,6 +77,11 @@ pub mod arch {
             // wave8 GZ: frozen for the request being served (and replayed)
             crate::durable::frozen().unwrap_or_else(hydra_rt::sys::clock)
         }
+
+        /// w27-f: the clock itself, never frozen (durations inside a request).
+        pub fn real() -> (u64, u32) {
+            hydra_rt::sys::clock()
+        }
     }
 }
 
@@ -271,6 +276,7 @@ pub mod compat {
     }
 }
 
+pub mod commitstat; // w27-f
 pub mod durable;
 pub mod serve;
 pub mod zil;

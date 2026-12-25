@@ -1401,3 +1401,44 @@ Shared files edited:
   state), vfs-server `fuse/wire.rs` (`RENAME2`), stubs `tests/host-t29` (cgroup
   `clone_done`/`syscall_end`/`MEM_LIMITED`), `tests/host-t30` (`ns::thread_chdir`/`thread_cwd`),
   `tests/host-t31` (`ns::inherit_thread_fs`).
+
+## w27-f
+
+Wave 27 group 27-F (NUC findings: Bluetooth, Docker, image decode, relogin, job control,
+obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
+- `src/ipc/protocol.rs`: `USBDEV_REGION`, `usbdev_region(caller)` (each USB device protocol
+  client uses its own 64 KiB part of usb-driver's window: Wi-Fi's transfers overwrote
+  bt-hci's commands and descriptors); `LX_TTY_JOBSIG` (8, tty-server's SIGTTIN/SIGTTOU check
+  of a background caller of a pty).
+- usb-driver `usbdev.rs`/`udesc.rs` (the caller's part of the window, one-packet interrupt IN
+  buffers, CLEAR_FEATURE(ENDPOINT_HALT) on a re-claim of a configured device without
+  alternate settings); every usbdev client (bt-hci, wifi-rtw88, usbnet-driver, usb-printer)
+  addresses its own part (`usbdev_region(ENDPOINT_...)`, caps `USBDEV_REGION`).
+- `src/memory/vm.rs`: `handle_fault_as(.., around)`: anonymous fault-around (`ANON_AROUND`
+  = 32 pages ahead of a forward walk, in the same page table, only real user faults:
+  `handle_current_fault`), no remote TLB shootdown for an entry that held no frame
+  (`local_flush`); counters `AROUND_PAGES`/`AROUND_NS`/`AROUND_ALLOC_NS`.
+- `src/compat/linux/prof.rs`: the fault-around line in `linux prof show`, reset with the rest.
+- `src/compat/linux/wifictl.rs`: request `B` on 1:251 = bt-hci's MSG_BT_STATUS text
+  (`tools/bluetooth/hydra-bt-status.sh`).
+- `src/compat/linux/proc.rs` `thread_ignores_or_blocks`; `src/lx/proc.rs` `pgrp_orphaned`;
+  `src/lx/console.rs` `LX_TTY_JOBSIG`; tty-server `background()` for pty slave reads and the
+  terminal-changing ioctls.
+- zfs-server `commitstat.rs` (commit/flush timing lines); `tests/host-w8-z`, `tests/host-w15-r`
+  include it.
+- `MSG_BLOCK_WRITEV` (0x200A, `src/ipc/protocol.rs`): vectored writes, READV's table;
+  ahci-driver serves it (queued WRITE FPDMA, `readv(.., write)`), the other block drivers
+  answer ENOSYS; zfs-server `Vdev::write_runs` / `Spa::write_blocks` use it (falls back to
+  single writes for good on ENOSYS).
+- `tools/hydra_run.py --disk-opts` (extra -drive options for the pool: `cache=none`,
+  `throttling.iops-total=...`); `tests/containers/vm-docker.sh` passes `VM_HARGS`.
+- New host crate `tests/host-w27-f`; `tests/host/tests/vm.rs` fault-around tests. Other new
+  tests: `tests/bluetooth/obexd_wrapper_test.sh`, `tests/zfs/writev_vm.sh` (+ `writev_files.py`),
+  `tests/containers/dockertime.sh` (vm-docker.sh phase `dockertime`), `tools/test_session.py
+  relogin`. `scratch/run_suite.py` (not in git) gets `ptyjob` (line in the report).
+- New test ELFs to copy into esp/bin at merge: `ptyjob.elf` (tests/linux/ptyjob_test.c, built
+  on Ubuntu 20.04: `gcc -O1 -w -o ptyjob.elf ptyjob_test.c -lutil`), `imgdecode.elf`
+  (tests/linux/imgdecode_test.c, built in the 26.04 chroot with `-lpng`).
+- Install-side scripts: `tools/rdp/root/etc/xdg/plasma-workspace/env/hydra-rdp.sh` (LockOnStart
+  only for the RDP autologin), `tools/services/install-services.sh` (docker daemons get
+  </dev/null), `tools/bluetooth/install-bluetooth.sh` (obexd wrapper start backoff).

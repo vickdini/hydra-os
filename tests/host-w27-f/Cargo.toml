@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w27_f"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 27-F's host unit tests: the USB device protocol's window parts per client, IN transfer sizes, the Bluetooth service's reasons for passing a device over"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

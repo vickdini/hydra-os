@@ -416,6 +416,9 @@ pub fn reset() {
         FAULTS[i].store(0, Relaxed);
         FAULT_NANOS[i].store(0, Relaxed);
     }
+    for c in [&crate::memory::vm::AROUND_PAGES, &crate::memory::vm::AROUND_NS, &crate::memory::vm::AROUND_ALLOC_NS] {
+        c.store(0, Relaxed); // w27-f
+    }
     for i in 0..FS_OPS {
         FS_CALLS[i].store(0, Relaxed);
         FS_NANOS[i].store(0, Relaxed);
@@ -454,6 +457,12 @@ pub fn show(top: usize) {
         crate::println!("[prof]   {:>9} {:>9} ms {:>7} ns/each  {} sent", n, ns / 1_000_000, if n > 0 { ns / n } else { 0 }, name);
     }
     crate::println!("[prof] deepest kernel stack use of an ended task: {} bytes", crate::task::scheduler::MAX_KSTACK_USE.load(Relaxed));
+    // w27-f: pages mapped ahead of anonymous faults (since boot)
+    {
+        use crate::memory::vm::{AROUND_ALLOC_NS, AROUND_NS, AROUND_PAGES};
+        let (n, t, a) = (AROUND_PAGES.load(Relaxed), AROUND_NS.load(Relaxed), AROUND_ALLOC_NS.load(Relaxed));
+        crate::println!("[prof] anonymous fault-around: {} pages mapped ahead in {} ms ({} ns each, {} ns of it taking a zeroed frame)", n, t / 1_000_000, t / n.max(1), a / n.max(1));
+    }
     crate::println!("[prof] tlb: {}", crate::arch::pcid::summary());
     crate::println!("[prof] lx: {}", crate::lx::summary());
     crate::println!("[prof] {}", crate::lx::pcache::summary()); // wave22 22-C

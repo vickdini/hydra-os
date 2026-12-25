@@ -5,10 +5,11 @@
 #   sudo bash tools/wifi/hydra-wifi-req.sh I      MSG_WIFI_INFO (key=value lines)
 #   sudo bash tools/wifi/hydra-wifi-req.sh L      the networks heard (hydra-nm's list)
 #   sudo bash tools/wifi/hydra-wifi-req.sh K DE   tell the driver the country (00: none)
+#   sudo bash tools/wifi/hydra-wifi-req.sh B      the Bluetooth service's status (w27-f)
 # Never send a passphrase with it (J): use nmcli, or the console's `wifi connect`.
 set -e
 case "${1:-}" in
-S | I | L | R | C | D) req=$1 ;;
+S | I | L | R | C | D | B) req=$1 ;;
 K) [[ "${2:-}" =~ ^[A-Za-z0-9]{2}$ ]] || { echo "usage: $0 K XX" >&2; exit 2; }; req=K$2 ;;
 *) echo "usage: $0 S|I|L|R|C|D|K XX" >&2; exit 2 ;;
 esac

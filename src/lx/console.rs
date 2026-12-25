@@ -614,6 +614,26 @@ mod kernel {
                     n => n as i64,
                 }
             }
+            LX_TTY_JOBSIG => {
+                // w27-f: a background caller of a pseudo-terminal (tty-server decided that
+                // from the terminal's session and foreground group); only these two signals,
+                // only to the caller's own group
+                use crate::compat::linux::proc::{thread_ignores_or_blocks, SIGTTIN, SIGTTOU};
+                let sig = c as u32;
+                if sig != SIGTTIN && sig != SIGTTOU {
+                    return EINVAL;
+                }
+                let Some((pid, ignores)) = thread_ignores_or_blocks(b, sig) else { return -3 };
+                if ignores {
+                    return 0;
+                }
+                let Some(me) = mech::task_pgrp(pid) else { return -3 };
+                if mech::pgrp_orphaned(me.pgid) {
+                    return -5;
+                }
+                mech::pgrp_signal(me.pgid, Some(me.sid), sig);
+                1
+            }
             LX_TTY_SIGPROC => {
                 // A session leader's hang-up only: `SIGHUP`/`SIGCONT` to a process that leads
                 // its session (a reused pid that does not is refused)

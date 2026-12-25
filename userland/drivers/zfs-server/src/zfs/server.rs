@@ -349,6 +349,19 @@ impl ZfsServer {
     /// # Errors
     /// Returns negative error code on sync failure.
     pub fn sync(&mut self) -> Result<u64, i64> {
+        // w27-f: what a commit costs (crate::commitstat)
+        if self.dmu.has_pending_changes() {
+            let t0 = crate::commitstat::now_us();
+            let r = self.sync_now();
+            if let Ok(txg) = r {
+                crate::commitstat::commit(crate::commitstat::now_us().saturating_sub(t0), crate::commitstat::in_fsync(), txg);
+            }
+            return r;
+        }
+        self.sync_now()
+    }
+
+    fn sync_now(&mut self) -> Result<u64, i64> {
         self.dmu.sync().map_err(|e| {
             crate::println!("[!] OpenZFS: commit failed: {}", e);
             // wave15 GR: a RAM disk out of slots is ENOSPC, as its writes are (the budget in

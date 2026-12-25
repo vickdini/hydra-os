@@ -46,7 +46,8 @@ struct UsbBus {
 impl UsbBus {
     fn w(&self) -> &'static mut [u8] {
         self.settle();
-        unsafe { core::slice::from_raw_parts_mut(self.win, WINDOW_SIZE) }
+        // w27-f: its own part of the shared window
+        unsafe { core::slice::from_raw_parts_mut(self.win.add(usbdev_region(ENDPOINT_USB_LP)), USBDEV_REGION) }
     }
 
     /// After a call that timed out, usb-driver may still use the window: a later answered
@@ -92,8 +93,8 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
 
 impl Usb for UsbBus {
     fn list(&mut self) -> Result<Vec<DevRec>, i64> {
-        let r = self.call(MSG_USBDEV_LIST, [0, (WINDOW_SIZE / USBDEV_RECORD) as u64, 0, 0])?;
-        let n = (r[0] as usize).min(WINDOW_SIZE / USBDEV_RECORD);
+        let r = self.call(MSG_USBDEV_LIST, [0, (USBDEV_REGION / USBDEV_RECORD) as u64, 0, 0])?;
+        let n = (r[0] as usize).min(USBDEV_REGION / USBDEV_RECORD);
         let w = self.w();
         Ok((0..n)
             .map(|i| {
@@ -153,7 +154,7 @@ impl Usb for UsbBus {
         let w = self.w();
         let (mut at, mut n) = (0usize, 0usize);
         for c in chunks {
-            if at + 4 + c.len() > WINDOW_SIZE || c.len() > USBDEV_OUT_MAX {
+            if at + 4 + c.len() > USBDEV_REGION || c.len() > USBDEV_OUT_MAX {
                 break;
             }
             w[at..at + 4].copy_from_slice(&(c.len() as u32).to_le_bytes());
@@ -172,15 +173,15 @@ impl Usb for UsbBus {
     }
 
     fn poll(&mut self) -> Result<Polled, i64> {
-        let r = self.call(MSG_USBDEV_POLL, [0, WINDOW_SIZE as u64, 0, 0])?;
+        let r = self.call(MSG_USBDEV_POLL, [0, USBDEV_REGION as u64, 0, 0])?;
         let w = self.w();
         let mut p = Polled { ins: Vec::new(), out_done: (r[3] & 0xFFFF_FFFF) as u32, out_failed: (r[3] >> 32) as u32, seq: r[2] as u32 };
         let mut at = 0usize;
         for _ in 0..r[0] {
-            if at + 12 > WINDOW_SIZE {
+            if at + 12 > USBDEV_REGION {
                 break;
             }
-            let len = (u32_at(w, at + 8) as usize).min(WINDOW_SIZE - at - 12);
+            let len = (u32_at(w, at + 8) as usize).min(USBDEV_REGION - at - 12);
             p.ins.push((u32_at(w, at), w[at + 4], w[at + 5], w[at + 12..at + 12 + len].to_vec()));
             at = (at + 12 + len + 3) & !3;
         }

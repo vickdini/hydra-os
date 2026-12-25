@@ -1084,6 +1084,16 @@ pub fn ignores_or_blocks(sig: u32) -> bool {
     })
 }
 
+/// w27-f: [`ignores_or_blocks`] for thread `tid` (tty-server's job-control check of a
+/// caller): its process and whether it blocks or ignores `sig`; `None`: no such thread.
+pub fn thread_ignores_or_blocks(tid: u64, sig: u32) -> Option<(u64, bool)> {
+    let procs = PROCS.lock();
+    let pid = tgid_in(&procs, tid)?;
+    let p = procs.get(&pid)?;
+    let blocked = p.threads.get(&tid).map_or(0, |t| t.mask) & bit(sig) != 0;
+    Some((pid, blocked || p.actions[sig as usize].handler == SIG_IGN))
+}
+
 /// Returns `true` if process `pid` is stopped by job control.
 ///
 /// # Arguments

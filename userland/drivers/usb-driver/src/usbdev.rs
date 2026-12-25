@@ -28,6 +28,9 @@ use alloc::vec::Vec;
 use hydra_rt::protocol::*;
 use hydra_rt::{println, Message, WINDOW_SIZE};
 
+// w27-f: four clients' parts fit in the window
+const _: () = assert!(4 * USBDEV_REGION <= WINDOW_SIZE);
+
 use crate::udesc::{self, span, Setup};
 use crate::{Dma, Ring, Xhci, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, DEV_CTL_BUF, DEV_IN_CTX, PAGE, TRB_CONFIGURE_EP, TRB_IOC, TRB_ISP, TRB_NORMAL};
 
@@ -301,9 +304,10 @@ impl Xhci {
         if self.udev.window.is_null() {
             return result(ENODEV);
         }
-        let w = unsafe { core::slice::from_raw_parts_mut(self.udev.window, WINDOW_SIZE) };
         let a = msg.args;
         let caller = (a[3] >> USBDEV_CALLER_SHIFT) as u32;
+        // w27-f: the caller's own part of the window (the clients share one mapping)
+        let w = unsafe { core::slice::from_raw_parts_mut(self.udev.window.add(usbdev_region(caller)), USBDEV_REGION) };
         // Only the controller's events: plugged and unplugged devices are handled between
         // requests (wave18 GB: a client asking for the events no longer waits for a new
         // device's set-up, which took about 30 s for a stick on the NUC; the events it asks for
@@ -440,6 +444,7 @@ impl Xhci {
         if info.eps.iter().any(|e| e.kind == 1 || e.kind == 0) {
             return EOPNOTSUPP; // isochronous endpoints: not yet
         }
+        let configured = cur != value; // w27-f
         if cur != value {
             if self.control(di, 0x00, 9, value as u16, 0, 0).is_err() {
                 return EIO;
@@ -498,6 +503,18 @@ impl Xhci {
         }
         if info.has_alternates && self.control(di, 0x01, 11, alt as u16, iface as u16, 0).is_err() {
             println!("[usb-driver] {}: SET_INTERFACE {} alternate {} refused", self.loc(di), iface, alt);
+        }
+        // w27-f: the controller starts the new endpoints at DATA0; the device's toggles
+        // stay where its last transfers left them unless SET_CONFIGURATION or SET_INTERFACE
+        // just reset them. CLEAR_FEATURE(ENDPOINT_HALT) resets them (USB 2.0 9.4.5): without
+        // it a claimed-again interface (the Bluetooth service retrying its set-up) lost the
+        // device's next packet on each endpoint whose toggle was odd, its first HCI event.
+        if !configured && !info.has_alternates {
+            for e in &info.eps {
+                if self.control_ms(di, 0x02, 1, 0, e.addr as u16, 0, 200).is_err() {
+                    println!("[usb-driver] {}: CLEAR_FEATURE(ENDPOINT_HALT) of {:#04x} refused", self.loc(di), e.addr);
+                }
+            }
         }
         println!(
             "[usb-driver] {}: device {:04x}:{:04x} interface {} (alternate {}, class {:02x}/{:02x}/{:02x}, {} endpoint(s)) claimed by endpoint {:#x}",
@@ -625,7 +642,7 @@ impl Xhci {
                 ep.out = Some(OutSlots { bufs: mem.at(skew), base: mem, pages, trbs: [0; OUT_SLOTS] });
             }
         }
-        let entries = udesc::out_entries(&w[..WINDOW_SIZE], count, USBDEV_OUT_MAX);
+        let entries = udesc::out_entries(w, count, USBDEV_OUT_MAX); // w27-f (the caller's part)
         if entries.len() < count.min(1) {
             return EMSGSIZE;
         }
@@ -661,7 +678,8 @@ impl Xhci {
         if self.devices[di].claims[ci].eps[ei].inq.is_some() {
             return EBUSY; // (claim the interface again to start afresh)
         }
-        let size = udesc::pow2_buffer(size.max(self.devices[di].claims[ci].eps[ei].mps as usize));
+        let ep = &self.devices[di].claims[ci].eps[ei];
+        let size = udesc::in_buffer(size, ep.mps as usize, ep.kind == 3); // w27-f
         let pages = (depth + 1) * size / PAGE + 1;
         let Ok(mem) = self.udev.pool.take(pages) else { return ENOMEM };
         let skew = (size - (mem.phys as usize % size)) % size;
