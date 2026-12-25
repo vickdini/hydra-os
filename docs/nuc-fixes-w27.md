@@ -104,6 +104,19 @@ give the mean commit time, the writes per commit and the flush time on its disk)
   misbehaves with them; `[ahci-driver] queued writes off (boot word noncqwrite)`). Test
   hook: QEMU fw_cfg `opt/hydra/ahci` = `failq=N` (`hydra_run.py --ahci-test failq=N`) makes
   the Nth queued write batch fail at the disk (one command past its end).
+- Review 2: after 2 failed queued batches of a kind (reads, writes) a port stops queueing
+  that kind and says so once (`port N: 2 failed queued write batches: writes are no longer
+  queued on this port`): a bad drive or link does not pay a 30 s wait and a link reset on
+  every commit. zfs-server's vectored requests carry its deadline (`args[2]`, uptime ticks:
+  its 60 s call timeout less 5 s); ahci-driver answers ETIMEDOUT to one that arrives later and
+  checks the deadline before every copy to or from the window, so once zfs-server has given
+  up (and writes the runs again one by one through the same window) the driver never reads
+  the new data as the old request's or writes into it: at most the one command in flight
+  goes on, from the bounce buffer, and the request fails. (A hung queued write is 30 s, a
+  link reset up to ~10 s, an unqueued redo 30 s + a 30 s retry: more than zfs-server's 60 s.)
+  More hooks: `failqrep` (every queued write batch from the Nth fails) and `lateq=N` (the Nth
+  queued write batch waits for its caller's deadline first). Regression test:
+  `tests/zfs/writev_vm.sh all` (modes plain, failq, failqrep, lateq; `WV-MODE m PASS`).
 - zfs-server `Vdev::write_runs`: a commit's coalesced runs go out a vectored request's worth
   (32 runs, 252 KiB) at a time (`Spa::write_blocks`).
 - zfs-server `commitstat.rs`: `[zfs-server] commits: N (F for fsync) in T s: mean M ms, max X
@@ -307,3 +320,19 @@ NUC: re-run `sudo bash tools/services/install-services.sh docker` (rewrites the 
   answers EINVAL: no job-control stops, as before).
 - Pool side: `tools/remote/w27f-nuc-install.sh` (env script, hydra-bt-status.sh, obexd
   wrapper, hydra-docker-start).
+
+## Known limits (left for later)
+
+- Job control in a PID namespace: TIOCSPGRP/TIOCGPGRP do not translate the namespace's
+  numbers (tcsetpgrp fails with ESRCH there), so a caller in a PID namespace is never stopped
+  by SIGTTIN/SIGTTOU (shells in containers: "no job control").
+- FreeBSD personality: its tcsetattr requests are not counted among the terminal-changing
+  requests of a background caller (no SIGTTOU there).
+- wifi-rtw88/usbnet-driver: draining the USB IN backlog costs one more poll per interrupt
+  when nothing is left; they stop draining at half their receive queue (the rest waits in
+  usb-driver for the next interrupt).
+- Fault-around is off for every process while any cgroup has a memory limit
+  (`cgroup::MEM_LIMITED` is global, not per cgroup).
+- Only vectored requests carry zfs-server's deadline: a single READ/WRITE through the window
+  that outlasts zfs-server's 60 s (a 30 s timeout, a reset, a 30 s retry) has the same
+  theoretical window race.

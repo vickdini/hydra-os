@@ -462,7 +462,10 @@ impl Xhci {
                 }
                 return ENOMEM;
             };
-            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(8), ring: Ring::new(mem), inq: None, out: None, halted: None, tx_done: 0, tx_failed: 0 });
+            // (w27-f review 2: the descriptor's packet size as it is, at least 1: the endpoint
+            // context must carry the device's own (xHCI 6.2.3), and an interrupt IN queue's
+            // transfers are whole packets of it, udesc::in_buffer; it was raised to 8)
+            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(1), ring: Ring::new(mem), inq: None, out: None, halted: None, tx_done: 0, tx_failed: 0 });
         }
         let slot = self.devices[di].slot;
         let mut add = 1u32;

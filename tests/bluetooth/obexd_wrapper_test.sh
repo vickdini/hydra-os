@@ -4,6 +4,7 @@
 set -e
 cd "$(dirname "$0")/../.."
 T=$(mktemp -d)
+touch $T/stamp; sleep 1  # (review 2: files in /tmp newer than this are this run's)
 say() { echo "$*"; }; fail() { echo "FAIL $*"; exit 1; }
 eval "$(sed -n '/^OBX_MARK=/p; /^set_obx() {/,/^}/p' tools/bluetooth/install-bluetooth.sh)"
 OBX=$T/svc/org.bluez.obex.service; OBXW=$T/lib/obexd
@@ -24,6 +25,7 @@ grep -q "start 5 within 60 s: waiting 4 s first" $T/err || { echo "FAIL no log l
 unset XDG_RUNTIME_DIR
 s=$(date +%s%N); $OBXW 2>/dev/null; e=$(date +%s%N)
 [ $(( (e-s)/1000000 )) -lt 800 ] || { echo "FAIL a start without XDG_RUNTIME_DIR waited"; ok=0; }
-ls /tmp/hydra-obexd-starts* >/dev/null 2>&1 && { echo "FAIL a state file in /tmp"; ok=0; }
+# (review 2: only files of this run: an older wrapper may have left some)
+[ -n "$(find /tmp -maxdepth 1 -name 'hydra-obexd-starts*' -newer $T/stamp 2>/dev/null)" ] && { echo "FAIL a state file in /tmp"; ok=0; }
 rm -rf $T
 [ $ok = 1 ] && echo "OBEXD WRAPPER PASS" || { echo "OBEXD WRAPPER FAIL"; exit 1; }

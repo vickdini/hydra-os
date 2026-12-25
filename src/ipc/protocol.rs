@@ -61,7 +61,11 @@ pub const MSG_BLOCK_GET_SIZE: u32 = 0x2004;
 ///
 /// Inline arguments:
 /// - `args[0]`: Number of runs `n` (1..=[`BLOCK_READV_MAX`]).
-/// - `args[1..3]`: Reserved (must be 0).
+/// - `args[1]`: Unit (drivers with several disks).
+/// - `args[2]`: w27-f review 2: the caller's deadline in uptime ticks (100 Hz), 0 none: a
+///   driver honouring it (ahci-driver) touches the window no more after it and answers
+///   `-ETIMEDOUT` (the caller may have reused the window); zfs-server sets it.
+/// - `args[3]`: Reserved.
 ///
 /// The run table is in the service window at [`BLOCK_READV_TABLE`]: `n` entries of three
 /// little-endian `u64`s, `[first block, block count, window byte offset]` (offsets are

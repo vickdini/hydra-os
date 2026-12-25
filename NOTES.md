@@ -1454,3 +1454,10 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
   set (`cgroup::MEM_LIMITED`). wifi-rtw88/usbnet-driver `poll` drains IN backlog (up to 8
   rounds). usb-driver `udesc::in_buffer` whole packets for any mps, `in_stride` for the
   queue slot; deploy usb-driver together with all its clients.
+- Review round 2: `MSG_BLOCK_READV`/`WRITEV` `args[2]` = the caller's deadline (uptime
+  ticks; `src/ipc/protocol.rs` doc), set by zfs-server's `service::call` shim (60 s less
+  5 s); ahci-driver answers ETIMEDOUT past it and never touches the window after it
+  (`CALLER_END`, `window_open`); a port stops queueing a kind after 2 failed batches;
+  test hooks `failqrep`, `lateq=N` (supervisor.rs passes them); `tests/zfs/writev_vm.sh`
+  modes plain/failq/failqrep/lateq/all. usb-driver endpoints keep their real packet size
+  (was raised to 8). wifi-rtw88/usbnet stop draining at half their receive queue.

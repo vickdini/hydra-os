@@ -496,6 +496,11 @@ impl St {
             if POLLED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
                 break;
             }
+            // (review 2: not while the receive queue is half full: a burst would drop
+            // frames at RX_MAX; the rest stays in usb-driver for later)
+            if self.rx.len() >= RX_MAX / 2 {
+                break;
+            }
         }
     }
 

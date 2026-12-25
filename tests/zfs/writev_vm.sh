@@ -4,9 +4,30 @@
 # Root in WSL with the tree built: bash tests/zfs/writev_vm.sh (HX: harness options, default
 # --disk-bus ahci; logs scratch/wv1.log, scratch/wv2.log; pass: WV-ALL-OK). The script is
 # tests/zfs/writev_files.py, typed in base64 (hydra-shell lines: no quotes inside).
+# Modes (review 2, the AHCI driver's error paths through its fw_cfg test hooks):
+#   writev_vm.sh [plain|failq|failqrep|lateq|all]   (default plain; all = the four in turn)
+#   failq:    the 30th queued write batch fails: a link reset, the rest one by one
+#   failqrep: every queued write batch from the 30th fails: after 2 the port stops queueing
+#   lateq:    the 30th queued write batch starts after zfs-server's deadline: the driver no
+#             longer touches the window, the request fails, zfs-server writes the runs again
+# Each mode prints WV-MODE <mode> PASS or FAIL (data intact and the mode's log line).
 R=/opt/u2604
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
+MODE=${1:-plain}
+if [ "$MODE" = all ]; then
+  rc=0
+  for m in plain failq failqrep lateq; do bash "$0" $m || rc=1; done
+  exit $rc
+fi
+case $MODE in
+  plain) AT=; WANT= ;;
+  failq) AT="failq=30"; WANT='a queued write of .* failed \(injected: failq\)' ;;
+  failqrep) AT="failq=30 failqrep"; WANT='failed queued write batches: writes are no longer queued' ;;
+  lateq) AT="lateq=30"; WANT="vectored write of .* failed: the caller's deadline passed" ;;
+  *) echo "unknown mode $MODE"; exit 2 ;;
+esac
 HX=${HX:---disk-bus ahci}
+[ -n "$AT" ] && HX="$HX --ahci-test $(printf '%q' "$AT")"
 mountpoint -q $R/proc || mount -t proc proc $R/proc
 for m in sys dev dev/pts; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
 mkdir -p $R/mnt/e; mountpoint -q $R/mnt/e || mount --bind /mnt/e $R/mnt/e
@@ -22,3 +43,12 @@ rm -f $R$OV $R/tmp/osm/kernel-wv.iso
 cp $R/tmp/osm/wv1.log $R/tmp/osm/wv2.log $TREE/scratch/
 tr -d '\000\r' < $TREE/scratch/wv1.log | grep -aE "WV-WRITTEN|zfs-server\] commits|ahci-driver\] .*(queued|vectored|NCQ)|EXCEPTION|PANIC" | head
 tr -d '\000\r' < $TREE/scratch/wv2.log | grep -aE "WV-ALL-OK|FAILED|WARNING|EXCEPTION|PANIC" | head
+ok=1
+tr -d '\000\r' < $TREE/scratch/wv2.log | grep -aq '^WV-ALL-OK' || ok=0
+tr -d '\000' < $TREE/scratch/wv1.log | grep -aqE 'CPU EXCEPTION|PANIC' && ok=0
+if [ -n "$WANT" ]; then
+  tr -d '\000\r' < $TREE/scratch/wv1.log | grep -aqE "$WANT" || { echo "missing: $WANT"; ok=0; }
+else
+  tr -d '\000\r' < $TREE/scratch/wv1.log | grep -aqE 'queued .* failed' && { echo "a queued batch failed without a hook"; ok=0; }
+fi
+[ $ok = 1 ] && echo "WV-MODE $MODE PASS" || { echo "WV-MODE $MODE FAIL"; exit 1; }

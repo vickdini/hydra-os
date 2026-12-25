@@ -656,12 +656,17 @@ impl St {
     /// (w21-w) the station's frames to the link.
     /// w27-f review 1 (f8): finished IN transfers until none are left: one poll returns
     /// what fits in this driver's 64 KiB part of usb-driver's window (one or two full
-    /// transfers), and a burst's rest would otherwise wait for the next interrupt.
+    /// transfers), and a burst's rest would otherwise wait for the next interrupt. Review 2:
+    /// not while the link's receive queue is half full (a burst of small frames would push
+    /// the oldest out of it, [`link::RX_QUEUE`]): the rest stays in usb-driver for later.
     fn poll(&mut self) {
         for _ in 0..8 {
             POLLED.store(0, core::sync::atomic::Ordering::Relaxed);
             self.poll_once();
             if POLLED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                break;
+            }
+            if self.ad.as_ref().map_or(true, |a| a.link.rx.len() >= link::RX_QUEUE / 2) {
                 break;
             }
         }
