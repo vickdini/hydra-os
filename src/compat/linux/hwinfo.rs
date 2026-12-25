@@ -274,6 +274,40 @@ pub fn dmi_modalias(id: &[(&'static str, String, u32)]) -> String {
     s
 }
 
+// w27-a begin
+/// The names Linux gives ACPI tables in `/sys/firmware/acpi/tables`: the signature, with
+/// the instance number (from 1) when a signature appears more than once (SSDT1, SSDT2).
+pub fn acpi_table_names(sigs: &[[u8; 4]]) -> Vec<String> {
+    let mut seen: Vec<([u8; 4], u32)> = Vec::new();
+    sigs.iter()
+        .map(|s| {
+            let name: String = s.iter().map(|&c| c as char).collect();
+            if sigs.iter().filter(|t| *t == s).count() < 2 {
+                return name;
+            }
+            let n = match seen.iter_mut().find(|(t, _)| t == s) {
+                Some((_, n)) => {
+                    *n += 1;
+                    *n
+                }
+                None => {
+                    seen.push((*s, 1));
+                    1
+                }
+            };
+            format!("{}{}", name, n)
+        })
+        .collect()
+}
+
+/// The ACPI tables as root-only files (`acpidump`, `cat /sys/firmware/acpi/tables/DSDT`;
+/// the lead's dump for the AML work, docs/sleep-power.md section 12).
+pub fn acpi_entries(tables: &[([u8; 4], Vec<u8>)]) -> Vec<Entry> {
+    let sigs: Vec<[u8; 4]> = tables.iter().map(|t| t.0).collect();
+    acpi_table_names(&sigs).into_iter().zip(tables).map(|(n, t)| file(format!("/sys/firmware/acpi/tables/{}", n), t.1.clone(), 0o400)).collect()
+}
+// w27-a end
+
 /// The DMI files: the raw tables and `/sys/class/dmi/id`.
 pub fn dmi_entries(entry: &[u8], table: &[u8]) -> Vec<Entry> {
     let mut out = Vec::new();
@@ -835,6 +869,7 @@ pub fn entries() -> (Vec<Entry>, Vec<Stale>) {
     if let Some((entry, table)) = crate::arch::hwsnap::smbios() {
         out.extend(dmi_entries(&entry, &table));
     }
+    out.extend(acpi_entries(&crate::arch::hwsnap::acpi_tables())); // w27-a
     let funcs = crate::arch::hwsnap::pci();
     if !funcs.is_empty() {
         stale.extend(pci_stale(&funcs));

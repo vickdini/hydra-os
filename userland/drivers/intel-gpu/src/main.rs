@@ -70,6 +70,10 @@ mod probe;
 mod regs;
 #[allow(dead_code)] // also the host tests' library
 mod wrpll;
+#[allow(dead_code)] // w27-a: also the host tests' library
+mod resume;
+#[allow(dead_code)] // w27-a: also the host tests' library
+mod watch;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -276,6 +280,65 @@ struct Drv {
     /// wave14 GR: the PCI device id and revision (for Mesa, through display-server).
     pci_id: u16,
     pci_rev: u8,
+    /// w27-a: the firmware's display set-up, written back after S3 (`resume`).
+    snap: resume::Snapshot,
+    /// w27-a: the current port's hot plug line (debounced mode sets) and the display's
+    /// state after a resume.
+    watch: watch::Watch,
+    /// w27-a: the last state the display check was told (logged when it changes).
+    told: Option<watch::Verdict>,
+    /// w27-a review 1: the plane's tiling and offsets as shown before a mode set (the mode
+    /// set shows the surface linear: put back after it).
+    plane_extra: PlaneExtra,
+}
+
+/// The driver as `resume::bring_up` sees it, for the mode `cur`.
+struct Up<'a> {
+    d: &'a mut Drv,
+    cur: Current,
+}
+
+impl resume::Driver for Up<'_> {
+    fn hw(&mut self) -> &mut dyn Hw {
+        &mut self.d.hw
+    }
+    fn sink(&mut self, log: &mut Vec<alloc::string::String>) -> bool {
+        let port = self.cur.port;
+        if self.cur.kind == Kind::Hdmi {
+            if let (2 | 3, Some(pin)) = (port, gmbus_pin(port)) {
+                resume::dual_mode_output(&mut self.d.hw, pin, log);
+            }
+            true
+        } else {
+            self.d.dpcd_for(port, Kind::Dp);
+            log.push(alloc::format!("resume step 7 DisplayPort sink: DPCD {:02x?}{}", &self.d.dpcd[..4], if self.d.dpcd[0] == 0 { " (no sink answers on AUX)" } else { "" }));
+            self.d.dpcd[0] != 0
+        }
+    }
+    fn mode_set(&mut self) -> Result<(), modeset::SetErr> {
+        let c = self.cur;
+        self.d.modeset_once(c.mode, c.port, c.kind, c.surface, c.stride)
+    }
+    fn target(&self) -> alloc::string::String {
+        let c = &self.cur;
+        alloc::format!("{}x{} ({} kHz) on port {} ({:?}), surface {:#x}", c.mode.hdisplay, c.mode.vdisplay, c.mode.clock, (b'A' + c.port as u8) as char, c.kind, c.surface)
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        sys::sleep_ms(ms);
+    }
+    fn emit(&mut self, line: &str) {
+        println!("[intel-gpu] {}", line);
+    }
+}
+
+/// The primary plane's X tiling (DSPCNTR bit 10) and its offsets.
+#[derive(Clone, Copy, Debug, Default)]
+struct PlaneExtra {
+    /// The surface they belong to (put back only on it: another picture has its own).
+    surface: u32,
+    tiled: bool,
+    tileoff: u32,
+    linoff: u32,
 }
 
 /// The AUX channel of DDI port `port` (A in the CPU, B-D in the PCH).
@@ -567,6 +630,48 @@ impl Drv {
     }
 
     fn modeset_once(&mut self, m: Mode, port: usize, kind: Kind, surface: u32, stride: u32) -> Result<(), modeset::SetErr> {
+        // w27-a review 1: every mode set's outcome goes to the watch (its state never goes
+        // stale), and an X-tiled picture stays tiled
+        self.save_plane();
+        let r = self.modeset_inner(m, port, kind, surface, stride);
+        if r.is_ok() {
+            self.restore_plane(surface);
+        }
+        let t = self.hw.now_us();
+        let no_sink = kind == Kind::Dp && self.dpcd[0] == 0;
+        self.watch.mode_set_done(t, r.is_ok(), no_sink);
+        r
+    }
+
+    /// The plane's tiling and offsets now (kept while the plane shows a picture).
+    fn save_plane(&mut self) {
+        let p = self.cur.pipe;
+        let ctl = self.hw.mmio_r32(dspcntr(p));
+        if ctl & DSP_ENABLE != 0 {
+            self.plane_extra = PlaneExtra { surface: self.hw.mmio_r32(dspsurf(p)) & !0xFFF, tiled: ctl & DSP_TILED != 0, tileoff: self.hw.mmio_r32(dsptileoff(p)), linoff: self.hw.mmio_r32(dsplinoff(p)) };
+        }
+    }
+
+    /// The saved tiling and offsets on the plane again after a mode set (which showed
+    /// `surface` linear), the surface written last to arm it.
+    fn restore_plane(&mut self, surface: u32) {
+        let x = self.plane_extra;
+        if (!x.tiled && x.linoff == 0) || x.surface != surface & !0xFFF {
+            return;
+        }
+        let p = self.cur.pipe;
+        let ctl = self.hw.mmio_r32(dspcntr(p));
+        if x.tiled {
+            self.hw.mmio_w32(dspcntr(p), ctl | DSP_TILED);
+            self.hw.mmio_w32(dsplinoff(p), 0);
+            self.hw.mmio_w32(dsptileoff(p), x.tileoff);
+        } else {
+            self.hw.mmio_w32(dsplinoff(p), x.linoff);
+        }
+        self.hw.mmio_w32(dspsurf(p), surface);
+    }
+
+    fn modeset_inner(&mut self, m: Mode, port: usize, kind: Kind, surface: u32, stride: u32) -> Result<(), modeset::SetErr> {
         if let Some(c) = modeset::read_state(&mut self.hw) {
             let _ = modeset::disable(&mut self.hw, &c);
         }
@@ -692,13 +797,30 @@ impl Drv {
             return;
         }
         self.last_link_check = now;
+        // w27-a review 2: a sink silent at the bring-up (the DPCD zeroed) is asked again here;
+        // while it stays silent nothing is retrained and no budget is spent (a mode set
+        // without its DPCD can only fail)
+        if self.dpcd[0] == 0 {
+            let port = self.cur.port;
+            self.dpcd_for(port, Kind::Dp);
+            if self.dpcd[0] == 0 {
+                return;
+            }
+            println!("[intel-gpu] DisplayPort sink on port {} answers now: DPCD {:02x?}", (b'A' + port as u8) as char, &self.dpcd[..4]);
+            let lcpll = self.lcpll();
+            self.aux = aux_of(port, lcpll);
+        }
         let Some(a) = self.aux else { return };
         let mut st = [0u8; 3];
         if probe::dpcd_read(&mut self.hw, a.ctl, a.div, dp::DPCD_LANE0_1_STATUS, &mut st).is_err() {
             return; // (no sink: hot plug handles it)
         }
         if !dp::link_ok(&st, self.cur.lanes) {
-            println!("[intel-gpu] DisplayPort link lost (lane status {:02x} {:02x} {:02x}): training again", st[0], st[1], st[2]);
+            // w27-a review 1: retrainings take from the watch's budget (no loop)
+            if !self.watch.take_set(now) {
+                return;
+            }
+            println!("[intel-gpu] DisplayPort link lost (lane status {:02x} {:02x} {:02x}): training again ({} of {} mode sets)", st[0], st[1], st[2], self.watch.sets, watch::MAX_SETS);
             self.stats.retrains += 1;
             let (m, s, stv) = (self.cur.mode, self.cur.surface_now(&mut self.hw), self.cur.stride);
             let _ = self.modeset(m, s, stv);
@@ -722,29 +844,126 @@ impl Drv {
         }
         self.plugged = now;
         self.stats.hotplugs += 1;
-        println!("[intel-gpu] hot plug: monitors on ports {:03b} -> {:03b} (bits D C B)", before >> 1, now >> 1);
         let port = self.cur.port;
-        if now & (1 << port) != 0 && before & (1 << port) == 0 {
-            // Back on the same port: perhaps through another cable or converter (a DP sink
-            // answering on AUX now, or none any more): set up again as a move
-            if self.detect_kind(port) != self.cur.kind {
-                self.move_to(port);
-                return;
-            }
-            if self.cur.kind == Kind::Dp {
-                self.dpcd_for(port, Kind::Dp);
-                let (m, s, st) = (self.cur.mode, self.cur.surface_now(&mut self.hw), self.cur.stride);
-                let _ = self.modeset(m, s, st);
-            }
-            self.edid = self.read_edid(port, self.cur.kind);
-            return;
+        // w27-a: the current port's edges go to the watch (a mode set only once the line
+        // stayed up, a bounded number of times: no mode set loop on a flapping line)
+        let t = self.hw.now_us();
+        if (now ^ before) & (1 << port) != 0 {
+            self.watch.edge(t, now & (1 << port) != 0);
         }
-        if now & (1 << port) == 0 {
-            if let Some(p) = (1..=3usize).find(|p| now & (1 << p) != 0 && before & (1 << p) == 0) {
-                self.move_to(p);
-            }
+        println!("[intel-gpu] hot plug: monitors on ports {:03b} -> {:03b} (bits D C B); port {} edges {} since the last start/resume, mode sets {}", before >> 1, now >> 1, (b'A' + port as u8) as char, self.watch.edges, self.watch.sets_total);
+        // (w27-a: back on the same port: the kind, the EDID and the mode set come from the
+        // watch after the debounce (`watch_poll`), not on every edge of a flapping line)
+        if let Some(p) = watch::moved_to(before, now, port) {
+            self.move_to(p, false);
         }
     }
+
+    // w27-a begin
+    /// The watch's mode set, when the current port's line came back and stayed up.
+    fn watch_poll(&mut self) {
+        let t = self.hw.now_us();
+        if self.watch.poll(t) != watch::Action::ModeSet {
+            if let Some(f) = self.watch.failed {
+                if self.told != Some(watch::Verdict::Failed(f)) && self.watch.sets_total > 0 {
+                    println!("[intel-gpu] display: {} ({} edges, {} mode sets): no more mode sets until the line is quiet for {} s", f, self.watch.edges, self.watch.sets_total, watch::QUIET_US / 1_000_000);
+                    self.told = Some(watch::Verdict::Failed(f));
+                }
+            }
+            return;
+        }
+        let port = self.cur.port;
+        println!("[intel-gpu] hot plug: port {} up for {} ms: mode set {} of {} for it", (b'A' + port as u8) as char, watch::DEBOUNCE_US / 1000, self.watch.sets, watch::MAX_SETS);
+        // Back on the same port perhaps through another cable or converter (a DP sink
+        // answering on AUX now, or none any more): set up again as a move, in the budget
+        if self.detect_kind(port) != self.cur.kind {
+            self.move_to(port, true);
+            return;
+        }
+        self.edid = self.read_edid(port, self.cur.kind);
+        if self.cur.kind == Kind::Dp {
+            self.dpcd_for(port, Kind::Dp);
+        } else if let (2 | 3, Some(pin)) = (port, gmbus_pin(port)) {
+            let mut log = Vec::new();
+            resume::dual_mode_output(&mut self.hw, pin, &mut log);
+            for l in &log {
+                println!("[intel-gpu] {}", l);
+            }
+        }
+        let (m, s, st) = (self.cur.mode, self.cur.surface_now(&mut self.hw), self.cur.stride);
+        let ok = self.modeset(m, s, st).is_ok();
+        let c = resume::check(&mut self.hw, port, 50_000);
+        println!("[intel-gpu] after the hot plug mode set: {}", resume::check_line(&c, port, self.cur.kind));
+        let t = self.hw.now_us();
+        let no_sink = self.cur.kind == Kind::Dp && self.dpcd[0] == 0;
+        self.watch.mode_set_done(t, ok && c.ok(), no_sink);
+    }
+
+    /// The whole display bring-up after S3 (or the display check's re-init): the
+    /// firmware's set-up back (`resume::prepare`), the DP++ adapter, the mode set of the
+    /// current mode on the current port, the check; one more try after 200 ms. Every step
+    /// is logged with its register values. Whether the pipeline runs and drives the port.
+    fn bring_up(&mut self, why: &str) -> bool {
+        let t0 = self.hw.now_us();
+        let mut cur = self.cur;
+        let port = cur.port;
+        // The picture shown now (a re-init while running: flips moved it on since the last
+        // mode set; after S3 the plane reads 0: the one saved at the suspend)
+        let live = self.hw.mmio_r32(dspsurf(cur.pipe)) & !0xFFF;
+        if live != 0 {
+            cur.surface = live;
+            cur.stride = self.hw.mmio_r32(dspstride(cur.pipe));
+            self.save_plane();
+        }
+        // The monitors before the sleep (or the re-init): a monitor moved to another port
+        // while asleep is followed below (review 1)
+        let before = self.plugged;
+        let snap = self.snap.clone();
+        let out = resume::bring_up(&mut Up { d: self, cur }, &snap, port, cur.kind, why, 2);
+        // (review 2: buffer translations that read back wrong are logged loudly and failed
+        // the tries, but a pipeline that runs is not a dark screen to restart for)
+        let mut ok = out.pipeline;
+        if out.buf_trans_bad {
+            println!("[intel-gpu] {}: WARNING: port {}'s DDI buffer translations do not read back as written (pipeline {})", why, (b'A' + port as u8) as char, if ok { "runs" } else { "does not run" });
+        }
+        self.enable_irqs();
+        let now = self.plugged_now();
+        self.plugged = now;
+        let up = now & (1 << port) != 0;
+        self.watch = watch::Watch::start(self.hw.now_us(), up, ok, out.no_sink);
+        self.told = None;
+        println!(
+            "[intel-gpu] {}: {} in {} ms ({} tries); monitors on ports {:03b} (D C B), before {:03b}, port {} {}",
+            why,
+            if ok { "the pipeline runs" } else if out.no_sink { "no DisplayPort sink answers (switched off or still waking)" } else { "FAILED: the pipeline does not run" },
+            (self.hw.now_us() - t0) / 1000,
+            out.tries,
+            now >> 1,
+            before >> 1,
+            (b'A' + port as u8) as char,
+            if up { "has its monitor" } else { "has NO monitor (hot plug low)" }
+        );
+        if let Some(p) = watch::moved_to(before, now, port) {
+            println!("[intel-gpu] {}: the monitor is on port {} now: moving the picture there", why, (b'A' + p as u8) as char);
+            ok = self.move_to(p, false);
+        }
+        ok
+    }
+
+    /// The display's state for the kernel's display check (`MSG_POWER_DISPLAY` 0): the
+    /// verdict's code, frames in 50 ms, the current port's edges and mode sets since the
+    /// last start; logged when the verdict changes.
+    fn display_state(&mut self) -> [u64; 4] {
+        let port = self.cur.port;
+        let c = resume::check(&mut self.hw, port, 50_000);
+        let v = self.watch.verdict(self.hw.now_us(), c.ok());
+        if self.told != Some(v) {
+            println!("[intel-gpu] display state: {:?} ({}); hot plug edges {}, mode sets {}", v, resume::check_line(&c, port, self.cur.kind), self.watch.edges, self.watch.sets_total);
+            self.told = Some(v);
+        }
+        [v.code() as u64, c.frames as u64, self.watch.edges as u64, self.watch.sets_total as u64]
+    }
+    // w27-a end
 
     /// What drives the monitor on `port` now: DisplayPort when a sink answers on its AUX
     /// channel (a DP monitor or an active converter), else HDMI signalling (port B's HDMI
@@ -760,8 +979,10 @@ impl Drv {
         kind
     }
 
-    /// The picture moves to the monitor on `port`.
-    fn move_to(&mut self, port: usize) {
+    /// The picture moves to the monitor on `port` (`in_budget`: the watch's mode set on the
+    /// same port, its count kept; else the watch starts afresh on the new port). Whether
+    /// the mode set worked.
+    fn move_to(&mut self, port: usize, in_budget: bool) -> bool {
         let kind = self.detect_kind(port);
         let e = self.read_edid(port, kind);
         let link = self.link_info(port, kind);
@@ -773,13 +994,21 @@ impl Drv {
         let (s, st) = (self.cur.surface_now(&mut self.hw), self.cur.stride);
         self.cur.port = port;
         self.cur.kind = kind;
-        if self.modeset_once(m, port, kind, s, st).is_err() {
+        let ok = self.modeset_once(m, port, kind, s, st).is_ok();
+        if !ok {
             println!("[intel-gpu] the mode set on the new port failed");
+        }
+        // w27-a: the watch follows the new port
+        let t = self.hw.now_us();
+        if !in_budget {
+            self.watch = watch::Watch::start(t, true, ok, kind == Kind::Dp && self.dpcd[0] == 0);
+            self.told = None;
         }
         let lcpll = self.lcpll();
         self.aux = if kind == Kind::Dp { aux_of(port, lcpll) } else { None };
         self.edid = e;
         self.modes = modes;
+        ok
     }
 
     fn report(&mut self) {
@@ -825,9 +1054,16 @@ impl Drv {
 }
 
 impl Current {
-    /// The surface the plane shows now.
+    /// The surface the plane shows now; w27-a review 2: 0 (S3 left the plane's registers
+    /// at reset and the mode set after the wake failed before its plane step): the one
+    /// saved at the suspend, never graphics address 0.
     fn surface_now(&self, hw: &mut Mmio) -> u32 {
-        hw.mmio_r32(dspsurf(self.pipe))
+        let s = hw.mmio_r32(dspsurf(self.pipe));
+        if s & !0xFFF == 0 {
+            self.surface
+        } else {
+            s
+        }
     }
 }
 
@@ -879,6 +1115,11 @@ fn main(args: &[&str]) {
         }
     }
     let restart = args.iter().any(|a| *a == "restart");
+    // w27-a: the firmware's display set-up, for the resume after S3 (a driver started
+    // after a failed resume reads what S3 left: no buffer translations, the defaults then)
+    let mut snap = resume::snapshot(&mut hw, true);
+    snap.from_firmware = snap.buf_trans.get(live.port).map_or(false, |t| t.iter().any(|v| *v != 0));
+    println!("[intel-gpu] firmware set-up saved for the resume: {} registers, buffer translations of port {} {}", resume::KEEP.len(), (b'A' + live.port as u8) as char, if snap.from_firmware { "kept" } else { "all 0 (the PRM defaults will be used)" });
     // A picture of our predecessor's on the screen: its graphics range stays out of use
     // until display-server's next picture replaces it (no flash of the console between)
     // The GTT's real size (GGC's GGMS field, from the kernel: MiB of entries)
@@ -937,6 +1178,10 @@ fn main(args: &[&str]) {
         shadows: Vec::new(),
         pci_id: 0,
         pci_rev: 0,
+        snap,
+        watch: watch::Watch::default(),
+        told: None,
+        plane_extra: PlaneExtra::default(),
     };
     if let Some(v) = arg(args, "pciid") {
         let f: Vec<u64> = v.split(':').filter_map(num).collect();
@@ -967,6 +1212,7 @@ fn main(args: &[&str]) {
     }
     d.enable_irqs();
     d.plugged = d.plugged_now();
+    d.watch = watch::Watch::start(d.hw.now_us(), d.plugged & (1 << fw.port) != 0, true, false); // w27-a
     let m0 = d.modes[0];
     println!(
         "[intel-gpu] {}: port {} ({:?}), transcoder {}, pipe {}, {}x{} ({} kHz, firmware's), surface {:#x} stride {}; EDID {} bytes ({}), {} modes; monitors on ports {:03b} (D C B); {}",
@@ -1018,6 +1264,7 @@ fn main(args: &[&str]) {
                 }
             }
             d.hotplug();
+            d.watch_poll(); // w27-a
             d.check_link();
             d.report();
             // wave14 GR: hangs are found while nothing waits too
@@ -1045,11 +1292,14 @@ fn main(args: &[&str]) {
 // w26-p begin: system sleep (docs/sleep-power.md)
 /// `MSG_POWER_SUSPEND`: the display interrupts off and the pipe disabled (no scan-out DMA
 /// while asleep; the render engine, if on, is given up: its ring does not survive S3).
-/// `MSG_POWER_RESUME`: the GTT entries of every resource written again, the mode set again
-/// on the same port with the same surface, the interrupts on. Another request while asleep
-/// waits for the machine to be back, then resumes the same way first.
+/// `MSG_POWER_RESUME`: the GTT entries of every resource written again, then (w27-a) the
+/// whole bring-up of `Drv::bring_up`: the firmware's set-up S3 lost, the clocks, the power
+/// well, the buffer translations, hot plug, the DP++ adapter, the mode set, a check. Another
+/// request while asleep waits for the machine to be back, then resumes the same way first.
+/// w27-a: `MSG_POWER_DISPLAY` (the kernel's display check after a sleep): `[0]` the
+/// display's state, `[1]` one full re-init.
 fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
-    use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND};
+    use hydra_rt::protocol::{MSG_POWER_DISPLAY, MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND};
     let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
     match req.label as u32 {
         MSG_POWER_SUSPEND => {
@@ -1061,6 +1311,11 @@ fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
                 println!("[intel-gpu] suspend: the render engine is given up (not restored after S3)");
             }
             d.rmw(DEIER, DE_MASTER, 0);
+            // w27-a: the picture shown now (flips moved it on since the last mode set)
+            let p = d.cur.pipe;
+            d.cur.surface = d.hw.mmio_r32(dspsurf(p)) & !0xFFF;
+            d.cur.stride = d.hw.mmio_r32(dspstride(p));
+            d.save_plane();
             if let Some(c) = modeset::read_state(&mut d.hw) {
                 let _ = modeset::disable(&mut d.hw, &c);
             }
@@ -1069,6 +1324,22 @@ fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
             Some(preply(0))
         }
         MSG_POWER_RESUME => Some(preply(if *asleep { power_wake(d, asleep) } else { 0 })),
+        // w27-a begin
+        MSG_POWER_DISPLAY => {
+            if *asleep {
+                sys::power_wait();
+                power_wake(d, asleep);
+            }
+            if req.args[0] == 1 {
+                println!("[intel-gpu] display check: a full re-init asked for");
+                let ok = d.bring_up("re-init");
+                Some(preply(if ok { 0 } else { -5 }))
+            } else {
+                let s = d.display_state();
+                Some(Message::new(MSG_POWER_REPLY as u64, s))
+            }
+        }
+        // w27-a end
         _ if *asleep => {
             sys::power_wait();
             power_wake(d, asleep);
@@ -1078,9 +1349,14 @@ fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
     }
 }
 
+/// The resume after a sleep: 0 (w27-a: also when the display did not come back: a driver
+/// started afresh would find no pipeline to take over and leave the screen dark for good;
+/// the watch and the kernel's display check go on from the logged state).
 fn power_wake(d: &mut Drv, asleep: &mut bool) -> i64 {
     *asleep = false;
     let res: Vec<Res> = d.res.values().copied().collect();
+    let t0 = d.hw.now_us();
+    // (the global GTT lives in stolen memory, kept in S3; written again in case)
     for r in &res {
         let first = r.dev & !0xFFF;
         for k in 0..r.glen / 4096 {
@@ -1089,19 +1365,14 @@ fn power_wake(d: &mut Drv, asleep: &mut bool) -> i64 {
         }
     }
     let cur = d.cur;
-    let r = d.modeset_once(cur.mode, cur.port, cur.kind, cur.surface, cur.stride);
-    d.enable_irqs();
-    d.plugged = d.plugged_now();
-    match r {
-        Ok(()) => {
-            println!("[intel-gpu] resumed: {} resources mapped again, {}x{} on port {}", res.len(), cur.mode.hdisplay, cur.mode.vdisplay, (b'A' + cur.port as u8) as char);
-            0
-        }
-        Err(e) => {
-            println!("[intel-gpu] resume: the mode set failed ({:?})", e);
-            -5
-        }
+    println!("[intel-gpu] resume: {} resources mapped again in {} us; bringing up {}x{} on port {} ({:?})", res.len(), d.hw.now_us() - t0, cur.mode.hdisplay, cur.mode.vdisplay, (b'A' + cur.port as u8) as char, cur.kind);
+    let ok = d.bring_up("resume");
+    if ok {
+        println!("[intel-gpu] resumed: {}x{} on port {}", cur.mode.hdisplay, cur.mode.vdisplay, (b'A' + cur.port as u8) as char);
+    } else {
+        println!("[intel-gpu] resume: the display did not come back (see the resume steps above); hot plug and the display check go on");
     }
+    0
 }
 // w26-p end
 

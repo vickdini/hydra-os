@@ -1401,3 +1401,43 @@ Shared files edited:
   state), vfs-server `fuse/wire.rs` (`RENAME2`), stubs `tests/host-t29` (cgroup
   `clone_done`/`syscall_end`/`MEM_LIMITED`), `tests/host-t30` (`ns::thread_chdir`/`thread_cwd`),
   `tests/host-t31` (`ns::inherit_thread_fs`).
+
+## w27-a
+
+Power, wave 27 (group 27-A): the Intel display's bring-up after S3, the sleep test over SSH
+(`hydra-sleep-test`, RTC wake, the display check and its safety net), the ACPI tables in
+sysfs. Design and results: `docs/sleep-power.md` section 12.
+
+- Shared files changed (all with `w27-a` markers):
+  - `src/ipc/protocol.rs`: `MSG_POWER_DISPLAY` 0x6A03 (after the w26-p block; the 0x6A0x
+    power range).
+  - `src/arch/acpi_s5.rs`: `SleepOptions.{rtc_wake, display_check, display_fail}` (words
+    `rtcwake=S`, `displaycheck=S`, `displayfail[=once]`), `DisplayFail`, `PM1_RTC`, the RTC
+    alarm sums (`alarm_after`, `rtc_encode/decode`, `rtc_hour_encode/decode`), the display
+    check's steps (`DisplayAnswer`, `display_answer`, `DisplayNext`, `display_next`).
+  - `src/arch/sleep.rs`: the boot log written before the drivers' suspend and after the wake,
+    the RTC alarm and RTC_EN around S3 (`platform_sleep` takes `rtc_wake`), the display
+    check task (`display_check_start`, `display_check_task`; `CHECKING` refuses a new sleep
+    meanwhile; it may call `power::reboot`).
+  - `src/arch/rtc.rs`: `alarm_in`, `alarm_off` (CMOS alarm registers, AIE).
+  - `src/arch/hwsnap.rs`: `capture_acpi` (in `capture_firmware`), `acpi_tables`.
+  - `src/compat/linux/hwinfo.rs`: `acpi_table_names`, `acpi_entries` (`/sys/firmware/acpi/tables/*`,
+    root only), called from `entries`.
+  - `userland/drivers/intel-gpu`: new `resume.rs`, `watch.rs`; `main.rs` (snapshot at start,
+    `bring_up`, `watch_poll`, `display_state`, `MSG_POWER_DISPLAY`, hot plug through the watch).
+  - `tools/remote/root/usr/local/sbin/hydra-sleep-test` (new), `tools/remote/install-remote.sh`
+    (chmod list), `tools/remote/nuc-sleep-test-install.sh` (new).
+  - `tests/sleep/vm-sleep.sh`: modes `rtc`, `net`; the tag from the tree's name; the wait for
+    the shell's `suspend` answer is `SHELL_DONE` (it matched usb-printer's "error -110").
+- New: `tests/host-w27-a` (resume/watch against host-w14-i's register model, the words and sums).
+- Review 1 (also with `w27-a` markers): `src/arch/power.rs` (`reboot_unattended`: no live-stick
+  prompt on the safety net's restart), `src/arch/bootlog.rs` (`write_out`: the boot partition
+  missing for a moment is a later try, not a stop; the same partition on a new disk entry is
+  written there), `userland/hydra-logind/hydra-logind.c` (`sleep_words` deletes
+  `/run/hydra/sleep-words` after reading it), `resume::bring_up` + `resume::Driver` (the
+  bring-up as one host-tested sequence), `watch::moved_to`, `Watch::{take_set, mode_set_done}`,
+  `acpi_s5::{display_answer_of, DISPLAY_CHECK_MIN_S}`.
+- Review 2: `Verdict::NoSink` / `DisplayAnswer::NoSink` (status 3: a DisplayPort sink not answering
+  is waited for, then counted as no monitor; never a restart), `bootlog::boot_partitions`
+  (one disk with the boot partition's GUID, else no log writes; a new disk entry is looked up
+  afresh).

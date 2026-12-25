@@ -40,6 +40,64 @@ static SMBIOS: Mutex<Option<(Vec<u8>, Vec<u8>)>> = Mutex::new(None);
 static PCI: Mutex<Vec<PciFunc>> = Mutex::new(Vec::new());
 /// Microcode revision of the boot CPU (0: unknown).
 static UCODE: AtomicU64 = AtomicU64::new(0);
+/// w27-a: the firmware's ACPI tables (signature, bytes), in the RSDT/XSDT's order with the
+/// DSDT and FACS after the FADT.
+static ACPI_TABLES: Mutex<Vec<([u8; 4], Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// w27-a: the ACPI tables taken at boot (`/sys/firmware/acpi/tables`).
+pub fn acpi_tables() -> Vec<([u8; 4], Vec<u8>)> {
+    ACPI_TABLES.lock().clone()
+}
+
+/// w27-a: copies every ACPI table the RSDP names (through the XSDT, else the RSDT), and the
+/// FADT's DSDT and FACS; at most 4 MiB a table, 16 MiB in all. Firmware memory, identity
+/// mapped: call before the firmware is left.
+#[cfg(target_os = "uefi")]
+fn capture_acpi() {
+    let Some(rsdp) = crate::arch::iommu::acpi_rsdp() else { return };
+    let head = phys_bytes(rsdp, 36);
+    if &head[..8] != b"RSD PTR " {
+        return;
+    }
+    let u32_at = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+    let u64_at = |b: &[u8], o: usize| u32_at(b, o) as u64 | (u32_at(b, o + 4) as u64) << 32;
+    let (sdt, entry) = if head[15] >= 2 && u64_at(&head, 24) != 0 { (u64_at(&head, 24), 8usize) } else { (u32_at(&head, 16) as u64, 4usize) };
+    if sdt == 0 {
+        return;
+    }
+    let mut total = 0usize;
+    let mut out: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    let mut take = |addr: u64, out: &mut Vec<([u8; 4], Vec<u8>)>| -> Option<Vec<u8>> {
+        if addr == 0 || addr >= 1 << 40 {
+            return None;
+        }
+        let h = phys_bytes(addr, 8);
+        let len = u32_at(&h, 4) as usize;
+        if !(24..=4 << 20).contains(&len) || total + len > 16 << 20 || !h[..4].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+            return None;
+        }
+        total += len;
+        let t = phys_bytes(addr, len);
+        out.push(([h[0], h[1], h[2], h[3]], t.clone()));
+        Some(t)
+    };
+    let Some(root) = take(sdt, &mut out) else { return };
+    let mut at = 36;
+    while at + entry <= root.len().min(36 + 4096 * entry) {
+        let t = if entry == 8 { u64_at(&root, at) } else { u32_at(&root, at) as u64 };
+        at += entry;
+        if let Some(f) = take(t, &mut out) {
+            if &f[..4] == b"FACP" {
+                let dsdt = if f.len() >= 148 && u64_at(&f, 140) != 0 { u64_at(&f, 140) } else if f.len() >= 44 { u32_at(&f, 40) as u64 } else { 0 };
+                let _ = take(dsdt, &mut out);
+                let facs = if f.len() >= 140 && u64_at(&f, 132) != 0 { u64_at(&f, 132) } else if f.len() >= 40 { u32_at(&f, 36) as u64 } else { 0 };
+                let _ = take(facs, &mut out);
+            }
+        }
+    }
+    crate::kprintln!("[hwsnap] ACPI: {} tables ({} bytes) kept for /sys/firmware/acpi/tables", out.len(), total);
+    *ACPI_TABLES.lock() = out;
+}
 
 /// The SMBIOS entry point and table (copies), if the firmware gave them.
 pub fn smbios() -> Option<(Vec<u8>, Vec<u8>)> {
@@ -99,6 +157,7 @@ pub fn capture_firmware() {
     } else {
         crate::kprintln!("[hwsnap] the firmware gave no SMBIOS tables");
     }
+    capture_acpi(); // w27-a
     // IA32_BIOS_SIGN_ID (0x8B): write 0, CPUID 1, read; the revision is the high half.
     // Real Intel CPUs only: under a hypervisor (CPUID.1:ECX[31]) the write may fault, and
     // the guest's value means nothing anyway.

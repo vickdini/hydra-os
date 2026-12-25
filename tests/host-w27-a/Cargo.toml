@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w27_a"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 27-A's host unit tests: the Intel display's bring-up after S3 (intel-gpu resume.rs, watch.rs) against the register model of host-w14-i, and the sleep test's plain logic in arch/acpi_s5.rs (rtcwake/displaycheck words, the RTC alarm sums, the display check's steps)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

@@ -228,3 +228,45 @@ pub fn wall_now_ns() -> i128 {
     s as i128 * 1_000_000_000 + ns as i128
 }
 // w26-p end
+
+// w27-a begin: the alarm of the sleep test (`rtcwake=S`, `arch::sleep`)
+/// Writes a CMOS register (NMI kept disabled while selecting, as [`cmos_read`]).
+fn cmos_write(reg: u8, v: u8) {
+    let mut index: Port<u8> = Port::new(0x70);
+    let mut data: Port<u8> = Port::new(0x71);
+    unsafe {
+        index.write(reg | 0x80);
+        data.write(v);
+    }
+}
+
+/// Sets the battery clock's alarm `secs` seconds from now (hours, minutes and seconds; the
+/// date alarm "any day") and turns its interrupt on (status B's AIE, which the chipset's
+/// RTC_EN wake needs): the time it will fire, 24-hour. Interrupts should be off (the
+/// alarm's IRQ 8 is not served: [`alarm_off`] clears it after the wake).
+pub fn alarm_in(secs: u32) -> (u8, u8, u8) {
+    use super::acpi_s5::{alarm_after, rtc_decode, rtc_encode, rtc_hour_decode, rtc_hour_encode};
+    let raw = read_raw();
+    let b = cmos_read(0x0B);
+    let (bcd, h24) = (b & 0x04 == 0, b & 0x02 != 0);
+    let (h, m, s) = alarm_after(rtc_hour_decode(raw[2], bcd, h24), rtc_decode(raw[1], bcd), rtc_decode(raw[0], bcd), secs);
+    cmos_write(0x0B, b & !0x20);
+    cmos_write(0x01, rtc_encode(s, bcd));
+    cmos_write(0x03, rtc_encode(m, bcd));
+    cmos_write(0x05, rtc_hour_encode(h, bcd, h24));
+    // Register D's date alarm (bits 5:0) 0 = any day (Intel's RTC; read-only elsewhere)
+    let d = cmos_read(0x0D);
+    cmos_write(0x0D, d & 0xC0);
+    let _ = cmos_read(0x0C); // old flags cleared
+    cmos_write(0x0B, (b & !0x20) | 0x20);
+    (h, m, s)
+}
+
+/// The alarm's interrupt off again and its flag cleared (after the wake): whether the alarm
+/// had fired (status C's AF).
+pub fn alarm_off() -> bool {
+    let b = cmos_read(0x0B);
+    cmos_write(0x0B, b & !0x20);
+    cmos_read(0x0C) & 0x20 != 0
+}
+// w27-a end
