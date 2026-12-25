@@ -639,7 +639,8 @@ pub struct SleepOptions {
     /// button.
     pub rtc_wake: Option<u32>,
     /// w27-a (`displaycheck=S`): after the wake the display driver must report the picture
-    /// out within S seconds (1 to 600), else one full re-init of the display, and if that
+    /// out within S seconds (1 to 600; less than [`DISPLAY_CHECK_MIN_S`] counts as that),
+    /// else one full re-init of the display, and if that
     /// does not bring it back within S seconds either, the machine restarts (the safety net
     /// of a sleep test: a failed try never needs the power button).
     pub display_check: Option<u32>,
@@ -683,7 +684,7 @@ impl SleepOptions {
                 }
             } else if starts_with_nocase(w, b"displaycheck=") {
                 match core::str::from_utf8(&w[13..]).ok().and_then(|v| v.parse::<u32>().ok()) {
-                    Some(s @ 1..=600) => o.display_check = Some(s),
+                    Some(s @ 1..=600) => o.display_check = Some(s.max(DISPLAY_CHECK_MIN_S)),
                     _ => o.unknown += 1,
                 }
             } else if w.eq_ignore_ascii_case(b"displayfail") {
@@ -926,6 +927,25 @@ pub fn display_answer(status: i64) -> DisplayAnswer {
     }
 }
 
+/// The display check's shortest limit (s): intel-gpu says Ok only after the line has been
+/// steady 3 s after its last mode set (review 1: `displaycheck=1` restarted a healthy
+/// display after its re-init).
+pub const DISPLAY_CHECK_MIN_S: u32 = 5;
+
+/// The answer when the display driver at the check is `present` (registered and known to
+/// the sleep), `had`: it was there before the sleep; `status`: its reply (`None`: none in
+/// time). Review 1: intel-gpu gone after the wake (it died, or the supervisor started it
+/// afresh: a fresh one finds no pipeline and ends) is the failure the safety net is for,
+/// not "nothing to check".
+pub fn display_answer_of(present: bool, had: bool, status: Option<i64>) -> DisplayAnswer {
+    match (present, status) {
+        (false, _) if had => DisplayAnswer::Failed,
+        (false, _) => DisplayAnswer::NoCheck,
+        (true, None) => DisplayAnswer::Pending,
+        (true, Some(s)) => display_answer(s),
+    }
+}
+
 /// What the display check does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayNext {
@@ -951,6 +971,9 @@ pub fn display_next(ans: DisplayAnswer, elapsed_ms: u64, limit_ms: u64, second: 
     match ans {
         DisplayAnswer::Ok | DisplayAnswer::NoMonitor | DisplayAnswer::NoCheck => DisplayNext::Done,
         DisplayAnswer::Pending if elapsed_ms < limit_ms => DisplayNext::Wait,
+        // review 1: after the re-init the display gets its whole time (a monitor waking
+        // late) before the machine restarts
+        DisplayAnswer::Failed if second && elapsed_ms < limit_ms => DisplayNext::Wait,
         _ if second => DisplayNext::Restart,
         _ => DisplayNext::ReInit,
     }

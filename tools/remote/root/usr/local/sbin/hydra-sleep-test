@@ -7,7 +7,8 @@
 #     --check S       after the wake the display must be back within S s (default 30); else
 #                     the kernel re-initializes the display once, and if it is still not
 #                     back S s later the machine RESTARTS (so a failed try never needs the
-#                     power button). 0: no check
+#                     power button). 0: no check; else 5..600 (the driver says OK only
+#                     after the picture has been steady 3 s)
 #     --fail once|always   test the safety net: the display check acts as if the display did
 #                     not come back (once: the re-init path; always: the restart path)
 #     --logind        sleep through logind's Suspend (KDE locks its screen first), instead of
@@ -49,7 +50,7 @@ case "$SECS" in ''|*[!0-9]*) usage ;; esac
 case "$CHECK" in ''|*[!0-9]*) usage ;; esac
 case "$FAIL" in ''|once|always) ;; *) usage ;; esac
 [ "$SECS" -ge 5 ] && [ "$SECS" -le 86399 ] || { echo "hydra-sleep-test: SECONDS must be 5..86399" >&2; exit 2; }
-[ "$CHECK" -le 600 ] || { echo "hydra-sleep-test: --check at most 600" >&2; exit 2; }
+[ "$CHECK" = 0 ] || { [ "$CHECK" -ge 5 ] && [ "$CHECK" -le 600 ]; } || { echo "hydra-sleep-test: --check 0 or 5..600" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "hydra-sleep-test: root only (sudo hydra-sleep-test ...)" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "hydra-sleep-test: python3 is missing" >&2; exit 1; }
 mkdir -p "$STATE"
@@ -88,7 +89,18 @@ esp_write() {
 klog() { dmesg 2>/dev/null | tr -d '\r'; }
 # The kernel log since the last "[sleep] suspending" line (this cycle's)
 klog_cycle() { klog | awk -v m="$1" 'index($0, m) {b = ""; p = 1} p {b = b $0 "\n"} END {printf "%s", b}'; }
-marks() { klog | grep -ac "$1"; }
+# The last line with $1 (fixed strings: "[sleep]" as a pattern is a bracket expression
+# and never matches; the timestamp makes each line unique, also when the ring dropped old
+# lines)
+last_mark() { klog | grep -aF -- "$1" | tail -n 1; }
+# This cycle's end in the kernel log: RESUMED (slept and woke), BACK (no S3), ABORTED, or
+# nothing (the kernel never started this sleep)
+cycle_end() {
+    local l
+    l=$(last_mark "$MARK")
+    [ -n "$l" ] && [ "$l" != "$L0" ] || return 0
+    klog_cycle "$MARK" | grep -ao '\[sleep\] \(RESUMED\|BACK\|ABORTED\)' | tail -n 1 | sed 's/.*\] //'
+}
 
 WORDS="rtcwake=$SECS"
 [ "$NOS3" = 1 ] && WORDS="nos3"
@@ -110,19 +122,29 @@ sync
 
 T0=$(date +%s)
 MARK="[sleep] suspending to RAM"
-N0=$(marks "$MARK")
+L0=$(last_mark "$MARK")
 if [ "$LOGIND" = 1 ]; then
+    # (review 1: the words never outlive this test: removed on any exit; hydra-logind also
+    # deletes them once read)
+    trap 'rm -f /run/hydra/sleep-words /run/hydra/sleep-words.new' EXIT
+    trap 'exit 130' INT TERM HUP
     printf '%s\n' "$WORDS" > /run/hydra/sleep-words.new && chmod 644 /run/hydra/sleep-words.new && mv /run/hydra/sleep-words.new /run/hydra/sleep-words
     out=$(busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager Suspend b false 2>&1)
     rc=$?
     # logind returns at once; the kernel's suspend runs in it: wait for the wake
-    for _ in $(seq $((SECS + 120))); do
-        [ "$(marks "$MARK")" -gt "$N0" ] && klog_cycle "$MARK" | grep -aq '\[sleep\] \(RESUMED\|BACK\|ABORTED\)' && break
+    [ $rc = 0 ] && for _ in $(seq $((SECS + 120))); do
+        [ -n "$(cycle_end)" ] && break
         sleep 1
     done
     rm -f /run/hydra/sleep-words
     [ $rc = 0 ] || say "logind: $out"
-    res=$rc
+    # (review 1: logind answers before the kernel sleeps: what happened is in the kernel log)
+    case "$rc/$(cycle_end)" in
+    0/RESUMED|0/BACK) res=0 ;;
+    0/ABORTED) res=-16 ;;
+    0/) res=-1; say "logind accepted the Suspend but the kernel started no sleep within $((SECS + 120)) s" ;;
+    *) res=$rc ;;
+    esac
 else
     res=$(python3 - "$WORDS" <<'PY'
 import ctypes, sys
@@ -175,9 +197,13 @@ PY
     fi
 fi
 ok=0
+end_line=$(cycle_end)
 case "$res" in
 0)
-    if [ "$NOS3" = 1 ] || [ "$CHECK" = 0 ]; then ok=1
+    # (review 1: only a cycle the kernel log shows: RESUMED after S3, BACK without it)
+    if [ "$NOS3" = 1 ] && [ "$end_line" != BACK ]; then verdict="(the kernel log shows no \"[sleep] BACK\" for this cycle: ${end_line:-no cycle})"
+    elif [ "$NOS3" = 0 ] && [ "$end_line" != RESUMED ]; then verdict="(the kernel log shows no \"[sleep] RESUMED\" for this cycle: ${end_line:-no cycle})"
+    elif [ "$NOS3" = 1 ] || [ "$CHECK" = 0 ]; then ok=1
     elif [ -n "$verdict" ]; then
         case $verdict in *"display check: OK"*|*"no monitor"*|*"no display driver"*) ok=1 ;; esac
     else

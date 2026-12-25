@@ -9,7 +9,10 @@
 //! back, at most [`MAX_SETS`] of them, the count starting over only after [`QUIET_US`]
 //! without an edge. When the budget is spent and the line still goes off and on, the
 //! display counts as failed (the kernel's safety net then re-initializes once, or restarts
-//! the machine during a sleep test).
+//! the machine during a sleep test) until the line has been quiet for [`QUIET_US`]: then
+//! the budget is whole again (review 1). DisplayPort's retrainings after a lost link take
+//! from the same budget ([`Watch::take_set`]), and every mode set is recorded
+//! ([`Watch::mode_set_done`]), so the state never goes stale.
 //!
 //! Plain logic over times in microseconds: host-tested in `tests/host-w27-a`.
 
@@ -79,14 +82,17 @@ pub struct Watch {
     pub last_set: u64,
     /// The bring-up (or the last mode set) failed.
     pub bring_up_failed: bool,
+    /// ... with no DisplayPort sink answering on AUX (a monitor switched off or slow to
+    /// wake: not the driver's failure; review 1).
+    pub no_sink: bool,
     /// Why it failed for good (the budget spent with the line still going off and on).
     pub failed: Option<&'static str>,
 }
 
 impl Watch {
     /// A new watch at `now` (the line `up`; `ok`: the bring-up's mode set worked).
-    pub fn start(now: u64, up: bool, ok: bool) -> Watch {
-        Watch { start: now, up, bring_up_failed: !ok, ..Watch::default() }
+    pub fn start(now: u64, up: bool, ok: bool, no_sink: bool) -> Watch {
+        Watch { start: now, up, bring_up_failed: !ok, no_sink: !ok && no_sink, ..Watch::default() }
     }
 
     /// The line changed to `up` at `now`.
@@ -94,8 +100,9 @@ impl Watch {
         if up == self.up {
             return;
         }
-        if self.last_edge != 0 && now.saturating_sub(self.last_edge) >= QUIET_US {
+        if self.last_edge.max(self.last_set) != 0 && now.saturating_sub(self.last_edge.max(self.last_set)) >= QUIET_US {
             self.sets = 0;
+            self.failed = None;
         }
         self.up = up;
         self.last_edge = now.max(1);
@@ -105,6 +112,11 @@ impl Watch {
     /// What to do at `now` (called every ~50 ms): a mode set when the line came back and
     /// stayed up [`DEBOUNCE_US`] since an edge after the last mode set, within the budget.
     pub fn poll(&mut self, now: u64) -> Action {
+        if self.failed.is_some() && self.up && now.saturating_sub(self.last_edge.max(self.last_set)) >= QUIET_US {
+            // quiet for a minute with the line up: the budget is whole again
+            self.failed = None;
+            self.sets = 0;
+        }
         if self.failed.is_some() || !self.up || self.last_edge == 0 || self.last_edge <= self.last_set {
             return Action::None;
         }
@@ -121,9 +133,30 @@ impl Watch {
         Action::ModeSet
     }
 
-    /// The outcome of a mode set [`poll`](Self::poll) asked for.
-    pub fn set_result(&mut self, ok: bool) {
+    /// A mode set for something other than an edge (DisplayPort's retraining after a lost
+    /// link) at `now`: whether the budget allows it (taken then); a spent budget is a
+    /// failure, as for edges.
+    pub fn take_set(&mut self, now: u64) -> bool {
+        if self.failed.is_some() {
+            return false;
+        }
+        if self.sets >= MAX_SETS {
+            self.failed = Some("the DisplayPort link keeps getting lost after the retrainings");
+            return false;
+        }
+        self.sets += 1;
+        self.sets_total += 1;
+        self.last_set = now.max(1);
+        true
+    }
+
+    /// Any mode set done at `now` (asked for by the watch, display-server, a reset, a
+    /// retraining): its outcome (`no_sink`: DisplayPort with no sink answering on AUX). An
+    /// edge before it is handled by it.
+    pub fn mode_set_done(&mut self, now: u64, ok: bool, no_sink: bool) {
         self.bring_up_failed = !ok;
+        self.no_sink = !ok && no_sink;
+        self.last_set = self.last_set.max(now.max(1));
     }
 
     /// The state at `now`; `pipe_ok`: the pipeline runs and drives the port (`resume::check`).
@@ -132,6 +165,12 @@ impl Watch {
             return Verdict::Failed(f);
         }
         let since = now.saturating_sub(self.start.max(self.last_edge).max(self.last_set));
+        if self.bring_up_failed && self.no_sink {
+            // DisplayPort with no sink answering (switched off, slow to wake): never a
+            // failure of the driver; the line down and steady is no monitor, else wait
+            // (the link check trains again once the sink answers)
+            return if !self.up && since >= STABLE_US { Verdict::NoMonitor } else { Verdict::Pending };
+        }
         if !pipe_ok || self.bring_up_failed {
             if now.saturating_sub(self.start.max(self.last_set)) >= PIPE_GRACE_US && (self.sets >= MAX_SETS || !self.up || self.last_edge <= self.last_set) {
                 return Verdict::Failed(if self.bring_up_failed { "the mode set failed" } else { "the pipe does not run or drive the port" });
@@ -147,4 +186,15 @@ impl Watch {
             Verdict::Pending
         }
     }
+}
+
+/// The port the picture should move to after the hot plug lines went from `before` to `now`
+/// (bit masks of ports B-D, bits 1-3) with the picture on `port`: none while `port` has its
+/// monitor; else the first port that gained one. Also after a resume, with `before` the
+/// state before the sleep (review 1: a monitor moved to another port while asleep).
+pub fn moved_to(before: u32, now: u32, port: usize) -> Option<usize> {
+    if now & (1 << port) != 0 {
+        return None;
+    }
+    (1..=3usize).find(|p| now & (1 << p) != 0 && before & (1 << p) == 0)
 }

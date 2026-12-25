@@ -15,5 +15,13 @@ HOST=$1
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
 F=$TREE/tools/remote/root/usr/local/sbin/hydra-sleep-test
 SUM=$(sha256sum "$F" | cut -d' ' -f1)
-"$TREE/tools/remote/nuc-run.sh" "${KOPT[@]}" "$HOST" "cat > /tmp/hydra-sleep-test.new && [ \$(sha256sum /tmp/hydra-sleep-test.new | cut -d' ' -f1) = $SUM ] && { [ -e /usr/local/sbin/hydra-sleep-test ] && cp /usr/local/sbin/hydra-sleep-test ~/hydra-sleep-test.old; sudo install -m 755 /tmp/hydra-sleep-test.new /usr/local/sbin/hydra-sleep-test; } && rm -f /tmp/hydra-sleep-test.new && sudo hydra-sleep-test --help | head -n 1 && command -v mcopy busctl python3" < "$F" \
+# (review 1: the upload goes into a fresh root-only directory (no other user can swap it
+# between the checksum and the install), and the tool's own --help status (2) is checked,
+# not hidden behind a pipe)
+REMOTE="t=\$(sudo mktemp -d) && sudo tee \$t/new >/dev/null && [ \"\$(sudo sha256sum \$t/new | cut -d' ' -f1)\" = $SUM ] \
+ && { [ ! -e /usr/local/sbin/hydra-sleep-test ] || cp /usr/local/sbin/hydra-sleep-test ~/hydra-sleep-test.old; } \
+ && sudo install -m 755 \$t/new /usr/local/sbin/hydra-sleep-test; r=\$?; sudo rm -rf \$t; [ \$r = 0 ] \
+ && { o=\$(sudo /usr/local/sbin/hydra-sleep-test --help 2>&1); h=\$?; printf '%s\\n' \"\$o\" | head -n 1; [ \$h = 2 ]; } \
+ && command -v mcopy busctl python3"
+"$TREE/tools/remote/nuc-run.sh" "${KOPT[@]}" "$HOST" "$REMOTE" < "$F" \
     && echo SLEEP-TEST-INSTALL-OK || { echo SLEEP-TEST-INSTALL-FAIL; exit 1; }

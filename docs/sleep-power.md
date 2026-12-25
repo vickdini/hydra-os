@@ -497,21 +497,27 @@ NAME: ...` with its register values:
 | Step | What | Why |
 |---|---|---|
 | 1 state after S3 | PWR_WELL_BIOS/DRIVER, LCPLL_CTL (and the firmware's), D_COMP, SFUSE_STRAP, SDEISR; every saved register that differs (`NAME now was old`); the ports whose buffer translations differ (`(all 0)`) | one NUC try tells exactly what S3 lost |
+| 1b PCH reset handshake | NDE_RSTWRN_OPT's handshake bit on | first, as i915's display core init does (review 1) |
 | 2 LCPLL | locked, CDCLK from it: nothing; else power-down not allowed, PLL on, lock waited for (5 ms), CDCLK back from FCLK | the WRPLL's reference and CDCLK come from it; CDCLK's frequency is left (the PCU's mailbox would be needed; logged if it differs from the firmware's) |
 | 3 power well | the driver's request, waited for (20 ms) | transcoders A-C and DDI B-E are in it; S3 lost GOP's request and the driver's |
 | 4 saved set-up | every `KEEP` register that differs written back (status bits never), the VGA plane off and the PCH reset handshake on in any case | VGA plane, watermarks, arbiter, clock gating, chicken bits, SHOTPLUG_CTL, the raw clock: what the mode set does not write |
-| 5 DDI buffer translations | ports B-E: the firmware's saved table (its swing for this board's VBT), else the Haswell PRM's defaults (9 DisplayPort levels, HDMI at 800 mV / 0 dB); read back | without them the port drives no usable signal |
+| 5 DDI buffer translations | ports B-E: the firmware's saved table (its swing for this board's VBT), else the Haswell PRM's defaults (9 DisplayPort levels, HDMI at 800 mV / 0 dB); read back: the current port's table wrong is a failed step (`PORT C'S TABLE READ BACK WRONG`, the try again) | without them the port drives no usable signal |
 | 6 hot plug detect | SHOTPLUG_CTL's enables for B-D, old status cleared | |
-| 7 DP++ adapter (HDMI on C/D) / DP sink | the type 2 adapter's TMDS output enable (I2C 0x40, offset 0x20) read and turned on if off; for DisplayPort the DPCD read again | the adapter lost power in S3 |
-| 8 mode set | the stale pipeline off, then the full mode set of the current mode on the current port with the surface shown at the suspend (DisplayPort: link training) | |
+| 7 DP++ adapter (HDMI on C/D) / DP sink | the type 2 adapter's TMDS output enable (I2C 0x40, offset 0x20) read and turned on if off; for DisplayPort the DPCD read again (`no sink answers on AUX` noted) | the adapter lost power in S3 |
+| 8 mode set | the stale pipeline off, then the full mode set of the current mode on the current port with the surface shown at the suspend (DisplayPort: link training); an X-tiled picture gets its tiling and offset back after it | |
 | 9 check | PIPECONF's state, frames counted in 50 ms, the scan line moving, the port's buffer active (DDI_BUF_CTL not idle), the plane on | what the driver can see (HDMI gives no feedback from the monitor) |
 
-A failed step 2/3 or a failed check: the whole sequence once more after 200 ms. The end:
-`[intel-gpu] resume: the pipeline runs in N ms; monitors on ports ... port C has its
-monitor` (or `FAILED ...`). The driver answers 0 either way: a driver started afresh after
-S3 would find no pipeline to take over and leave the screen dark for good; the hot plug
-watch and the kernel's display check go on from the logged state. A driver started afresh
-(no snapshot of the firmware's state) uses the PRM's default buffer translations.
+A failed step 2/3/5 or a failed check: the whole sequence once more after 200 ms
+(`resume::bring_up`, host-tested with the register model: the order, the retry, the stuck
+buffer translations, DisplayPort without a sink). The end: `[intel-gpu] resume: the
+pipeline runs in N ms (T tries); monitors on ports ..., before ..., port C has its
+monitor` (or `FAILED ...`, or `no DisplayPort sink answers`). The monitors are compared with
+the state before the sleep: a monitor moved to another port while asleep gets the picture
+there (review 1). The driver answers 0 either way: a driver started afresh after S3 finds
+no pipeline running and exits, so it would leave the screen dark for good; the hot plug
+watch and the kernel's display check go on from the logged state (and the kernel counts a
+display driver gone after the wake as a failure: 12.4). The PRM's default buffer
+translations are used when the snapshot found the port's table all zero.
 
 ### 12.3 Hot plug: debounced, bounded (`watch.rs`)
 
@@ -519,14 +525,22 @@ The current port's hot plug edges go to a watch: a mode set (step 7-9 of the tab
 current mode) only after the line came back and stayed up 1 s, at most 3 of them; the count
 starts over only after 60 s without an edge. When the budget is spent and the line still
 goes off and on: `[intel-gpu] display: the monitor's hot plug line keeps going off and on
-after the mode sets ...` and no more mode sets (no loop). DisplayPort's training after a
-replug goes the same way (it was immediate before). Each edge: `hot plug: monitors on ports
-... port C edges N since the last start/resume, mode sets M`.
+after the mode sets ...` and no more mode sets (no loop) until the line has been quiet for
+60 s (a replug later, or the line up and steady: the budget is whole again; review 1).
+DisplayPort's training after a replug goes the same way (it was immediate before), and so
+do its retrainings after a lost link. Which kind of link the port has now (a DP sink on
+AUX or HDMI) and its EDID are read at the debounced mode set, not on every edge. Every
+mode set (display-server's, a reset, a retraining) records its outcome, so the state never
+goes stale. Each edge: `hot plug: monitors on ports ... port C edges N since the last
+start/resume, mode sets M`.
 
 The display's state (`MSG_POWER_DISPLAY` 0, `[intel-gpu] display state: ...` when it changes):
 **Ok** (pipe ok and the line up and steady for 3 s), **NoMonitor** (the line down and steady
 3 s: switched off or unplugged, not a failure), **Pending**, **Failed** (the budget spent with
-the line still flapping, or the pipe not running 2 s after the start/last mode set).
+the line still flapping, or the pipe not running 2 s after the start/last mode set). A
+DisplayPort mode set that failed with no sink answering on AUX (a monitor switched off or
+slow to wake) is never Failed: Pending, or NoMonitor once the line is down and steady; the
+link check trains again when the sink answers (review 1).
 
 ### 12.4 The display check and its safety net (kernel, `arch/sleep.rs`)
 
@@ -536,12 +550,17 @@ Test words (also for `hydra-sleep-test`):
   day"; status B's AIE) is set just before S3 and RTC_EN is set in PM1 enable next to the
   power button's: the alarm wakes the machine. After the wake both are off again;
   `platform back: ...; RTC alarm was set for HH:MM:SS: woken by the RTC alarm` (RTC_STS).
-- `displaycheck=S` (1..600): after the drivers' resume a kernel task asks intel-gpu every
-  second for the display's state. Ok / no monitor / no display driver to ask (VMs):
-  `[sleep] display check: OK ...`. Not within S s (or Failed): `the display did not come back
-  within S s (...): one full re-init` (`MSG_POWER_DISPLAY` 1: the whole bring-up), then S s
-  more; still not: `[sleep] display check: still no display S s after the re-init (...):
-  RESTARTING the machine` and `power::reboot` (pool commit, the boot log written). A new
+- `displaycheck=S` (5..600; less counts as 5: Ok needs 3 s steady): after the drivers'
+  resume a kernel task asks intel-gpu every second for the display's state. Ok / no
+  monitor / no display driver to ask (VMs): `[sleep] display check: OK ...`. Not within S s
+  (or Failed): `the display did not come back within S s (...): one full re-init`
+  (`MSG_POWER_DISPLAY` 1: the whole bring-up), then S s more (a failure after the re-init
+  also waits for the end of them); still not: `[sleep] display check: still no display S s
+  after the re-init (...): RESTARTING the machine` and the restart (pool commit, the boot
+  log written, at most 10 s for the check's own write; no "remove the stick" prompt in a
+  live session: nobody is at the dark screen). intel-gpu there before the sleep and gone
+  after it (it ended, or the supervisor started it afresh and the fresh one found no
+  pipeline) is a failure, not "nothing to check" (`... is gone now ...`; review 1). A new
   sleep is refused while the check runs.
 - `displayfail` / `displayfail=once`: the check acts as if the display did not come back,
   every time (the restart path's test) or only the first time (the re-init path's).
@@ -549,8 +568,11 @@ Test words (also for `hydra-sleep-test`):
 The boot log on the EFI partition (`\logs\bootNNN.txt`) is now also written right after
 the pool commit before the drivers suspend (a machine that never wakes leaves everything up
 to `suspending to RAM`; the `entering S3` line itself comes after the disks are suspended
-and stays in the memory log, which the next warm start saves), after the wake, after a
-re-init and before a safety-net restart.
+and stays in the memory log, which the next warm start saves), after the display check
+(not before it: a disk slow after the wake must not hold the check up) and before a
+safety-net restart. The log writer no longer stops for good when the boot stick is
+missing for a moment after the wake (the USB driver restarting): it writes again later, to
+the stick's new disk entry when the partition (its GUID, start and size) is the same.
 
 ### 12.5 `hydra-sleep-test` (the lead's test over SSH)
 
@@ -567,7 +589,12 @@ the cycle's `[sleep]` and `[intel-gpu]` lines (dmesg), the wake reason, `display
 and `RESULT: PASS|FAIL`, and appends everything to `/var/log/hydra-sleep-test.log` and
 `\logs\sleeptst.txt` on the EFI partition (written before the sleep too, then synced).
 `--shot`: `hydra-shot` pictures before and after (`/var/lib/hydra-sleep-test/*.png`),
-compared. Exit status 0 on PASS.
+compared. Exit status 0 on PASS. PASS needs the kernel log to show this cycle's end
+(`[sleep] RESUMED` after S3, `[sleep] BACK` with `--nos3`): logind answers before the
+kernel sleeps, so its answer alone proves nothing. With `--logind` the words file
+(`/run/hydra/sleep-words`) is removed when the tool ends in any way, and hydra-logind
+deletes it once it has read it: words left behind never reach the next ordinary sleep.
+`--check` is 0 (no check) or 5..600. (Review 1.)
 
 ### 12.6 ACPI tables and AML
 

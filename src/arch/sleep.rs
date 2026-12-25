@@ -295,6 +295,8 @@ fn run(opts: &SleepOptions) -> i64 {
     PHASE.store(POWER_PHASE_SUSPENDING, Ordering::SeqCst);
     let drivers = crate::task::supervisor::sleep_drivers();
     let names: Vec<&str> = drivers.iter().map(|d| d.0).collect();
+    // w27-a review 1: the display driver was there (its absence after the wake is a failure)
+    let had_display = names.iter().any(|n| *n == DISPLAY_DRIVER);
     let mut done: Vec<(&'static str, u32, DriverAnswer)> = Vec::new();
     for i in acpi_s5::suspend_order(&names) {
         let (name, ep, _) = drivers[i];
@@ -380,21 +382,26 @@ fn run(opts: &SleepOptions) -> i64 {
     let r = finish(if slept || opts.no_s3 { 0 } else { EIO });
     // w27-a: the log onto the EFI partition again, and the display check (`displaycheck=S`)
     if slept {
-        display_check_start(opts.display_check.unwrap_or(0), opts.display_fail);
+        display_check_start(opts.display_check.unwrap_or(0), opts.display_fail, had_display);
     }
     r
 }
 
 // w27-a begin: the display check after the wake and its safety net
-/// The check's time limit (s; 0: only the log write) and its test word, for the task.
-static CHECK: Mutex<Option<(u32, acpi_s5::DisplayFail)>> = Mutex::new(None);
+/// The check's time limit (s; 0: only the log write), its test word, and whether the
+/// display driver was there before the sleep, for the task.
+static CHECK: Mutex<Option<(u32, acpi_s5::DisplayFail, bool)>> = Mutex::new(None);
+/// The display driver the check asks (its supervisor name).
+const DISPLAY_DRIVER: &str = "intel_gpu";
+/// A log write the check started is running ([`write_log_bounded`]).
+static LOG_WRITING: AtomicBool = AtomicBool::new(false);
 /// The display check runs (no new sleep meanwhile).
 static CHECKING: AtomicBool = AtomicBool::new(false);
 
 /// Starts the task that writes the log onto the EFI partition and, with a limit, checks
 /// that the display came back ([`display_check_task`]).
-fn display_check_start(limit_s: u32, fail: acpi_s5::DisplayFail) {
-    *CHECK.lock() = Some((limit_s, fail));
+fn display_check_start(limit_s: u32, fail: acpi_s5::DisplayFail, had_display: bool) {
+    *CHECK.lock() = Some((limit_s, fail, had_display));
     CHECKING.store(true, Ordering::SeqCst);
     crate::task::spawn("sleep-display", display_check_task, crate::task::TaskPriority::High);
 }
@@ -417,26 +424,33 @@ fn display_ask(ep: u32, op: u64) -> Option<i64> {
 /// button). Without a display driver that can answer (VMs) there is nothing to check.
 fn display_check_task() {
     use acpi_s5::{DisplayAnswer, DisplayNext};
-    let (limit_s, fail) = CHECK.lock().take().unwrap_or((0, acpi_s5::DisplayFail::No));
-    crate::arch::bootlog::write_now();
+    let (limit_s, fail, had) = CHECK.lock().take().unwrap_or((0, acpi_s5::DisplayFail::No, false));
     if limit_s == 0 {
+        crate::arch::bootlog::write_now();
         CHECKING.store(false, Ordering::SeqCst);
         crate::task::exit();
     }
-    let ep = crate::task::supervisor::sleep_drivers().iter().find(|d| d.0 == "intel_gpu").map(|d| d.1);
+    // (review 1: the check first, the log write after it: a disk slow after the wake must
+    // not hold the check and its restart up)
+    let display_ep = || crate::task::supervisor::sleep_drivers().iter().find(|d| d.0 == DISPLAY_DRIVER).map(|d| d.1);
+    let mut ep = display_ep();
+    let mut told_gone = false;
     let limit_ms = limit_s as u64 * 1000;
     let mut second = false;
     let mut t0 = super::pit::now_ns();
     let start = t0;
     let mut asked = 0u32;
     loop {
-        let ans = match ep {
-            None => DisplayAnswer::NoCheck,
-            Some(ep) => match display_ask(ep, 0) {
-                Some(s) => acpi_s5::display_answer(s),
-                None => DisplayAnswer::Pending,
-            },
-        };
+        // (looked up again each time: the supervisor may have started the driver afresh)
+        if ep.is_none() && had {
+            ep = display_ep();
+        }
+        let status = ep.and_then(|e| display_ask(e, 0));
+        let ans = acpi_s5::display_answer_of(ep.is_some(), had, status);
+        if ep.is_none() && had && !told_gone {
+            crate::kprintln!("[sleep] display check: {} was there before the sleep and is gone now (it ended, or was started afresh and found no pipeline): the display counts as not back", DISPLAY_DRIVER);
+            told_gone = true;
+        }
         asked += 1;
         let forced = match fail {
             acpi_s5::DisplayFail::No => "",
@@ -463,27 +477,48 @@ fn display_check_task() {
                 crate::kprintln!("[sleep] display check: the display did not come back within {} s ({:?}{}): one full re-init", limit_s, ans, forced);
                 let r = match ep {
                     Some(ep) => display_ask(ep, 1).map_or(String::from("no answer"), |s| alloc::format!("answer {}", s)),
+                    None if had => String::from("the display driver is gone: nothing to re-init"),
                     None => {
                         let _ = crate::ipc::screen::redraw_after_sleep(true);
                         String::from("no display driver: the desktop asked to draw again")
                     }
                 };
                 crate::kprintln!("[sleep] display check: re-init done ({}); checking again for {} s", r, limit_s);
-                crate::arch::bootlog::write_now();
                 second = true;
                 t0 = super::pit::now_ns();
             }
             DisplayNext::Restart => {
                 crate::kprintln!("[sleep] display check: still no display {} s after the re-init ({:?}{}): RESTARTING the machine", limit_s, ans, forced);
                 CHECKING.store(false, Ordering::SeqCst);
-                crate::arch::bootlog::write_now();
-                super::power::reboot();
+                // (at most 10 s for the log: the restart is the point; `at_power` writes
+                // again with its own short limit)
+                write_log_bounded(10_000);
+                super::power::reboot_unattended();
             }
         }
     }
-    crate::arch::bootlog::write_now();
     CHECKING.store(false, Ordering::SeqCst);
+    crate::arch::bootlog::write_now();
     crate::task::exit();
+}
+
+/// Writes the log onto the EFI partition from a task of its own, waiting at most `ms` for
+/// it (a disk call can take up to a minute).
+fn write_log_bounded(ms: u64) {
+    if LOG_WRITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    fn task() {
+        crate::arch::bootlog::write_now();
+        LOG_WRITING.store(false, Ordering::SeqCst);
+        crate::task::exit();
+    }
+    crate::task::spawn("sleep-log", task, crate::task::TaskPriority::High);
+    let mut waited = 0;
+    while LOG_WRITING.load(Ordering::SeqCst) && waited < ms {
+        crate::task::sleep_ms(50);
+        waited += 50;
+    }
 }
 // w27-a end
 

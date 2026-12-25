@@ -1430,3 +1430,10 @@ sysfs. Design and results: `docs/sleep-power.md` section 12.
   - `tests/sleep/vm-sleep.sh`: modes `rtc`, `net`; the tag from the tree's name; the wait for
     the shell's `suspend` answer is `SHELL_DONE` (it matched usb-printer's "error -110").
 - New: `tests/host-w27-a` (resume/watch against host-w14-i's register model, the words and sums).
+- Review 1 (also with `w27-a` markers): `src/arch/power.rs` (`reboot_unattended`: no live-stick
+  prompt on the safety net's restart), `src/arch/bootlog.rs` (`write_out`: the boot partition
+  missing for a moment is a later try, not a stop; the same partition on a new disk entry is
+  written there), `userland/hydra-logind/hydra-logind.c` (`sleep_words` deletes
+  `/run/hydra/sleep-words` after reading it), `resume::bring_up` + `resume::Driver` (the
+  bring-up as one host-tested sequence), `watch::moved_to`, `Watch::{take_set, mode_set_done}`,
+  `acpi_s5::{display_answer_of, DISPLAY_CHECK_MIN_S}`.

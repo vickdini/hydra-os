@@ -2209,7 +2209,9 @@ static void start_sleep(void) {
 }
 
 /* The test words for the kernel: /run/hydra/sleep-words when root's and not writable by
- * others (tests: "fail=ahci_driver", "nos3"). */
+ * others (tests: "fail=ahci_driver", "nos3"). w27-a review 1: used once (deleted after
+ * the read): words left behind by a test that was stopped must not reach the next
+ * ordinary sleep. */
 static void sleep_words(char *out, size_t len) {
     out[0] = 0;
     struct stat st;
@@ -2224,6 +2226,7 @@ static void sleep_words(char *out, size_t len) {
                 *c = ' ';
     }
     close(fd);
+    unlink("/run/hydra/sleep-words");
 }
 
 /* The sleep itself: the files committed, then the kernel's suspend (returns after the

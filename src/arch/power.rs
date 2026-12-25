@@ -130,6 +130,10 @@ fn commit_task() {
 /// says; Enter is not needed then). A task watches the stick ([`watch_stick`]) so that a
 /// disk call that hangs never holds the prompt up.
 fn remove_stick_prompt(restart: bool) {
+    // w27-a review 1: the sleep test's safety net restarts with nobody at the (dark) screen
+    if UNATTENDED.load(Ordering::SeqCst) {
+        return;
+    }
     if !crate::compat::linux::live::is_live() || !crate::task::is_active() || crate::arch::bootdisk::info().boot_part.is_none() {
         return;
     }
@@ -722,6 +726,19 @@ fn efi_cold_reset() {
 #[cfg(not(target_os = "uefi"))]
 fn efi_cold_reset() {}
 // w19-c end
+
+// w27-a begin
+/// The restart is the sleep test's safety net ([`reboot_unattended`]): no prompt waits.
+static UNATTENDED: AtomicBool = AtomicBool::new(false);
+
+/// A restart nobody waits at the screen for (the display did not come back after a sleep):
+/// as [`reboot`], without the live session's "remove the stick, press Enter" prompt (the
+/// stick stays in: the machine starts from it again).
+pub fn reboot_unattended() -> ! {
+    UNATTENDED.store(true, Ordering::SeqCst);
+    reboot()
+}
+// w27-a end
 
 /// Commits the pool, writes the boot log and restarts the machine: the FADT's reset
 /// register, the keyboard controller, the chipset's reset port 0xCF9, then the firmware.

@@ -16,9 +16,10 @@
 //! everything GOP set up works) the registers of [`KEEP`] and the DDI buffer translations
 //! are read ([`snapshot`]); after the wake they are compared with what S3 left (each
 //! difference is logged: one NUC try tells which registers the sleep lost) and written
-//! back ([`prepare`]). A driver started afresh after a failed resume has no snapshot of the
-//! firmware's state (it reads what S3 left): then the buffer translations come from the
-//! Haswell PRM's default tables ([`DEFAULT_BUF_TRANS`]).
+//! back ([`prepare`]). When the snapshot found the port's buffer translations all zero, the
+//! Haswell PRM's default tables are used ([`DEFAULT_BUF_TRANS`]). A driver started afresh
+//! after S3 finds no pipeline running and exits (nothing to take over): the kernel's
+//! display check counts a display driver gone after the wake as a failure.
 //!
 //! Everything is plain logic over the probe's [`Hw`] trait (host-tested in
 //! `tests/host-w27-a` against the register model of `tests/host-w14-i`).
@@ -159,6 +160,10 @@ pub enum Step {
     Lcpll,
     /// The display power well did not come on.
     PowerWell,
+    /// The current port's DDI buffer translations did not read back as written (review 1:
+    /// the suspected cause of the NUC's dark screen: a failed step, so the bring-up tries
+    /// again).
+    BufTrans,
 }
 
 /// A step's log line, prefixed with its number and name.
@@ -515,10 +520,98 @@ pub fn check_line(c: &Check, port: usize, kind: Kind) -> String {
 /// LCPLL, the power well, the saved set-up, the buffer translations, hot plug.
 pub fn prepare(hw: &mut dyn Hw, snap: &Snapshot, port: usize, log: &mut Vec<String>) -> Result<(), Step> {
     diff(hw, snap, log);
+    // (review 1: the PCH reset handshake first, as i915's display core init does)
+    pch_handshake(hw, log);
     lcpll(hw, snap, log)?;
     power_well(hw, log)?;
     restore(hw, snap, log);
-    buf_trans(hw, snap, port, log);
+    if !buf_trans(hw, snap, port, log) {
+        log.push(format!("resume step 5 DDI buffer translations: PORT {}'S TABLE READ BACK WRONG: the step failed", (b'A' + port as u8) as char));
+        return Err(Step::BufTrans);
+    }
     hot_plug(hw, log);
     Ok(())
+}
+
+/// Step 1b: the PCH reset handshake on (NDE_RSTWRN_OPT), before the clocks and the power
+/// well.
+pub fn pch_handshake(hw: &mut dyn Hw, log: &mut Vec<String>) {
+    let before = hw.mmio_r32(NDE_RSTWRN_OPT);
+    if before & RESET_PCH_HANDSHAKE == 0 {
+        hw.mmio_w32(NDE_RSTWRN_OPT, before | RESET_PCH_HANDSHAKE);
+    }
+    log.push(format!("resume step 1b PCH reset handshake: NDE_RSTWRN_OPT {:#x} -> {:#x}", before, hw.mmio_r32(NDE_RSTWRN_OPT)));
+}
+
+// w27-a review 1: the whole bring-up as one host-testable sequence
+/// What the bring-up needs from the driver besides the registers (the driver; a register
+/// model in the host tests).
+pub trait Driver {
+    fn hw(&mut self) -> &mut dyn Hw;
+    /// Step 7: the DP++ adapter's output enable (HDMI on a DP++ socket) or the DisplayPort
+    /// sink's DPCD again; whether a sink answered (HDMI: always true: no feedback).
+    fn sink(&mut self, log: &mut Vec<String>) -> bool;
+    /// Step 8: the full mode set of the current mode on the current port.
+    fn mode_set(&mut self) -> Result<(), crate::modeset::SetErr>;
+    /// What step 8 sets (for its log line).
+    fn target(&self) -> String;
+    fn pause_ms(&mut self, ms: u64);
+    /// A log line, at once (a hang half way still leaves the steps before it).
+    fn emit(&mut self, line: &str);
+}
+
+/// The bring-up's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// The pipeline runs and drives the port.
+    pub ok: bool,
+    /// Tries made.
+    pub tries: u32,
+    /// The last try failed with no DisplayPort sink answering.
+    pub no_sink: bool,
+}
+
+/// Pause between two tries.
+pub const RETRY_PAUSE_MS: u64 = 200;
+
+/// Steps 1-9, at most `tries` times (a failed step or a failed check: again after
+/// [`RETRY_PAUSE_MS`]); every line prefixed `WHY (try N): `.
+pub fn bring_up(d: &mut dyn Driver, snap: &Snapshot, port: usize, kind: Kind, why: &str, tries: u32) -> Outcome {
+    let mut out = Outcome { ok: false, tries: 0, no_sink: false };
+    for attempt in 1..=tries.max(1) {
+        out.tries = attempt;
+        let mut log = Vec::new();
+        let prep = prepare(d.hw(), snap, port, &mut log);
+        for l in log.drain(..) {
+            d.emit(&format!("{} (try {}): {}", why, attempt, l));
+        }
+        match prep {
+            Err(e) => {
+                d.emit(&format!("{} (try {}): FAILED at {:?}", why, attempt, e));
+                out.ok = false;
+                out.no_sink = false;
+            }
+            Ok(()) => {
+                let answered = d.sink(&mut log);
+                let t0 = d.hw().now_us();
+                let r = d.mode_set();
+                let dt = d.hw().now_us().saturating_sub(t0);
+                log.push(format!("resume step 8 mode set: {}: {:?} in {} us", d.target(), r, dt));
+                let c = check(d.hw(), port, 50_000);
+                log.push(format!("resume step 9 check: {}", check_line(&c, port, kind)));
+                for l in log.drain(..) {
+                    d.emit(&format!("{} (try {}): {}", why, attempt, l));
+                }
+                out.ok = r.is_ok() && c.ok();
+                out.no_sink = !out.ok && kind == Kind::Dp && !answered;
+            }
+        }
+        if out.ok {
+            break;
+        }
+        if attempt < tries {
+            d.pause_ms(RETRY_PAUSE_MS);
+        }
+    }
+    out
 }

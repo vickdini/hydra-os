@@ -513,10 +513,22 @@ fn write_out(end: &str, last: bool, wait_ms: u64) -> bool {
     let t = t.as_mut().unwrap();
     // The disk the drivers have under that index must still hold the boot partition where
     // it was (a stick replaced by another disk must never get the log)
-    if boot_partition() != Some((t.disk, t.part_start, t.part_len)) {
-        crate::kprintln!("[bootlog] the boot partition is not where it was: no more log writes");
-        STOPPED.store(true, Ordering::Release);
-        return false;
+    match boot_partition() {
+        Some(p) if p == (t.disk, t.part_start, t.part_len) => {}
+        // w27-a review 1: not there right now (a USB driver restarting after a wake finds
+        // the stick again under a new disk entry): later, not never
+        None => return false,
+        // the same partition (its GUID, start and size) on the disk entry of the stick found
+        // again: written there
+        Some((idx, start, len)) if start == t.part_start && len == t.part_len => {
+            crate::kprintln!("[bootlog] the boot partition is on disk {} now (was {}): writing there", idx, t.disk);
+            t.disk = idx;
+        }
+        Some(_) => {
+            crate::kprintln!("[bootlog] the boot partition is not where it was: no more log writes");
+            STOPPED.store(true, Ordering::Release);
+            return false;
+        }
     }
     let Some((body, h)) = snapshot() else { return false };
     // wave11 GH: the start number first (which file is the newest, and which the next start
