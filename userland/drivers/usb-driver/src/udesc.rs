@@ -288,13 +288,23 @@ pub fn pow2_buffer(size: usize) -> usize {
 /// packet, so an HCI event of exactly a multiple of 16 bytes on the RTL8821CU's event
 /// endpoint (no zero-length packet follows it) stayed in its transfer until the next event
 /// (Linux's btusb queues one packet per transfer for the same reason). Bulk queues keep at
-/// least 512 bytes.
+/// least 512 bytes. The length is a whole number of packets (review 1: a power of two above
+/// a 10-byte packet size made a 16-byte transfer of two packets); the buffers themselves are
+/// [`in_stride`] apart.
 pub fn in_buffer(size: usize, mps: usize, interrupt: bool) -> usize {
     if interrupt {
-        size.max(mps).clamp(8, 65536).next_power_of_two()
+        let mps = mps.clamp(1, 1024 * 3);
+        let packets = size.max(1).div_ceil(mps).clamp(1, 65536 / mps);
+        packets * mps
     } else {
         pow2_buffer(size.max(mps))
     }
+}
+
+/// w27-f review 1: the distance between an IN queue's buffers for transfers of `len` bytes:
+/// a power of two, so that buffers aligned to it never cross a 64 KiB boundary (xHCI).
+pub fn in_stride(len: usize) -> usize {
+    len.clamp(8, 65536).next_power_of_two()
 }
 
 /// Devices that start as a USB "CD-ROM" with their Windows driver and switch to their real

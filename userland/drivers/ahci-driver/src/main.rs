@@ -130,6 +130,10 @@ const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
 const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61; // w27-f
+/// w27-f: vectored writes go out as queued commands (off: boot word `noncqwrite`).
+static NCQ_WRITE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// w27-f test hook: the queued batch that counts this down to 0 fails (0: off).
+static FAIL_Q: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 // DMA memory layout: the command list (32 headers of 32 bytes, 1 KiB aligned), the
 // received-FIS area (256 bytes, 256-byte aligned), the command tables of the 32 slots
@@ -385,6 +389,22 @@ impl Disk {
         h.port_write(p, PX_IE, if self.irq.is_some() { IS_DHRS | IS_PSS | IS_SDBS | IS_ERRORS } else { 0 });
         h.port_write(p, PX_CMD, h.port_read(p, PX_CMD) | CMD_ST);
         Ok(())
+    }
+
+    /// w27-f: recovery after a failed or timed-out queued command: the engine stopped (its
+    /// outstanding commands dropped) and always a COMRESET. A failed NCQ command leaves the
+    /// device in an error state where it aborts every command until log page 10h is read
+    /// or the link is reset (SATA 3.x 13.6.3.2); [`Disk::recover`] reset the link only
+    /// when the device stayed busy, so the redo of the batch failed too.
+    fn recover_queued(&mut self) {
+        self.recoveries += 1;
+        let _ = self.stop();
+        if !self.comreset() {
+            println!("[ahci-driver] port {}: the link did not come back after the reset", self.port);
+        }
+        if let Err(e) = self.start() {
+            println!("[ahci-driver] port {} did not come back after an error: {}", self.port, e);
+        }
     }
 
     /// Recovers the port after a failed or timed-out command: stops it, clears the
@@ -804,42 +824,66 @@ impl Disk {
     }
 
     /// Reads (`write` false) the runs `[block, count, window offset]` into `window`, or
-    /// writes them from it: all in flight at once as queued commands when the disk has NCQ
-    /// (each run in the bounce buffer at its window offset), otherwise one after the other. A
-    /// queued command that fails is redone without queueing after the port is recovered (a
-    /// write is the same data again).
+    /// writes them from it: as queued commands when the disk has NCQ, as many at once as it
+    /// has slots for (each run in the bounce buffer at its window offset), otherwise one
+    /// after the other. After a queued command failed or timed out the link is reset (an
+    /// NCQ error leaves the device refusing every command until its error log is read or
+    /// the link is reset) and the batch and the rest are done one by one (a write is the
+    /// same data again). Queued writes are off with the boot word `noncqwrite` (w27-f).
     fn readv(&mut self, runs: &[[u64; 3]], window: &mut [u8], write: bool) -> Result<(), &'static str> {
-        let spb = self.sectors_per_block();
-        if self.ncq_slots >= runs.len() && runs.len() > 1 {
-            let mut mask = 0u32;
-            for (tag, r) in runs.iter().enumerate() {
-                let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
-                let sectors = count as u64 * spb;
-                if write {
-                    unsafe { core::ptr::copy_nonoverlapping(window[off..].as_ptr(), self.at(BUF_OFF + off), count * BLOCK) };
-                    self.build_slot(tag, ATA_WRITE_FPDMA_QUEUED, block * spb, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Write);
-                } else {
-                    self.build_slot(tag, ATA_READ_FPDMA_QUEUED, block * spb, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Read);
-                }
-                mask |= 1 << tag;
+        let mut i = 0;
+        let queue = self.ncq_slots > 1 && (!write || NCQ_WRITE.load(Ordering::Relaxed));
+        while queue && runs.len() - i >= 2 {
+            let n = (runs.len() - i).min(self.ncq_slots);
+            if !self.queued_batch(&runs[i..i + n], window, write) {
+                break;
             }
-            if self.issue_queued(mask).is_ok() {
-                if !write {
-                    for r in runs {
-                        let (off, len) = (r[2] as usize, r[1] as usize * BLOCK);
-                        unsafe { core::ptr::copy_nonoverlapping(self.at(BUF_OFF + off), window[off..].as_mut_ptr(), len) };
-                    }
-                }
-                return Ok(());
-            }
-            println!("[ahci-driver] a queued {} failed; resetting the port and going on without queueing", if write { "write" } else { "read" });
-            self.recover();
+            i += n;
         }
-        for r in runs {
+        for r in &runs[i..] {
             let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
             self.blocks(block, count, &mut window[off..], write)?;
         }
         Ok(())
+    }
+
+    /// One batch of [`Disk::readv`] (at most `ncq_slots` runs) as queued commands: `false`
+    /// if it failed (the link was reset, nothing of the batch counts as done).
+    fn queued_batch(&mut self, runs: &[[u64; 3]], window: &mut [u8], write: bool) -> bool {
+        let spb = self.sectors_per_block();
+        // (w27-f test hook: fw_cfg opt/hydra/ahci `failq=N`: the Nth queued write batch gets
+        // one command past the disk's end, which the disk refuses: the recovery path)
+        let inject = write && FAIL_Q.load(Ordering::Relaxed) != 0 && FAIL_Q.fetch_sub(1, Ordering::Relaxed) == 1;
+        let mut mask = 0u32;
+        for (tag, r) in runs.iter().enumerate() {
+            let (block, count, off) = (r[0], r[1] as usize, r[2] as usize);
+            let sectors = count as u64 * spb;
+            let lba = if inject && tag == 0 { self.sectors } else { block * spb };
+            if write {
+                unsafe { core::ptr::copy_nonoverlapping(window[off..].as_ptr(), self.at(BUF_OFF + off), count * BLOCK) };
+                self.build_slot(tag, ATA_WRITE_FPDMA_QUEUED, lba, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Write);
+            } else {
+                self.build_slot(tag, ATA_READ_FPDMA_QUEUED, lba, sectors as u16, count * BLOCK, Data::Bounce(off), Dir::Read);
+            }
+            mask |= 1 << tag;
+        }
+        if self.issue_queued(mask).is_ok() {
+            if !write {
+                for r in runs {
+                    let (off, len) = (r[2] as usize, r[1] as usize * BLOCK);
+                    unsafe { core::ptr::copy_nonoverlapping(self.at(BUF_OFF + off), window[off..].as_mut_ptr(), len) };
+                }
+            }
+            return true;
+        }
+        println!(
+            "[ahci-driver] a queued {} of {} runs failed{}; resetting the link and going on without queueing",
+            if write { "write" } else { "read" },
+            runs.len(),
+            if inject { " (injected: failq)" } else { "" }
+        );
+        self.recover_queued();
+        false
     }
 
     /// Issues the queued commands of the slots in `mask` and waits for all of them.
@@ -1025,6 +1069,15 @@ impl hydra_rt::blockunits::DiskSet for Set {
 /// Driver entry point: takes over the adapter, finds the disks, and serves block requests
 /// (units: see `hydra_rt::blockunits`).
 fn main(args: &[&str]) {
+    // w27-f: `noncqwrite` (boot word): writes one by one; `failq=N` (fw_cfg opt/hydra/ahci,
+    // tests): the Nth queued batch fails
+    if args.iter().any(|a| *a == "noncqwrite") {
+        NCQ_WRITE.store(false, Ordering::Relaxed);
+        println!("[ahci-driver] queued writes off (boot word noncqwrite)");
+    }
+    if let Some(n) = arg(args, "failq") {
+        FAIL_Q.store(n, Ordering::Relaxed);
+    }
     let Some(abar) = arg(args, "abar") else {
         println!("[ahci-driver] no adapter given (abar=...)");
         return;
@@ -1176,7 +1229,8 @@ fn main(args: &[&str]) {
         MSG_BLOCK_READ | MSG_BLOCK_WRITE => {
             let (block, count, offset) = (msg.args[0], msg.args[1] as usize, msg.args[2] as usize);
             let write = msg.label as u32 == MSG_BLOCK_WRITE;
-            if count == 0 || offset % BLOCK != 0 || offset + count * BLOCK > WINDOW_SIZE {
+            let end = count.checked_mul(BLOCK).and_then(|b| b.checked_add(offset)); // w27-f
+            if count == 0 || offset % BLOCK != 0 || end.map_or(true, |e| e > WINDOW_SIZE) {
                 return reply(EINVAL, 0);
             }
             let (d, at) = match units.map(msg.args[3], block, count as u64, write, &set) {
@@ -1210,7 +1264,9 @@ fn main(args: &[&str]) {
                     *v = u64::from_le_bytes(window[at..at + 8].try_into().unwrap());
                 }
                 let (block, count, offset) = (r[0], r[1] as usize, r[2] as usize);
-                if count == 0 || offset % BLOCK != 0 || offset + count * BLOCK > BLOCK_READV_TABLE {
+                // (w27-f: checked: the counts come from the caller)
+                let end = count.checked_mul(BLOCK).and_then(|b| b.checked_add(offset));
+                if count == 0 || offset % BLOCK != 0 || end.map_or(true, |e| e > BLOCK_READV_TABLE) {
                     return reply(EINVAL, 0);
                 }
                 match units.map(msg.args[1], block, count as u64, write, &set) {

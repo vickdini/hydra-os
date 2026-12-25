@@ -1590,6 +1590,13 @@ impl Mm {
         if end <= page + PAGE_SIZE || crate::memory::frame_allocator::memory_low() {
             return;
         }
+        // (review 1, f9: while a control group has a memory.max, none: pages mapped ahead
+        // count for the group, and one near its limit could be OOM-killed for pages it
+        // never touched)
+        #[cfg(target_os = "uefi")]
+        if crate::compat::linux::cgroup::MEM_LIMITED.load(Ordering::Relaxed) {
+            return;
+        }
         let mut p = page + PAGE_SIZE;
         let mut added = 0u64;
         let t0 = around_clock();

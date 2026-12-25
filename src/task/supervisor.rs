@@ -263,6 +263,17 @@ fn ahci_args() -> Option<Vec<String>> {
     crate::arch::pci::enable_bus_mastering(&dev);
     let mut args = alloc::vec![alloc::format!("abar={:#x}", abar)];
     args.extend(crate::arch::bootdisk::driver_arg());
+    // w27-f: boot word `noncqwrite` (queued writes off); QEMU's fw_cfg opt/hydra/ahci words
+    // for the driver's tests (`failq=N`)
+    if crate::arch::bootopts::say(&[b"noncqwrite"]) {
+        args.push(alloc::string::String::from("noncqwrite"));
+    }
+    let mut cfg = [0u8; 64];
+    if let Some(n) = crate::arch::fwcfg::read_file_into("opt/hydra/ahci", &mut cfg) {
+        if let Ok(t) = core::str::from_utf8(&cfg[..n]) {
+            args.extend(t.split_whitespace().filter(|w| w.starts_with("failq=")).map(alloc::string::String::from));
+        }
+    }
     match service::msi_line(&dev) {
         Some(line) => args.push(alloc::format!("irq={}", line)),
         None => crate::kprintln!("[supervisor] AHCI adapter {:02x}:{:02x}.{}: no MSI; its driver polls", dev.bus, dev.device, dev.function),

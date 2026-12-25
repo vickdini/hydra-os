@@ -232,6 +232,7 @@ def main():
     # w27-f: e.g. "cache=none" or "cache=directsync" (flushes reach the host's disk: a real
     # disk's sync costs) or "throttling.iops-total=500"
     ap.add_argument("--disk-opts", default="", help="extra -drive options for the pool disk (w27-f)")
+    ap.add_argument("--ahci-test", default="", help="w27-f: words for the AHCI driver's tests (fw_cfg opt/hydra/ahci), e.g. failq=5")
     ap.add_argument("--disk-bus", default="ide", choices=["ide", "ahci"],
                     help="how the pool disk is attached: the IDE controller (ata-driver) or an AHCI SATA adapter (ahci-driver)")
     ap.add_argument("--nic", default="e1000", choices=["e1000", "e1000e", "none"], help="network adapter model")
@@ -347,6 +348,8 @@ def main():
         args += ["-fw_cfg", "name=opt/hydra/high,string=" + a.high]
     if a.pcid_off:
         args += ["-fw_cfg", "name=opt/hydra/pcid,string=off"]
+    if a.ahci_test:
+        args += ["-fw_cfg", "name=opt/hydra/ahci,string=" + a.ahci_test]
     if a.gop:
         args += ["-fw_cfg", "name=opt/hydra/gop,string=" + a.gop]
     if a.global_off:

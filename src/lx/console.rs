@@ -623,7 +623,13 @@ mod kernel {
                 if sig != SIGTTIN && sig != SIGTTOU {
                     return EINVAL;
                 }
-                let Some((pid, ignores)) = thread_ignores_or_blocks(b, sig) else { return -3 };
+                let Some((pid, ignores, in_pidns)) = thread_ignores_or_blocks(b, sig) else { return -3 };
+                // (review 1: a caller in a PID namespace: the terminal's foreground group was
+                // set with that namespace's numbers, which TIOCSPGRP does not translate yet;
+                // its group compared with it means nothing: no job-control stop, as before)
+                if in_pidns {
+                    return 2;
+                }
                 if ignores {
                     return 0;
                 }

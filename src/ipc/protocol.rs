@@ -3340,7 +3340,9 @@ pub const LX_TTY_SIGPROC: u64 = 7;
 /// w27-f: `(tid, sig)`, `sig` `SIGTTIN` or `SIGTTOU`: thread `tid` (a caller in a
 /// background group of a pseudo-terminal's session) reads or changes the terminal. 0: the
 /// thread blocks or ignores `sig` (the read fails with EIO, the change is made); 1: `sig`
-/// was posted to its group (the call answers ERESTARTSYS); `-EIO`: its group is orphaned.
+/// was posted to its group (the call answers ERESTARTSYS); 2: the thread is in a PID
+/// namespace of its own (no job-control check: the terminal's group numbers are not
+/// translated); `-EIO`: its group is orphaned.
 pub const LX_TTY_JOBSIG: u64 = 8;
 
 /// The console's state at the head of an [`LX_TTY_CONS_WAIT`] buffer.

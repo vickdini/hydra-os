@@ -13,6 +13,9 @@
 //            (Linux), with SIGTTOU blocked or ignored: the call succeeds.
 //   ttin     a background group's read of the terminal: SIGTTIN stops it; with SIGTTIN
 //            ignored: EIO.
+//   tostop   (review 1) with TOSTOP set, a background group's write stops it (SIGTTOU).
+//   pidns    (review 1; root) in a PID namespace of its own: the foreground child given the
+//            terminal with the namespace's group number reads without being stopped.
 //   stopkill a stopped child is killed by SIGKILL and its parent's waitpid sees it.
 //   timeout  `timeout -s KILL 3 sh -c 'kill -STOP $$'`: timeout ends after 3 s (rc 137) even
 //            though its child stopped.
@@ -24,6 +27,7 @@
 // Build: gcc -O1 -w -o ptyjob ptyjob_test.c -lutil
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <pty.h>
 #include <signal.h>
@@ -207,6 +211,12 @@ static int bg_common(int what) {
     if (openpty(&m, &s, 0, 0, 0)) return 2;
     if (ioctl(s, TIOCSCTTY, 0)) { perror("TIOCSCTTY"); return 3; }
     /* we are the session leader and in the foreground; a child in another group is not */
+    if (what == 5) { /* tostop: a background write stops with SIGTTOU */
+        struct termios t;
+        tcgetattr(s, &t);
+        t.c_lflag |= TOSTOP;
+        tcsetattr(s, TCSANOW, &t);
+    }
     pid_t c = fork();
     if (c == 0) {
         setpgid(0, 0);
@@ -237,14 +247,18 @@ static int bg_common(int what) {
             int r = read(s, &x, 1);
             _exit(r < 0 && errno == EIO ? 0 : 24);
         }
+        if (what == 5) {
+            write(s, "x", 1);
+            _exit(25);
+        }
         _exit(99);
     }
     setpgid(c, c);
     int st;
     pid_t w = waitpid(c, &st, WUNTRACED);
     if (w != c) return 30;
-    if (what == 0 || what == 3) {
-        int want = what == 0 ? SIGTTOU : SIGTTIN;
+    if (what == 0 || what == 3 || what == 5) {
+        int want = what == 3 ? SIGTTIN : SIGTTOU;
         if (!WIFSTOPPED(st) || WSTOPSIG(st) != want) {
             printf("   expected a stop by %d, got status %#x\n", want, st);
             kill(c, SIGKILL);
@@ -268,6 +282,7 @@ static int bgttou_ignored(void) { return bg_common(1); }
 static int bgttou_blocked(void) { return bg_common(2); }
 static int ttin_default(void) { return bg_common(3); }
 static int ttin_ignored(void) { return bg_common(4); }
+static int tostop_write(void) { return bg_common(5); }
 
 /* ---- stopkill ---- */
 static int stopkill(void) {
@@ -300,6 +315,48 @@ static int timeout_stopped(void) { return shell("timeout -s KILL 3 sh -c 'kill -
 static int timeout_plain(void) { return shell("timeout -s KILL 2 sleep 30", 137); }
 static int timeout_term_stopped(void) { return shell("timeout 2 sh -c 'kill -STOP $$; sleep 30'", 124); }
 
+/* ---- pidns (root): job control in a PID namespace of its own (review 1, F3) ----
+ * The namespace's init takes a pty as its terminal, puts a child in a group of its own
+ * and gives it the terminal with the namespace's group number; the child reads a line.
+ * It must get it (not be stopped by SIGTTIN: the terminal's foreground group is that
+ * child's, whatever the numbers look like from outside). On Hydra tcsetpgrp still fails
+ * there (ESRCH: TIOCSPGRP does not translate namespace numbers yet) and the case passes
+ * because a caller in a PID namespace is never stopped; on Linux tcsetpgrp works. */
+static int pidns_case(void) {
+    if (unshare(CLONE_NEWPID)) { perror("unshare(CLONE_NEWPID)"); return 2; }
+    pid_t c = fork();
+    if (c < 0) return 3;
+    if (c == 0) {
+        int m, s;
+        if (openpty(&m, &s, 0, 0, 0)) _exit(44);
+        setsid();
+        if (ioctl(s, TIOCSCTTY, 0)) _exit(45);
+        pid_t g = fork();
+        if (g == 0) {
+            setpgid(0, 0);
+            char x = 0;
+            int r = read(s, &x, 1);
+            _exit(r == 1 && x == 'y' ? 0 : 40);
+        }
+        setpgid(g, g);
+        if (tcsetpgrp(s, g)) printf("   tcsetpgrp(%d) in the namespace: %s\n", (int)g, strerror(errno));
+        usleep(200000);
+        write(m, "y\n", 2);
+        int st;
+        waitpid(g, &st, WUNTRACED);
+        if (WIFSTOPPED(st)) {
+            printf("   the namespace's foreground child was stopped by %d\n", WSTOPSIG(st));
+            kill(g, SIGKILL);
+            waitpid(g, 0, 0);
+            _exit(41);
+        }
+        _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 42);
+    }
+    int st;
+    waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 43;
+}
+
 /* ---- the reported command ---- */
 static int sudo_bash(void) {
     FILE *p = popen("timeout -s KILL 10 sudo -u hydra bash -ic 'echo ok-from-bash' </dev/null 2>&1; echo rc=$?", "r");
@@ -325,12 +382,15 @@ int main(int argc, char **argv) {
     CASE("bgttou-blocked", bgttou_blocked, 30);
     CASE("ttin-default", ttin_default, 30);
     CASE("ttin-ignored", ttin_ignored, 30);
+    CASE("tostop", tostop_write, 30);
     CASE("jobctl", jobctl, 30);
     CASE("timeout-plain", timeout_plain, 30);
     CASE("timeout-stopped", timeout_stopped, 30);
     CASE("timeout-term-stopped", timeout_term_stopped, 30);
     if (geteuid() == 0 && access("/usr/bin/sudo", X_OK) == 0 && (!only || !strcmp(only, "sudo")))
         run_case("sudo", sudo_bash, 40);
+    if (geteuid() == 0 && (!only || !strcmp(only, "pidns")))
+        run_case("pidns", pidns_case, 30);
     if (fails)
         printf("PTYJOB FAIL %d\n", fails);
     else

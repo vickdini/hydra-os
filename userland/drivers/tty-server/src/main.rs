@@ -759,7 +759,7 @@ fn background(cx: &Cx, slot: u32, sig: u64) -> Option<i64> {
     }
     match sys::lx_obj(LX_OBJ_TTY, LX_TTY_JOBSIG, cx.c.tid, sig) {
         Ok(0) if sig == SIGTTIN => Some(EIO),
-        Ok(0) => None,
+        Ok(0) | Ok(2) => None,
         Ok(_) => Some(ERESTARTSYS),
         Err(e) if e == ENOSYS || e == EINVAL => None, // (an older kernel: as before)
         Err(e) => Some(e),
@@ -767,10 +767,13 @@ fn background(cx: &Cx, slot: u32, sig: u64) -> Option<i64> {
 }
 
 /// The `ioctl` requests that change a terminal (Linux checks them with `tty_check_change`):
-/// TCSETS, TCSETSW, TCSETSF, TCSETA, TCSETAW, TCSETAF, TCXONC, TCFLSH, TIOCSPGRP and the
-/// TCSETS2 family.
+/// TCSETS, TCSETSW, TCSETSF, TCSETA, TCSETAW, TCSETAF, TCSBRK, TCXONC, TCFLSH, TIOCSPGRP,
+/// TIOCSETD, TCSBRKP, TIOCSBRK, TIOCCBRK and the TCSETS2 family.
 fn changes_terminal(req: u64) -> bool {
-    matches!(req, 0x5402 | 0x5403 | 0x5404 | 0x5406 | 0x5407 | 0x5408 | 0x540A | 0x540B | 0x5410 | 0x402C_542B | 0x402C_542C | 0x402C_542D)
+    matches!(
+        req,
+        0x5402 | 0x5403 | 0x5404 | 0x5406 | 0x5407 | 0x5408 | 0x5409 | 0x540A | 0x540B | 0x5410 | 0x5423 | 0x5425 | 0x5427 | 0x5428 | 0x402C_542B | 0x402C_542C | 0x402C_542D
+    )
 }
 
 fn obj_read(cx: &Cx) -> Answer {
@@ -791,6 +794,13 @@ fn obj_write(cx: &Cx) -> Answer {
         Err(e) => return (e, 0),
     };
     let slot = cx.c.obj as u32;
+    // (review 1: TOSTOP: a background writer stops with SIGTTOU unless it blocks or
+    // ignores it)
+    if with(|t, _| t.slave_tostop(slot)) {
+        if let Some(r) = background(cx, slot, SIGTTOU) {
+            return (r, 0);
+        }
+    }
     answer(with(|t, g| t.write(slot, cx.id, cx.c.tgid, data, cx.nonblock(), g)))
 }
 

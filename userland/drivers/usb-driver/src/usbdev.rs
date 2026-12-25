@@ -55,6 +55,8 @@ const EVENTS_KEPT: usize = 64;
 pub struct InQueue {
     /// Buffer size (a power of two) and transfers queued.
     size: usize,
+    /// w27-f review 1: each transfer's length (whole packets; at most `size`).
+    xfer: usize,
     depth: usize,
     bufs: Dma,
     /// The allocation `bufs` lies in, and its pages (given back on release: [`DmaPool`]).
@@ -278,7 +280,7 @@ impl Xhci {
         if let Some(q) = ep.inq.as_mut() {
             if let Some(b) = q.trbs[..q.depth].iter().position(|&t| t == trb && t != 0) {
                 q.trbs[b] = 0;
-                let len = if ok { (q.size as u32).saturating_sub(residual) } else { 0 };
+                let len = if ok { (q.xfer as u32).saturating_sub(residual) } else { 0 };
                 q.finished += 1;
                 q.done[b] = Some((len, if ok { 0 } else if code == CC_STALL { 2 } else { 1 }, q.finished));
             }
@@ -679,12 +681,13 @@ impl Xhci {
             return EBUSY; // (claim the interface again to start afresh)
         }
         let ep = &self.devices[di].claims[ci].eps[ei];
-        let size = udesc::in_buffer(size, ep.mps as usize, ep.kind == 3); // w27-f
+        let xfer = udesc::in_buffer(size, ep.mps as usize, ep.kind == 3); // w27-f
+        let size = udesc::in_stride(xfer);
         let pages = (depth + 1) * size / PAGE + 1;
         let Ok(mem) = self.udev.pool.take(pages) else { return ENOMEM };
         let skew = (size - (mem.phys as usize % size)) % size;
         let ep = &mut self.devices[di].claims[ci].eps[ei];
-        ep.inq = Some(InQueue { size, depth, bufs: mem.at(skew), base: mem, pages, trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX], finished: 0 });
+        ep.inq = Some(InQueue { size, xfer, depth, bufs: mem.at(skew), base: mem, pages, trbs: [0; IN_DEPTH_MAX], done: [None; IN_DEPTH_MAX], finished: 0 });
         self.requeue_in(di, ci, ei);
         0
     }
@@ -698,7 +701,7 @@ impl Xhci {
         for b in 0..q.depth {
             if q.trbs[b] == 0 && q.done[b].is_none() {
                 let phys = q.bufs.phys + (b * q.size) as u64;
-                q.trbs[b] = ep.ring.push(phys, q.size as u32, TRB_NORMAL << 10 | TRB_ISP | TRB_IOC);
+                q.trbs[b] = ep.ring.push(phys, q.xfer as u32, TRB_NORMAL << 10 | TRB_ISP | TRB_IOC);
                 any = true;
             }
         }
@@ -774,7 +777,7 @@ impl Xhci {
                             break;
                         }
                         let Some((len, status, _)) = q.done[b] else { continue };
-                        let len = (len as usize).min(q.size);
+                        let len = (len as usize).min(q.xfer);
                         if udesc::next_record(at, len) > end {
                             break;
                         }

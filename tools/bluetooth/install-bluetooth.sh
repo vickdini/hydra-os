@@ -131,11 +131,15 @@ $OBX_MARK
 # w27-f: bluedevil asks the session bus for obexd again as soon as it is gone, with no pause:
 # an obexd that dies at once (seen on the NUC: signal 6, dozens a second) was restarted in a
 # tight loop. More than 3 starts within 60 s wait 1, 4, 9 ... at most 30 s first (the bus
-# keeps one start pending meanwhile, so bluedevil's further asks do not add starts).
-st="\${XDG_RUNTIME_DIR:-/tmp}/hydra-obexd-starts"
-now=\$(date +%s)
-{ [ -f "\$st" ] && awk -v n="\$now" '\$1 > n - 60' "\$st"; echo "\$now"; } >"\$st.new" 2>/dev/null && mv "\$st.new" "\$st"
-n=\$(wc -l <"\$st" 2>/dev/null || echo 1)
+# keeps one start pending meanwhile, so bluedevil's further asks do not add starts). The count
+# lives in the user's own XDG_RUNTIME_DIR; without one there is no backoff (no file in /tmp).
+n=0
+if [ -n "\${XDG_RUNTIME_DIR:-}" ] && [ -d "\$XDG_RUNTIME_DIR" ] && [ -O "\$XDG_RUNTIME_DIR" ]; then
+    st="\$XDG_RUNTIME_DIR/hydra-obexd-starts"
+    now=\$(date +%s)
+    { [ -f "\$st" ] && awk -v n="\$now" '\$1 > n - 60' "\$st"; echo "\$now"; } >"\$st.new" 2>/dev/null && mv "\$st.new" "\$st"
+    n=\$(wc -l <"\$st" 2>/dev/null || echo 1)
+fi
 if [ "\$n" -gt 3 ]; then
     d=\$(( (n - 3) * (n - 3) )); [ \$d -gt 30 ] && d=30
     echo "hydra-obexd: start \$n within 60 s: waiting \$d s first" >&2

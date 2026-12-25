@@ -40,7 +40,11 @@ endpoint), and every client wrote its request and read its answer at **offset 0*
 - bt-hci logs why it does not use a device, once per reason:
   `[bt] VID:PID (device H) not used until it is plugged in again: <descriptor summary>`
   (bytes read of the total, each interface `i/alt class/subclass/protocol N ep`, or
-  `[bad descriptor at byte N]`), and failed LIST/descriptor reads. Its status text
+  `[bad descriptor at byte N]`), and failed LIST/descriptor reads.
+- Review 1: an interrupt IN transfer is exactly a whole number of packets (a 10-byte packet
+  size got 16-byte, two-packet transfers); wifi-rtw88 and usbnet-driver poll again while a
+  poll returned transfers (one 64 KiB part holds one 32 KiB Wi-Fi transfer and its header,
+  the rest of a burst waited for the next interrupt). Its status text
   (MSG_BT_STATUS) adds `ignored:` and `last look:` lines and the failed set-ups per device.
 - `B` request on the Wi-Fi control device 1:251 (`src/compat/linux/wifictl.rs`) returns
   bt-hci's status text; `tools/bluetooth/hydra-bt-status.sh` prints it (root).
@@ -90,9 +94,16 @@ give the mean commit time, the writes per commit and the flush time on its disk)
 
 **Fix (the biggest cost: one disk wait per write).**
 - `MSG_BLOCK_WRITEV` (`src/ipc/protocol.rs`, 0x200A): READV's run table for writes.
-  ahci-driver serves it with queued writes (WRITE FPDMA QUEUED, all runs in flight at once;
-  a failure resets the port and writes them one by one); other drivers answer ENOSYS and
-  zfs-server goes back to single writes for good.
+  ahci-driver serves it with queued writes (WRITE FPDMA QUEUED, as many runs in flight at
+  once as the disk has NCQ slots, in batches); other drivers answer ENOSYS and zfs-server
+  goes back to single writes for good. After a failed or timed-out queued batch (read or
+  write) the driver always resets the link (COMRESET): a failed NCQ command leaves the disk
+  refusing every command until its NCQ error log is read or the link is reset, and the
+  older recovery reset the link only for a disk that stayed busy (review 1). Then the batch
+  and the rest go one by one. Boot word `noncqwrite` turns queued writes off (a drive that
+  misbehaves with them; `[ahci-driver] queued writes off (boot word noncqwrite)`). Test
+  hook: QEMU fw_cfg `opt/hydra/ahci` = `failq=N` (`hydra_run.py --ahci-test failq=N`) makes
+  the Nth queued write batch fail at the disk (one command past its end).
 - zfs-server `Vdev::write_runs`: a commit's coalesced runs go out a vectored request's worth
   (32 runs, 252 KiB) at a time (`Spa::write_blocks`).
 - zfs-server `commitstat.rs`: `[zfs-server] commits: N (F for fsync) in T s: mean M ms, max X
@@ -138,6 +149,9 @@ memory: one page fault per 4 KiB page (Linux maps 2 MiB at once with transparent
   at the first page already there and when memory is low. The pages count for the cgroup's
   memory.max like faulted ones, and as page faults for perf's software counters (a program
   touching N fresh pages sees N faults, as on Linux: the suite's perf test checks that).
+  Review 1: no fault-around at all while any control group has a memory.max (pages mapped
+  ahead but never touched would count for the group; one near its limit could be OOM-killed
+  for them). Docker containers without `--memory` set none.
 - A fault that fills an entry that held no frame flushes only the local TLB entry: no CPU can
   cache a translation of a not-present entry, so the shootdown IPIs to every CPU running
   another thread of the process (on each first touch of a page) were not needed.
@@ -189,6 +203,12 @@ script still asked loginctl and so changed nothing): `CHECK unlocked-after-login
 ScreenSaver active: 'true', kscreenlocker_greet '1407'`, LockOnStart=true. After:
 `1/1 session cases passed`, `session 3 service 'sddm' LockOnStart=false`.
 
+Review 1: the setting is persistent, so the script fails closed: only a session whose
+service is known to be `sddm` gets LockOnStart false; any other service, or a session file
+it cannot read, writes true. The session is `XDG_SESSION_ID` or the `session-N.scope` of the
+process's own control group (not the newest session file: hydra-logind rewrites them all
+at once).
+
 **NUC check.** Install the env script (below). A person at the screen: Log Out, log in at the
 greeter: one password only. Then a restart: the autologin session still starts locked. Over
 SSH afterwards: `grep LockOnStart ~hydra/.config/kscreenlockerrc` (false after a greeter
@@ -217,8 +237,14 @@ terminal's session outside its foreground group asks the kernel (`LX_TTY_JOBSIG`
 `SYS_LX_OBJ` sub-op of tty-server): 0 = the calling thread blocks or ignores the signal (a
 read answers EIO, a change goes ahead), 1 = the signal was posted to the caller's group (the
 call answers ERESTARTSYS and runs again once continued), EIO = the group is orphaned (POSIX).
+Review 1: also TOSTOP (a background write stops with SIGTTOU when the terminal has TOSTOP
+set) and TCSBRK, TCSBRKP, TIOCSBRK, TIOCCBRK, TIOCSETD among the changes. A caller in a PID
+namespace of its own is not checked (answer 2): TIOCSPGRP/TIOCGPGRP do not translate group
+numbers between namespaces yet, so a job-control shell in `unshare -pf` or `docker run -it`
+sets the terminal's group with its own numbers and comparing them with the caller's real
+group would stop its foreground jobs.
 
-**Tests.** `esp/bin/ptyjob.elf` (11 cases; all pass on Linux and now on Hydra:
+**Tests.** `esp/bin/ptyjob.elf` (13 cases with `tostop` and `pidns` (root); all pass on Linux and now on Hydra:
 `PTYJOB PASS`, also the root `sudo` case), in `scratch/run_suite.py` (`ptyjob`).
 
 **NUC check (SSH).** `cd /tmp; cat /bin/ptyjob.elf > ptyjob; chmod 755 ptyjob; setsid ./ptyjob
@@ -268,3 +294,16 @@ script, the daemons no longer hold (or eat) the caller's input.
 
 NUC: re-run `sudo bash tools/services/install-services.sh docker` (rewrites the start script);
 `ssh nuc 'sudo hydra-docker-start; echo done'` returns.
+
+## Deploying (all items)
+
+- **usb-driver and all its clients go together**: wifi-rtw88, bt-hci, usb-printer and
+  usbnet-driver address their own part of usb-driver's window (`usbdev_region`), so an
+  old client with a new usb-driver (or the other way round) reads and writes the wrong
+  bytes. They are all in the boot files (one `nuc-stage-bin.sh` run); do not copy one alone.
+- ahci-driver and zfs-server: a new zfs-server with an old ahci-driver works (ENOSYS: single
+  writes); `noncqwrite` turns queued writes off without a new build.
+- tty-server and the kernel: a new tty-server with an old kernel works (LX_TTY_JOBSIG
+  answers EINVAL: no job-control stops, as before).
+- Pool side: `tools/remote/w27f-nuc-install.sh` (env script, hydra-bt-status.sh, obexd
+  wrapper, hydra-docker-start).

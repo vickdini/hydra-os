@@ -40,6 +40,9 @@ use class::{Kind, NetFunc};
 
 hydra_rt::entry!(main);
 
+/// w27-f: records the last `MSG_USBDEV_POLL` returned (`poll`'s loop).
+static POLLED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 const EIO: i64 = -5;
 const ENODEV: i64 = -19;
 const ENOSYS: i64 = -38;
@@ -483,7 +486,20 @@ impl St {
 
     /// Takes the finished transfers from usb-driver: frames to the receive queue, link
     /// notices; queued frames go out.
+    /// w27-f review 1 (f8): finished IN transfers until none are left: one poll returns
+    /// what fits in this driver's 64 KiB part of usb-driver's window (one or two full
+    /// transfers), and a burst's rest would otherwise wait for the next interrupt.
     fn poll(&mut self) {
+        for _ in 0..8 {
+            POLLED.store(0, core::sync::atomic::Ordering::Relaxed);
+            self.poll_once();
+            if POLLED.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+                break;
+            }
+        }
+    }
+
+    fn poll_once(&mut self) {
         let Some(h) = self.ad.as_ref().map(|a| a.handle) else { return };
         let r = match self.call(MSG_USBDEV_POLL, [0, USBDEV_REGION as u64, 0, 0]) {
             Ok(r) => r,
@@ -494,6 +510,7 @@ impl St {
             Err(_) => return,
         };
         let (records, seq) = (r[0] as usize, r[2] as u32);
+        POLLED.store(records, core::sync::atomic::Ordering::Relaxed);
         self.busy = if records > 0 || r[3] != 0 { 50 } else { self.busy.saturating_sub(1) };
         let w = self.usb();
         let mut at = 0usize;

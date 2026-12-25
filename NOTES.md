@@ -1443,3 +1443,14 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
 - Install-side scripts: `tools/rdp/root/etc/xdg/plasma-workspace/env/hydra-rdp.sh` (LockOnStart
   only for the RDP autologin), `tools/services/install-services.sh` (docker daemons get
   </dev/null), `tools/bluetooth/install-bluetooth.sh` (obexd wrapper start backoff).
+- Review round 1: ahci-driver `recover_queued` (COMRESET after a failed queued batch, then
+  no queueing for the rest of the request), batches of at most `ncq_slots` runs, checked
+  bounds arithmetic; boot word `noncqwrite` and fw_cfg `opt/hydra/ahci` (`failq=N`, test
+  hook) passed by `src/task/supervisor.rs` `ahci_args()`; `tools/hydra_run.py --ahci-test`.
+  `src/ipc/service.rs` profiler counts MSG_BLOCK_WRITEV (DISK_OTHER, block total).
+  `LX_TTY_JOBSIG` answers 2 for a caller in a PID namespace (no check, as Linux's mismatched
+  pgrp case); tty-server: TOSTOP on slave writes, TCSBRK/TCSBRKP/TIOCSBRK/TIOCCBRK/TIOCSETD
+  are terminal-changing. `src/memory/vm.rs`: no fault-around while a cgroup memory limit is
+  set (`cgroup::MEM_LIMITED`). wifi-rtw88/usbnet-driver `poll` drains IN backlog (up to 8
+  rounds). usb-driver `udesc::in_buffer` whole packets for any mps, `in_stride` for the
+  queue slot; deploy usb-driver together with all its clients.

@@ -51,7 +51,11 @@ fn interrupt_in_transfers_are_one_packet() {
     assert_eq!(in_buffer(8, 16, true), 16, "never below one packet");
     assert_eq!(in_buffer(1024, 16, true), 1024, "a client may still ask for more");
     assert_eq!(in_buffer(20, 64, true), 64);
-    assert_eq!(in_buffer(1, 1, true), 8);
+    assert_eq!(in_buffer(1, 1, true), 1);
+    assert_eq!(in_buffer(10, 10, true), 10, "exactly one packet of 10 bytes (review 1)");
+    assert_eq!(in_buffer(16, 10, true), 20, "whole packets");
+    assert_eq!(crate::udesc::in_stride(10), 16);
+    assert_eq!(crate::udesc::in_stride(20), 32);
     // bulk queues as before
     assert_eq!(in_buffer(16, 64, false), pow2_buffer(64));
     assert_eq!(in_buffer(4096, 512, false), 4096);

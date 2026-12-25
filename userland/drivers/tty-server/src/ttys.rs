@@ -542,6 +542,13 @@ impl Ttys {
         (p.tty.session != 0 && p.tty.fg_pgrp != 0).then_some((p.tty.session, p.tty.fg_pgrp))
     }
 
+    /// w27-f review 1: whether a slave's terminal has TOSTOP set (background writers get
+    /// SIGTTOU).
+    pub fn slave_tostop(&self, slot: u32) -> bool {
+        const TOSTOP: u32 = 0o400;
+        self.slots.get(&slot).filter(|s| !s.master).and_then(|s| self.pairs.get(&s.pair)).is_some_and(|p| p.tty.termios.lflag & TOSTOP != 0)
+    }
+
     pub fn read(&mut self, slot: u32, id: u64, tgid: u64, iov: Iov, nonblock: bool, io: &mut dyn Io) -> Ans {
         let Some(s) = self.slots.get(&slot).copied() else { return Ans::Now(EBADF) };
         let total = iov.total();
