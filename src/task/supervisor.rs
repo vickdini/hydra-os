@@ -271,7 +271,7 @@ fn ahci_args() -> Option<Vec<String>> {
     let mut cfg = [0u8; 64];
     if let Some(n) = crate::arch::fwcfg::read_file_into("opt/hydra/ahci", &mut cfg) {
         if let Ok(t) = core::str::from_utf8(&cfg[..n]) {
-            args.extend(t.split_whitespace().filter(|w| (w.starts_with("failq=") || *w == "failqrep" || w.starts_with("lateq="))).map(alloc::string::String::from));
+            args.extend(t.split_whitespace().filter(|w| w.starts_with("failq=") || *w == "failqrep" || w.starts_with("lateq=")).map(alloc::string::String::from));
         }
     }
     match service::msi_line(&dev) {
