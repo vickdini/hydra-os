@@ -1419,6 +1419,7 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
   `handle_current_fault`), no remote TLB shootdown for an entry that held no frame
   (`local_flush`); counters `AROUND_PAGES`/`AROUND_NS`/`AROUND_ALLOC_NS`.
 - `src/compat/linux/prof.rs`: the fault-around line in `linux prof show`, reset with the rest.
+- `src/compat/linux/perf.rs` `faults_ahead`: pages mapped ahead count as page faults.
 - `src/compat/linux/wifictl.rs`: request `B` on 1:251 = bt-hci's MSG_BT_STATUS text
   (`tools/bluetooth/hydra-bt-status.sh`).
 - `src/compat/linux/proc.rs` `thread_ignores_or_blocks`; `src/lx/proc.rs` `pgrp_orphaned`;
