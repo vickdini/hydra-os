@@ -98,7 +98,7 @@ static int list(void) {
     if (!b)
         return 1;
     struct dirent *e;
-    int n = 0;
+    int n = 0, seen = 0;
     while ((e = readdir(b))) {
         if (e->d_name[0] == '.')
             continue;
@@ -109,6 +109,7 @@ static int list(void) {
         while (d && (f = readdir(d))) {
             if (f->d_name[0] == '.')
                 continue;
+            seen++;
             char p[96];
             snprintf(p, sizeof p, "%s/%s", dir, f->d_name);
             int fd = open(p, O_RDWR);
@@ -135,6 +136,11 @@ static int list(void) {
             closedir(d);
     }
     closedir(b);
+    if (seen == 0) {
+        /* (an empty /dev/bus/usb: no controller, as the suite's VM) */
+        printf("SKIP no USB devices\n");
+        return 0;
+    }
     CHECK(n > 0, "%d device(s) with descriptors", n);
     return 0;
 }
