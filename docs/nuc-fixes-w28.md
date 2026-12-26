@@ -69,7 +69,9 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   `request()`, and lx-net is shared code. Instead the supervisor now writes the kernel's task
   dump before it restarts a service that stopped answering (`[supervisor] the tasks before
   the restart of endpoint 0x2e:`, then `[tasks] id state ... syscall ...` with each task's
-  pending call; the first 3 times per boot), so a repeat shows where lx-net waited. (The 5 s
+  pending call; the first 3 times per boot), so a repeat shows where lx-net waited. The
+  timer tick writes it only when no heap lock is held (the dump allocates; review 2), and
+  the request is dropped after 200 ms, so the line may come without the table. (The 5 s
   calls were too short for the `[handoff] slow call` dump, which comes only for calls with
   deadlines over 30 s.) Evidence: `scratch/w28/w28net-after-1.log` (not in git).
 - Review 1 runs (the Linux programs now run 25 s, through the whole sleep; two runs): no
@@ -114,7 +116,10 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
     ring's registers, RAH0, IMS, the counters' deltas, PHY BMCR/BMSR, and on PCH parts
     FEXTNVM6, FWSM and K1;
   - re-initialises the adapter after the reply to the request that found it (review 1:
-    the caller may be inside a hand-off call). Tries 2 and 3 also power-cycle the PHY on
+    the caller may be inside a hand-off call; review 2: the log line with the register
+    dump is written after the reply too). Requests that come while the re-init runs wait
+    in the driver's queue: the driver is one thread and cannot answer them EAGAIN
+    meanwhile. That is at most 6 waits per dead spell, the first 30 s apart. Tries 2 and 3 also power-cycle the PHY on
     PCH parts through LANPHYPC, under the PHY semaphore. They log `PHY power cycle: done`,
     `blocked by the management firmware (FWSM), not done` or `the PHY semaphore stayed
     taken, not done`;
@@ -123,10 +128,16 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
     re-inits ...`), so a healthy but silent segment does not lose its carrier for ever;
   - logs `receive path back after N re-init(s)` at the first frame.
 - net-server's wake probe (review 1: an idle machine sends too little after a wake for the
-  watchdog's rule): for 2 minutes after each wake it sends an ARP request for the default
-  gateway once a second, until the wired card has received a frame. When the path works,
-  the gateway's answer ends the probe at once. When it is dead, these are the frames out
-  the watchdog needs.
+  watchdog's rule): after each wake it sends an ARP request for the default gateway once a
+  second for 2 minutes, then every 4 s (15 a minute, above the watchdog's 12) for up to
+  90 minutes, until the wired card has received a frame. So the watchdog's later tries and
+  its give-up (about 73 minutes) happen on an idle machine too (review 2). When the path
+  works, the gateway's answer ends the probe at once. When it is dead, these are the
+  frames out the watchdog needs. Without a DHCP lease (no address or gateway) the probe
+  sends nothing. net-server's DHCP attempts (4 discovers every 30 s) are then the only
+  frames out, below the watchdog's rate, so a dead path on a card that never got an
+  address is not caught (unplugging the cable and plugging it in again re-inits the
+  link).
 - The register dump on the NUC answers the open question: RCTL.EN off means our resume path
   lost the receive set-up; RCTL fine but the PHY's BMSR or K1 state odd means the PHY or
   LPLU/K1 path. Whether a re-init or the PHY cycle brings the path back says the same from
@@ -215,12 +226,15 @@ before anything else touches Docker, run `sudo bash bootdocker.sh`.
 - It stops the earlier start's containerd, and another containerd only if it is Docker's:
   in the `containerd.service` or `docker.service` cgroup, under `/run/hydra-docker/`, or
   started without its own `--address`/`--root`/`--config`/`--state`. Others (k3s, a test
-  daemon) are left alone. Logged in `/var/log/hydra-docker/start.log`: time, namespace,
+  daemon) are left alone, and so is any containerd or dockerd in another PID namespace
+  (a container's: Docker in Docker, a kind node; review 2), which also never counts as
+  "Docker runs already". Logged in `/var/log/hydra-docker/start.log`: time, namespace,
   `another containerd PID (parent ..., mount namespace ..., cgroup ...): stopped` or `...:
   not Docker's, left alone`, `containerd PID up after N s (socket ready)`.
 - With no dockerd and no containerd shim running, the last boot's runtime state in `/run`
   is stale and is removed (`/run/containerd`, `/run/docker`, `/run/docker.pid`; logged
-  `stale runtime state of an earlier boot removed: ...`). `/run/runc` stays (other runc
+  `stale runtime state of an earlier boot removed: ...`). `/run/containerd` stays while a
+  containerd that was left alone still runs (review 2). `/run/runc` stays (other runc
   users keep state there). docker.sock stays: it is docker.socket's listening socket.
 - containerd.service is not masked. In the VM a masked containerd.service made the manager
   stop docker.service right after its start (`deactivating`, no dockerd), so the drop-in
@@ -269,6 +283,10 @@ waitpid(-1) cases also run with SIGCHLD at SIG_DFL (`-dfl`), as bash under sudo 
 - Linux (WSL): PASS. Hydra VM: PASS with 2 and 4 CPUs, as user and root, 15 rounds.
 - `killwait hold 40` across two S3 cycles (16 parents waiting while the machine sleeps,
   children killed after the wakes): PASS in two runs (`vm-sleep.sh w28kill`).
+- Since review 2 the normal runs have 7 child calls x 6 waits (`wait4`, `any`,
+  `wait4-dfl`, `any-dfl`, `sigsuspend`, `ppoll`) plus the chains and the SIGTTIN case, 45
+  `ok` lines per round. `hold` has 4 child calls x 6 waits = 24 parents, and `vm-sleep.sh
+  w28kill` holds them for 70 s across two cycles.
 
 **Not reproduced in the VM.** What only the NUC had: the wait came after many sleep cycles
 and sshd's own stdin. The next time it happens, these lines show the state without a kill:

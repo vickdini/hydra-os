@@ -22,7 +22,7 @@
 // echo after' where CHILD reads its terminal; CHILD killed -> bash goes on (prints "after")
 // and exits; then the same with bash killed while it waits -> its parent sees it.
 //   killwait [ROUNDS]     all cases ROUNDS times (default 1)
-//   killwait hold SEC     pipe/sock/ctty/sleep x five waits at once, killed SEC s later
+//   killwait hold SEC     pipe/sock/ctty/sleep x the six waits at once, killed SEC s later
 //                         (a suspend to RAM in between: tests/sleep/vm-sleep.sh w28kill)
 // Last line: "KILLWAIT PASS" or "KILLWAIT FAIL n".
 // Build: gcc -O1 -w -o killwait killwait_test.c -lutil
@@ -251,7 +251,7 @@ static void one(const char *how, const char *wait_how) { one_at(how, wait_how, 3
    between: the NUC's parent had waited across sleeps); each case in its own process */
 static int hold(int sec) {
     const char *hows[] = {"pipe", "sock", "ctty", "sleep"};
-    const char *waits[] = {"wait4", "any", "wait4-dfl", "sigsuspend", "ppoll"};
+    const char *waits[] = {"wait4", "any", "wait4-dfl", "any-dfl", "sigsuspend", "ppoll"};
     int n = 0, bad = 0;
     for (unsigned i = 0; i < sizeof hows / sizeof *hows; i++)
         for (unsigned j = 0; j < sizeof waits / sizeof *waits; j++) {
@@ -435,7 +435,7 @@ int main(int argc, char **argv) {
     sigaction(SIGCHLD, &sa, NULL);
     if (pipe2(chld_pipe, O_NONBLOCK | O_CLOEXEC)) perror("pipe2");
     const char *hows[] = {"pipe", "sock", "pty", "ctty", "sleep", "wait", "futex"};
-    const char *waits[] = {"wait4", "any", "sigsuspend", "ppoll"};
+    const char *waits[] = {"wait4", "any", "wait4-dfl", "any-dfl", "sigsuspend", "ppoll"};
     if (argc > 2 && !strcmp(argv[1], "hold")) {
         int bad = hold(atoi(argv[2]));
         if (bad) printf("KILLWAIT FAIL %d\n", bad);

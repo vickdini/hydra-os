@@ -236,6 +236,9 @@ struct Nic {
     /// w28-f review 1: a re-init the watchdog asked for, done after the reply (try, PHY
     /// power cycle).
     reinit_due: Option<(u32, bool)>,
+    /// w28-f review 2: the watchdog's log line, written after the reply with the register
+    /// dump ([`Nic::rx_state`] takes the PHY semaphore): its start, `true` for the give-up.
+    rx_note: Option<(alloc::string::String, bool)>,
 }
 
 const RX_DESC_OFF: usize = 0;
@@ -912,23 +915,35 @@ impl Nic {
             println!("[e1000-driver] receive path back after {} re-init(s)", n);
         }
         if let rxwatch::Action::GaveUp(n) = act {
-            println!("[e1000-driver] receive path still dead after {} re-init(s): no more re-inits until a frame comes in ({})", n, self.rx_state());
+            self.rx_note = Some((alloc::format!("[e1000-driver] receive path still dead after {} re-init(s): no more re-inits until a frame comes in", n), true));
         }
         if let rxwatch::Action::Reinit { attempt, phy_cycle, silent_ticks, tx, rx_off } = act {
-            println!(
-                "[e1000-driver] RECEIVE PATH DEAD: {} ({} frame(s) sent, none received in {} s, link up): {}",
-                if rx_off { "the receive unit is off" } else { "nothing comes in" },
-                tx,
-                silent_ticks / rxwatch::HZ,
-                self.rx_state()
-            );
+            self.rx_note = Some((
+                alloc::format!(
+                    "[e1000-driver] RECEIVE PATH DEAD: {} ({} frame(s) sent, none received in {} s, link up)",
+                    if rx_off { "the receive unit is off" } else { "nothing comes in" },
+                    tx,
+                    silent_ticks / rxwatch::HZ
+                ),
+                false,
+            ));
             // (review 1: after the reply, see `reinit_due`: the caller may be in a hand-off)
             self.reinit_due = Some((attempt, phy_cycle));
         }
     }
 
-    /// The re-init [`Nic::rx_check`] asked for (after the request's reply).
+    /// After a request's reply: the watchdog's log line (with the register dump) and the
+    /// re-init [`Nic::rx_check`] asked for. (Review 2: requests that come meanwhile wait in
+    /// the endpoint's queue; this driver is one thread, so it cannot answer them EAGAIN
+    /// while the re-init runs. At most 6 re-inits per dead spell, the first 30 s apart.)
     fn reinit_pending(&mut self) {
+        if let Some((line, gave_up)) = self.rx_note.take() {
+            if gave_up {
+                println!("{} ({})", line, self.rx_state());
+            } else {
+                println!("{}: {}", line, self.rx_state());
+            }
+        }
         let Some((attempt, phy_cycle)) = self.reinit_due.take() else { return };
         println!("[e1000-driver] re-initialising the adapter (try {}{})", attempt, if phy_cycle && self.model == Model::Pch { ", PHY power cycle" } else { "" });
         self.reinit(phy_cycle);
@@ -1019,7 +1034,7 @@ fn main(args: &[&str]) {
     // Test only (QEMU opt/hydra/iommu=test): accept MSG_NET_DMA_TEST
     let dma_test = arg(args, "dma_test") == Some(1);
     let dev_id = arg(args, "dev").unwrap_or(0) as u16;
-    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false, watch: rxwatch::RxWatch::new(0), rxdead_test: false, reinit_due: None };
+    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false, watch: rxwatch::RxWatch::new(0), rxdead_test: false, reinit_due: None, rx_note: None };
     nic.init();
     nic.watch = rxwatch::RxWatch::new(sys::uptime_ticks()); // w28-f
     if let Some(irq) = arg(args, "irq") {

@@ -1560,3 +1560,13 @@ Shared-file changes (small):
   - Tests: killwait fails a wakeup seen >1.5 s late and has SIG_DFL variants (rebuilt
     `killwait.elf`); bootdocker.sh dumps diagnostics on FAIL; vm-bootdocker.sh exits 1 on a
     FAIL boot and takes `PRE_FILE=`; vm-sleep `w28net` (b) is idle now.
+- Review round 2:
+  - `src/memory/heap.rs`: `heap::unlocked_now()` (no size-class or linked-list heap lock
+    held); `src/arch/idt.rs`: the timer tick's task dump (keyboard or supervisor request)
+    runs only then (it allocates; a lock held by the interrupted code never comes free).
+  - net-server wake probe: 1/s for 2 min, then every 4 s up to 90 min (until a frame).
+  - e1000: the watchdog's register dump is logged after the reply too.
+  - hydra-docker-start: processes in other PID namespaces are skipped; `/run/containerd`
+    is kept while a containerd lives.
+  - killwait: wait4-dfl/any-dfl in normal runs and in `hold` (24 cases); rebuilt
+    `killwait.elf`.

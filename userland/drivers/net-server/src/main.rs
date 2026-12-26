@@ -118,14 +118,21 @@ struct PendingLookup {
     lookup: Lookup,
 }
 
-/// The loop's state.
-/// w28-f: after each wake from S3, ask the default gateway for its address (ARP) once a
-/// second for up to [`WAKE_PROBE_TICKS`], until the wired card has received a frame. An idle
-/// machine sends little after a wake, so the e1000's receive-path watchdog (rxwatch.rs:
-/// frames out, none in) would never see a receive path that died (the NUC, 2026-12-26):
-/// these requests are the frames out, and the gateway's answer, when the path works, ends
-/// the probe at once.
-const WAKE_PROBE_TICKS: u64 = 120 * 100;
+/// w28-f: after each wake from S3, ask the default gateway for its address (ARP), once a
+/// second for [`WAKE_PROBE_FAST_TICKS`], then every [`WAKE_PROBE_SLOW_EVERY`] ticks up to
+/// [`WAKE_PROBE_TICKS`], until the wired card has received a frame. An idle machine sends
+/// little after a wake, so the e1000's receive-path watchdog (rxwatch.rs: frames out, none
+/// in) would never see a receive path that died (the NUC, 2026-12-26): these requests are
+/// the frames out, and the gateway's answer, when the path works, ends the probe at once.
+/// The slow rate (15 a minute) stays above the watchdog's 12 a minute, so its later tries
+/// (up to its give-up after about 73 min) happen on an idle machine too (review 2). Without
+/// a lease (no address or gateway) nothing is sent: DHCP's own attempts (4 every 30 s) are
+/// then the only frames out, too few for the watchdog's rule.
+const WAKE_PROBE_TICKS: u64 = 90 * 60 * 100;
+/// The fast part of the probe, one request a second.
+const WAKE_PROBE_FAST_TICKS: u64 = 120 * 100;
+/// The slow part's interval (4 s).
+const WAKE_PROBE_SLOW_EVERY: u64 = 400;
 
 fn wake_probe(st: &mut State, now: u64) {
     let (phase, sleeps) = sys::power_state();
@@ -138,7 +145,7 @@ fn wake_probe(st: &mut State, now: u64) {
     if now >= st.probe_until || now < st.next_probe {
         return;
     }
-    st.next_probe = now + 100;
+    st.next_probe = now + if now + WAKE_PROBE_TICKS < st.probe_until + WAKE_PROBE_FAST_TICKS { 100 } else { WAKE_PROBE_SLOW_EVERY };
     if nic::RECV_FRAMES[ETH0].load(core::sync::atomic::Ordering::Acquire) != st.probe_rx {
         st.probe_until = 0; // frames come in: the path works
         return;
@@ -165,6 +172,7 @@ fn wake_probe(st: &mut State, now: u64) {
     }
 }
 
+/// The loop's state.
 struct State {
     /// The service window (data area, then the status area).
     window: *mut u8,

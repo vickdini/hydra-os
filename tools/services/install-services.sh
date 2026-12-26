@@ -199,13 +199,17 @@ if ! flock -w 60 9; then
     exit 1
 fi
 comm() { cat /proc/$1/comm 2>/dev/null; }
+# (review 2: processes of another PID namespace (a container's: Docker in Docker, a kind
+# node) are not this machine's daemons: never counted, never stopped)
+myns=$(readlink /proc/self/ns/pid)
+here() { for q in "$@"; do [ "$(readlink /proc/$q/ns/pid 2>/dev/null)" = "$myns" ] && echo "$q"; done; }
 running() {
     dp=$(cat /run/docker.pid 2>/dev/null)
     if [ -n "$dp" ] && [ "$(comm "$dp")" = dockerd ]; then
         echo "dockerd $dp (/run/docker.pid)"
         return 0
     fi
-    for d in $(pgrep -x -u 0 dockerd); do
+    for d in $(here $(pgrep -x -u 0 dockerd)); do
         echo "dockerd $d"
         return 0
     done
@@ -244,6 +248,10 @@ fi
 # that one: a containerd with its own address, root or configuration (k3s, a user's, kind)
 # is left alone)
 for p in $(pgrep -x containerd); do
+    if [ -z "$(here $p)" ]; then
+        say "another containerd $p: in another PID namespace (a container's), left alone"
+        continue
+    fi
     pp=$(awk '{print $4}' /proc/$p/stat 2>/dev/null)
     cg=$(tr '\n' ' ' </proc/$p/cgroup 2>/dev/null)
     args=$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)
@@ -264,10 +272,15 @@ done
 # runtime state of the last boot's daemons and containers (task and shim directories,
 # sandboxes, docker.pid) is still there and names processes that are gone. With no dockerd
 # and no shim running, it is stale: it goes. docker.sock stays: it is docker.socket's
-# listening socket. Review 1: /run/runc is not Docker's (rootful podman's runc): it stays.)
-if ! pgrep -x dockerd >/dev/null && ! pgrep containerd-shim >/dev/null; then
+# listening socket. Review 1: /run/runc is not Docker's (rootful podman's runc): it stays.
+# Review 2: /run/containerd stays while a containerd (one left alone above) lives: its
+# socket and state may be there.)
+if [ -z "$(here $(pgrep -x dockerd))" ] && [ -z "$(here $(pgrep containerd-shim))" ]; then
     stale=""
+    keep=""
+    for p in $(here $(pgrep -x containerd)); do kill -0 "$p" 2>/dev/null && keep=1; done
     for d in /run/containerd /run/docker /run/docker.pid; do
+        [ "$d" = /run/containerd ] && [ -n "$keep" ] && continue
         [ -e $d ] && stale="$stale $d"
     done
     if [ -n "$stale" ]; then
