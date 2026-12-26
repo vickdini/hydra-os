@@ -30,7 +30,7 @@ if [ -e /usr/local/sbin/hydra-docker-start ]; then
     # (review 1: a running docker.service keeps the old start; it is not restarted here, the
     # containers in it would go)
     if [ "$(systemctl is-active docker.service 2>/dev/null)" = active ]; then
-        echo "NOTE: docker.service still runs the old hydra-docker-start: the new one takes effect at the next boot (or: systemctl restart docker)"
+        echo "NOTE: docker.service still runs the old hydra-docker-start: the new one takes effect at the next boot (reboot; in the VM a systemctl stop/restart of the old start timed out)"
     fi
 else
     echo "no hydra-docker-start (Docker not installed): skipped"
