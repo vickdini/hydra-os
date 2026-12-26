@@ -71,6 +71,16 @@ pub const WINDOW_PAGES: u64 = 64;
 /// Window size in bytes.
 pub const WINDOW_SIZE: usize = (WINDOW_PAGES * 4096) as usize;
 
+/// w28-s: pages of `endpoint`'s window: [`WINDOW_PAGES`], or more for the USB device
+/// protocol (one part per client, `protocol::USBDEV_WINDOW_PAGES`).
+pub const fn window_pages(endpoint: u32) -> u64 {
+    if endpoint == crate::ipc::protocol::ENDPOINT_USB_DEV {
+        crate::ipc::protocol::USBDEV_WINDOW_PAGES
+    } else {
+        WINDOW_PAGES
+    }
+}
+
 /// Default time a call may take before the caller gives up (5 s at 100 Hz).
 pub const CALL_TIMEOUT_TICKS: u64 = 500;
 
@@ -493,7 +503,7 @@ pub fn attach(endpoint: u32) -> Result<u64, i64> {
         return Err(ENODEV);
     }
     let window = svc.window.lock().clone().ok_or(ENODEV)?;
-    map_into_current(window, WINDOW_PAGES)
+    map_into_current(window, window_pages(endpoint)) // w28-s
 }
 
 // wave16 GN begin
@@ -501,6 +511,21 @@ pub fn attach(endpoint: u32) -> Result<u64, i64> {
 /// supervisor allowed.
 pub fn usbdev_caller_allowed(clients: &[u32], caller: u32) -> bool {
     clients.contains(&caller)
+}
+
+/// w28-s: the kernel task whose `MSG_USBDEV_*` calls are the kernel's usbfs's (stamped
+/// `ENDPOINT_USBFS`): set by [`usbfs_caller`] while it holds the USB device window.
+static USBFS_CALLER: AtomicU64 = AtomicU64::new(0);
+
+/// w28-s: runs `f` as the kernel's usbfs: its `MSG_USBDEV_*` calls are stamped
+/// `ENDPOINT_USBFS`. The caller holds [`hold_window`] of `ENDPOINT_USB_DEV`, so one task at a
+/// time is the usbfs caller.
+pub fn usbfs_caller<R>(f: impl FnOnce() -> R) -> R {
+    let me = crate::task::SCHEDULER.lock().current_task_id().0;
+    let before = USBFS_CALLER.swap(me, Ordering::AcqRel);
+    let r = f();
+    USBFS_CALLER.store(before, Ordering::Release);
+    r
 }
 
 /// `args[3]` of a `MSG_USBDEV_*` request with the caller's endpoint in its high half (what
@@ -1331,6 +1356,8 @@ fn call_once_opts(endpoint: u32, request: Message, timeout_ticks: u64, mode: Cal
     if endpoint == crate::ipc::protocol::ENDPOINT_USB_DEV {
         match my_service {
             Some(caller) if usbdev_caller_allowed(&svc.clients.lock(), caller) => request.args[3] = usbdev_stamp(request.args[3], caller),
+            // w28-s: the kernel's usbfs, from the task that holds the window for it
+            None if USBFS_CALLER.load(Ordering::Acquire) == me => request.args[3] = usbdev_stamp(request.args[3], crate::ipc::protocol::ENDPOINT_USBFS),
             _ => return Err(EPERM),
         }
     }
@@ -2060,11 +2087,11 @@ pub fn register(endpoint: u32) -> Result<u64, i64> {
     let window = {
         let mut w = svc.window.lock();
         if w.is_none() {
-            *w = Some(ContiguousFrames::allocate(WINDOW_PAGES).ok_or(ENOMEM)?);
+            *w = Some(ContiguousFrames::allocate(window_pages(endpoint)).ok_or(ENOMEM)?); // w28-s
         }
         w.clone().unwrap()
     };
-    let addr = map_into_current(window, WINDOW_PAGES)?;
+    let addr = map_into_current(window, window_pages(endpoint))?; // w28-s
     let me = crate::task::SCHEDULER.lock().current_task_id().0;
     // wave7 GB: after any teardown in progress; a thread of a process being ended (the
     // supervisor's `retire` marked it) does not register again

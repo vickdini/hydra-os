@@ -1693,6 +1693,8 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
     *LINUX_ROOT.lock() = Some(String::from(root));
     let facts = block_facts();
     let efivars = super::efivars::snapshot();
+    #[cfg(target_os = "uefi")]
+    super::usbdevfs::refresh_if_stale(); // w28-s: usb-driver's devices (outside the file server's lock)
     if let Err(e) = crate::fs::zfs::with_server(|s| {
         // wave15 GD: what a previous boot left goes first, so nothing written below
         // (populate_tree's GPU and sound entries, block_tree's disk controllers) is removed

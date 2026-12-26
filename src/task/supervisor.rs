@@ -365,6 +365,9 @@ pub fn on_usbdev_signal(bits: u64) {
     if bits != u64::MAX && bits & crate::ipc::protocol::USBDEV_SIGNAL_BT != 0 {
         BT_START.store(true, core::sync::atomic::Ordering::Release);
     }
+    // w28-s: finished transfers and plugged devices for usbfs (and the driver's end)
+    #[cfg(target_os = "uefi")]
+    crate::compat::linux::usbdevfs::on_signal(bits);
 }
 
 /// Starts the Wi-Fi driver if an adapter was reported since the last look (the watchdog).
@@ -865,7 +868,14 @@ fn hda_args() -> Option<Vec<String>> {
 fn sound_server_args() -> Option<Vec<String>> {
     // (the card is asked for by `start_all` before this, without the supervisor's lock: a
     // restart while the driver itself restarts finds it known from that first probe)
-    crate::compat::linux::snd::card()?;
+    // (w28-s: or an xHCI controller: a USB audio device is card 1, plugged now or later)
+    #[cfg(target_os = "uefi")]
+    let usb = !crate::compat::linux::hwinfo::xhci_slots().is_empty();
+    #[cfg(not(target_os = "uefi"))]
+    let usb = false;
+    if crate::compat::linux::snd::card().is_none() && !usb {
+        return None;
+    }
     Some(alloc::vec![String::from("workers=3")])
 }
 // wave8 GS end
@@ -1381,6 +1391,8 @@ pub fn supervisor_init() {
             ),
         );
         service::allow_client(crate::ipc::protocol::ENDPOINT_SOUND_DEV, crate::ipc::protocol::ENDPOINT_LX_SOUND);
+        // w28-s: USB audio (card 1) through usb-driver's device protocol
+        service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_LX_SOUND);
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_LX_SOUND, crate::lx::on_signal_for::<{ crate::ipc::protocol::ENDPOINT_LX_SOUND }>);
         // wave8 GS end
     }

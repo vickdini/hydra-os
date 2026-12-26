@@ -37,6 +37,9 @@ pub const ST_RUNNING: u32 = 3;
 pub const ST_XRUN: u32 = 4;
 pub const ST_DRAINING: u32 = 5;
 pub const ST_PAUSED: u32 = 6;
+/// w28-s review 1 (A4): the device went (a USB card unplugged): every call but the status
+/// ones is `ENODEV`, poll says `POLLERR`.
+pub const ST_DISCONNECTED: u32 = 8;
 
 pub const POLLIN: u32 = 0x1;
 pub const POLLOUT: u32 = 0x4;
@@ -61,6 +64,9 @@ pub trait Hw {
     fn setup(&mut self, dir: usize, hw: &HwSetup) -> Result<usize, i64>;
     /// Starts or stops direction `dir`'s DMA (`MSG_SND_TRIGGER`).
     fn trigger(&mut self, dir: usize, run: bool) -> Result<(), i64>;
+    /// w28-s: the bytes the program has written since the stream started (playback): a
+    /// controller that copies the frames itself (USB audio) takes no more than these.
+    fn filled(&mut self, _dir: usize, _bytes: u64) {}
 }
 
 /// One direction's stream.
@@ -296,6 +302,8 @@ pub struct Engine {
     /// Directions the card has (bit 0 playback, bit 1 capture).
     pub dirs: u32,
     pub controls: Vec<Control>,
+    /// w28-s: the rates the card takes (`params::RATES`, or a USB device's).
+    pub rates: &'static [u32],
 }
 
 /// Linux's boundary for a buffer of `buffer_size` frames: the largest power-of-two
@@ -310,7 +318,7 @@ pub fn boundary_for(buffer_size: u64) -> u64 {
 
 impl Engine {
     pub const fn new() -> Self {
-        Engine { streams: [Stream::new(), Stream::new()], dirs: 0, controls: Vec::new() }
+        Engine { streams: [Stream::new(), Stream::new()], dirs: 0, controls: Vec::new(), rates: &crate::params::RATES }
     }
 
     /// Opens direction `dir` for process `owner`.
@@ -338,6 +346,16 @@ impl Engine {
         }
         self.streams[dir] = Stream::new();
         (hw.now_ns().saturating_sub(s.opened_ns) / 1_000_000_000, s.xruns)
+    }
+
+    /// w28-s: tells `hw` how far the program wrote ([`Hw::filled`]), counted from the
+    /// stream's start (`start_hw`, or the hardware pointer for a stream starting now).
+    fn tell_filled(&self, dir: usize, from: u64, hw: &mut dyn Hw) {
+        let s = &self.streams[dir];
+        if let (0, Some(setup)) = (dir, s.hw) {
+            let b = s.boundary.max(1);
+            hw.filled(dir, (s.appl_ptr + b - from % b) % b * setup.frame_bytes);
+        }
     }
 
     /// Advances the hardware pointer of a running stream; silences played playback data;
@@ -376,6 +394,10 @@ impl Engine {
         // controller: gaps of silence. With the true position it keeps enough queued.)
         s.hw_ptr = (s.start_hw + s.dma_frames) % s.boundary.max(1);
         s.tstamp_ns = now;
+        if dir == 0 {
+            let b = s.boundary.max(1);
+            hw.filled(dir, (s.appl_ptr + b - s.start_hw % b) % b * setup.frame_bytes);
+        }
         let avail = s.avail(dir);
         s.avail_max = s.avail_max.max(avail);
         if s.state == ST_DRAINING && dir == 0 && avail >= setup.buffer_size {
@@ -388,6 +410,15 @@ impl Engine {
             return Action::Stop;
         }
         Action::None
+    }
+
+    /// w28-s review 1 (A4): the device went: the open streams are disconnected.
+    pub fn disconnect(&mut self) {
+        for s in self.streams.iter_mut() {
+            if s.open && s.state != ST_OPEN {
+                s.state = ST_DISCONNECTED;
+            }
+        }
     }
 
     /// [`Engine::update`], stopping the hardware when it says so.
@@ -413,6 +444,7 @@ impl Engine {
             return Err(EINVAL);
         }
         let mut p = Params::parse(raw);
+        p.rates = self.rates;
         if set {
             if !matches!(self.streams[dir].state, ST_OPEN | ST_SETUP | ST_PREPARED) {
                 return Err(EBADFD);
@@ -459,6 +491,10 @@ impl Engine {
         let s = &mut self.streams[dir];
         if s.moving() {
             return EBADFD;
+        }
+        // (w28-s review round 2, R4: a device that went stays gone until the file closes)
+        if s.state == ST_DISCONNECTED {
+            return ENODEV;
         }
         s.hw = None;
         s.programmed = false;
@@ -550,12 +586,19 @@ impl Engine {
         }
         put_u64(b, 72, s.appl_ptr);
         put_u64(b, 80, s.avail_min);
+        if s.active() {
+            let from = s.start_hw;
+            self.tell_filled(dir, from, hw);
+        }
         0
     }
 
     /// `PREPARE`.
     pub fn prepare(&mut self, dir: usize, hw: &mut dyn Hw) -> i64 {
         let s = self.streams[dir];
+        if s.state == ST_DISCONNECTED {
+            return ENODEV;
+        }
         let Some(setup) = s.hw else { return EBADFD };
         if s.moving() {
             let _ = hw.trigger(dir, false);
@@ -590,6 +633,7 @@ impl Engine {
             return EPIPE;
         }
         hw.reset_position(s.slot);
+        self.tell_filled(dir, s.hw_ptr, hw);
         if hw.trigger(dir, true).is_err() {
             return EIO;
         }
@@ -610,6 +654,9 @@ impl Engine {
         if s.state == ST_OPEN {
             return EBADFD;
         }
+        if s.state == ST_DISCONNECTED {
+            return ENODEV; // (w28-s review round 2, R4)
+        }
         let was = s.moving();
         s.state = ST_SETUP;
         if was {
@@ -624,6 +671,7 @@ impl Engine {
         let state = self.streams[dir].state;
         match state {
             ST_OPEN => return Some(EBADFD),
+            ST_DISCONNECTED => return Some(ENODEV), // (w28-s review round 2, R4)
             ST_SETUP | ST_XRUN => {
                 self.streams[dir].state = ST_SETUP;
                 return Some(0);
@@ -663,6 +711,16 @@ impl Engine {
         self.streams[dir].state != ST_DRAINING
     }
 
+    /// The result of a drain that is over: `ENODEV` when the device went meanwhile
+    /// (w28-s review round 2, R4).
+    pub fn drain_result(&self, dir: usize) -> i64 {
+        if self.streams[dir].state == ST_DISCONNECTED {
+            ENODEV
+        } else {
+            0
+        }
+    }
+
     /// `REWIND` (`back`) or `FORWARD` by up to `frames`: how far it moved.
     pub fn move_appl(&mut self, dir: usize, frames: u64, back: bool, hw: &mut dyn Hw) -> Result<u64, i64> {
         self.sync(dir, hw);
@@ -672,6 +730,10 @@ impl Engine {
         let room = if back { setup.buffer_size - s.avail(dir).min(setup.buffer_size) } else { s.avail(dir) };
         let n = frames.min(room);
         s.appl_ptr = if back { (s.appl_ptr + b - n) % b } else { (s.appl_ptr + n) % b };
+        if s.active() {
+            let from = s.start_hw;
+            self.tell_filled(dir, from, hw);
+        }
         Ok(n)
     }
 
@@ -730,6 +792,7 @@ impl Engine {
             match s.state {
                 ST_OPEN | ST_SETUP => return Xfer::Done(EBADFD),
                 ST_XRUN => return partial(EPIPE),
+                ST_DISCONNECTED => return partial(ENODEV),
                 ST_DRAINING if dir == 0 => return Xfer::Done(EBADFD),
                 _ => {}
             }
@@ -764,6 +827,10 @@ impl Engine {
         let Some(setup) = s.hw else { return EBADFD };
         s.appl_ptr = (s.appl_ptr + n) % s.boundary.max(1);
         let start = dir == 0 && s.state == ST_PREPARED && (setup.buffer_size - s.avail(0).min(setup.buffer_size)) >= s.start_threshold;
+        if s.active() {
+            let from = s.start_hw;
+            self.tell_filled(dir, from, hw);
+        }
         if start {
             let r = self.start(dir, hw);
             if r < 0 {

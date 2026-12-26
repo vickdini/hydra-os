@@ -463,6 +463,11 @@ pub fn printer_at_minor(minor: u32) -> Option<Printer> {
     PRINTERS.lock().iter().find(|p| p.dev != 0 && p.minor() == minor).cloned()
 }
 
+/// w28-s: the printers' places `(root port, route)` (usbfs leaves them to this file).
+pub fn printer_places() -> Vec<(u8, u32)> {
+    PRINTERS.lock().iter().map(|p| (p.root_port, p.route)).collect()
+}
+
 fn present(id: u32) -> bool {
     PRINTERS.lock().iter().any(|p| p.id == id)
 }

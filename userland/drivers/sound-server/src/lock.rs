@@ -20,6 +20,11 @@ impl<T> YLock<T> {
         Self { inner: spin::Mutex::new(v) }
     }
 
+    /// Takes the lock if it is free (w28-s).
+    pub fn try_lock(&self) -> Option<YGuard<'_, T>> {
+        self.inner.try_lock().map(|g| YGuard { g })
+    }
+
     /// Takes the lock: spins a little, then yields between attempts.
     pub fn lock(&self) -> YGuard<'_, T> {
         let mut spins = 0u32;

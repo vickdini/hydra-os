@@ -154,6 +154,10 @@ pub mod uhid_xlate;
 pub mod usbfs;
 #[cfg(target_os = "uefi")]
 pub mod usblp;
+// w28-s: usbfs for every other USB device (usbdevfs.rs; usbgen.rs is its URB machine)
+pub mod usbgen;
+#[cfg(target_os = "uefi")]
+pub mod usbdevfs;
 /// wave13 G13C: udev's name encoding for the device records
 pub mod udev_names;
 // A host test build (not the UEFI target) supplies these modules itself: the real files it

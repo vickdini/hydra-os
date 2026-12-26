@@ -949,8 +949,14 @@ fn list(id: u64, d: Dir) -> Result<Vec<u8>, i64> {
                 }
             }
             // (wave13 GKW: the card's directory, when there is a card)
-            if make(id, File::Asound(0), u64::MAX).is_ok() {
+            if make(id, File::Asound(4), u64::MAX).is_ok() {
                 push("card0", text::DT_DIR);
+            }
+            // w28-s: card 1 (a USB audio device), when there is one
+            if let Some(i) = path::ASOUND.iter().position(|x| *x == "card1/id") {
+                if make(id, File::Asound(i as u8), u64::MAX).is_ok() {
+                    push("card1", text::DT_DIR);
+                }
             }
         }
     }

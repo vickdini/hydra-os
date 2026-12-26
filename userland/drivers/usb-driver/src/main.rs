@@ -57,6 +57,9 @@ mod udesc; // wave16 GN
 #[path = "../../usb-printer/src/class.rs"]
 mod lpclass;
 mod usbdev; // wave16 GN
+#[allow(dead_code)] // (the kernel uses the rest: compat/linux/usbdevfs.rs)
+mod isoch; // w28-s
+mod xfer; // w28-s
 mod storage;
 
 use alloc::vec::Vec;
@@ -65,6 +68,7 @@ use core::sync::atomic::{fence, Ordering};
 use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, INPUT_READ_LEDS, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
 use hydra_rt::protocol::{MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG, RECV_POLL}; // wave17 GB
 use hydra_rt::protocol::ENDPOINT_USB_DEV; // wave16 GN
+use hydra_rt::protocol::{USBDEV_SIGNAL_PLUG, USBDEV_SIGNAL_URB}; // w28-s
 use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 use alloc::collections::VecDeque; // wave17 GB
@@ -345,6 +349,9 @@ struct Device {
     // wave16 GN end
     /// w24-t: its functions (first configuration, alternate settings 0).
     funcs: Vec<udesc::Func>,
+    /// w28-s review 1: the interfaces driven here (a composite device's HID ones; all of a
+    /// hub's or a disk's): never claimable by other drivers.
+    native: Vec<u8>,
 }
 
 const DEV_OUT_CTX: usize = 0;
@@ -729,6 +736,17 @@ impl Xhci {
         }
         wr(self.rt, IR_IMAN, rd(self.rt, IR_IMAN) | IMAN_IP);
         wr(self.op, OP_USBSTS, STS_EINT);
+        self.kernel_doorbell();
+    }
+
+    /// w28-s: the kernel's doorbell: transfers of xfer.rs finished, devices came or went.
+    /// Rung at the end of the controller's events and after each `background` pass (its
+    /// port changes, handled after the events, may add or remove devices).
+    fn kernel_doorbell(&mut self) {
+        let bits = if core::mem::take(&mut self.udev.xfer_signal) { USBDEV_SIGNAL_URB } else { 0 } | if self.ready && core::mem::take(&mut self.udev.plug_signal) { USBDEV_SIGNAL_PLUG } else { 0 };
+        if bits != 0 {
+            sys::svc_signal(ENDPOINT_USB_DEV, bits);
+        }
     }
 
     /// Whether endpoint `dci` of `slot` is a USB disk's bulk endpoint.
@@ -1537,6 +1555,7 @@ impl Xhci {
             claims: Vec::new(),
             // wave16 GN end
             funcs: Vec::new(), // w24-t
+            native: Vec::new(), // w28-s
         });
         let di = self.devices.len() - 1;
         // wave18 GB: requests served inside the set-up's waits are never for this device; a
@@ -1723,7 +1742,16 @@ impl Xhci {
         let config_value = conf.get(5).copied().unwrap_or(1);
         // wave16 GN: a hub, a disk or HID devices are driven here; the rest is offered to
         // other drivers (`usbdev.rs`)
-        self.devices[di].internal = class == 9 || msd.is_some() || !found.is_empty();
+        // w28-s review 1: a composite device with HID interfaces next to others (a headset's
+        // buttons beside its audio) keeps those others claimable (isoch::native_ifaces)
+        let ifnums: Vec<u8> = self.devices[di].funcs.iter().map(|f| f.iface).collect();
+        let hidnums: Vec<u8> = found.iter().take(4).map(|f| f.number).collect();
+        let (internal, native) = isoch::native_ifaces(class == 9 || msd.is_some(), &ifnums, &hidnums);
+        self.devices[di].internal = internal;
+        self.devices[di].native = native;
+        if !internal && !hidnums.is_empty() {
+            println!("[usb-driver] {}: HID interface(s) {:?} driven here; the others are offered to other drivers", self.loc(di), hidnums);
+        }
         if class == 9 {
             return self.setup_hub(di, &dd, &conf, config_value);
         }
@@ -1745,6 +1773,7 @@ impl Xhci {
             return Ok(());
         }
         self.control(di, 0x00, 9, config_value as u16, 0, 0)?;
+        self.devices[di].cur_config = config_value; // w28-s: the other interfaces' claims keep it
         // Each HID interface's interrupt IN endpoint
         self.clear_in_ctx(di);
         let mut add = 1u32;
@@ -2346,6 +2375,8 @@ fn main(args: &[&str]) {
     // every half second (the ports' periodic look)
     loop {
         hc.background();
+        // w28-s review round 1: devices that came or went in `background`'s port changes
+        hc.kernel_doorbell();
         let (id, msg) = match hc.deferred.pop_front() {
             Some(r) => r,
             None => {

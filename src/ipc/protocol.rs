@@ -748,11 +748,72 @@ pub const fn usbdev_region(caller: u32) -> usize {
         ENDPOINT_USB_NET => 0,
         ENDPOINT_WIFI => 1,
         ENDPOINT_BT => 2,
+        // w28-s: the kernel's usbfs and the sound service (USB audio) have one each too
+        ENDPOINT_USBFS => 4,
+        ENDPOINT_LX_SOUND => 5,
         _ => 3,
     };
     i * USBDEV_REGION
 }
 // w27-f end
+// w28-s begin: transfers one at a time (usbfs URBs, isochronous streams: docs/usbfs.md)
+/// w28-s: pages of [`ENDPOINT_USB_DEV`]'s window (512 KiB: eight [`USBDEV_REGION`] parts;
+/// the other services' windows stay at 256 KiB).
+pub const USBDEV_WINDOW_PAGES: u64 = 128;
+/// The caller the kernel's usbfs (`compat/linux/usbdevfs.rs`, `/dev/bus/usb/BBB/DDD` of Linux
+/// programs) is stamped as in `MSG_USBDEV_*` requests: no service has this endpoint, the
+/// kernel alone stamps it ([`USBDEV_CALLER_SHIFT`]).
+pub const ENDPOINT_USBFS: u32 = 0x7E;
+/// Queues one transfer on a claimed bulk, interrupt or isochronous endpoint `[handle | endpoint
+/// address << 32 | kind << 40 (1 isochronous, 2 bulk, 3 interrupt) | flags << 48
+/// ([`USBDEV_XF_ZERO`]), tag | length << 32, offset | packets << 32]`: OUT data at the
+/// offset of the caller's part of the window; an isochronous transfer has `packets` (at most
+/// [`USBDEV_ISO_PACKETS`]) `u32` packet lengths there first, the data after them (the next
+/// multiple of 4). At most [`USBDEV_XFER_MAX`] bytes. -> 0, `-EAGAIN` (no room now: the
+/// endpoint has [`USBDEV_XFER_SLOTS`] transfers in flight, or its ring is full; ask again after
+/// a reap), or an error. The tag is the caller's name for it in [`MSG_USBDEV_REAP`].
+pub const MSG_USBDEV_XFER: u32 = 0xB10A;
+/// Finished transfers of the caller `[offset, capacity]` -> `[records, bytes, more]`: each
+/// record [`USBDEV_XFER_HEADER`] bytes (`tag u32, status i32 (0 or a negative errno), actual
+/// u32, packets u16, endpoint u8, kind u8`), `packets` times `actual u32, status i32`, then the
+/// IN data (bulk and interrupt: `actual` bytes; isochronous: the whole length, each packet at
+/// its place), the next record at the next multiple of 4. `more` is 1 when finished transfers
+/// did not fit. Also recovers halted endpoints (as [`MSG_USBDEV_POLL`]).
+pub const MSG_USBDEV_REAP: u32 = 0xB10B;
+/// Cancels transfer `[handle, tag]`: it is reaped with `-ECONNRESET` (`-ENOENT`: no such
+/// transfer in flight).
+pub const MSG_USBDEV_CANCEL: u32 = 0xB10C;
+/// Clears endpoint `[handle, address | host_only << 8]`: its transfers in flight end
+/// (`-ECONNRESET`), the controller's data toggle (sequence) is reset and, unless `host_only`
+/// (`USBDEVFS_RESETEP`), the device's halt is cleared (`CLEAR_FEATURE(ENDPOINT_HALT)`).
+pub const MSG_USBDEV_CLEAR_HALT: u32 = 0xB10D;
+/// The claims of device `[handle, offset]` -> count; records of 8 bytes at the offset:
+/// `interface u8, alternate u8, flags u8 (1: usb-driver drives the device itself), pad u8,
+/// owner u32 (endpoint)`. For a device usb-driver drives itself, its interfaces (owner 0).
+pub const MSG_USBDEV_CLAIMS: u32 = 0xB10E;
+/// [`MSG_USBDEV_XFER`] flag: an OUT transfer that fills its last packet is followed by a
+/// zero-length packet (`USBDEVFS_URB_ZERO_PACKET`).
+pub const USBDEV_XF_ZERO: u64 = 1;
+/// Largest transfer of [`MSG_USBDEV_XFER`] (the kernel splits larger URBs).
+pub const USBDEV_XFER_MAX: usize = 32768;
+/// Most packets of one isochronous transfer.
+pub const USBDEV_ISO_PACKETS: usize = 32;
+/// Transfers one endpoint may have in flight (finished and not reaped included).
+pub const USBDEV_XFER_SLOTS: usize = 8;
+/// Bytes of a [`MSG_USBDEV_REAP`] record's header.
+pub const USBDEV_XFER_HEADER: usize = 16;
+/// usb-driver's doorbell bit: transfers of [`MSG_USBDEV_XFER`] finished (the kernel wakes the
+/// usbfs waiters and notifies the sound service, [`NOTIFY_USB_XFER`]).
+pub const USBDEV_SIGNAL_URB: u64 = 4;
+/// usb-driver's doorbell bit: a device came or went (the kernel rewrites `/sys/bus/usb` and
+/// `/dev/bus/usb` and announces it).
+pub const USBDEV_SIGNAL_PLUG: u64 = 8;
+/// Notification bit for the sound service: transfers it queued on usb-driver finished.
+pub const NOTIFY_USB_XFER: u64 = 1 << 20;
+/// Notification bit for the sound service (review 1, A4): a USB device came or went (or
+/// usb-driver restarted): card 1's device is looked at again.
+pub const NOTIFY_USB_PLUG: u64 = 1 << 21;
+// w28-s end
 
 /// Well-known endpoint of the USB network class driver (`usbnet-driver`, 0x38): CDC-ECM,
 /// CDC-NCM and RNDIS adapters (USB Ethernet, phone tethering) as net-server's `usb0`. It

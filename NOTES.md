@@ -1569,3 +1569,63 @@ Wave 28 group 28-U: the Hydra updater (`docs/updater.md`). Shared-file changes, 
   source addresses dropped from tuns). Install-side: `tools/vpn/hydra-vpn-notify` +
   `/etc/xdg/autostart/hydra-vpn-notify.desktop`; `/run/hydra-vpn.lock`, `/run/hydra-vpn.gen`.
   New test file `tests/vpn/import_fuzz.py`.
+## w28-s
+
+usbfs for every USB device, isochronous transfers, USB audio as ALSA card 1
+(docs/usbfs.md).
+
+- Shared files touched (small edits, each marked `w28-s`): `src/ipc/protocol.rs`
+  (`usbdev_region` parts 4 = `ENDPOINT_USBFS` 0x7E, a pseudo endpoint, and 5 =
+  `ENDPOINT_LX_SOUND`; `USBDEV_WINDOW_PAGES` 128; `MSG_USBDEV_XFER/REAP/CANCEL/CLEAR_HALT/
+  CLAIMS` 0xB10A..0xB10E; `USBDEV_SIGNAL_URB` 4, `USBDEV_SIGNAL_PLUG` 8; `NOTIFY_USB_XFER`
+  1<<20), `src/ipc/service.rs` (`window_pages`: the USB_DEV window is 128 pages;
+  `usbfs_caller` stamps the kernel's usbfs calls as `ENDPOINT_USBFS`),
+  `src/compat/linux/chardev.rs` (major 189 opens go to `usbdevfs::open` after usblp's),
+  `src/compat/linux/devices.rs` (`usbdevfs::refresh_if_stale()` before the tree is written),
+  `src/compat/linux/hwinfo.rs` (`xhci_slots` public, `usb_disk_places`, the generic USB
+  entries merged into the USB part), `src/compat/linux/usblp.rs` (`printer_places`),
+  `src/compat/linux/mod.rs`, `src/compat/linux/snd.rs` (`proc_text` adds card 1),
+  `src/task/supervisor.rs` (`on_usbdev_signal` -> `usbdevfs::on_signal`; the sound service
+  is a USB_DEV client and starts with an xHCI controller even without HDA).
+- New: `src/compat/linux/usbgen.rs` (pure), `src/compat/linux/usbdevfs.rs`,
+  `userland/drivers/usb-driver/src/{isoch,xfer}.rs`, `userland/drivers/sound-server/src/
+  {uac,usbaudio}.rs` (sound-server also includes usb-driver's `isoch.rs`), lx-proc
+  `/proc/asound/card1/*` names (`procfs/path.rs` ASOUND and NAMED_DIRS appended).
+- usb-driver: isochronous alternate settings are claimable now; deploy usb-driver, the
+  kernel and sound-server together (the window grew, part 5 is new).
+- sound-server: `Engine::rates`/`Params::rates` (card 1 offers only the device's rates);
+  `Obj` records carry the card; without an HDA card it stays up (card 1 only).
+  `pcm::Hw::filled` (default no-op; HDA unchanged): the engine tells a controller that
+  copies the frames itself how far the program wrote; card 1's position is the bytes
+  played (PipeWire's stream no longer runs dry: 58 xruns in 24 s before, 1 in 9 s after).
+- Host tests updated for the new names: `tests/host-w7-40` (/proc/asound has 24 files now,
+  the first unused identity is 24), `tests/host-t31` builds `supervisor.rs` (the xHCI check
+  is `cfg(target_os = "uefi")`), `tests/host-w8-s` (a test for `Hw::filled`).
+- New host crate `tests/host-w28-s` (31 tests).
+- New test ELFs to copy into esp/bin at merge: `usbfs.elf` (tests/linux/usbfs_test.c, built
+  on Ubuntu 20.04: `gcc -O1 -w -o usbfs.elf usbfs_test.c -lm`), `usbfs_libusb.elf`
+  (tests/linux/usbfs_libusb.c, built in the 26.04 chroot: `gcc -O1 -w -o usbfs_libusb.elf
+  usbfs_libusb.c -lusb-1.0`). `scratch/run_suite.py` (not in git): `usbfs` in EXTRA_TESTS,
+  `usbfs:list` in the loop (prints "SKIP no USB controller" in the suite's VM).
+- Review round 1: `src/ipc/protocol.rs` adds `NOTIFY_USB_PLUG` 1<<21 (the kernel tells the
+  sound service a USB device came or went). usb-driver `main.rs`: a composite device's HID
+  interfaces are driven here and its others offered (`Device.native`,
+  `isoch::native_ifaces`; was: any HID interface made the whole device internal), the
+  kernel's doorbell also after each `background` pass; `usbdev.rs`: `claim_check`, usbfs
+  class/vendor device requests refused while another driver shares the device, alternate 0
+  on release, ESIT per endpoint; `xfer.rs`: iso packets > ESIT `-EMSGSIZE`, ring room from
+  the controller's dequeue index. Kernel usbfs: queued (not hand-off) calls to usb-driver
+  except inside poll, 16 MiB URB budget, per-thread synchronous bulk, node permissions as
+  Ubuntu's (root 0664; plugdev + uaccess only for MTP/PTP/ADB/smart cards), card 1
+  announce by full-list compare. sound-server: `lock.rs` `YLock::try_lock`; card 1 state
+  as atomics, `ST_DISCONNECTED` (pcm.rs), card-1 waiters stepped outside WAITERS.
+  `tests/host-w28-s` has 36 tests, `tests/host-w8-s` 2 more; `esp/bin/usbfs.elf` rebuilt
+  (`unplug`, `wav ... RATE`, EMSGSIZE check).
+- Review round 2: kernel usbfs `wait_some` always sleeps or reaps (a blocking REAPURB spun
+  in the kernel and hung the VM), only usb-driver's absence is ENODEV, a failed list keeps
+  the list, claims given back at every last close, `UsbGen.dropped`, atomic budget; usb-
+  driver recovers every halted endpoint per reap; `uac::pick` shared by the kernel's
+  `audio_card` and sound-server; sound-server card 1 runs in its own thread
+  (`card1_thread`, `WAITERS1`): the main thread makes no USB call; DISCONNECTED kept until
+  close (`Engine::drain_result`); `present()` checks vendor/product and our claim;
+  `esp/bin/usbfs.elf` adds `reapblock`. host-w28-s 37 tests, host-w8-s pcm 23.

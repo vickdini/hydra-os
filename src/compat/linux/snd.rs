@@ -338,6 +338,35 @@ pub fn program_stream(dir: usize, bytes: u64, period: u64, fmt: u64) -> Result<u
 
 /// The text of a dynamic `/proc/asound` file (`path` after `/proc/asound/`), or `None`.
 pub fn proc_text(path: &str) -> Option<String> {
+    // w28-s: card 1, a USB audio device (its own files, its lines of the shared ones)
+    #[cfg(target_os = "uefi")]
+    {
+        let usb = super::usbdevfs::asound_text(path);
+        let hda = CARD.lock().is_some();
+        if path.starts_with("card1/") || !hda {
+            if let Some(t) = usb {
+                return Some(if path == "version" { String::from("Advanced Linux Sound Architecture Driver Version k6.8.0-hydra.\n") } else { t });
+            }
+            if path == "version" && super::usbdevfs::asound_text("cards").is_some() {
+                return Some(String::from("Advanced Linux Sound Architecture Driver Version k6.8.0-hydra.\n"));
+            }
+            if !hda {
+                return None;
+            }
+        } else if let Some(t) = usb {
+            let own = proc_text_hda(path);
+            return Some(match own {
+                Some(o) if matches!(path, "cards" | "devices" | "pcm") => o + &t,
+                Some(o) => o,
+                None => t,
+            });
+        }
+    }
+    proc_text_hda(path)
+}
+
+/// The text of card 0's `/proc/asound` files.
+fn proc_text_hda(path: &str) -> Option<String> {
     let card = CARD.lock().clone()?;
     let chip = chip_name(card.vendor);
     match path {
