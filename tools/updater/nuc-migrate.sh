@@ -4,13 +4,16 @@
 # the lab key, as for nuc-push.sh. Nothing restarts: the new kernel is staged as a trial
 # and tried at the next restart, which the lead (or the user) starts when ready.
 #
-#   nuc-migrate.sh [-k KEY] [-K KNOWN_HOSTS] [-n] HOST REPO_URL KEYFILE FINGERPRINT TOOLS_DEB
+#   nuc-migrate.sh [-p PORT] [-k KEY] [-K KNOWN_HOSTS] [-n] [-r DIR] HOST REPO_URL KEYFILE FINGERPRINT TOOLS_DEB
 #
 #   REPO_URL     the repository as the machine reaches it (http://LAN-ADDRESS:PORT/ of a
 #                static server, or the chosen hosting)
 #   KEYFILE      the archive key's PUBLIC half (ASCII armour); FINGERPRINT: its 40 hex digits
 #   TOOLS_DEB    hydra-tools_V_all.deb (the same one the repository holds): the bootstrap
 #   -n           check only (the EFI partition's free space, the versions): change nothing
+#   -r DIR       copy the repository tree DIR (make-repo.sh's REPO) to the machine first, as
+#                /var/lib/hydra-repo, and use REPO_URL file:/var/lib/hydra-repo/ (no server
+#                needed: the lab's first test; give "-" as REPO_URL)
 #
 # Steps (each prints its result; the last line is NUC-MIGRATE OK or NUC-MIGRATE FAIL):
 #   1. checks: an installed system (EFI partition found), its free space (a kernel and its
@@ -25,10 +28,10 @@
 # nuc-run.sh HOST sudo hydra-update status: "default kernel (packaged): V".
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-RUNOPTS=(); CHECK=0
-while getopts "k:K:n" o; do case $o in k|K) RUNOPTS+=("-$o" "$OPTARG") ;; n) CHECK=1 ;; *) exit 2 ;; esac; done
+RUNOPTS=(); CHECK=0; LREPO=""
+while getopts "p:k:K:nr:" o; do case $o in p|k|K) RUNOPTS+=("-$o" "$OPTARG") ;; n) CHECK=1 ;; r) LREPO=$OPTARG ;; *) exit 2 ;; esac; done
 shift $((OPTIND - 1))
-[ $# = 5 ] || { sed -n '6,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+[ $# = 5 ] || { sed -n '6,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 HOST=$1; URL=$2; KEYF=$3; FPR=$4; DEB=$5
 run() { "$HERE/../remote/nuc-run.sh" "${RUNOPTS[@]}" "$HOST" "$@"; }
 fail() { echo "nuc-migrate: $*"; echo "NUC-MIGRATE FAIL"; exit 1; }
@@ -53,6 +56,13 @@ dpkg-query -W 'hydra-*' 2>/dev/null || echo "no Hydra packages yet"
 echo CHECKS-OK
 EOS
 [ $CHECK = 1 ] && { echo "NUC-MIGRATE OK (checks only)"; exit 0; }
+
+if [ -n "$LREPO" ]; then
+    echo "== 1b. the repository tree onto the machine (/var/lib/hydra-repo)"
+    [ -f "$LREPO/dists/hydra/InRelease" ] || fail "$LREPO is not a repository tree (no dists/hydra/InRelease)"
+    tar -C "$LREPO" -cf - dists pool | run "sudo rm -rf /var/lib/hydra-repo.new && sudo mkdir -p /var/lib/hydra-repo.new && sudo tar -C /var/lib/hydra-repo.new -xf - && sudo rm -rf /var/lib/hydra-repo && sudo mv /var/lib/hydra-repo.new /var/lib/hydra-repo && sudo chmod -R a+rX /var/lib/hydra-repo && ls /var/lib/hydra-repo/pool/main | wc -l" || fail "copy the repository"
+    URL=file:/var/lib/hydra-repo/
+fi
 
 echo "== 2. hydra-tools"
 N=$(basename "$DEB")

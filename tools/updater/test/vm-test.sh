@@ -3,7 +3,7 @@
 # (cargo + make build) and the broken test kernel (scratch/w28u/broken.efi:
 # HYDRA_TEST_BROKEN_KERNEL=1 cargo build ...):
 #
-#   bash tools/updater/test/vm-test.sh [--keep]
+#   bash tools/updater/test/vm-test.sh [--keep] [--migrate]
 #
 # An installed system (tools/remote/test/trial-disk.py: GPT, a 512 MiB EFI partition with
 # the tree's unstamped kernel and \bin, the pool copied into partition 2; the copy is made
@@ -21,7 +21,9 @@
 #  8. hydra-update rollback: the Hydra packages back to N+1 (pool files, the kernel package)
 #  9. a normal restart: N+1 runs; power off
 # Results: W28U-STEP lines in scratch/w28u/vm-result.txt (and the serial log vm.log there).
-# Ends with W28U-VM OK or W28U-VM FAIL. --keep keeps the run's overlay.
+# Ends with W28U-VM OK or W28U-VM FAIL. --keep keeps the run's overlay. --migrate instead:
+# after the setup boot, tools/updater/nuc-migrate.sh as the lead runs it for the NUC (-n,
+# then -r with the repository tree), the trial's promotion and a normal restart.
 set -u
 TREE=$(cd "$(dirname "$0")/../../.." && pwd)
 R=/opt/u2604
@@ -30,7 +32,8 @@ VD=/root/pool/$TAG            # in the QEMU root
 W=/root/w28u                   # WSL's disk: packages, repository, keys
 OUT=$TREE/scratch/w28u
 HP=18959; SP=12259
-KEEP=0; [ "${1:-}" = --keep ] && KEEP=1
+KEEP=0; MIGRATE=0
+for a in "$@"; do case $a in --keep) KEEP=1 ;; --migrate) MIGRATE=1 ;; esac; done
 mkdir -p "$OUT" "$W"
 RES=$OUT/vm-result.txt; : > "$RES"
 say() { echo "$(date +%T) $*" | tee -a "$RES"; }
@@ -113,6 +116,25 @@ wait_state() { # EXPR VALUE TIMEOUT
 BOOT=""
 wait_ssh 1200 || die "no ssh after the setup boot"
 say "setup boot up (boot $BOOT)"
+if [ $MIGRATE = 1 ]; then
+    # The NUC's way (tools/updater/nuc-migrate.sh): checks, the repository tree copied over as
+    # file:/var/lib/hydra-repo, hydra-tools from the file, setup, hydra-system; then restarts
+    KH=$W/ssh/known_hosts; rm -f "$KH"
+    bash $B/nuc-migrate.sh -p $SP -k "$W/ssh/lab" -K "$KH" -n 127.0.0.1 - "$REPO/hydra-archive-keyring.asc" "$FPR" "$W"/debs1/hydra-tools_0.28.1_all.deb > "$OUT/migrate-n.txt" 2>&1
+    cat "$OUT/migrate-n.txt" >> "$RES"
+    grep -q "NUC-MIGRATE OK (checks only)" "$OUT/migrate-n.txt" && step migrate-check PASS "$(grep 'MiB free' "$OUT/migrate-n.txt")" || step migrate-check FAIL
+    bash $B/nuc-migrate.sh -p $SP -k "$W/ssh/lab" -K "$KH" -r "$REPO" 127.0.0.1 - "$REPO/hydra-archive-keyring.asc" "$FPR" "$W"/debs1/hydra-tools_0.28.1_all.deb > "$OUT/migrate.txt" 2>&1
+    cat "$OUT/migrate.txt" >> "$RES"
+    grep -q "^NUC-MIGRATE OK$" "$OUT/migrate.txt" && step migrate PASS "staged by nuc-migrate.sh" || step migrate FAIL
+    restart migrate-trial
+    wait_state 's["active"]["id"]' "$ID1" 900 && step migrate-promote PASS || step migrate-promote FAIL "$(state 's')"
+    restart migrate-normal
+    G=$(guest); echo "$G" | grep -q "stamp=id=$ID1 version=0.28.1 bootbin=\\\\hydra\\\\kbin\\\\$ID1" && echo "$G" | grep -q "previous=unstamped" && step migrate-normal PASS || step migrate-normal FAIL
+    s "sudo hydra-update status" >> "$RES" 2>&1
+    cleanup
+    if [ $FAILS = 0 ]; then say "W28U-VM OK (migrate)"; else say "W28U-VM FAIL ($FAILS steps)"; exit 1; fi
+    exit 0
+fi
 s "curl -fsS http://10.0.2.2:$HP/repo/pool/main/hydra-tools_0.28.1_all.deb -o /tmp/ht.deb && curl -fsS http://10.0.2.2:$HP/key.asc -o /tmp/key.asc && sudo apt-get install -y -q /tmp/ht.deb 2>&1 | tail -3 && sudo hydra-update setup http://10.0.2.2:$HP/repo/ /tmp/key.asc $FPR" 2>&1 | tee -a "$RES" | grep -q "HYDRA-UPDATE SETUP OK" \
     && step bootstrap PASS || step bootstrap FAIL
 G=$(guest); echo "$G" | grep -q "W28U-GUEST default=unstamped" && echo "$G" | grep -q "stamp=id=none" && step setup PASS "an installed system with an unstamped kernel" || step setup FAIL "$G"

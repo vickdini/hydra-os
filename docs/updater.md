@@ -107,7 +107,8 @@ boot: `boot_id` or `btime`, under a lock; logic `boot_action`, host-tested):
 
 The settle time came from the VM test: the broken test kernel (a panic 20 s into the boot)
 reached sshd before its panic, so "up" alone would have promoted a kernel that dies a few
-seconds later.
+seconds later. A restart by hand within those seconds counts as a failure too (the old
+kernel runs again; stage the kernel once more).
 
 A failed kernel is not tried again by itself: the next version, `apt install --reinstall
 hydra-kernel`, or `hydra-update kernel-stage /usr/lib/hydra/kernel` stages one again.
@@ -186,8 +187,13 @@ hydra-kernel`, or `hydra-update kernel-stage /usr/lib/hydra/kernel` stages one a
 
 ## 8. Moving the NUC to the updater
 
-`tools/updater/nuc-migrate.sh [-k KEY] [-K KNOWN_HOSTS] [-n] HOST REPO_URL KEYFILE FINGERPRINT TOOLS_DEB`
-from the lead's machine (WSL), over SSH like `nuc-push.sh`:
+`tools/updater/nuc-migrate.sh [-p PORT] [-k KEY] [-K KNOWN_HOSTS] [-n] [-r REPO_DIR] HOST REPO_URL KEYFILE FINGERPRINT TOOLS_DEB`
+from the lead's machine (WSL), over SSH like `nuc-push.sh`. With `-r REPO_DIR` (and `-` as
+REPO_URL) the repository tree is copied onto the machine as `/var/lib/hydra-repo` and used
+as `file:/var/lib/hydra-repo/`: no server and no hosting decision needed for the first
+test (WSL's NAT network is not reachable from the LAN anyway). Later versions: run
+`make-repo.sh` again and the same `-r` copy, or `nuc-migrate.sh` once more (each step is
+safe to repeat).
 
 1. `-n` first: checks only (installed system, EFI partition free space ≥ 60 MiB,
    `hydra-trial` there, current versions).
@@ -228,4 +234,6 @@ from which directory it took its boot files.
   HTTP with apt, its trial promoted by itself, N+1 through `apt-get update && apt-get
   upgrade`, a deliberately broken N+2 (built with `HYDRA_TEST_BROKEN_KERNEL=1`: it panics
   20 s into the boot) falling back to N+1 by itself, `hydra-update rollback`, a last normal
-  boot. `W28U-STEP` lines in `scratch/w28u/vm-result.txt`.
+  boot. `W28U-STEP` lines in `scratch/w28u/vm-result.txt`. `--migrate`: the NUC's way
+  instead, `nuc-migrate.sh -n`, then `-r` with the repository tree, the trial's promotion
+  and a normal restart.
