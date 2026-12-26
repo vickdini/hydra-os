@@ -395,7 +395,7 @@ for mode in "$@"; do
         fi
         # (item 5: the drivers' lines are in dmesg now)
         m=$(size)
-        step "linux chroot /ubuntu /usr/bin/bash -c 'dmesg | grep -a -c \"\\[e1000-driver\\]\\|\\[ahci\\]\" | sed s/^/DMESGDRV=/'" "~2" >/dev/null
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo hydra | sudo -S dmesg 2>/dev/null | grep -a -c \"\\[e1000-driver\\]\\|\\[ahci\\]\" | sed s/^/DMESGDRV=/'" "~2" >/dev/null
         if since $m | grep -av grep | grep -aqE 'DMESGDRV=[1-9]'; then W "w28kill: driver lines in dmesg: PASS"; else W "w28kill: driver lines in dmesg: FAIL"; fi
         ;;
     # w28-f end
