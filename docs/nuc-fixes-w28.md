@@ -190,9 +190,11 @@ only the last line of `docker run`'s error.) The same steps with the fixed scrip
 start is refused and touches nothing (`start refused: Docker runs already (dockerd 231
 (/run/docker.pid)): nothing touched`, rc 1), Docker 3/3, `VM-BOOTDOCKER PASS`.
 
-Also seen with the 0b7bbd58 script in the VM: `systemctl stop docker.service` and `systemctl
-start docker.service` each ran into a 60 s timeout. So after installing the fix on the NUC,
-reboot rather than restart docker.service.
+Also seen in the VM: after the drop-in was rewritten and `systemctl daemon-reload` run while
+Docker was up, `systemctl stop docker.service` and `systemctl start docker.service` each ran
+into a 60 s timeout (a plain `systemctl restart docker.service` without the drop-in change
+worked). Not looked into further. So after installing the fix on the NUC, reboot rather
+than restart docker.service.
 
 Still open (NUC-only): whether a boot alone also broke Docker on the NUC. Normal boots, a
 missing drop-in and stale /run state did not reproduce it in the VM. Right after a cold boot,
