@@ -49,4 +49,9 @@ say "docker run --rm busybox echo: $(echo "$out" | tail -1 | cut -c1-200)"
 echo "$out" | grep -q busybox-ok || fail="$fail busybox"
 grep -aE 'failed to remove mount temp dir|level=error' /var/log/hydra-docker/*.log 2>/dev/null | tail -3 | cut -c1-300 | sed 's/^/BOOTDOCKER   /'
 journalctl -u docker.service --no-pager 2>/dev/null | grep -a 'failed to remove mount temp dir' | tail -2 | cut -c1-300 | sed 's/^/BOOTDOCKER   journal: /'
+if [ -n "$fail" ]; then
+    # (the system manager's view: why docker.service or containerd.service changed state)
+    grep -aE 'docker|containerd' /var/log/hydra-systemd/manager.log 2>/dev/null | tail -8 | cut -c1-250 | sed 's/^/BOOTDOCKER   manager: /'
+    tail -5 /var/log/hydra-docker/dockerd.log 2>/dev/null | cut -c1-250 | sed 's/^/BOOTDOCKER   dockerd: /'
+fi
 if [ -z "$fail" ]; then echo "BOOTDOCKER PASS"; else echo "BOOTDOCKER FAIL:$fail"; fi

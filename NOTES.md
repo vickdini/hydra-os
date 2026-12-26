@@ -1530,7 +1530,8 @@ Shared-file changes (small):
 - `tools/services/install-services.sh` docker: hydra-docker-start uses its own containerd
   socket `/run/hydra-docker/containerd.sock`, stops any other containerd (logged in
   `/var/log/hydra-docker/start.log`), the unit's `--containerd=` is replaced;
-  containerd.service is masked (drop-in kept). Re-run `install-services.sh docker` on the NUC.
+  containerd.service keeps its drop-in (a mask made the manager stop docker.service in the
+  VM). Re-run `install-services.sh docker` on the NUC (`tools/remote/w28f-nuc-install.sh`).
 - Tests: `tests/linux/killwait_test.c` (new test ELF `killwait.elf`, build on Ubuntu 20.04:
   `gcc -O1 -w -o killwait.elf killwait_test.c -lutil`; copy into esp/bin at merge;
   `scratch/run_suite.py` gets `killwait`), `tests/linux/ptyjob_test.c` sudo case picks the

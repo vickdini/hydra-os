@@ -7,8 +7,9 @@
 #       ssh USER@HOST sudo bash /tmp/w28f/tools/remote/w28f-nuc-install.sh
 #
 # 1. Docker (if installed): hydra-docker-start with its own containerd socket, stopping any
-#    other containerd; containerd.service masked (re-runs install-services.sh docker). The
-#    old state is printed first (was containerd.service's drop-in there?).
+#    other containerd; containerd.service's drop-in (an "active" no-op) written again
+#    (re-runs install-services.sh docker). The old state is printed first (was the drop-in
+#    there?).
 # 2. /usr/local/sbin/hydra-bootdocker: the boot-time Docker check (tests/containers/bootdocker.sh).
 # The kernel and the drivers (e1000, Wi-Fi, Bluetooth, USB network, intel-gpu, net-server)
 # come with the boot files (nuc-stage-bin.sh), as do killwait.elf and ptyjob.elf (\bin).

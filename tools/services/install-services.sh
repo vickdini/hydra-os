@@ -207,6 +207,21 @@ for p in $(pgrep -x containerd); do
     while kill -0 "$p" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
     kill -9 "$p" 2>/dev/null
 done
+# (w28-f: /run outlives a reboot on Hydra (it is the pool's directory, not a tmpfs): the
+# runtime state of the last boot's daemons and containers (task and shim directories, runc
+# state, sandboxes, docker.pid) is still there and names processes that are gone. With no
+# dockerd and no shim running, all of it is stale: it goes. docker.sock stays: it is
+# docker.socket's listening socket.)
+if ! pgrep -x dockerd >/dev/null && ! pgrep containerd-shim >/dev/null; then
+    stale=""
+    for d in /run/containerd /run/docker /run/runc /run/docker.pid; do
+        [ -e $d ] && stale="$stale $d"
+    done
+    if [ -n "$stale" ]; then
+        echo "$(date '+%F %T') stale runtime state of an earlier boot removed:$stale" >>$log
+        rm -rf $stale
+    fi
+fi
 rm -f $sock
 # (w27-f: neither daemon reads the caller's stdin: started from an ssh heredoc it swallowed the
 # rest of the script)
@@ -247,9 +262,10 @@ ExecStartPre=
 ExecStart=
 ExecStart=/bin/true
 EOT
-    # (w28-f: and masked: a containerd from containerd.service outside dockerd's namespace
-    # broke Docker after a boot (docs/nuc-fixes-w28.md 2); the drop-in stays for an unmask)
-    ln -sfn /dev/null /etc/systemd/system/containerd.service
+    # (w28-f: not masked: docker.service then stopped at once after its start (VM,
+    # docs/nuc-fixes-w28.md 2); the drop-in keeps containerd.service an "active" no-op.
+    # A mask left by a w28-f test build goes)
+    [ "$(readlink /etc/systemd/system/containerd.service 2>/dev/null)" = /dev/null ] && rm -f /etc/systemd/system/containerd.service
     say "docker: hydra-docker-start, unit drop-ins and /etc/docker/daemon.json written"
 }
 case " $want " in *" docker.io "*) docker_setup || fail "docker setup" ;; esac

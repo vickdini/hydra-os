@@ -102,19 +102,25 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   starts a real containerd in the first mount namespace (parent hydra-systemd, cgroup
   `containerd.service`) next to hydra-docker-start's. The two fight over one root
   (`/var/lib/containerd`) and one socket (`/run/containerd/containerd.sock`): the socket is
-  gone, dockerd never comes up, and `docker.service` hangs in `deactivating`. A containerd
-  outside dockerd's namespace that answers on the shared socket gives exactly the NUC's
-  errors: its shims make the rootfs mounts in a namespace where Hydra refuses them, so runc
-  sees an empty rootfs (`exec: "/hello": stat /hello: no such file`). dockerd's own mount of
-  the image, made in its namespace, then cannot be removed cleanly (`failed to remove mount
-  temp dir`).
+  gone, dockerd never comes up, and `docker.service` hangs in `deactivating`. That is a
+  broken Docker after a boot, but not the NUC's exact picture (there dockerd ran and images
+  were listed). A containerd outside dockerd's namespace that dockerd reaches over the
+  shared socket would explain the NUC's errors (not shown in the VM): its shims would make
+  the rootfs mounts in a namespace where Hydra refuses them, so runc would see an empty
+  rootfs (`exec: "/hello": stat /hello: no such file`).
+- `/run` outlives a reboot on Hydra (it is the pool's directory, not a tmpfs). With two
+  containers running at the power-off of boot 1, boot 2's containerd logged `failed to load
+  shim /run/containerd/io.containerd.runtime.v2.task/moby/...` for each, but Docker worked
+  (3/3, busybox). That is stale state, not the NUC's failure.
 - The NUC's `systemctl stop docker docker.socket containerd` leaving one containerd behind
-  fits that picture: the leftover is hydra-docker-start's own (docker.service's KillMode
+  fits both pictures: the leftover is hydra-docker-start's own (docker.service's KillMode
   leaves it). The next start removes it through the pid file, and then everything worked.
 
-**NUC-only:** which containerd answered at the NUC's boot. The likely cause is that
-containerd.service ran a real containerd there: its drop-in was missing or not in effect, or
-a package upgrade replaced it. Check on the NUC: `ls -l /etc/systemd/system/containerd.service*
+**NUC-only: the NUC's failure was not reproduced in the VM** (normal boots, a missing
+drop-in, stale /run state). Which containerd dockerd talked to at the NUC's boot is the open
+question. The likeliest cause is that containerd.service ran a real containerd there: its
+drop-in was missing or not in effect, or a package upgrade replaced it. The fix closes that
+path whatever the cause, and the new start log records it. Check on the NUC: `ls -l /etc/systemd/system/containerd.service*
 /etc/systemd/system/containerd.service.d/`. Then right after a cold boot run `sudo bash
 bootdocker.sh`, which prints each containerd's parent, unit and mount namespace.
 
@@ -126,9 +132,13 @@ bootdocker.sh`, which prints each containerd's parent, unit and mount namespace.
 - It stops any other containerd before starting its own and logs it
   (`/var/log/hydra-docker/start.log`: time, namespace, `another containerd PID (parent ...,
   mount namespace ..., cgroup ...): stopped`, `containerd PID up after N s (socket ready)`).
-- containerd.service is masked (`/etc/systemd/system/containerd.service -> /dev/null`). The
-  drop-in stays in case someone unmasks it. Hydra's manager skips a masked unit that another
-  unit pulls in.
+- With no dockerd and no containerd shim running, the last boot's runtime state in `/run`
+  is stale and is removed (`/run/containerd`, `/run/docker`, `/run/runc`, `/run/docker.pid`;
+  logged `stale runtime state of an earlier boot removed: ...`). docker.sock stays: it is
+  docker.socket's listening socket.
+- containerd.service is not masked. In the VM a masked containerd.service made the manager
+  stop docker.service right after its start (`deactivating`, no dockerd), so the drop-in
+  (an "active" no-op) stays the way to keep it out. A mask left by a test build is removed.
 - VM, the same broken state with the fix (drop-in and mask removed after installing it):
   at the next boot hydra-docker-start found containerd.service's containerd and stopped it
   (`start.log: another containerd 197 (parent 192 hydra-systemd-u, mount namespace
@@ -136,7 +146,8 @@ bootdocker.sh`, which prints each containerd's parent, unit and mount namespace.
   `up after 1 s (socket ready)` on `/run/hydra-docker/containerd.sock`, and Docker worked: 3/3
   hello-world, busybox. The manager restarts the stopped containerd (`activating`, harmless:
   it waits for the database lock and nobody uses its socket). bootdocker.sh still says FAIL
-  then (`containerd-count=2 containerd-outside`) because the mask is what keeps it away.
+  then (`containerd-count=2 containerd-outside`): a second containerd is not the intended
+  state, and the drop-in is what keeps it away.
 - Test: `tests/containers/bootdocker.sh` (boot-time check, also for the NUC) and
   `vm-bootdocker.sh` (two real boots, `PRE=` for a command in the first one). Last line
   `BOOTDOCKER PASS` or `BOOTDOCKER FAIL: why`.
