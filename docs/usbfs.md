@@ -4,7 +4,10 @@ Linux programs that drive a USB device from user space (adb, libmtp/kio-mtp, gph
 SANE, fwupd, flashers, anything on libusb) open `/dev/bus/usb/BBB/DDD` and talk the usbfs
 ioctls. Before wave 28 only printers had that (`usbfs.rs`, w26-d). Now every device that no
 native Hydra driver drives has it, with isochronous transfers, and a USB audio device is
-ALSA card 1 through the native sound service.
+ALSA card 1 through the native sound service. USB disks and printers usb-driver drives
+keep their own nodes (`hwinfo.rs`, `usblp.rs`): usbfs leaves them out by their places and,
+since those lists may not be read yet at boot, by their interface class (8, 7:
+`usbgen::other_face`; the first version listed a stick twice, as 001/002 and 001/017).
 
 ## 1. The pieces
 
@@ -150,7 +153,7 @@ Until then a UVC camera is a plain usbfs device (libusb programs, e.g. `libuvc`,
 
 ## 3. Tests
 
-- Host: `tests/host-w28-s` (30 tests): endpoint contexts (full-speed audio, high-bandwidth,
+- Host: `tests/host-w28-s` (31 tests): endpoint contexts (full-speed audio, high-bandwidth,
   SuperSpeed companion), interrupt intervals, TD burst counts, Isoch TRB control words,
   completion codes, request/reap record layouts (an iso OUT record carries no data: the
   first VM run found the kernel waiting for it), ring positions, the device-request rule,

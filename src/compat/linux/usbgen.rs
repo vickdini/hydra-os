@@ -200,6 +200,31 @@ fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(a)
 }
 
+/// The interface classes of configuration descriptor `conf` (each interface's first
+/// alternate setting; w28-s: disks and printers usb-driver drives have their own faces).
+pub fn iface_classes(conf: &[u8]) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    let mut at = 0;
+    while at + 2 <= conf.len() {
+        let len = conf[at] as usize;
+        if len < 2 || at + len > conf.len() {
+            break;
+        }
+        let d = &conf[at..at + len];
+        if d[1] == 4 && len >= 9 && d[3] == 0 {
+            v.push(d[5]);
+        }
+        at += len;
+    }
+    v
+}
+
+/// Whether a device usb-driver drives itself is a disk or a printer (their own faces in
+/// `hwinfo.rs` and `usblp.rs`: usbfs leaves them out, even before those lists are read).
+pub fn other_face(internal: bool, confs: &[Vec<u8>]) -> bool {
+    internal && confs.iter().any(|c| iface_classes(c).iter().any(|&k| k == 7 || k == 8))
+}
+
 /// The interfaces of configuration `conf` and their alternate settings' endpoints:
 /// `(interface, alternate, endpoints)`.
 pub fn interfaces(conf: &[u8]) -> Vec<(u8, u8, Vec<udesc::EpDesc>)> {

@@ -1533,7 +1533,7 @@ usbfs for every USB device, isochronous transfers, USB audio as ALSA card 1
 - Host tests updated for the new names: `tests/host-w7-40` (/proc/asound has 24 files now,
   the first unused identity is 24), `tests/host-t31` builds `supervisor.rs` (the xHCI check
   is `cfg(target_os = "uefi")`), `tests/host-w8-s` (a test for `Hw::filled`).
-- New host crate `tests/host-w28-s` (30 tests).
+- New host crate `tests/host-w28-s` (31 tests).
 - New test ELFs to copy into esp/bin at merge: `usbfs.elf` (tests/linux/usbfs_test.c, built
   on Ubuntu 20.04: `gcc -O1 -w -o usbfs.elf usbfs_test.c -lm`), `usbfs_libusb.elf`
   (tests/linux/usbfs_libusb.c, built in the 26.04 chroot: `gcc -O1 -w -o usbfs_libusb.elf

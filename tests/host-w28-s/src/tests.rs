@@ -729,3 +729,24 @@ fn pacer_spreads_the_frames() {
     assert_eq!(uac::card_id("QEMU USB Audio"), "QEMUUSBAudio");
     assert_eq!(uac::card_id("--"), "Device");
 }
+
+/// Disks and printers usb-driver drives keep their own faces (`hwinfo`, `usblp`): usbfs
+/// leaves them out by their interface class, before those lists are read.
+#[test]
+fn disks_and_printers_are_left_to_their_faces() {
+    let conf = |class: u8| {
+        let mut c = vec![9u8, 2, 0, 0, 1, 1, 0, 0x80, 50];
+        c.extend_from_slice(&[9, 4, 0, 0, 2, class, 6, 80, 0]);
+        c.extend_from_slice(&[7, 5, 0x81, 2, 64, 0, 0]);
+        c.extend_from_slice(&[9, 4, 0, 1, 0, 0xFF, 0, 0, 0]); // (an alternate: not counted)
+        let n = c.len() as u16;
+        c[2..4].copy_from_slice(&n.to_le_bytes());
+        c
+    };
+    assert_eq!(usbgen::iface_classes(&conf(8)), vec![8]);
+    assert!(usbgen::other_face(true, &[conf(8)]));
+    assert!(usbgen::other_face(true, &[conf(7)]));
+    assert!(!usbgen::other_face(false, &[conf(8)]), "a disk usb-driver left alone is usbfs's");
+    assert!(!usbgen::other_face(true, &[conf(3)]), "HID stays (driver usbhid)");
+    assert!(!usbgen::other_face(true, &[]));
+}

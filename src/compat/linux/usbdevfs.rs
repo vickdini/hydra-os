@@ -364,6 +364,9 @@ pub fn refresh() -> (Vec<GenDev>, Vec<GenDev>) {
                 }
             }
             d.desc = desc;
+            if usbgen::other_face(d.internal, &d.confs) {
+                continue;
+            }
             crate::kprintln!("[usbfs] device {:04x}:{:04x} {} {} (handle {}, {} configuration(s){})", d.vid, d.pid, d.strings[0], d.strings[1], d.handle, d.confs.len(), if d.internal { ", driven by usb-driver" } else { "" });
         }
         list.push(d);
