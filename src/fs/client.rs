@@ -1135,13 +1135,18 @@ impl ZfsClient {
         // read logged and retried, `bootlist::list`) and \bin\FILES.TXT, the build's list
         // (opened by name: no listing needed). On the NUC the listing stopped silently at the
         // first long name (entry 56 of 257).
+        // w28-u: a stamped kernel's own directory (\hydra\kbin\ID) when it is there, else \bin
+        let stamp = super::bootlist::parse_kstamp(&super::bootlist::kstamp_payload());
+        let (bin_dir, dir_line) = super::bootlist::choose_bin_dir(stamp.as_ref(), &mut |d| crate::fs::bootfs::read_boot_file(&alloc::format!(r"{}\FILES.TXT", d)).is_ok());
+        crate::kprintln!("{}", dir_line);
+        *BOOT_BIN_DIR.lock() = Some((bin_dir.clone(), stamp.clone()));
         let mut candidate_files: Vec<(alloc::string::String, alloc::string::String)> = fixed_files
             .iter()
-            .map(|&(f, z)| (alloc::string::String::from(f), alloc::string::String::from(z)))
+            .map(|&(f, z)| (super::bootlist::in_bin_dir(f, &bin_dir), alloc::string::String::from(z)))
             .collect();
         let mut report = super::bootlist::ReadReport::default();
         report.fail_at = crate::arch::bootopts::number(b"bootfiles-failat=").map(|k| k as usize);
-        if let Some(cstr) = crate::fs::bootfs::path_to_cstr16(r"\bin", &mut [0u16; 16]) {
+        if let Some(cstr) = crate::fs::bootfs::path_to_cstr16(&bin_dir, &mut [0u16; 40]) {
             if let Ok(handle) = root.open(cstr, uefi::proto::media::file::FileMode::Read, uefi::proto::media::file::FileAttribute::empty()) {
                 if let Some(dir) = handle.into_directory() {
                     let mut fw = crate::fs::bootfs::FwDir::new(dir, report.fail_at);
@@ -1149,7 +1154,7 @@ impl ZfsClient {
                 }
             }
         }
-        let manifest = match crate::fs::bootfs::read_boot_file(r"\bin\FILES.TXT") {
+        let manifest = match crate::fs::bootfs::read_boot_file(&alloc::format!(r"{}\FILES.TXT", bin_dir)) {
             Ok(text) => {
                 let (m, bad) = super::bootlist::parse_files_txt(&text);
                 report.manifest = Some(m.len());
@@ -1167,7 +1172,7 @@ impl ZfsClient {
         // \bin files to read: fat path -> (FILES.TXT size and CRC, whether listed)
         let mut from_bin: alloc::collections::BTreeMap<alloc::string::String, (Option<(u64, u32)>, bool)> = alloc::collections::BTreeMap::new();
         for c in merged.iter() {
-            let fat = alloc::format!(r"\bin\{}", c.name);
+            let fat = alloc::format!(r"{}\{}", bin_dir, c.name);
             from_bin.insert(fat.clone(), (c.expect, c.listed));
             // (a fixed file keeps its pool path: \bin\ld-hydra.so is /lib64/ld-hydra.so)
             let tail = alloc::format!("/{}", c.name.to_ascii_lowercase());
@@ -1190,7 +1195,7 @@ impl ZfsClient {
             let mut names = alloc::vec![alloc::string::String::from(fat_path)];
             if let Some((Some(_), _)) = meta {
                 let leaf = fat_path.rsplit('\\').next().unwrap_or("");
-                names.extend(super::bootlist::short_aliases(leaf, 4).into_iter().map(|a| alloc::format!(r"\bin\{}", a)));
+                names.extend(super::bootlist::short_aliases(leaf, 4).into_iter().map(|a| alloc::format!(r"{}\{}", bin_dir, a)));
             }
             let mut opened = None;
             let mut first_err = 0usize;
@@ -1374,6 +1379,9 @@ impl ZfsClient {
 /// w24-b: what [`ZfsClient::read_boot_files`] read, printed by [`ZfsClient::import_boot_files`]
 /// (after the hardware takeover, so the lines are in the boot log for sure).
 pub static READ_REPORT: spin::Mutex<Option<super::bootlist::ReadReport>> = spin::Mutex::new(None);
+/// w28-u: the boot-file directory [`ZfsClient::read_boot_files`] used, and this kernel's stamp
+/// (ID, version) if it has one (for `/run/hydra/kernel-stamp`).
+pub static BOOT_BIN_DIR: spin::Mutex<Option<(alloc::string::String, Option<(alloc::string::String, alloc::string::String)>)>> = spin::Mutex::new(None);
 
 /// What [`ZfsClient::import_boot_files`] imported: per line, the boot copy's hash (FNV-1a,
 /// hex), then the pool copy's size, modification time (seconds, nanoseconds) and path.

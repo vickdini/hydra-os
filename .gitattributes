@@ -21,3 +21,4 @@ tests/hydra-systemd-user/** text eol=lf
 userland/hydra-nm/** text eol=lf
 tests/hydra-nm/** text eol=lf
 tools/network-applet/** text eol=lf
+tools/updater/** text eol=lf

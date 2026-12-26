@@ -1500,3 +1500,24 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
   test hooks `failqrep`, `lateq=N` (supervisor.rs passes them); `tests/zfs/writev_vm.sh`
   modes plain/failq/failqrep/lateq/all. usb-driver endpoints keep their real packet size
   (was raised to 8). wifi-rtw88/usbnet stop draining at half their receive queue.
+
+## w28-u
+
+Wave 28 group 28-U: the Hydra updater (`docs/updater.md`). Shared-file changes, all small:
+- `src/fs/bootlist.rs`: the kernel stamp (`KSTAMP`, an 80-byte `HYDRA-KSTAMP-01:` block
+  `tools/updater/kstamp.py` fills in the packaged copy), `parse_kstamp`, `choose_bin_dir`,
+  `in_bin_dir`; `src/fs/client.rs` `read_boot_files` takes the boot files from
+  `\hydra\kbin\ID` for a stamped kernel whose directory has a FILES.TXT (else `\bin`, as
+  before), `BOOT_BIN_DIR`; `src/arch/trial.rs` `after_pool` writes `/run/hydra/kernel-stamp`
+  (id, version, bootbin), and `BROKEN_TEST_KERNEL` (only when built with
+  `HYDRA_TEST_BROKEN_KERNEL` set: a panic 20 s into the boot, the VM test's broken kernel).
+  Host tests in `tests/host-t33/tests/bootlist.rs`.
+- `tools/remote/root/usr/local/libexec/hydra-remote-start`: `plasmashell` counts as a trial's
+  sign of life (autologin has no greeter); starts `hydra-update boot` when installed.
+- `tools/remote/test/trial-disk.py --all-bin` (every file of BINDIR, FILES.TXT too).
+- `tools/host_tests_all.py` also runs `tools/*/test/test_*.py` (the updater's and the
+  remote desktop's Python tests), one line each.
+- `.gitattributes`: `tools/updater/** text eol=lf`.
+- New: `tools/updater/` (build-packages.sh, make-repo.sh, make-test-key.sh, kstamp.py,
+  version.sh, nuc-migrate.sh, root/ = hydra-tools' own files, test/).
+- The manual NUC tools are unchanged; an unstamped `bootx64.efi` still uses `\bin`.

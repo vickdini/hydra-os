@@ -1,0 +1,4 @@
+// Hydra's updater (hydra-update; docs/updater.md): after each dpkg run, the Hydra package
+// versions are recorded (hydra-update rollback) and a pending refresh of Hydra's files
+// starts once APT has finished. Never fails APT.
+DPkg::Post-Invoke { "if [ -x /usr/sbin/hydra-update ]; then /usr/sbin/hydra-update apt-post || true; fi"; };

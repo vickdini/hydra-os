@@ -1,0 +1,1053 @@
+#!/usr/bin/python3
+"""hydra-update: updates of Hydra itself, through APT (wave 28, group 28-U; docs/updater.md).
+
+    hydra-update status              versions, the kernel's state, updates waiting
+    hydra-update setup URL KEYFILE [FINGERPRINT]
+                                     use the Hydra APT repository at URL, signed by KEYFILE
+    hydra-update check               apt-get update; what can be updated (for the notifier)
+    hydra-update upgrade [-y]        apt-get update + full-upgrade (Ubuntu's and Hydra's packages)
+    hydra-update rollback [-y]       back to the Hydra package versions before the last change
+    hydra-update auto on|off         install updates by themselves (default off)
+    hydra-update daily-check on|off  look for updates once a day (default on)
+    hydra-update gc                  remove boot-file directories no kernel on the EFI partition uses
+    hydra-update refresh             re-apply Hydra's files of the installed features (refresh.d)
+
+Called by the system (not by hand):
+    kernel-stage DIR    hydra-kernel's postinst: DIR's kernel becomes a TRIAL (hydra-trial):
+                        its boot files go to \\hydra\\kbin\\ID, the kernel to \\EFI\\hydra\\trial.efi,
+                        BootNext once. The running default kernel is never replaced here.
+    kernel-unstage      hydra-kernel's prerm (remove): a pending trial of it is cancelled
+    boot                every boot (hydra-remote-start): a trial of the staged kernel that came
+                        up is promoted; one that did not is recorded as failed (the firmware's
+                        BootOrder already started the old kernel); the daily check
+    apt-post            APT's DPkg::Post-Invoke: records the Hydra package versions (rollback),
+                        starts a pending refresh once APT is done
+Root only, except status. The log: /var/log/hydra-update.log.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    import fcntl
+except ImportError:  # (the host tests run the pure part on Windows too)
+    fcntl = None
+
+P = os.environ.get("HYDRA_UPDATE_ROOT", "")  # tests: everything under another root
+STATE_DIR = P + "/var/lib/hydra-update"
+STATE = STATE_DIR + "/state.json"
+AVAILABLE = STATE_DIR + "/available.json"
+CONF = P + "/etc/hydra/update.conf"
+LOG = P + "/var/log/hydra-update.log"
+RUN = P + "/run/hydra"
+REBOOT_REQUIRED = P + "/run/reboot-required"
+KDIR = P + "/usr/lib/hydra/kernel"
+REFRESH_D = P + "/usr/lib/hydra/update/refresh.d"
+SOURCES = P + "/etc/apt/sources.list.d/hydra.sources"
+KEYRING = P + "/etc/apt/keyrings/hydra-archive.asc"
+HYDRA_TRIAL = os.environ.get("HYDRA_TRIAL", "/usr/local/sbin/hydra-trial")
+TEST_ESP = os.environ.get("HYDRA_UPDATE_TEST_ESP")  # tests: a FAT image file as the EFI partition
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+STAMP_HEAD = b"HYDRA-KSTAMP-01:"
+STAMP_PAYLOAD = 64
+HYDRA_PKGS = ("hydra-system", "hydra-tools", "hydra-kernel", "hydra-desktop-config")
+APT_OPTS = ["-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+DEFAULT_CONF = {"CHECK": "on", "AUTO": "off", "TRIAL_WAIT": "600", "PROMOTE_SETTLE": "120"}
+KEEP_FAILED = 10
+KEEP_HISTORY = 20
+KEEP_EVENTS = 40
+
+
+# ---------------------------------------------------------------------------------------
+# Pure logic (host-tested: tools/updater/test/test_hydra_update.py)
+
+def parse_stamp(payload):
+    """A stamp payload (the 64 bytes after the head): (ID, VERSION) or None. As the kernel's
+    src/fs/bootlist.rs parse_kstamp."""
+    end = payload.find(b"\0")
+    if end < 0 or payload[end:].strip(b"\0"):
+        return None
+    try:
+        s = payload[:end].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if " " not in s:
+        return None
+    kid, ver = s.split(" ", 1)
+    if not re.fullmatch(r"[0-9A-F]{8}", kid) or not re.fullmatch(r"[A-Za-z0-9.+~:-]{1,48}", ver):
+        return None
+    return kid, ver
+
+
+def read_stamp(data):
+    """The stamp of a kernel file's bytes: (ID, VERSION) or None (unstamped, or not a kernel)."""
+    i = data.find(STAMP_HEAD)
+    if i < 0 or data.find(STAMP_HEAD, i + 1) >= 0:
+        return None
+    o = i + len(STAMP_HEAD)
+    return parse_stamp(data[o:o + STAMP_PAYLOAD])
+
+
+def parse_conf(text):
+    """KEY=value lines (# comments); unknown keys kept; defaults filled in."""
+    c = dict(DEFAULT_CONF)
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        c[k.strip()] = v.strip().strip('"')
+    return c
+
+
+def boot_action(state, facts):
+    """What this boot does about a staged kernel. facts: trial_boot (bool), running_id (the
+    running kernel's stamp ID or None), trial_entry (the "Hydra trial" boot entry's number or
+    None), boot_next (BootNext or None). Returns (ACTION, TEXT):
+      none          nothing staged, or not ours to decide
+      wait-promote  this is the staged kernel's trial boot: promote once it is up
+      waiting       staged, BootNext still points at it: the restart has not happened
+      adopted       the staged kernel runs as a normal boot (promoted by hand): record it
+      canceled      the trial entry is gone (hydra-trial cancel): forget the staged kernel
+      failed        BootNext was used but the old kernel runs: the trial did not come up
+    """
+    p = state.get("pending")
+    if not p:
+        return "none", "no kernel staged"
+    v = p.get("version", "?")
+    if facts.get("trial_boot"):
+        if facts.get("running_id") == p.get("id"):
+            return "wait-promote", "trial boot of kernel %s" % v
+        return "none", "a trial boot of another kernel (%s; hydra-trial by hand): left alone" % facts.get("running_id")
+    if facts.get("running_id") == p.get("id"):
+        return "adopted", "kernel %s runs as the default kernel" % v
+    entry = facts.get("trial_entry")
+    if not entry:
+        return "canceled", "the trial entry of kernel %s is gone (cancelled)" % v
+    if facts.get("boot_next") == entry:
+        return "waiting", "kernel %s is staged: it is tried at the next restart" % v
+    if p.get("promote_error"):
+        why = "its trial boot came up but the promotion failed (%s)" % p["promote_error"]
+    elif p.get("tried"):
+        why = "its trial boot started the Linux layer but did not reach sshd, the login screen or the desktop in time (or it hung or restarted)"
+    else:
+        why = "its trial boot did not get as far as the Linux layer (it hung, panicked or restarted, or the firmware did not start it)"
+    return "failed", "kernel %s did not come up: %s; the previous kernel runs again" % (v, why)
+
+
+def settle_seconds(conf):
+    """PROMOTE_SETTLE: seconds a trial must stay healthy after it came up (30 to 3600)."""
+    if os.environ.get("HYDRA_UPDATE_TEST_SETTLE"):  # tests only
+        return int(os.environ["HYDRA_UPDATE_TEST_SETTLE"])
+    try:
+        v = int(conf.get("PROMOTE_SETTLE", "120"))
+    except ValueError:
+        v = 120
+    return min(max(v, 30), 3600)
+
+
+def gc_plan(dirs, keep_ids):
+    """The \\hydra\\kbin entries to delete: every one whose name is not a kept ID (names
+    compare without case, as FAT's)."""
+    keep = {k.upper() for k in keep_ids if k}
+    return sorted(d for d in dirs if d.upper() not in keep)
+
+
+def space_needed(bin_sizes, efi_size, kbin_complete):
+    """Bytes the EFI partition needs for a kernel and its boot files (FAT clusters of up to
+    32 KiB each, rounded up, plus 2 MiB room); the boot files count only when their
+    directory is not complete already."""
+    def clus(n):
+        return (n + 32767) // 32768 * 32768
+    need = clus(efi_size) + (2 << 20)
+    if not kbin_complete:
+        need += sum(clus(s) for s in bin_sizes) + 32768
+    return need
+
+
+def record_versions(state, versions, when):
+    """Appends the Hydra package versions when they changed; True when appended."""
+    hist = state.setdefault("pkg_history", [])
+    if hist and hist[-1].get("versions") == versions:
+        return False
+    if not versions and not hist:
+        return False
+    hist.append({"when": when, "versions": versions})
+    del hist[:-KEEP_HISTORY]
+    return True
+
+
+def rollback_plan(state, current):
+    """The (package, version) list going back to the versions before the last change, and
+    the packages to remove (installed since then); None when there is no earlier record."""
+    hist = state.get("pkg_history", [])
+    if len(hist) < 2:
+        return None
+    before = hist[-2]["versions"]
+    install = sorted((p, v) for p, v in before.items() if current.get(p) != v)
+    remove = sorted(p for p in current if p not in before)
+    return install, remove
+
+
+def add_event(state, what, when):
+    ev = state.setdefault("events", [])
+    ev.append({"when": when, "what": what})
+    del ev[:-KEEP_EVENTS]
+
+
+def add_failed(state, entry):
+    f = state.setdefault("failed", [])
+    f.append(entry)
+    del f[:-KEEP_FAILED]
+
+
+def notices(state, available, seen):
+    """The notifier's messages not shown yet: [(KEY, TITLE, TEXT)] (KEY: shown once)."""
+    out = []
+    p = state.get("pending")
+    if p:
+        out.append(("pending-" + p.get("id", ""), "Restart to finish the Hydra update",
+                    "Hydra kernel %s is ready. It is tried at the next restart and kept only if it starts up; "
+                    "otherwise the current kernel starts again by itself." % p.get("version", "?")))
+    for e in state.get("events", [])[-5:]:
+        key = "event-%s-%s" % (e.get("when"), e.get("what", "")[:40])
+        if e.get("what", "").startswith("promoted "):
+            out.append((key, "Hydra updated", "Hydra kernel %s is now the default kernel." % e["what"].split(" ", 2)[1]))
+        elif e.get("what", "").startswith("failed "):
+            out.append((key, "Hydra kernel update did not start", e["what"][len("failed "):]))
+    if available and available.get("count", 0) > 0:
+        n = available["count"]
+        h = len(available.get("hydra", []))
+        key = "avail-%s" % hashlib.sha256(json.dumps(available.get("packages", []), sort_keys=True).encode()).hexdigest()[:16]
+        what = "%d update%s available" % (n, "" if n == 1 else "s")
+        if h:
+            what += " (%d of them Hydra's own)" % h
+        out.append((key, "Updates available", what + ". Install them with: sudo hydra-update upgrade (or sudo apt update && sudo apt upgrade)."))
+    return [m for m in out if m[0] not in seen]
+
+
+# ---------------------------------------------------------------------------------------
+# The machine
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+
+
+def log(msg, echo=True):
+    line = "%s %s" % (now(), msg)
+    if echo:
+        print("hydra-update: " + msg, flush=True)
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def die(msg, code=1):
+    log("ERROR: " + msg)
+    sys.exit(code)
+
+
+def need_root():
+    if os.geteuid() != 0 and not P:
+        die("root only (sudo hydra-update ...)")
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE + ".new"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, STATE)
+
+
+def load_conf():
+    try:
+        with open(CONF) as f:
+            return parse_conf(f.read())
+    except OSError:
+        return dict(DEFAULT_CONF)
+
+
+def set_conf(key, value):
+    lines = []
+    try:
+        with open(CONF) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        pass
+    done = False
+    for i, l in enumerate(lines):
+        if re.match(r"^\s*%s\s*=" % key, l):
+            lines[i] = "%s=%s" % (key, value)
+            done = True
+    if not done:
+        lines.append("%s=%s" % (key, value))
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    with open(CONF + ".new", "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(CONF + ".new", CONF)
+
+
+def run(cmd, check=False, quiet=False, **kw):
+    kw.setdefault("stdin", subprocess.DEVNULL)
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1", LC_ALL="C")
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env, **kw)
+    except OSError as e:
+        r = subprocess.CompletedProcess(cmd, 127, "", "%s: %s" % (cmd[0], e))
+    if check and r.returncode != 0:
+        die("%s failed (rc %d): %s" % (" ".join(cmd), r.returncode, (r.stderr or r.stdout).strip()[-400:]))
+    return r
+
+
+def read_kv(path):
+    d = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                if "=" in line:
+                    k, v = line.rstrip("\n").split("=", 1)
+                    d[k] = v
+    except OSError:
+        pass
+    return d
+
+
+class Esp:
+    """The EFI partition Hydra started from, through mtools (IMG@@OFFSET on the disk)."""
+
+    def __init__(self, img):
+        self.img = img
+
+    def m(self, *args, check=False):
+        return run(list(args[:1]) + ["-i", self.img] + list(args[1:]), check=check)
+
+    def has(self, path):
+        return self.m("mdir", "-b", path).returncode == 0
+
+    def get(self, path, dst):
+        return self.m("mcopy", "-n", "-D", "o", path, dst).returncode == 0
+
+    def put(self, srcs, dst):
+        return self.m("mcopy", "-o", "-D", "o", *srcs, dst).returncode == 0
+
+    def ls(self, path):
+        """Names in directory path (no . ..), or None when it is not there."""
+        r = self.m("mdir", "-b", path)
+        if r.returncode != 0:
+            return None
+        out = []
+        for line in r.stdout.splitlines():
+            line = line.strip().rstrip("/")
+            if not line:
+                continue
+            name = line.rsplit("/", 1)[-1]
+            if name not in (".", ".."):
+                out.append(name)
+        return out
+
+    def mkdirs(self, path):
+        cur = "::"
+        for part in path[3:].split("/"):
+            cur += "/" + part
+            if not self.has(cur):
+                # (-D s: never the clash question; mmd on an existing folder waits for an answer)
+                self.m("mmd", "-D", "s", cur)
+                if not self.has(cur):
+                    die("could not make %s on the EFI partition" % cur)
+
+    def deltree(self, path):
+        return self.m("mdeltree", path).returncode == 0
+
+    def delete(self, path):
+        return self.m("mdel", path).returncode == 0
+
+    def rename(self, a, b):
+        return self.m("mren", "-D", "o", a, b).returncode == 0
+
+    def free(self):
+        r = self.m("mdir", "::/")
+        m = re.search(r"^\s*([0-9][0-9 ]*) bytes free", r.stdout, re.M)
+        return int(m.group(1).replace(" ", "")) if m else None
+
+    def stamp_of(self, path):
+        """(ID, VERSION) of a kernel file on the partition, None (unstamped), or False
+        (not there)."""
+        with tempfile.TemporaryDirectory() as t:
+            f = os.path.join(t, "k.efi")
+            if not self.get(path, f):
+                return False
+            with open(f, "rb") as fh:
+                return read_stamp(fh.read())
+
+
+def find_esp():
+    """The EFI partition's mtools image (DISK@@OFFSET), or None when Hydra was not started
+    from a disk with one (a live stick counts: it has no \\EFI\\hydra\\hydra.efi)."""
+    if TEST_ESP:
+        img = TEST_ESP
+    else:
+        try:
+            disk = open(RUN + "/boot-disk").read().strip()
+        except OSError:
+            return None
+        if not disk or not os.path.exists("/dev/" + disk):
+            return None
+        r = run(["sfdisk", "-J", "/dev/" + disk])
+        if r.returncode != 0:
+            return None
+        try:
+            t = json.loads(r.stdout)["partitiontable"]
+        except (ValueError, KeyError):
+            return None
+        sec = t.get("sectorsize", 512)
+        img = None
+        for p in t.get("partitions", []):
+            if p.get("type", "").lower() == ESP_TYPE:
+                img = "/dev/%s@@%d" % (disk, p["start"] * sec)
+                break
+        if not img:
+            return None
+    e = Esp(img)
+    if not e.has("::/EFI/hydra/hydra.efi"):
+        return None
+    if os.path.exists(RUN + "/live"):
+        return None
+    return e
+
+
+def kernel_ids_on_esp(esp):
+    """Stamp IDs of the kernels the firmware can start: the default, the previous one and
+    the firmware's fallback path."""
+    ids = {}
+    for name, path in (("default", "::/EFI/hydra/hydra.efi"), ("previous", "::/EFI/hydra/previous.efi"),
+                       ("fallback", "::/EFI/BOOT/BOOTX64.EFI")):
+        s = esp.stamp_of(path)
+        if s:
+            ids[name] = s
+    return ids
+
+
+def running_stamp():
+    """The running kernel's stamp (ID, VERSION), or None. /run outlives a restart (it is in
+    the pool), and kernels from before w28-u do not write kernel-stamp: a file older than
+    this boot's boot-image (which every kernel since wave 16 writes) is an earlier boot's."""
+    try:
+        if os.path.getmtime(RUN + "/kernel-stamp") < os.path.getmtime(RUN + "/boot-image") - 30:
+            return None
+    except OSError:
+        return None
+    k = read_kv(RUN + "/kernel-stamp")
+    i = k.get("id")
+    return (i, k.get("version")) if i and i != "none" else None
+
+
+def gc(esp, extra_keep=()):
+    ids = [s[0] for s in kernel_ids_on_esp(esp).values()] + list(extra_keep)
+    rs = running_stamp()
+    if rs:
+        ids.append(rs[0])
+    dirs = esp.ls("::/hydra/kbin") or []
+    gone = []
+    for d in gc_plan(dirs, ids):
+        if esp.deltree("::/hydra/kbin/" + d):
+            gone.append(d)
+        else:
+            log("could not remove \\hydra\\kbin\\%s" % d)
+    if gone:
+        log("removed boot-file directories no kernel uses: %s" % ", ".join(gone))
+    return gone
+
+
+def sync():
+    run(["sync"])
+
+
+def write_kbin(esp, kid, bindir):
+    """\\hydra\\kbin\\ID = bindir's files, FILES.TXT last (the kernel uses the directory
+    only when its FILES.TXT is there), everything read back and compared."""
+    d = "::/hydra/kbin/" + kid
+    files = sorted(f for f in os.listdir(bindir) if os.path.isfile(os.path.join(bindir, f)) and f.upper() != "FILES.TXT")
+    ftxt = os.path.join(bindir, "FILES.TXT")
+    if not os.path.isfile(ftxt):
+        die("%s has no FILES.TXT" % bindir)
+    with tempfile.TemporaryDirectory() as t:
+        # Complete already (the same kernel staged again)?
+        if esp.has(d + "/FILES.TXT") and esp.get(d + "/FILES.TXT", os.path.join(t, "F")) \
+                and open(os.path.join(t, "F"), "rb").read() == open(ftxt, "rb").read():
+            if verify_dir(esp, d, bindir, files + ["FILES.TXT"], t):
+                log("boot files of kernel %s: \\hydra\\kbin\\%s is complete already" % (kid, kid))
+                return
+        esp.mkdirs(d)
+        # Incomplete while it is written: no FILES.TXT
+        if esp.has(d + "/FILES.TXT"):
+            esp.delete(d + "/FILES.TXT")
+        # In groups (the command line's length)
+        for i in range(0, len(files), 64):
+            if not esp.put([os.path.join(bindir, f) for f in files[i:i + 64]], d + "/"):
+                die("could not copy the boot files to \\hydra\\kbin\\%s" % kid)
+        if not verify_dir(esp, d, bindir, files, t):
+            die("the boot files in \\hydra\\kbin\\%s read back different" % kid)
+        if not esp.put([ftxt], d + "/FILES.NEW"):
+            die("could not write \\hydra\\kbin\\%s\\FILES.NEW" % kid)
+        if not esp.rename(d + "/FILES.NEW", d + "/FILES.TXT"):
+            die("could not rename FILES.NEW to FILES.TXT in \\hydra\\kbin\\%s" % kid)
+        if not verify_dir(esp, d, bindir, ["FILES.TXT"], t):
+            die("\\hydra\\kbin\\%s\\FILES.TXT reads back different" % kid)
+    sync()
+    log("boot files of kernel %s: %d files in \\hydra\\kbin\\%s" % (kid, len(files) + 1, kid))
+
+
+def verify_dir(esp, d, bindir, names, tmp):
+    back = os.path.join(tmp, "back")
+    shutil.rmtree(back, ignore_errors=True)
+    os.makedirs(back)
+    r = esp.m("mcopy", "-n", "-s", "-D", "o", d + "/*", back + "/")
+    if r.returncode != 0:
+        return False
+    have = {n.upper(): n for n in os.listdir(back)}
+    for n in names:
+        b = have.get(n.upper())
+        if not b:
+            return False
+        with open(os.path.join(bindir, n), "rb") as x, open(os.path.join(back, b), "rb") as y:
+            if x.read() != y.read():
+                return False
+    return True
+
+
+def trial_facts():
+    w = read_kv(RUN + "/watchdog")
+    rs = running_stamp()
+    entry = None
+    nxt = None
+    test = os.environ.get("HYDRA_UPDATE_TEST_EFIBOOT")  # tests: "ENTRY NEXT" ("-" for none)
+    r = run(["efibootmgr"]) if not test else subprocess.CompletedProcess([], 0, "", "")
+    if test:
+        e, n = test.split()
+        entry, nxt = (None if e == "-" else e), (None if n == "-" else n)
+    for line in r.stdout.splitlines():
+        m = re.match(r"^Boot([0-9A-Fa-f]{4})\*? Hydra trial(\t.*| .*|)$", line)
+        if m and not entry:
+            entry = m.group(1).upper()
+        m = re.match(r"^BootNext: ([0-9A-Fa-f]{4})", line)
+        if m:
+            nxt = m.group(1).upper()
+    return {"trial_boot": w.get("trial") == "1", "up": w.get("up") == "1", "trial_wait": int(w.get("trialwait", "600") or 600),
+            "running_id": rs[0] if rs else None, "running_version": rs[1] if rs else None,
+            "trial_entry": entry, "boot_next": nxt}
+
+
+def reboot_required(on, what="hydra-kernel"):
+    try:
+        if on:
+            with open(REBOOT_REQUIRED, "w") as f:
+                f.write("*** System restart required ***\n")
+            with open(REBOOT_REQUIRED + ".pkgs", "a") as f:
+                f.write(what + "\n")
+        else:
+            for f in (REBOOT_REQUIRED, REBOOT_REQUIRED + ".pkgs"):
+                if os.path.exists(f):
+                    os.remove(f)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------------------
+# Commands
+
+def cmd_kernel_stage(kdir):
+    need_root()
+    efi = os.path.join(kdir, "hydra.efi")
+    bindir = os.path.join(kdir, "bin")
+    data = open(efi, "rb").read()
+    st = read_stamp(data)
+    if not st:
+        die("%s has no stamp: not a packaged kernel" % efi)
+    kid, ver = st
+    esp = find_esp()
+    if not esp:
+        log("kernel %s (%s) installed in %s; not staged: Hydra was not started from an installed disk "
+            "(an install stick, a chroot, a live session). Nothing on any EFI partition changed." % (ver, kid, kdir))
+        return 0
+    state = load_state()
+    ids = kernel_ids_on_esp(esp)
+    if ids.get("default", (None,))[0] == kid:
+        write_kbin(esp, kid, bindir)
+        p = state.get("pending")
+        if p:
+            run([HYDRA_TRIAL, "cancel"])
+        state["pending"] = None
+        state["active"] = {"id": kid, "version": ver, "since": now()}
+        save_state(state)
+        log("kernel %s is the default kernel already: nothing to try" % ver)
+        return 0
+    p = state.get("pending")
+    if p and p.get("id") == kid and p.get("sha256") == hashlib.sha256(data).hexdigest():
+        with tempfile.TemporaryDirectory() as t:
+            if esp.get("::/EFI/hydra/trial.efi", os.path.join(t, "k")) and open(os.path.join(t, "k"), "rb").read() == data:
+                write_kbin(esp, kid, bindir)
+                log("kernel %s is staged already: it is tried at the next restart" % ver)
+                print("HYDRA-UPDATE KERNEL STAGED %s" % ver)
+                return 0
+    gc(esp, [kid])
+    sizes = [os.path.getsize(os.path.join(bindir, f)) for f in os.listdir(bindir)]
+    complete = esp.has("::/hydra/kbin/%s/FILES.TXT" % kid)
+    need = space_needed(sizes, len(data), complete)
+    free = esp.free()
+    old_trial = 0
+    with tempfile.TemporaryDirectory() as t:
+        if esp.get("::/EFI/hydra/trial.efi", os.path.join(t, "o")):
+            old_trial = os.path.getsize(os.path.join(t, "o"))
+    if free is not None and free + old_trial < need:
+        die("the EFI partition has %d MiB free; kernel %s and its boot files need %d MiB. Nothing staged."
+            % (free >> 20, ver, need >> 20))
+    write_kbin(esp, kid, bindir)
+    conf = load_conf()
+    wait = conf.get("TRIAL_WAIT", "600")
+    if not re.fullmatch(r"[0-9]+", wait):
+        wait = "600"
+    r = run([HYDRA_TRIAL, "install", "--wait", wait, efi])
+    if "HYDRA-TRIAL INSTALLED" not in r.stdout:
+        die("hydra-trial install failed: %s" % (r.stderr or r.stdout).strip()[-400:])
+    state["pending"] = {"id": kid, "version": ver, "sha256": hashlib.sha256(data).hexdigest(), "staged": now()}
+    add_event(state, "staged %s" % ver, now())
+    save_state(state)
+    reboot_required(True)
+    log("kernel %s (%s) staged as a trial: it starts once at the next restart and becomes the default only "
+        "when it comes up (sshd, the login screen or the desktop); otherwise the current kernel starts again" % (ver, kid))
+    print("HYDRA-UPDATE KERNEL STAGED %s" % ver)
+    return 0
+
+
+def cmd_kernel_unstage():
+    need_root()
+    state = load_state()
+    p = state.get("pending")
+    if p:
+        run([HYDRA_TRIAL, "cancel"])
+        log("kernel %s: its pending trial was cancelled (hydra-kernel removed)" % p.get("version"))
+        state["pending"] = None
+        save_state(state)
+        reboot_required(False)
+    return 0
+
+
+def boot_mark():
+    """An ID of this boot (/run outlives a restart on Hydra: the pool keeps it)."""
+    try:
+        return open("/proc/sys/kernel/random/boot_id").read().strip()
+    except OSError:
+        pass
+    try:
+        for line in open("/proc/stat"):
+            if line.startswith("btime "):
+                return line.split()[1]
+    except OSError:
+        pass
+    return str(int(time.time() - float(open("/proc/uptime").read().split()[0])) // 10)
+
+
+def cmd_boot():
+    need_root()
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lk = open(STATE_DIR + "/boot.lock", "w")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0  # (another run of this boot's step: the Linux layer restarted)
+    mark = boot_mark()
+    done = STATE_DIR + "/boot.done"
+    try:
+        if open(done).read().strip() == mark:
+            return 0
+    except OSError:
+        pass
+    facts = trial_facts()
+    state = load_state()
+    action, text = boot_action(state, facts)
+    if action != "none" or state.get("pending"):
+        log("boot: %s (%s)" % (text, action), echo=False)
+    if action == "wait-promote":
+        state["pending"]["tried"] = now()
+        save_state(state)
+        limit = time.time() + facts["trial_wait"] + 120
+        while time.time() < limit:
+            if os.path.exists(RUN + "/trial-ok") and read_kv(RUN + "/watchdog").get("up") == "1":
+                break
+            time.sleep(5)
+        else:
+            log("boot: the trial of kernel %s did not come up in %d s: the kernel restarts into the previous one"
+                % (state["pending"].get("version"), facts["trial_wait"]), echo=False)
+            return 0
+        # Up is not enough: it must stay healthy for a while (a kernel that reaches sshd and
+        # panics a minute later must not become the default)
+        settle = settle_seconds(load_conf())
+        log("boot: the trial of kernel %s is up; promoted after %d s more of health" % (state["pending"].get("version"), settle), echo=False)
+        end = time.time() + settle
+        while time.time() < end:
+            w = read_kv(RUN + "/watchdog")
+            if w.get("feeding", "yes") != "yes" or w.get("up") != "1":
+                log("boot: the trial of kernel %s became unwell before its promotion (watchdog: feeding=%s): not promoted"
+                    % (state["pending"].get("version"), w.get("feeding")), echo=False)
+                return 0
+            time.sleep(5)
+        promote(state)
+    elif action == "adopted":
+        p = state["pending"]
+        state["previous"] = state.get("active")
+        state["active"] = {"id": p["id"], "version": p["version"], "since": now()}
+        state["pending"] = None
+        add_event(state, "promoted %s (by hand)" % p["version"], now())
+        save_state(state)
+        reboot_required(False)
+    elif action == "canceled":
+        state["pending"] = None
+        add_event(state, "canceled %s" % text, now())
+        save_state(state)
+        reboot_required(False)
+    elif action == "failed":
+        p = state["pending"]
+        run([HYDRA_TRIAL, "cancel"])
+        add_failed(state, {"id": p["id"], "version": p["version"], "when": now(), "why": text})
+        add_event(state, "failed " + text, now())
+        state["pending"] = None
+        save_state(state)
+        reboot_required(False)
+        log("boot: " + text, echo=False)
+        tl = run([HYDRA_TRIAL, "log", "30"])
+        for line in tl.stdout.splitlines()[-30:]:
+            log("boot:   | " + line, echo=False)
+        esp = find_esp()
+        if esp:
+            gc(esp)
+    with open(done, "w") as f:
+        f.write(mark + "\n")
+    # The daily check (and the opt-in automatic updates), in this process from now on
+    lk.close()
+    if not os.environ.get("HYDRA_UPDATE_NO_DAILY"):
+        daily_loop()
+    return 0
+
+
+def promote(state):
+    p = state["pending"]
+    r = run([HYDRA_TRIAL, "promote"])
+    out = (r.stdout + r.stderr).strip()
+    if "HYDRA-TRIAL PROMOTED" not in r.stdout:
+        state["pending"]["promote_error"] = out[-300:]
+        save_state(state)
+        log("boot: kernel %s came up but could not be promoted: %s" % (p["version"], out[-300:]), echo=False)
+        return False
+    state["previous"] = state.get("active")
+    state["active"] = {"id": p["id"], "version": p["version"], "since": now()}
+    state["pending"] = None
+    add_event(state, "promoted %s" % p["version"], now())
+    save_state(state)
+    reboot_required(False)
+    log("boot: kernel %s came up and is now the default kernel (the previous one: \\EFI\\hydra\\previous.efi)" % p["version"], echo=False)
+    esp = find_esp()
+    if esp:
+        gc(esp)
+    return True
+
+
+def apt_lock_free():
+    for lockf in (P + "/var/lib/dpkg/lock-frontend", P + "/var/lib/dpkg/lock"):
+        try:
+            fd = os.open(lockf, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(fd, fcntl.LOCK_UN)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    return True
+
+
+def installed_versions():
+    r = run(["dpkg-query", "-W", "-f", "${Package} ${Version} ${db:Status-Abbrev}\\n"] + list(HYDRA_PKGS))
+    v = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2].startswith("ii"):
+            v[parts[0]] = parts[1]
+    return v
+
+
+def cmd_apt_post():
+    if os.geteuid() != 0 and not P:
+        return 0
+    state = load_state()
+    if record_versions(state, installed_versions(), now()):
+        save_state(state)
+    if os.path.exists(STATE_DIR + "/refresh-pending"):
+        # After APT lets go of its lock (the refresh may run apt-get itself)
+        subprocess.Popen([sys.argv[0], "refresh", "--after-apt"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    return 0
+
+
+def cmd_refresh(after_apt=False):
+    need_root()
+    if after_apt:
+        limit = time.time() + 3600
+        while not apt_lock_free():
+            if time.time() > limit:
+                log("refresh: APT still holds its lock after an hour: not run (hydra-update refresh)", echo=False)
+                return 1
+            time.sleep(3)
+    lk = open(STATE_DIR + "/refresh.lock", "w")
+    fcntl.flock(lk, fcntl.LOCK_EX)
+    try:
+        os.remove(STATE_DIR + "/refresh-pending")
+    except OSError:
+        pass
+    bad = 0
+    names = sorted(n for n in os.listdir(REFRESH_D) if n.endswith(".sh")) if os.path.isdir(REFRESH_D) else []
+    for n in names:
+        r = run(["/bin/bash", os.path.join(REFRESH_D, n)])
+        last = (r.stdout.strip().splitlines() or [""])[-1]
+        log("refresh: %s: rc %d: %s" % (n, r.returncode, last), echo=not after_apt)
+        if r.returncode != 0:
+            bad += 1
+            for line in (r.stdout + r.stderr).strip().splitlines()[-8:]:
+                log("refresh:   | " + line, echo=not after_apt)
+    log("refresh: %d step(s), %d failed" % (len(names), bad), echo=not after_apt)
+    print("HYDRA-UPDATE REFRESH %s" % ("OK" if bad == 0 else "FAILED"))
+    return 1 if bad else 0
+
+
+def apt_get(args, quiet=False):
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    if quiet:
+        r = subprocess.run(["apt-get"] + args, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout + r.stderr
+    return subprocess.run(["apt-get"] + args, env=env).returncode, ""
+
+
+def upgradable():
+    r = run(["apt-get", "-s", "-o", "Debug::NoLocking=1", "full-upgrade"])
+    pk = []
+    for line in r.stdout.splitlines():
+        m = re.match(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+)", line)
+        if m:
+            pk.append({"name": m.group(1), "from": m.group(2), "to": m.group(3)})
+    return pk
+
+
+def cmd_check(quiet=False):
+    need_root()
+    rc, out = apt_get(["update", "-q"], quiet=True)
+    if rc != 0:
+        log("check: apt-get update failed (rc %d): %s" % (rc, out.strip().splitlines()[-1:] if out.strip() else ""), echo=not quiet)
+    pk = upgradable()
+    av = {"when": now(), "count": len(pk), "packages": pk, "hydra": [p for p in pk if p["name"].startswith("hydra-")],
+          "update_ok": rc == 0}
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(AVAILABLE + ".new", "w") as f:
+        json.dump(av, f, indent=1)
+    os.chmod(AVAILABLE + ".new", 0o644)
+    os.replace(AVAILABLE + ".new", AVAILABLE)
+    log("check: %d update(s) available (%d of Hydra)" % (len(pk), len(av["hydra"])), echo=not quiet)
+    if not quiet:
+        for p in pk:
+            print("  %s %s -> %s" % (p["name"], p["from"] or "(new)", p["to"]))
+    return 0
+
+
+def cmd_upgrade(yes=False, auto=False):
+    need_root()
+    rc, out = apt_get(["update", "-q"], quiet=auto)
+    if rc != 0:
+        log("upgrade: apt-get update failed (rc %d)" % rc, echo=not auto)
+    args = ["full-upgrade"] + APT_OPTS + (["-y"] if (yes or auto) else [])
+    rc, out = apt_get(args, quiet=auto)
+    log("upgrade: apt-get full-upgrade: rc %d" % rc, echo=not auto)
+    if auto and rc != 0:
+        for line in out.strip().splitlines()[-10:]:
+            log("upgrade:   | " + line, echo=False)
+    if os.path.exists(STATE_DIR + "/refresh-pending"):
+        cmd_refresh(after_apt=True)
+    cmd_check(quiet=True)
+    st = load_state()
+    if st.get("pending"):
+        log("upgrade: restart to try kernel %s" % st["pending"]["version"], echo=not auto)
+    return rc
+
+
+def cmd_rollback(yes=False):
+    need_root()
+    state = load_state()
+    cur = installed_versions()
+    plan = rollback_plan(state, cur)
+    if plan is None:
+        die("no earlier Hydra package versions recorded: nothing to roll back to")
+    install, remove = plan
+    if not install and not remove:
+        print("hydra-update: the installed Hydra packages are the recorded earlier ones already")
+        return 0
+    print("hydra-update: back to: %s%s" % (", ".join("%s %s" % pv for pv in install) or "-",
+                                          ("; remove: " + ", ".join(remove)) if remove else ""))
+    args = ["install", "--allow-downgrades"] + APT_OPTS + (["-y"] if yes else []) + ["%s=%s" % pv for pv in install] \
+        + ["%s-" % p for p in remove]
+    rc, _ = apt_get(args)
+    log("rollback: apt-get %s: rc %d" % (" ".join(args), rc))
+    if rc == 0 and os.path.exists(STATE_DIR + "/refresh-pending"):
+        cmd_refresh(after_apt=True)
+    return rc
+
+
+def cmd_setup(url, keyfile, fpr=None):
+    need_root()
+    if not re.match(r"^(https?|file):/", url):
+        die("URL must be http://, https:// or file:/")
+    key = open(keyfile, "rb").read()
+    if b"BEGIN PGP PUBLIC KEY BLOCK" not in key:
+        die("%s is not an ASCII-armoured public key" % keyfile)
+    if b"PRIVATE KEY" in key:
+        die("%s holds a private key: give the public key only" % keyfile)
+    if fpr:
+        with tempfile.TemporaryDirectory() as t:
+            r = run(["gpg", "--homedir", t, "--batch", "--with-colons", "--show-keys", keyfile])
+            fprs = [l.split(":")[9] for l in r.stdout.splitlines() if l.startswith("fpr:")]
+            if r.returncode != 0:
+                log("setup: gpg could not read the key (rc %d): the fingerprint is not checked" % r.returncode)
+            elif fpr.replace(" ", "").upper() not in [f.upper() for f in fprs]:
+                die("the key's fingerprint is %s, not %s" % (",".join(fprs), fpr))
+    os.makedirs(os.path.dirname(KEYRING), mode=0o755, exist_ok=True)
+    with open(KEYRING + ".new", "wb") as f:
+        f.write(key)
+    os.chmod(KEYRING + ".new", 0o644)
+    os.replace(KEYRING + ".new", KEYRING)
+    os.makedirs(os.path.dirname(SOURCES), exist_ok=True)
+    with open(SOURCES + ".new", "w") as f:
+        f.write("# Hydra's own packages (hydra-update setup; docs/updater.md)\n"
+                "Types: deb\nURIs: %s\nSuites: hydra\nComponents: main\nSigned-By: %s\n" % (url, KEYRING[len(P):]))
+    os.replace(SOURCES + ".new", SOURCES)
+    log("setup: %s, signed by %s (%s)" % (url, KEYRING[len(P):], keyfile))
+    print("HYDRA-UPDATE SETUP OK")
+    return 0
+
+
+def cmd_status():
+    state = load_state()
+    conf = load_conf()
+    v = installed_versions()
+    print("Hydra packages: %s" % (", ".join("%s %s" % kv for kv in sorted(v.items())) or "none installed"))
+    rs = running_stamp()
+    w = read_kv(RUN + "/watchdog")
+    print("running kernel: %s%s (boot files from %s)" % ("%s (%s)" % (rs[1], rs[0]) if rs else "unstamped (not from a package)",
+                                                    ", a TRIAL boot" if w.get("trial") == "1" else "",
+                                                    read_kv(RUN + "/kernel-stamp").get("bootbin", "?")))
+    a = state.get("active")
+    if a:
+        print("default kernel (packaged): %s (%s) since %s" % (a["version"], a["id"], a["since"]))
+    p = state.get("pending")
+    print("staged kernel: %s" % ("%s (%s), staged %s: tried at the next restart" % (p["version"], p["id"], p["staged"]) if p else "none"))
+    for f in state.get("failed", [])[-3:]:
+        print("failed: %s %s: %s" % (f["when"], f["version"], f["why"]))
+    try:
+        av = json.load(open(AVAILABLE))
+        print("updates: %d available (%d of Hydra), checked %s UTC" % (av["count"], len(av["hydra"]), av["when"]))
+    except (OSError, ValueError, KeyError):
+        print("updates: not checked yet (hydra-update check)")
+    print("automatic updates: %s; daily check: %s" % (conf.get("AUTO"), conf.get("CHECK")))
+    print("repository: %s" % ("configured (%s)" % SOURCES[len(P):] if os.path.exists(SOURCES) else "none (hydra-update setup URL KEY)"))
+    if os.path.exists(REBOOT_REQUIRED):
+        print("*** a restart is needed to finish the update ***")
+    print("HYDRA-UPDATE STATUS")
+    return 0
+
+
+def daily_loop():
+    """At most one per machine: once a day apt-get update (CHECK=on) and, with AUTO=on, the
+    upgrade itself. Never restarts the machine."""
+    lk = open(STATE_DIR + "/daily.lock", "w")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+    time.sleep(int(os.environ.get("HYDRA_UPDATE_FIRST_DELAY", "600")))
+    while True:
+        conf = load_conf()
+        last = 0
+        try:
+            last = os.path.getmtime(AVAILABLE)
+        except OSError:
+            pass
+        if conf.get("CHECK") == "on" and time.time() - last > 23 * 3600:
+            if conf.get("AUTO") == "on":
+                cmd_upgrade(auto=True)
+            else:
+                cmd_check(quiet=True)
+        time.sleep(3600)
+
+
+def main(argv):
+    if len(argv) < 2:
+        print(__doc__.strip())
+        return 2
+    c, a = argv[1], argv[2:]
+    if c == "status":
+        return cmd_status()
+    if c == "setup" and len(a) in (2, 3):
+        return cmd_setup(*a)
+    if c == "check":
+        return cmd_check(quiet="--quiet" in a)
+    if c == "upgrade":
+        return cmd_upgrade(yes="-y" in a, auto="--auto" in a)
+    if c == "rollback":
+        return cmd_rollback(yes="-y" in a)
+    if c in ("auto", "daily-check") and len(a) == 1 and a[0] in ("on", "off"):
+        need_root()
+        set_conf("AUTO" if c == "auto" else "CHECK", a[0])
+        log("%s %s" % (c, a[0]))
+        return 0
+    if c == "gc":
+        need_root()
+        esp = find_esp()
+        if not esp:
+            die("not started from an installed disk")
+        p = load_state().get("pending")
+        gc(esp, [p["id"]] if p else [])
+        return 0
+    if c == "refresh":
+        return cmd_refresh(after_apt="--after-apt" in a)
+    if c == "kernel-stage" and len(a) == 1:
+        return cmd_kernel_stage(a[0])
+    if c == "kernel-unstage":
+        return cmd_kernel_unstage()
+    if c == "boot":
+        return cmd_boot()
+    if c == "apt-post":
+        return cmd_apt_post()
+    print(__doc__.strip())
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -50,13 +50,30 @@ def main():
             for l in errors + fails:
                 print("    " + l)
             bad |= rc != 0
+    # w28-u: the Python host tests of tools/*/test/test_*.py (the updater's logic), one line each
+    import sys
+    for t in sorted(glob.glob(os.path.join(ROOT, "tools", "*", "test", "test_*.py"))):
+        p = subprocess.run([sys.executable, t], capture_output=True, text=True)
+        out = p.stdout + p.stderr
+        m = re.search(r"Ran (\d+) test", out)
+        n = int(m.group(1)) if m else 0
+        f = 0 if p.returncode == 0 else max(1, sum(int(x) for x in re.findall(r"(?:failures|errors)=(\d+)", out)))
+        name = "py:" + os.path.basename(os.path.dirname(os.path.dirname(t)))
+        tot[0] += n - f
+        tot[1] += f
+        print(f"{name:12} passed {n - f:5}  failed {f:3}  ignored {0:3}{'' if p.returncode == 0 else '   <-- rc %d' % p.returncode}")
+        if p.returncode != 0:
+            failing.append(name)
+            bad = True
+            for l in [l for l in out.splitlines() if l.startswith(("FAIL:", "ERROR:"))][:10]:
+                print("    " + l)
     print(f"{'total':12} passed {tot[0]:5}  failed {tot[1]:3}  ignored {tot[2]:3}")
     if unbuilt:
         print("FAILED: %d crate(s) did not build (their tests did not run): %s" % (len(unbuilt), ", ".join(unbuilt)))
     if failing:
         print("FAILED: %d crate(s) with failing tests or a non-zero exit: %s" % (len(failing), ", ".join(failing)))
     if not bad:
-        print("OK: all %d crates built and passed" % len(crates))
+        print("OK: all %d crates built and passed (and the Python host tests)" % len(crates))
     raise SystemExit(1 if bad else 0)
 
 

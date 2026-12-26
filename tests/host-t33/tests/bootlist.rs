@@ -349,3 +349,85 @@ fn crc32_is_zlibs() {
     assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     assert_eq!(crc32(b"The quick brown fox jumps over the lazy dog"), 0x414F_A339);
 }
+
+// w28-u: the kernel's stamp and its own boot-file directory
+
+fn payload(s: &[u8]) -> Vec<u8> {
+    let mut p = vec![0u8; KSTAMP_LEN - KSTAMP_HEAD];
+    p[..s.len()].copy_from_slice(s);
+    p
+}
+
+#[test]
+fn kstamp_unstamped_build_is_none() {
+    assert_eq!(&KSTAMP[..KSTAMP_HEAD], b"HYDRA-KSTAMP-01:");
+    assert!(KSTAMP[KSTAMP_HEAD..].iter().all(|&b| b == 0));
+    assert_eq!(parse_kstamp(&kstamp_payload()), None);
+}
+
+#[test]
+fn kstamp_parses_id_and_version() {
+    let (id, ver) = parse_kstamp(&payload(b"0A1B2C3D 0.28.1+g1234abc")).unwrap();
+    assert_eq!(id, "0A1B2C3D");
+    assert_eq!(ver, "0.28.1+g1234abc");
+    assert_eq!(parse_kstamp(&payload(b"DEADBEEF 1:2.0~rc1-3")).unwrap().1, "1:2.0~rc1-3");
+}
+
+#[test]
+fn kstamp_refuses_bad_stamps() {
+    for bad in [
+        &b"0a1b2c3d 1.0"[..],     // lower-case ID
+        b"0A1B2C3 1.0",           // 7 digits
+        b"0A1B2C3D0 1.0",         // 9 digits
+        b"0A1B2C3G 1.0",          // not hex
+        b"0A1B2C3D",              // no version
+        b"0A1B2C3D ",             // empty version
+        b"0A1B2C3D 1.0 x",        // a space in the version
+        b"0A1B2C3D 1/0",          // a slash
+        b"0A1B2C3D 1.0\\x",       // a backslash
+    ] {
+        assert_eq!(parse_kstamp(&payload(bad)), None, "{:?}", core::str::from_utf8(bad));
+    }
+    // too long a version (49)
+    let mut v = b"0A1B2C3D ".to_vec();
+    v.extend(std::iter::repeat(b'1').take(49));
+    assert_eq!(parse_kstamp(&payload(&v)), None);
+    v.pop();
+    assert!(parse_kstamp(&payload(&v)).is_some());
+    // bytes after the NUL
+    let mut p = payload(b"0A1B2C3D 1.0");
+    p[40] = b'x';
+    assert_eq!(parse_kstamp(&p), None);
+    // no NUL at all (the payload full)
+    assert_eq!(parse_kstamp(&[b'1'; KSTAMP_LEN - KSTAMP_HEAD]), None);
+}
+
+#[test]
+fn bin_dir_choice() {
+    let st = (String::from("0A1B2C3D"), String::from("0.28.1"));
+    let mut asked = Vec::new();
+    let (d, line) = choose_bin_dir(Some(&st), &mut |p| {
+        asked.push(p.to_string());
+        true
+    });
+    assert_eq!(d, r"\hydra\kbin\0A1B2C3D");
+    assert_eq!(asked, vec![r"\hydra\kbin\0A1B2C3D".to_string()]);
+    assert!(line.contains("this kernel's own"), "{}", line);
+    let (d, line) = choose_bin_dir(Some(&st), &mut |_| false);
+    assert_eq!(d, r"\bin");
+    assert!(line.contains(r"no \hydra\kbin\0A1B2C3D\FILES.TXT"), "{}", line);
+    let mut called = false;
+    let (d, _) = choose_bin_dir(None, &mut |_| {
+        called = true;
+        true
+    });
+    assert_eq!(d, r"\bin");
+    assert!(!called);
+}
+
+#[test]
+fn fixed_files_follow_the_dir() {
+    assert_eq!(in_bin_dir(r"\bin\ld-hydra.so", r"\hydra\kbin\0A1B2C3D"), r"\hydra\kbin\0A1B2C3D\ld-hydra.so");
+    assert_eq!(in_bin_dir(r"\bin\ld-hydra.so", r"\bin"), r"\bin\ld-hydra.so");
+    assert_eq!(in_bin_dir(r"\etc\passwd", r"\hydra\kbin\0A1B2C3D"), r"\etc\passwd");
+}

@@ -437,3 +437,95 @@ impl ReadReport {
         v
     }
 }
+
+// w28-u begin: the kernel's stamp and its own boot-file directory (docs/updater.md)
+//
+// A kernel packaged by `tools/updater/build-packages.sh` carries a stamp: the bytes after
+// [`KSTAMP`]'s 16-byte head are rewritten in the .efi file to "ID VERSION" (ID: 8 upper-case
+// hex digits, the first of SHA-256 over the unstamped file and the version; VERSION: the
+// package's). Such a kernel imports its boot files from `\hydra\kbin\ID` when that directory
+// has a FILES.TXT (the package writes it before the kernel), so a kernel and its `\bin`
+// programs are one unit: a trial kernel, its fallback and `previous.efi` each bring their own.
+// An unstamped kernel (the build's `bootx64.efi`, an install stick) uses `\bin` as before.
+
+/// The stamp's length: a 16-byte head, then the payload.
+pub const KSTAMP_LEN: usize = 80;
+/// The head's length (`HYDRA-KSTAMP-01:`).
+pub const KSTAMP_HEAD: usize = 16;
+
+const fn kstamp_init() -> [u8; KSTAMP_LEN] {
+    let mut a = [0u8; KSTAMP_LEN];
+    let h = *b"HYDRA-KSTAMP-01:";
+    let mut i = 0;
+    while i < KSTAMP_HEAD {
+        a[i] = h[i];
+        i += 1;
+    }
+    a
+}
+
+/// The stamp as built (head, then zeros: "not stamped"). Read it with [`kstamp_payload`]
+/// only (a volatile read: the compiler must not fold the zeros the build left).
+#[used]
+pub static KSTAMP: [u8; KSTAMP_LEN] = kstamp_init();
+
+/// This kernel's stamp payload (the bytes after the head), as the file holds them.
+pub fn kstamp_payload() -> [u8; KSTAMP_LEN - KSTAMP_HEAD] {
+    // SAFETY: a plain read of an immutable static; volatile so the stamped bytes count
+    let all = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(KSTAMP)) };
+    let mut p = [0u8; KSTAMP_LEN - KSTAMP_HEAD];
+    p.copy_from_slice(&all[KSTAMP_HEAD..]);
+    p
+}
+
+/// A stamp's payload read: `(ID, VERSION)`, or `None` (not stamped, or not a valid stamp).
+/// ID: exactly 8 of `0-9A-F`; then one space; VERSION: 1 to 48 of `A-Za-z0-9.+~:-`; then
+/// NULs up to the end.
+pub fn parse_kstamp(payload: &[u8]) -> Option<(String, String)> {
+    let end = payload.iter().position(|&b| b == 0).unwrap_or(payload.len());
+    if payload[end..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let s = core::str::from_utf8(&payload[..end]).ok()?;
+    let (id, ver) = s.split_once(' ')?;
+    let id_ok = id.len() == 8 && id.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    let ver_ok = (1..=48).contains(&ver.len()) && ver.bytes().all(|b| b.is_ascii_alphanumeric() || b".+~:-".contains(&b));
+    if id_ok && ver_ok {
+        Some((String::from(id), String::from(ver)))
+    } else {
+        None
+    }
+}
+
+/// The boot-file directory of a kernel with stamp ID `id`.
+pub fn kbin_dir(id: &str) -> String {
+    alloc::format!(r"\hydra\kbin\{}", id)
+}
+
+/// Which boot-file directory to use: the stamped kernel's own when its FILES.TXT is there
+/// (`has_files_txt(dir)`), else `\bin`. Also the boot-log line saying so.
+pub fn choose_bin_dir(stamp: Option<&(String, String)>, has_files_txt: &mut dyn FnMut(&str) -> bool) -> (String, String) {
+    match stamp {
+        None => (String::from(r"\bin"), String::from(r"[boot] boot files: an unstamped kernel: \bin")),
+        Some((id, ver)) => {
+            let dir = kbin_dir(id);
+            if has_files_txt(&dir) {
+                let line = alloc::format!(r"[boot] boot files: this kernel's own {} (kernel {} version {})", dir, id, ver);
+                (dir, line)
+            } else {
+                let line = alloc::format!(r"[boot] boot files: kernel {} version {}: no {}\FILES.TXT, so \bin (its boot files may not match it)", id, ver, dir);
+                (String::from(r"\bin"), line)
+            }
+        }
+    }
+}
+
+/// A fixed boot file's path (`\bin\NAME`) moved into directory `dir` (other paths, and
+/// `dir` = `\bin`, unchanged).
+pub fn in_bin_dir(path: &str, dir: &str) -> String {
+    match path.strip_prefix(r"\bin\") {
+        Some(rest) if dir != r"\bin" => alloc::format!(r"{}\{}", dir, rest),
+        _ => String::from(path),
+    }
+}
+// w28-u end
