@@ -31,6 +31,7 @@ const ENOMEM: i64 = -12;
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
+const EBUSY: i64 = -16;
 
 /// TRB type No-Op (a cancelled TD's TRBs become these).
 const TRB_NOOP: u32 = 8;
@@ -59,6 +60,10 @@ pub struct XferEp {
     slots: [Option<Xfer>; USBDEV_XFER_SLOTS],
     /// TDs queued and not finished.
     in_ring: usize,
+    /// w28-s review 1: the ring index the controller is known to have passed (the TRB after
+    /// the last one with an event, or the dequeue pointer read after a stop): cancelled TDs'
+    /// No-Ops stay on the ring until the controller passes them, so the room counts from here.
+    deq_idx: usize,
     /// The isochronous TDs in the order they were queued, `(slot, td)`, not yet finished.
     order: Vec<(usize, usize)>,
     /// Log lines left for this endpoint's first transfers and events (diagnostics).
@@ -104,6 +109,11 @@ impl Xhci {
             println!("[usb-driver] endpoint {:#04x}: transfer event, code {}, residual {}, TRB {:#x}{}", ep.addr, code, residual, trb, if hit.is_none() { " (no transfer of it)" } else { "" });
         }
         let Some((s, k)) = hit else { return true };
+        // (w28-s review 1: the controller passed this TRB)
+        let ring_phys = ep.ring.mem.phys;
+        if trb >= ring_phys {
+            x.deq_idx = isoch::ring_next(((trb - ring_phys) / 16) as usize, RING_TRBS).0;
+        }
         let mut finished = Vec::new();
         // Isochronous: the TDs queued before this one without an event were skipped
         if ep.kind == 1 {
@@ -178,9 +188,9 @@ impl Xhci {
             Ok(x) => x,
             Err(e) => return e,
         };
-        let (kind, mps, max_burst) = {
+        let (kind, mps, max_burst, esit) = {
             let e = &self.devices[di].claims[ci].eps[ei];
-            (e.kind, e.mps as u32, e.max_burst)
+            (e.kind, e.mps as u32, e.max_burst, e.esit)
         };
         if r.kind != kind || r.len > USBDEV_XFER_MAX {
             return EINVAL;
@@ -195,6 +205,11 @@ impl Xhci {
         } else {
             (Vec::new(), r.off)
         };
+        // w28-s review 1: no packet longer than the endpoint's interval payload (its TRB's
+        // burst count would spill into the other fields)
+        if kind == 1 && lens.iter().any(|&l| !isoch::iso_packet_fits(l, esit)) {
+            return isoch::EMSGSIZE;
+        }
         if !is_in && (data_at > w.len() || r.len > w.len() - data_at) {
             return EINVAL;
         }
@@ -211,7 +226,8 @@ impl Xhci {
                 let pages = (USBDEV_XFER_SLOTS + 1) * size / PAGE;
                 let Ok(mem) = self.udev.pool.take(pages) else { return ENOMEM };
                 let skew = (size - (mem.phys as usize % size)) % size;
-                ep.xf = Some(XferEp { bufs: mem.at(skew), base: mem, pages, slots: Default::default(), in_ring: 0, order: Vec::new(), log_left: 6 });
+                let deq_idx = ep.ring.enq;
+                ep.xf = Some(XferEp { bufs: mem.at(skew), base: mem, pages, slots: Default::default(), in_ring: 0, deq_idx, order: Vec::new(), log_left: 6 });
             }
         }
         let slot = self.devices[di].slot;
@@ -223,6 +239,27 @@ impl Xhci {
         let Some(s) = x.slots.iter().position(|t| t.is_none()) else { return EAGAIN };
         if x.in_ring + tds_needed > RING_ROOM {
             return EAGAIN;
+        }
+        // w28-s review 1: the ring's live part counts from what the controller passed
+        // (cancelled TDs' No-Ops included); with nothing in flight, a stop tells where it is
+        if isoch::ring_used(x.deq_idx, ep.ring.enq, RING_TRBS) + tds_needed > RING_ROOM {
+            if x.in_ring != 0 {
+                return EAGAIN;
+            }
+            let dci = ep.dci;
+            self.stop_endpoint_ms(di, dci, 100);
+            self.drain_events();
+            let deq = self.ep_dequeue(di, dci);
+            let ep = &mut self.devices[di].claims[ci].eps[ei];
+            let ring_phys = ep.ring.mem.phys;
+            let x = ep.xf.as_mut().unwrap();
+            if let Some(p) = deq {
+                x.deq_idx = ((p - ring_phys) / 16) as usize % RING_TRBS;
+            }
+            if isoch::ring_used(x.deq_idx, ep.ring.enq, RING_TRBS) + tds_needed > RING_ROOM {
+                return EBUSY;
+            }
+            return self.xfer_submit(w, a, owner);
         }
         let buf = x.bufs.at(s * USBDEV_XFER_MAX);
         if !is_in && r.len > 0 {
@@ -311,7 +348,8 @@ impl Xhci {
                 more = 1;
                 break;
             }
-            w[at..at + 16].copy_from_slice(&isoch::reap_header(t.tag, status, actual, np as u16, addr, t.kind));
+            // (w28-s review 1: an isochronous record says its own data length)
+            w[at..at + 16].copy_from_slice(&isoch::reap_header(t.tag, status, if iso { dlen as u32 } else { actual }, np as u16, addr, t.kind));
             let mut p = at + 16;
             if iso {
                 for r in &t.res {
@@ -361,6 +399,9 @@ impl Xhci {
         let ring_phys = ep.ring.mem.phys;
         let (enq, cycle) = (ep.ring.enq, ep.ring.cycle);
         let x = ep.xf.as_mut().unwrap();
+        if let Some(p) = deq {
+            x.deq_idx = ((p.saturating_sub(ring_phys)) / 16) as usize % RING_TRBS;
+        }
         let Some(t) = x.slots[s].as_mut() else { return 0 };
         if t.done {
             return 0;
@@ -391,6 +432,7 @@ impl Xhci {
             let (nidx, _) = isoch::ring_next(last_idx, RING_TRBS);
             let dcs = if nidx == enq { cycle } else { ep.ring.mem.r32(nidx * 16 + 12) & 1 != 0 };
             let ptr = ring_phys + (nidx * 16) as u64 | dcs as u64;
+            x.deq_idx = nidx;
             let _ = self.command_code(ptr, crate::TRB_SET_TR_DEQUEUE << 10 | dci << 16 | slot_id << 24, 100);
         }
         self.ring_doorbell(slot_id, dci);
@@ -429,6 +471,7 @@ impl Xhci {
             any = true;
         }
         x.in_ring = 0;
+        x.deq_idx = ep.ring.enq;
         x.order.clear();
         self.udev.xfer_seq = seq;
         if any {
@@ -512,8 +555,9 @@ impl Xhci {
         let Some(di) = self.devices.iter().position(|d| d.handle == h && h != 0) else { return ENODEV };
         let d = &self.devices[di];
         let mut recs: Vec<[u8; 8]> = Vec::new();
-        if d.internal {
-            for f in &d.funcs {
+        for f in &d.funcs {
+            // (w28-s review 1: a composite device's HID interfaces are usb-driver's too)
+            if d.internal || d.native.contains(&f.iface) {
                 let mut r = [0u8; 8];
                 r[0] = f.iface;
                 r[2] = 1;

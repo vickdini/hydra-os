@@ -125,12 +125,12 @@ fn reap_records_parse_back() {
     w[at..at + 16].copy_from_slice(&isoch::reap_header(2, -32, 0, 0, 0x02, 2));
     at += isoch::reap_record_len(0, 0);
     // iso IN of 2 packets of 4 bytes (8 data bytes), one missed
-    w[at..at + 16].copy_from_slice(&isoch::reap_header(3, 0, 4, 2, 0x83, 1));
+    w[at..at + 16].copy_from_slice(&isoch::reap_header(3, 0, 8, 2, 0x83, 1));
     w[at + 16..at + 20].copy_from_slice(&4u32.to_le_bytes());
     w[at + 24..at + 28].copy_from_slice(&0u32.to_le_bytes());
     w[at + 28..at + 32].copy_from_slice(&(-18i32).to_le_bytes());
     w[at + 32..at + 36].copy_from_slice(b"abcd");
-    let v = isoch::parse_reaped(&w, 3, |t| if t == 3 { 8 } else { 0 });
+    let v = isoch::parse_reaped(&w, 3);
     assert_eq!(v.len(), 3);
     assert_eq!(v[0].data, b"hello");
     assert_eq!(v[1].status, -32);
@@ -141,17 +141,22 @@ fn reap_records_parse_back() {
     // an isochronous OUT record has no data (VM 2026-12-26: the kernel waited for 1536
     // bytes that never came, so no OUT URB was ever reaped)
     let mut o = vec![0u8; 64];
-    o[..16].copy_from_slice(&isoch::reap_header(9, 0, 384, 2, 0x01, 1));
+    o[..16].copy_from_slice(&isoch::reap_header(9, 0, 0, 2, 0x01, 1));
     o[16..20].copy_from_slice(&192u32.to_le_bytes());
     o[24..28].copy_from_slice(&192u32.to_le_bytes());
     o[32..48].copy_from_slice(&isoch::reap_header(10, 0, 0, 0, 0x02, 2));
-    let r = isoch::parse_reaped(&o[..48], 2, |_| 384);
+    let r = isoch::parse_reaped(&o[..48], 2);
     assert_eq!(r.len(), 2);
     assert!(r[0].data.is_empty());
     assert_eq!(r[0].packets, vec![(192, 0), (192, 0)]);
     assert_eq!(r[1].tag, 10);
     // a record cut short is not taken
-    assert_eq!(isoch::parse_reaped(&w[..30], 3, |_| 8).len(), 1);
+    assert_eq!(isoch::parse_reaped(&w[..30], 3).len(), 1);
+    // (review round 1: an iso IN header saying more data than the window holds is cut)
+    let mut c = vec![0u8; 24];
+    c[..16].copy_from_slice(&isoch::reap_header(4, 0, 9999, 1, 0x83, 1));
+    c[16..20].copy_from_slice(&9999u32.to_le_bytes());
+    assert!(isoch::parse_reaped(&c, 1).len() <= 1);
 }
 
 #[test]
@@ -533,14 +538,14 @@ fn control_urbs_and_their_special_requests() {
 #[test]
 fn synchronous_bulk_and_its_timeout() {
     let (mem, dev, mut g) = (FakeMem::default(), FakeDev::new(), gen());
-    assert_eq!(g.sync_submit(&mem, &dev, 0x81, 64, 0x50000), 0);
-    assert_eq!(g.sync_result(&mem, &dev, false), None);
-    assert_eq!(g.sync_result(&mem, &dev, true), None, "cancelled: back when the driver says");
+    assert_eq!(g.sync_submit(&mem, &dev, 7, 0x81, 64, 0x50000), 0);
+    assert_eq!(g.sync_result(&mem, &dev, 7, false), None);
+    assert_eq!(g.sync_result(&mem, &dev, 7, true), None, "cancelled: back when the driver says");
     dev.finish(dev.tags()[0], -104, &[], 0);
-    assert_eq!(g.sync_result(&mem, &dev, false), Some(usbgen::ETIMEDOUT));
-    assert_eq!(g.sync_submit(&mem, &dev, 0x81, 64, 0x50000), 0);
+    assert_eq!(g.sync_result(&mem, &dev, 7, false), Some(usbgen::ETIMEDOUT));
+    assert_eq!(g.sync_submit(&mem, &dev, 7, 0x81, 64, 0x50000), 0);
     dev.finish(dev.tags()[1], 0, b"xyz", 3);
-    assert_eq!(g.sync_result(&mem, &dev, false), Some(3));
+    assert_eq!(g.sync_result(&mem, &dev, 7, false), Some(3));
     assert_eq!(mem.get(0x50000, 3), b"xyz");
     assert!(!g.reapable(), "synchronous transfers are never reaped");
 }
@@ -749,4 +754,108 @@ fn disks_and_printers_are_left_to_their_faces() {
     assert!(!usbgen::other_face(false, &[conf(8)]), "a disk usb-driver left alone is usbfs's");
     assert!(!usbgen::other_face(true, &[conf(3)]), "HID stays (driver usbhid)");
     assert!(!usbgen::other_face(true, &[]));
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round 1
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn headset_with_buttons_keeps_hid_and_offers_audio() {
+    // a headset: 0 AudioControl, 1 and 2 AudioStreaming, 3 HID (the volume buttons)
+    let (internal, native) = isoch::native_ifaces(false, &[0, 1, 2, 3], &[3]);
+    assert!(!internal, "the audio interfaces stay claimable");
+    assert_eq!(native, vec![3]);
+    assert_eq!(isoch::claim_check(internal, &native, 1), Ok(()));
+    assert_eq!(isoch::claim_check(internal, &native, 0), Ok(()));
+    assert_eq!(isoch::claim_check(internal, &native, 3), Err(-16), "HID is usb-driver's: EBUSY");
+    // a keyboard (only HID): usb-driver's alone
+    let (internal, native) = isoch::native_ifaces(false, &[0, 1], &[0, 1]);
+    assert!(internal);
+    assert_eq!(isoch::claim_check(internal, &native, 0), Err(-1));
+    // a hub or a disk: usb-driver's whole
+    assert!(isoch::native_ifaces(true, &[0], &[]).0);
+    // no HID at all: nothing native
+    let (internal, native) = isoch::native_ifaces(false, &[0, 1], &[]);
+    assert!(!internal && native.is_empty());
+}
+
+#[test]
+fn iso_packets_longer_than_the_esit_are_refused() {
+    // full speed, 192-byte packets: ESIT 192
+    let esit = 192 * (0 + 1) * (0 + 1);
+    assert!(isoch::iso_packet_fits(192, esit));
+    assert!(!isoch::iso_packet_fits(193, esit));
+    assert!(!isoch::iso_packet_fits(3000, esit));
+    assert!(isoch::iso_packet_fits(0, 0));
+    assert_eq!(isoch::EMSGSIZE, -90);
+    // usbfs: the URB is refused at submit (endpoint 0x04: 192 bytes an interval)
+    let (mem, dev, mut g) = (FakeMem::default(), FakeDev::new(), gen());
+    assert_eq!(g.set_interface(1, 1, &dev), 0);
+    let raw = urb(&mem, 0x2000, usbgen::URB_TYPE_ISO, 0x04, usbgen::URB_ISO_ASAP, 0x30000, 192 + 3000, &[192, 3000]);
+    assert_eq!(g.submit(&mem, &dev, 0x2000, &raw), isoch::EMSGSIZE);
+    assert!(dev.submitted.borrow().is_empty(), "nothing went to the driver");
+    let raw = urb(&mem, 0x2100, usbgen::URB_TYPE_ISO, 0x04, usbgen::URB_ISO_ASAP, 0x30000, 384, &[192, 192]);
+    assert_eq!(g.submit(&mem, &dev, 0x2100, &raw), 0);
+    // the TRB's TBC (bits 7-8) and TLBPC (16-19) never spill into other fields, whatever
+    // the length
+    for len in [1u32, 1024, 3072, 65535, 1 << 20] {
+        let c = isoch::iso_trb_control(len, 1024, 0, false, false);
+        assert_eq!(c >> 10 & 0x3F, 5, "type stays Isoch for {}", len);
+        assert_eq!(c & (1 << 31), 1 << 31, "SIA (as soon as possible) for {}", len);
+        assert_eq!(c >> 20 & 0x7FF, 0, "frame id not touched for {}", len);
+    }
+}
+
+#[test]
+fn usbfs_class_requests_refused_while_a_native_driver_shares_the_device() {
+    // the Bluetooth HCI command is a class request to the device (0x20): refused when
+    // another driver holds an interface
+    assert!(isoch::usbfs_shared_refused(true, 0x20, true));
+    assert!(isoch::usbfs_shared_refused(true, 0x40, true), "vendor too");
+    assert!(isoch::usbfs_shared_refused(true, 0xC0, true), "IN as well");
+    assert!(!isoch::usbfs_shared_refused(true, 0x21, true), "to its own interface: the claim rule decides");
+    assert!(!isoch::usbfs_shared_refused(true, 0x80, true), "standard requests stay (GET_DESCRIPTOR)");
+    assert!(!isoch::usbfs_shared_refused(true, 0x20, false), "nobody else: allowed");
+    assert!(!isoch::usbfs_shared_refused(false, 0x20, true), "a native client's own rule");
+}
+
+#[test]
+fn urb_memory_has_a_budget() {
+    let (mem, dev, mut g) = (FakeMem::default(), FakeDev::new(), gen());
+    let before = usbgen::mem_used();
+    let mut ok = 0;
+    let mut refused = false;
+    for i in 0..20u64 {
+        let at = 0x100000 + i * 0x100;
+        let raw = urb(&mem, at, usbgen::URB_TYPE_BULK, 0x81, 0, 0x2000_0000 + i * 0x10_0000, 1 << 20, &[]);
+        match g.submit(&mem, &dev, at, &raw) {
+            0 => ok += 1,
+            usbgen::ENOMEM => {
+                refused = true;
+                break;
+            }
+            e => panic!("submit {}: {}", i, e),
+        }
+    }
+    assert!(refused, "past 16 MiB: ENOMEM");
+    assert!(ok >= 14 && ok <= 16, "{} MiB taken", ok);
+    assert!(usbgen::mem_used() >= before + (ok << 20) - (1 << 20));
+    drop(g);
+    assert!(usbgen::mem_used() < before + (1 << 20), "given back when the file closes");
+}
+
+#[test]
+fn synchronous_transfers_are_per_thread() {
+    let (mem, dev, mut g) = (FakeMem::default(), FakeDev::new(), gen());
+    assert_eq!(g.sync_submit(&mem, &dev, 1, 0x81, 64, 0x50000), 0);
+    assert_eq!(g.sync_submit(&mem, &dev, 2, 0x81, 64, 0x60000), 0, "another thread's own");
+    let t = dev.tags();
+    dev.finish(t[1], 0, b"two", 3);
+    assert_eq!(g.sync_result(&mem, &dev, 1, false), None, "thread 1's not done");
+    assert_eq!(g.sync_result(&mem, &dev, 2, false), Some(3));
+    assert_eq!(mem.get(0x60000, 3), b"two");
+    dev.finish(t[0], 0, b"one", 3);
+    assert_eq!(g.sync_result(&mem, &dev, 1, false), Some(3));
+    assert_eq!(mem.get(0x50000, 3), b"one");
 }

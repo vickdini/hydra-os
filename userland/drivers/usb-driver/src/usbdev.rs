@@ -97,6 +97,9 @@ pub struct Ep {
     /// w28-s: transfers one at a time (`xfer.rs`), and the Max Burst Size of its context.
     pub(crate) xf: Option<crate::xfer::XferEp>,
     pub(crate) max_burst: u32,
+    /// w28-s review 1: an isochronous endpoint's bytes per service interval (no packet may
+    /// be longer).
+    pub(crate) esit: u32,
     /// OUT transfers finished and failed since the last poll.
     tx_done: u32,
     tx_failed: u32,
@@ -382,7 +385,8 @@ impl Xhci {
             r[14] = d.num_configs;
             // w24-t: claimed once every function with data endpoints is (a composite
             // device's other half stays open to its driver)
-            let claimed: Vec<u8> = d.claims.iter().map(|c| c.iface).collect();
+            let mut claimed: Vec<u8> = d.claims.iter().map(|c| c.iface).collect();
+            claimed.extend_from_slice(&d.native); // w28-s review 1 (a headset's HID buttons)
             r[15] = if d.internal { USBDEV_F_INTERNAL } else { 0 } | if udesc::all_claimed(&d.funcs, &claimed) { USBDEV_F_CLAIMED } else { 0 };
             r[16..20].copy_from_slice(&d.route.to_le_bytes());
             r[20] = d.cur_config;
@@ -455,8 +459,10 @@ impl Xhci {
 
     fn usbdev_claim(&mut self, h: u32, value: u8, iface: u8, alt: u8, owner: u32) -> i64 {
         let Some(di) = self.dev_of_handle(h) else { return ENODEV };
-        if self.devices[di].internal {
-            return EPERM;
+        // w28-s review 1: a composite device's HID interfaces are driven here, its others
+        // are claimable (isoch::native_ifaces)
+        if let Err(e) = crate::isoch::claim_check(self.devices[di].internal, &self.devices[di].native, iface) {
+            return e;
         }
         if let Some(c) = self.devices[di].claims.iter().find(|c| c.iface == iface) {
             if c.owner != owner {
@@ -466,7 +472,7 @@ impl Xhci {
             self.usbdev_release(h, iface, owner);
         }
         let cur = self.devices[di].cur_config;
-        if cur != 0 && cur != value && !self.devices[di].claims.is_empty() {
+        if cur != 0 && cur != value && (!self.devices[di].claims.is_empty() || !self.devices[di].native.is_empty()) {
             return EBUSY;
         }
         let Some(conf) = self.config_with_value(di, value) else { return ENOENT };
@@ -494,7 +500,7 @@ impl Xhci {
             // (w27-f review 2: the descriptor's packet size as it is, at least 1: the endpoint
             // context must carry the device's own (xHCI 6.2.3), and an interrupt IN queue's
             // transfers are whole packets of it, udesc::in_buffer; it was raised to 8)
-            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(1), ring: Ring::new(mem), inq: None, out: None, halted: None, xf: None, max_burst: 0, tx_done: 0, tx_failed: 0 });
+            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(1), ring: Ring::new(mem), inq: None, out: None, halted: None, xf: None, max_burst: 0, esit: 0, tx_done: 0, tx_failed: 0 });
         }
         let slot = self.devices[di].slot;
         let mut add = 1u32;
@@ -509,6 +515,7 @@ impl Xhci {
                 let x = crate::isoch::ep_extra(&conf, iface, alt, e.addr);
                 let c = crate::isoch::ep_context(speed, 1, e.addr, d.interval, &x);
                 e.max_burst = c.max_burst;
+                e.esit = c.esit;
                 ctx.w32(0, c.dw0);
                 ctx.w32(4, c.dw1);
                 ctx.w32(16, c.dw4);
@@ -606,6 +613,11 @@ impl Xhci {
                 return 0;
             }
         }
+        // w28-s review 1: back to alternate setting 0 (a headset leaves its streaming
+        // alternate, its bandwidth freed), as a driver's unbind does
+        if claim.alt != 0 {
+            let _ = self.control_ms(di, 0x01, 11, 0, claim.iface as u16, 0, 200);
+        }
         // Its memory goes to the pool for the next claims (the kernel cannot take DMA memory
         // back)
         self.udev.pool.give_claim(claim);
@@ -628,13 +640,18 @@ impl Xhci {
         let (ifaces, eps) = self.owned(di, owner);
         // w24-t: a device several clients share: requests to the device go to its half
         let d = &self.devices[di];
-        let shared = d.claims.iter().any(|c| c.owner != owner);
+        let shared = d.claims.iter().any(|c| c.owner != owner) || !d.native.is_empty();
+        // w28-s review 1: usbfs with claims of its own sends no class or vendor request to a
+        // device others share (a Bluetooth controller's HCI commands)
+        if crate::isoch::usbfs_shared_refused(owner == ENDPOINT_USBFS, s.req_type, shared) {
+            return EPERM;
+        }
         let classes: Vec<u8> = ifaces.iter().map(|i| d.funcs.iter().find(|f| f.iface == *i).map_or(0xFF, |f| f.class)).collect();
         // w26-d: or a printer's GET_DEVICE_ID (its interface in the index's high byte)
         // w28-s: the kernel's usbfs may also send requests to the device itself without a
         // claim (as Linux's usbfs): the standard reads always, class and vendor requests
         // while no other client has an interface of it
-        let usbfs_dev = owner == ENDPOINT_USBFS && !d.internal && crate::isoch::usbfs_device_request(s.req_type, s.req, s.len as usize, d.claims.iter().any(|c| c.owner != owner));
+        let usbfs_dev = owner == ENDPOINT_USBFS && !d.internal && crate::isoch::usbfs_device_request(s.req_type, s.req, s.len as usize, shared);
         if !usbfs_dev && (ifaces.is_empty() || !(udesc::control_allowed_shared(&s, &ifaces, &eps, &classes, shared) || udesc::printer_request(&s, &ifaces, &classes))) {
             return EPERM;
         }

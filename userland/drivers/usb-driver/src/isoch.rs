@@ -158,7 +158,9 @@ pub fn iso_counts(len: u32, mps: u32, max_burst: u32) -> (u32, u32) {
 pub fn iso_trb_control(len: u32, mps: u32, max_burst: u32, is_in: bool, quiet: bool) -> u32 {
     let (tbc, tlbpc) = iso_counts(len, mps, max_burst);
     const TRB_ISOCH: u32 = 5;
-    let mut c = TRB_ISOCH << 10 | tbc << 7 | tlbpc << 16 | 1 << 31 | 1 << 5;
+    // (review 1: the fields masked: TBC is 2 bits, TLBPC 4; a packet longer than the
+    // endpoint's interval payload is refused before this, `iso_packet_fits`)
+    let mut c = TRB_ISOCH << 10 | (tbc & 3) << 7 | (tlbpc & 0xF) << 16 | 1 << 31 | 1 << 5;
     if is_in {
         c |= 1 << 2;
     }
@@ -167,6 +169,15 @@ pub fn iso_trb_control(len: u32, mps: u32, max_burst: u32, is_in: bool, quiet: b
     }
     c
 }
+
+/// Whether an isochronous packet of `len` bytes fits endpoint's interval payload `esit`
+/// (Max ESIT Payload: packet size x burst x mult; Linux's usbfs refuses longer packets with
+/// `-EMSGSIZE`, and here a longer one would need more than TBC's 2 bits).
+pub fn iso_packet_fits(len: u32, esit: u32) -> bool {
+    len <= esit.max(1)
+}
+
+pub const EMSGSIZE: i64 = -90;
 
 pub const EPIPE: i32 = -32;
 pub const EPROTO: i32 = -71;
@@ -247,7 +258,9 @@ pub fn iso_layout(w: &[u8], off: usize, packets: usize, len: usize, max_packets:
     Some((lens, data))
 }
 
-/// A finished transfer's record header.
+/// A finished transfer's record header. `actual`: bytes transferred; for an isochronous
+/// record the bytes of data the record carries instead (IN: the transfer's whole length, OUT:
+/// 0; review 1: the reader no longer needs to remember it), the packets say what came.
 pub fn reap_header(tag: u32, status: i32, actual: u32, packets: u16, ep: u8, kind: u8) -> [u8; 16] {
     let mut h = [0u8; 16];
     h[0..4].copy_from_slice(&tag.to_le_bytes());
@@ -276,11 +289,10 @@ pub struct Reaped {
     pub data: Vec<u8>,
 }
 
-/// The records of a reap reply (`records` of them in `w`, each `data_len(kind, actual, len)`
-/// data bytes where `len` is unknown to the reader: isochronous records carry the packets'
-/// lengths in their own data, so the record's data length is the sum of packet slots given
-/// by `iso_len(tag)`). Stops at the first record that does not fit.
-pub fn parse_reaped(w: &[u8], records: usize, iso_len: impl Fn(u32) -> usize) -> Vec<Reaped> {
+/// The records of a reap reply (`records` of them in `w`). An isochronous record's `actual`
+/// is the sum of its packets' (its header's field is the record's data length). Stops at the
+/// first record that does not fit.
+pub fn parse_reaped(w: &[u8], records: usize) -> Vec<Reaped> {
     let mut v = Vec::new();
     let mut at = 0usize;
     for _ in 0..records {
@@ -293,8 +305,9 @@ pub fn parse_reaped(w: &[u8], records: usize, iso_len: impl Fn(u32) -> usize) ->
         let (ep, kind) = (h[14], h[15]);
         let Some(pk) = w.get(at + 16..at + 16 + np * 8) else { break };
         let packets: Vec<(u32, i32)> = pk.chunks_exact(8).map(|c| (le32(c, 0), le32(c, 4) as i32)).collect();
-        // (OUT records carry no data; IN: isochronous the whole length, else what came)
-        let dlen = if ep & 0x80 == 0 { 0 } else if kind == 1 { iso_len(tag) } else { actual as usize };
+        // (OUT records carry no data; IN: isochronous the header's length, else what came)
+        let dlen = if ep & 0x80 == 0 { 0 } else { (actual as usize).min(w.len()) };
+        let actual = if kind == 1 { packets.iter().map(|p| p.0).fold(0u32, |a, b| a.saturating_add(b)) } else { actual };
         let ds = at + 16 + np * 8;
         let Some(data) = w.get(ds..ds + dlen) else { break };
         v.push(Reaped { tag, status, actual, ep, kind, packets, data: data.to_vec() });
@@ -319,6 +332,12 @@ pub fn ring_next(i: usize, trbs: usize) -> (usize, bool) {
 /// and vendor requests to the device while no other client (a native driver) has one of its
 /// interfaces. Never to interfaces or endpoints (those need the claim), never longer than a
 /// page.
+///
+/// Review 1: `others` counts the interfaces usb-driver drives itself (a headset's HID
+/// buttons) as well; and a usbfs caller with claims of its own gets no class or vendor
+/// request to the device while others hold interfaces ([`usbfs_shared_refused`]): a claimed
+/// SCO interface of a Bluetooth controller must not let a program send HCI commands (class
+/// requests to the device) under the native stack.
 pub fn usbfs_device_request(req_type: u8, req: u8, len: usize, others: bool) -> bool {
     if len > 4096 || req_type & 0x1F != 0 {
         return false;
@@ -328,6 +347,39 @@ pub fn usbfs_device_request(req_type: u8, req: u8, len: usize, others: bool) -> 
         1 | 2 => !others,
         _ => false,
     }
+}
+
+/// Whether usbfs (`owner_is_usbfs`) is refused control request `req_type` on a device whose
+/// other interfaces others hold (`others`): class and vendor requests to the device itself.
+pub fn usbfs_shared_refused(owner_is_usbfs: bool, req_type: u8, others: bool) -> bool {
+    owner_is_usbfs && others && req_type & 0x1F == 0 && (req_type >> 5) & 3 != 0
+}
+
+/// Review 1 (headsets): which interfaces of a device usb-driver drives itself. A hub or a
+/// disk is all its own (`whole`); HID interfaces it set up (`hid`) are its own, and when every
+/// function is one of them the device is (`internal`); a composite device's other functions
+/// (a headset's audio interfaces next to its HID buttons) stay claimable.
+/// `funcs`: the configuration's interface numbers. Returns `(internal, native interfaces)`.
+pub fn native_ifaces(whole: bool, funcs: &[u8], hid: &[u8]) -> (bool, Vec<u8>) {
+    if whole {
+        return (true, funcs.to_vec());
+    }
+    let native: Vec<u8> = funcs.iter().copied().filter(|f| hid.contains(f)).collect();
+    let internal = !hid.is_empty() && funcs.iter().all(|f| hid.contains(f));
+    (internal, native)
+}
+
+/// Whether a client may claim interface `iface` of a device (`internal`, `native` from
+/// [`native_ifaces`]): `Err(errno)` when not (EPERM: the device is usb-driver's; EBUSY: the
+/// interface is).
+pub fn claim_check(internal: bool, native: &[u8], iface: u8) -> Result<(), i64> {
+    if internal {
+        return Err(-1);
+    }
+    if native.contains(&iface) {
+        return Err(-16);
+    }
+    Ok(())
 }
 
 /// TRBs between the dequeue index `deq` and the enqueue index `enq` (the ring's live part).

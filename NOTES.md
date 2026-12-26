@@ -1539,3 +1539,17 @@ usbfs for every USB device, isochronous transfers, USB audio as ALSA card 1
   (tests/linux/usbfs_libusb.c, built in the 26.04 chroot: `gcc -O1 -w -o usbfs_libusb.elf
   usbfs_libusb.c -lusb-1.0`). `scratch/run_suite.py` (not in git): `usbfs` in EXTRA_TESTS,
   `usbfs:list` in the loop (prints "SKIP no USB controller" in the suite's VM).
+- Review round 1: `src/ipc/protocol.rs` adds `NOTIFY_USB_PLUG` 1<<21 (the kernel tells the
+  sound service a USB device came or went). usb-driver `main.rs`: a composite device's HID
+  interfaces are driven here and its others offered (`Device.native`,
+  `isoch::native_ifaces`; was: any HID interface made the whole device internal), the
+  kernel's doorbell also after each `background` pass; `usbdev.rs`: `claim_check`, usbfs
+  class/vendor device requests refused while another driver shares the device, alternate 0
+  on release, ESIT per endpoint; `xfer.rs`: iso packets > ESIT `-EMSGSIZE`, ring room from
+  the controller's dequeue index. Kernel usbfs: queued (not hand-off) calls to usb-driver
+  except inside poll, 16 MiB URB budget, per-thread synchronous bulk, node permissions as
+  Ubuntu's (root 0664; plugdev + uaccess only for MTP/PTP/ADB/smart cards), card 1
+  announce by full-list compare. sound-server: `lock.rs` `YLock::try_lock`; card 1 state
+  as atomics, `ST_DISCONNECTED` (pcm.rs), card-1 waiters stepped outside WAITERS.
+  `tests/host-w28-s` has 36 tests, `tests/host-w8-s` 2 more; `esp/bin/usbfs.elf` rebuilt
+  (`unplug`, `wav ... RATE`, EMSGSIZE check).

@@ -41,6 +41,8 @@ use crate::sync::YieldLock;
 use crate::task::wait::{QueueRef, WaitQueue, WaitSet};
 
 use usbgen::{EBUSY, EFAULT, EINTR, EINVAL, EIO, ENODATA, ENODEV, ENOTTY, EPERM, ETIMEDOUT};
+const EACCES: i64 = -13;
+const ENOMEM: i64 = -12;
 
 // The ioctls (x86_64 numbers; `linux/usbdevice_fs.h`)
 use super::usbfs::{
@@ -158,7 +160,14 @@ fn call(label: u32, args: [u64; 4], input: &[u8], out: impl Fn(&[u64; 4]) -> usi
     if !service::is_online(ENDPOINT_USB_DEV) {
         return Err(ENODEV);
     }
-    let _w = service::hold_window(ENDPOINT_USB_DEV);
+    // Review 1 (the KDE freeze lead): a hand-off call stops every other task until usb-driver
+    // answers, and a program's control transfer may take 2 s (a device that NAKs): the whole
+    // system stood still meanwhile. usbfs's callers hold no kernel lock (a file's YieldLock,
+    // whose waiters give the kernel lock up), so the calls are queued: only the caller waits,
+    // without being interrupted (the window part must not be reused under usb-driver's
+    // feet). A poll (`poll_events`, maybe under the poller's locks) keeps the hand-off.
+    let queued = !in_poll();
+    let _w = if queued { service::hold_window_queued(ENDPOINT_USB_DEV) } else { service::hold_window(ENDPOINT_USB_DEV) };
     let base = usbdev_region(ENDPOINT_USBFS);
     {
         let w = service::window(ENDPOINT_USB_DEV).ok_or(EIO)?;
@@ -168,7 +177,8 @@ fn call(label: u32, args: [u64; 4], input: &[u8], out: impl Fn(&[u64; 4]) -> usi
         let n = input.len().min(USBDEV_REGION);
         w[base..base + n].copy_from_slice(&input[..n]);
     }
-    let r = service::usbfs_caller(|| service::call(ENDPOINT_USB_DEV, crate::ipc::Message::with_args(label, args), 400)).map_err(|e| if e == ETIMEDOUT { EIO } else { ENODEV })?;
+    let msg = crate::ipc::Message::with_args(label, args);
+    let r = service::usbfs_caller(|| if queued { service::call_queued_uninterruptible(ENDPOINT_USB_DEV, msg, 400) } else { service::call(ENDPOINT_USB_DEV, msg, 400) }).map_err(|e| if e == ETIMEDOUT { EIO } else { ENODEV })?;
     if r.label != MSG_USBDEV_REPLY {
         return Err(EIO);
     }
@@ -180,6 +190,30 @@ fn call(label: u32, args: [u64; 4], input: &[u8], out: impl Fn(&[u64; 4]) -> usi
     Ok((r.args, w[base..base + n].to_vec()))
 }
 
+/// Tasks inside a file's `poll_events` (their driver calls stay hand-offs).
+static POLLING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn current_task() -> u64 {
+    crate::task::SCHEDULER.lock().current_task_id().0
+}
+
+fn in_poll() -> bool {
+    let me = current_task();
+    POLLING.lock().contains(&me)
+}
+
+/// Runs `f` as a poll (see [`call`]).
+fn as_poll<R>(f: impl FnOnce() -> R) -> R {
+    let me = current_task();
+    POLLING.lock().push(me);
+    let r = f();
+    let mut p = POLLING.lock();
+    if let Some(i) = p.iter().rposition(|&t| t == me) {
+        p.swap_remove(i);
+    }
+    r
+}
+
 /// usb-driver's finished transfers of the kernel, into [`DONE`] (all of them, for every
 /// file; a tag nobody waits for any more is dropped).
 fn reap_driver() {
@@ -189,10 +223,9 @@ fn reap_driver() {
     for _ in 0..16 {
         let r = call(MSG_USBDEV_REAP, [0, USBDEV_REGION as u64, 0, 0], &[], |a| a[1] as usize);
         let Ok((a, w)) = r else { return };
-        let recs = {
-            let inflight = INFLIGHT.lock();
-            isoch::parse_reaped(&w, a[0] as usize, |tag| inflight.get(&tag).map_or(0, |e| if e.2 { e.1 } else { 0 }))
-        };
+        // (review 1: the records say their own lengths; a file that forgot a tag meanwhile
+        // no longer misreads the records after it)
+        let recs = isoch::parse_reaped(&w, a[0] as usize);
         {
             let mut inflight = INFLIGHT.lock();
             let mut done = DONE.lock();
@@ -244,6 +277,8 @@ static TASK: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicBool = AtomicBool::new(false);
 
 fn plug_changed() {
+    // (review 1, A4: the sound service checks card 1's device at once)
+    crate::ipc::service::notify(ENDPOINT_LX_SOUND, NOTIFY_USB_PLUG);
     STALE_LIST.store(true, Ordering::Release);
     PENDING.store(true, Ordering::Release);
     if !TASK.swap(true, Ordering::AcqRel) {
@@ -257,11 +292,13 @@ fn task() {
         crate::task::sleep_ms(100);
         PENDING.store(false, Ordering::Release);
         crate::fs::blockdev::queued_io(|| {
+            let old = DEVS.lock().clone();
             let (added, removed) = refresh();
+            let new = DEVS.lock().clone();
             super::devices::usb_rewrite();
             if !added.is_empty() || !removed.is_empty() {
                 WQ.wake_all();
-                announce(&added, &removed);
+                announce(&old, &new, &added, &removed);
             }
         });
         if !PENDING.load(Ordering::Acquire) {
@@ -426,7 +463,16 @@ impl UserMem for Mem {
         if len == 0 {
             return Ok(Vec::new());
         }
-        super::vfs::copy_in(addr, len)
+        // (review 1, U2: a failed allocation is ENOMEM, not the kernel's end)
+        if addr == 0 || !crate::memory::vm::prefault_current(addr, len as u64, false) {
+            return Err(EFAULT);
+        }
+        let mut v: Vec<u8> = Vec::new();
+        v.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        v.resize(len, 0);
+        // SAFETY: the range was faulted in readable for the current process
+        unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, v.as_mut_ptr(), len) };
+        Ok(v)
     }
     fn write(&self, addr: u64, data: &[u8]) -> Result<(), i64> {
         if data.is_empty() {
@@ -444,22 +490,30 @@ struct KDev {
 
 impl Dev for KDev {
     fn claim(&self, config: u8, iface: u8, alt: u8) -> i64 {
-        {
-            let c = CLAIMS.lock();
+        // (review 1: reserved before the driver call, so two files cannot both claim while
+        // the first one's call is under way; given back when the driver refuses)
+        let reserved = {
+            let mut c = CLAIMS.lock();
             if c.iter().any(|c| c.0 == self.handle && c.1 == iface && c.2 != self.file) {
                 return EBUSY;
             }
-        }
+            if c.iter().any(|c| c.0 == self.handle && c.1 == iface) {
+                false
+            } else {
+                c.push((self.handle, iface, self.file));
+                true
+            }
+        };
         let r = call(MSG_USBDEV_CLAIM, [self.handle as u64, config as u64, iface as u64 | (alt as u64) << 8, 0], &[], |_| 0);
         match r {
-            Ok(_) => {
-                let mut c = CLAIMS.lock();
-                if !c.iter().any(|c| c.0 == self.handle && c.1 == iface) {
-                    c.push((self.handle, iface, self.file));
-                }
-                0
+            Ok(_) => 0,
+            Err(e) => {
+                // (review 1, U7: a refused claim, also a SET_INTERFACE's new one, leaves no
+                // claim of this file behind: the driver dropped its old one first)
+                let _ = reserved;
+                CLAIMS.lock().retain(|c| !(c.0 == self.handle && c.1 == iface && c.2 == self.file));
+                e
             }
-            Err(e) => e,
         }
     }
 
@@ -540,6 +594,15 @@ impl Dev for KDev {
             if t != 0 {
                 return t;
             }
+        }
+    }
+
+    fn forget(&self, tags: &[u32]) {
+        let mut i = INFLIGHT.lock();
+        let mut d = DONE.lock();
+        for t in tags {
+            i.remove(t);
+            d.remove(t);
         }
     }
 
@@ -687,6 +750,10 @@ impl GenFile {
             USBDEVFS_SETCONFIGURATION => {
                 let Ok(v) = read_u32(&mem, arg) else { return EFAULT };
                 let mut st = self.st.lock();
+                // (review 1, U10: after DROP_PRIVILEGES, as Linux: EACCES)
+                if st.allowed_mask != u32::MAX {
+                    return EACCES;
+                }
                 self.check_gone(&mut st);
                 let r = st.set_configuration(v as i32, &dev);
                 if r == 0 {
@@ -738,6 +805,9 @@ impl GenFile {
                 self.check_gone(&mut st);
                 if st.gone {
                     return ENODEV;
+                }
+                if st.allowed_mask != u32::MAX {
+                    return EACCES; // (review 1, U10)
                 }
                 let claimed = st.claimed.clone();
                 for (iface, alt) in claimed {
@@ -824,7 +894,7 @@ impl GenFile {
                 {
                     let mut st = self.st.lock();
                     self.check_gone(&mut st);
-                    let r = st.sync_submit(&mem, &dev, ep, len, data);
+                    let r = st.sync_submit(&mem, &dev, current_task(), ep, len, data);
                     if r != 0 {
                         return r;
                     }
@@ -837,7 +907,7 @@ impl GenFile {
                     let r = {
                         let mut st = self.st.lock();
                         self.check_gone(&mut st);
-                        st.sync_result(&mem, &dev, cancel)
+                        st.sync_result(&mem, &dev, current_task(), cancel)
                     };
                     if let Some(r) = r {
                         return if r == ETIMEDOUT && super::proc::signal_pending() { EINTR } else { r };
@@ -897,7 +967,7 @@ impl CharDevice for GenFile {
         let Some(mut st) = self.st.try_lock() else { return 0 };
         self.check_gone(&mut st);
         if st.pending() > 0 {
-            st.progress(&self.kdev());
+            as_poll(|| st.progress(&self.kdev()));
         }
         st.poll_bits()
     }
@@ -936,7 +1006,7 @@ impl CharDevice for GenFile {
         st.st_ino = self.rdev() | 0x3_0000_0000;
         st.st_mode = if self.dev.internal { 0o020644 } else { 0o020664 };
         st.st_nlink = 1;
-        st.st_gid = if self.dev.internal { 0 } else { PLUGDEV_GID };
+        st.st_gid = if user_access(&self.dev) { PLUGDEV_GID } else { 0 };
         st.st_rdev = self.rdev();
         st.st_size = self.dev.desc.len() as i64;
         st.st_blksize = 4096;
@@ -952,6 +1022,14 @@ impl Drop for GenFile {
         let mut st = core::mem::replace(self.st.get_mut(), UsbGen::new(info));
         let (handle, id, gen) = (self.dev.handle, self.id, self.dev.gen);
         if st.claimed.is_empty() && st.pending() == 0 {
+            // (review 1, U9: no tag of this file is waited for any more)
+            let mut i = INFLIGHT.lock();
+            let tags: Vec<u32> = i.iter().filter(|(_, v)| v.0 == id).map(|(t, _)| *t).collect();
+            let mut d = DONE.lock();
+            for t in tags {
+                i.remove(&t);
+                d.remove(&t);
+            }
             return;
         }
         crate::fs::fd::after_close(alloc::boxed::Box::new(move || {
@@ -1002,6 +1080,23 @@ fn kinds(d: &GenDev) -> (bool, bool, bool) {
         mtp = true;
     }
     (mtp, ptp, adb)
+}
+
+/// Review 1 (U3): whether the session user gets device `d`'s node (`plugdev`, `uaccess`), as
+/// Ubuntu's rules give it: MTP and PTP devices (libmtp, libgphoto2), adb and fastboot
+/// (android-udev-rules), smart-card readers (class 0x0B). Every other node stays
+/// `0664 root:root` (a Wi-Fi stick, a Bluetooth controller, a USB network adapter: their
+/// native drivers' devices are not the user's to drive).
+fn user_access(d: &GenDev) -> bool {
+    if d.internal {
+        return false;
+    }
+    let (mtp, ptp, adb) = kinds(d);
+    if mtp || ptp || adb {
+        return true;
+    }
+    let conf = d.conf(d.config_value());
+    usbgen::interfaces(&conf).iter().any(|(i, a, _)| *a == 0 && iface_class(&conf, *i).is_some_and(|c| c.0 == 0x0B))
 }
 
 /// Class, subclass and protocol of interface `iface` (alternate 0) of configuration `conf`.
@@ -1165,8 +1260,11 @@ pub fn usb_generic_entries(controllers: &[String]) -> (Vec<Entry>, Vec<(u32, Vec
         keep.push((format!("/dev/bus/usb/{:03}", bus), dn.clone()));
         if d.internal {
             out.push(Entry::Node(format!("/dev/bus/usb/{:03}/{}", bus, dn), super::hwinfo::usb_rdev(bus, dev), 0o644));
-        } else {
+        } else if user_access(d) {
             out.push(Entry::NodeGid(format!("/dev/bus/usb/{:03}/{}", bus, dn), super::hwinfo::usb_rdev(bus, dev), PLUGDEV_GID, 0o664));
+        } else {
+            // (review 1, U3: Ubuntu's default, root:root 0664)
+            out.push(Entry::Node(format!("/dev/bus/usb/{:03}/{}", bus, dn), super::hwinfo::usb_rdev(bus, dev), 0o664));
         }
         // the udev record: hydra-logind gives the node to the active session's user
         let rec = record(d, slot, 1_000_000);
@@ -1181,19 +1279,22 @@ pub fn usb_generic_entries(controllers: &[String]) -> (Vec<Entry>, Vec<(u32, Vec
 /// w28-s: the USB audio device that is ALSA card 1, as the sound service picks it
 /// (`userland/drivers/sound-server/src/usbaudio.rs`: the first with a 16-bit stereo playback
 /// stream), and that stream.
+/// (Review 1, A7: the lowest handle, the device plugged in first, as the sound service
+/// chooses: `usbaudio::find`.)
 pub fn audio_card(list: &[GenDev]) -> Option<(GenDev, usbgen::uac::UacOut)> {
+    let mut best: Option<(GenDev, usbgen::uac::UacOut)> = None;
     for d in list {
         if d.internal || d.dev == 0 {
             continue;
         }
         let conf = d.confs.first().cloned().unwrap_or_default();
         if let Some(o) = usbgen::uac::find_playback(&conf) {
-            if o.uac2 || !o.rates.is_empty() {
-                return Some((d.clone(), o));
+            if (o.uac2 || !o.rates.is_empty()) && best.as_ref().is_none_or(|b| d.handle < b.0.handle) {
+                best = Some((d.clone(), o));
             }
         }
     }
-    None
+    best
 }
 
 /// Card 1's sysfs path below `/sys` (under its AudioControl interface, as Linux).
@@ -1342,19 +1443,23 @@ fn record(d: &GenDev, slot: &str, usec: u64) -> crate::lx::uevent::DevRecord {
         devtype: Some("usb_device"),
         node: Some((format!("bus/usb/{:03}/{:03}", d.bus, d.dev), 189, d.minor())),
         props: props(d),
-        tags: if d.internal { Vec::new() } else { alloc::vec!["uaccess"] },
+        tags: if user_access(d) { alloc::vec!["uaccess"] } else { Vec::new() },
         usec,
     }
 }
 
 /// "add" and "remove" for the devices that came and went.
-fn announce(added: &[GenDev], removed: &[GenDev]) {
+/// (Review 1, A7: card 1 is the whole list's choice before and after, not the changed
+/// devices': a second USB audio device plugged in or out leaves the first one's card alone.)
+fn announce(old: &[GenDev], new_list: &[GenDev], added: &[GenDev], removed: &[GenDev]) {
     let Some(slot) = super::hwinfo::xhci_slots().into_iter().next() else { return };
     let usec = crate::arch::pit::ticks() * 10_000;
+    let (was, now) = (audio_card(old), audio_card(new_list));
+    let same = matches!((&was, &now), (Some((a, _)), Some((b, _))) if a.handle == b.handle && a.gen == b.gen);
     // (w28-s: card 1's records go before its device, and come after it)
     let mut gone: Vec<_> = Vec::new();
-    if let Some((d, o)) = audio_card(removed) {
-        let mut recs = sound_records(&d, &o, &slot, usec);
+    if let (false, Some((d, o))) = (same, was.as_ref()) {
+        let mut recs = sound_records(d, o, &slot, usec);
         recs.reverse();
         gone.extend(recs);
     }
@@ -1363,8 +1468,8 @@ fn announce(added: &[GenDev], removed: &[GenDev]) {
         crate::lx::hotplug::announce_now("remove", &gone);
     }
     let mut new: Vec<_> = added.iter().map(|d| record(d, &slot, usec)).collect();
-    if let Some((d, o)) = audio_card(added) {
-        new.extend(sound_records(&d, &o, &slot, usec));
+    if let (false, Some((d, o))) = (same, now.as_ref()) {
+        new.extend(sound_records(d, o, &slot, usec));
     }
     if !new.is_empty() {
         crate::lx::hotplug::announce_now("add", &new);

@@ -509,3 +509,47 @@ fn the_controller_learns_how_far_the_program_wrote() {
     e.tick(&mut hw);
     assert_eq!(e.streams[0].state, ST_XRUN);
 }
+
+/// w28-s review round 1 (A4): a USB device unplugged under a running stream.
+#[test]
+fn a_disconnected_stream_ends_with_enodev() {
+    let mut e = engine();
+    let mut hw = Fake::new();
+    setup(&mut e, 0, 512, 32, ACCESS_RW_INTERLEAVED);
+    assert_eq!(e.prepare(0, &mut hw), 0);
+    let mut sp = vec![0u8; 136];
+    put_u64(&mut sp, 72, 4096);
+    put_u64(&mut sp, 80, 512);
+    e.sync_ptr(0, &mut sp, &mut hw);
+    assert_eq!(e.start(0, &mut hw), 0);
+    e.disconnect();
+    assert_eq!(e.streams[0].state, ST_DISCONNECTED);
+    e.tick(&mut hw);
+    assert_eq!(e.streams[0].state, ST_DISCONNECTED, "a tick keeps it");
+    assert!(matches!(e.xfer_next(0, 100, 0, false, &mut hw), Xfer::Done(ENODEV)));
+    assert!(matches!(e.xfer_next(0, 100, 7, false, &mut hw), Xfer::Done(7)), "what was written counts");
+    assert_ne!(e.poll_bits(0) & 0x8, 0, "POLLERR");
+    assert_eq!(e.prepare(0, &mut hw), ENODEV);
+    // a closed direction is not touched
+    assert_eq!(e.streams[1].state, Engine::new().streams[1].state);
+}
+
+/// w28-s review round 1 (A2): card 1 offers the device's rates only.
+#[test]
+fn a_card_offers_its_own_rates() {
+    static ONLY48: [u32; 1] = [48000];
+    let mut e = engine();
+    e.rates = &ONLY48;
+    e.open(0, 42, 0).unwrap();
+    let mut b = p::any();
+    p::set_iv(&mut b, P_RATE, 44100, 44100);
+    assert!(e.hw_refine(0, b, true).is_err(), "44.1 kHz refused");
+    let mut b = p::any();
+    p::set_iv(&mut b, P_RATE, 48000, 48000);
+    assert!(e.hw_refine(0, b, true).is_ok());
+    let mut b = p::any();
+    p::set_iv(&mut b, P_RATE, 8000, 192000);
+    let r = e.hw_refine(0, b, false).unwrap();
+    let q = Params::parse(r);
+    assert_eq!((q.get(P_RATE).min, q.get(P_RATE).max), (48000, 48000), "refined to the device's");
+}

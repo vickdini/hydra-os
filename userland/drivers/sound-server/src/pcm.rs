@@ -37,6 +37,9 @@ pub const ST_RUNNING: u32 = 3;
 pub const ST_XRUN: u32 = 4;
 pub const ST_DRAINING: u32 = 5;
 pub const ST_PAUSED: u32 = 6;
+/// w28-s review 1 (A4): the device went (a USB card unplugged): every call but the status
+/// ones is `ENODEV`, poll says `POLLERR`.
+pub const ST_DISCONNECTED: u32 = 8;
 
 pub const POLLIN: u32 = 0x1;
 pub const POLLOUT: u32 = 0x4;
@@ -409,6 +412,15 @@ impl Engine {
         Action::None
     }
 
+    /// w28-s review 1 (A4): the device went: the open streams are disconnected.
+    pub fn disconnect(&mut self) {
+        for s in self.streams.iter_mut() {
+            if s.open && s.state != ST_OPEN {
+                s.state = ST_DISCONNECTED;
+            }
+        }
+    }
+
     /// [`Engine::update`], stopping the hardware when it says so.
     pub fn sync(&mut self, dir: usize, hw: &mut dyn Hw) {
         if self.update(dir, hw) == Action::Stop {
@@ -580,6 +592,9 @@ impl Engine {
     /// `PREPARE`.
     pub fn prepare(&mut self, dir: usize, hw: &mut dyn Hw) -> i64 {
         let s = self.streams[dir];
+        if s.state == ST_DISCONNECTED {
+            return ENODEV;
+        }
         let Some(setup) = s.hw else { return EBADFD };
         if s.moving() {
             let _ = hw.trigger(dir, false);
@@ -759,6 +774,7 @@ impl Engine {
             match s.state {
                 ST_OPEN | ST_SETUP => return Xfer::Done(EBADFD),
                 ST_XRUN => return partial(EPIPE),
+                ST_DISCONNECTED => return partial(ENODEV),
                 ST_DRAINING if dir == 0 => return Xfer::Done(EBADFD),
                 _ => {}
             }

@@ -810,6 +810,9 @@ pub const USBDEV_SIGNAL_URB: u64 = 4;
 pub const USBDEV_SIGNAL_PLUG: u64 = 8;
 /// Notification bit for the sound service: transfers it queued on usb-driver finished.
 pub const NOTIFY_USB_XFER: u64 = 1 << 20;
+/// Notification bit for the sound service (review 1, A4): a USB device came or went (or
+/// usb-driver restarted): card 1's device is looked at again.
+pub const NOTIFY_USB_PLUG: u64 = 1 << 21;
 // w28-s end
 
 /// Well-known endpoint of the USB network class driver (`usbnet-driver`, 0x38): CDC-ECM,

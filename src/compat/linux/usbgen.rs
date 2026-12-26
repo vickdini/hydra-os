@@ -83,6 +83,17 @@ pub const ISO_MAX: usize = 128;
 /// URBs one open file may have at once.
 pub const URBS_MAX: usize = 128;
 
+/// Review 1 (U2): the bytes all open files' URBs may hold at once (as Linux's
+/// `usbfs_memory_mb`, 16 MiB): a program queueing OUT data a device never takes cannot fill
+/// the kernel's heap; past it a submit is `ENOMEM`.
+pub const MEM_BUDGET: usize = 16 << 20;
+static MEM_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The bytes the URBs of all files hold now (for the tests).
+pub fn mem_used() -> usize {
+    MEM_USED.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// `USBDEVFS_GET_CAPABILITIES`: zero-length packets, reaping after a disconnect, dropping
 /// privileges. (No `NO_PACKET_SIZE_LIM` and no `BULK_CONTINUATION`: libusb then submits bulk
 /// transfers as URBs of 16 KiB and ends a transfer at a short one itself.)
@@ -125,6 +136,9 @@ pub trait Dev {
     fn new_tag(&self) -> u32;
     /// `USBDEVFS_SETCONFIGURATION`: 0 or `EBUSY` (interfaces of it are claimed).
     fn set_config(&self, value: u8) -> i64;
+    /// Review 1 (U9): driver transfers whose URBs ended without them (their interface was
+    /// released or set again: the driver dropped them) are no longer waited for.
+    fn forget(&self, _tags: &[u32]) {}
 }
 
 /// One driver transfer of a URB.
@@ -170,6 +184,9 @@ struct Urb {
     /// Its isochronous results: (actual, status) per packet.
     iso_res: Vec<(u32, i32)>,
     discarded: bool,
+    /// Review 1 (U11): a synchronous transfer (`USBDEVFS_BULK`) of the thread `uptr` names
+    /// (never reaped as a URB).
+    sync: bool,
 }
 
 /// The usbfs state of one open file of a device.
@@ -183,6 +200,14 @@ pub struct UsbGen {
     seq: u64,
     /// The device went: pending URBs end with `ENODEV`, new ones are refused.
     pub gone: bool,
+    /// Review 1 (U2): the bytes this file's URBs count in [`MEM_BUDGET`].
+    charged: usize,
+}
+
+impl Drop for UsbGen {
+    fn drop(&mut self) {
+        MEM_USED.fetch_sub(self.charged, core::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// What a blocking call does: return, or wait and ask again.
@@ -248,16 +273,28 @@ pub fn interfaces(conf: &[u8]) -> Vec<(u8, u8, Vec<udesc::EpDesc>)> {
 
 impl UsbGen {
     pub fn new(info: DevInfo) -> Self {
-        UsbGen { info, claimed: Vec::new(), allowed_mask: u32::MAX, urbs: VecDeque::new(), seq: 0, gone: false }
+        UsbGen { info, claimed: Vec::new(), allowed_mask: u32::MAX, urbs: VecDeque::new(), seq: 0, gone: false, charged: 0 }
     }
 
     /// URBs not finished (for tests and logs).
+    /// The budget charged again for the URBs held now (after URBs went).
+    fn recharge(&mut self) {
+        let now: usize = self.urbs.iter().map(|u| if u.kind == URB_TYPE_CONTROL { u.data.len() + 8 } else { u.len }).sum();
+        use core::sync::atomic::Ordering::AcqRel;
+        if now > self.charged {
+            MEM_USED.fetch_add(now - self.charged, AcqRel);
+        } else {
+            MEM_USED.fetch_sub(self.charged - now, AcqRel);
+        }
+        self.charged = now;
+    }
+
     pub fn pending(&self) -> usize {
         self.urbs.iter().filter(|u| !u.done).count()
     }
 
     pub fn reapable(&self) -> bool {
-        self.urbs.iter().any(|u| u.done && u.uptr != 0)
+        self.urbs.iter().any(|u| u.done && !u.sync)
     }
 
     /// `poll` bits: `POLLOUT | POLLWRNORM` when a URB can be reaped, `POLLERR | POLLHUP`
@@ -341,13 +378,23 @@ impl UsbGen {
 
     /// Ends the URBs on endpoints of `iface` that are not done: their transfers left the
     /// driver with the claim (`ENOENT`, as Linux kills them).
-    fn end_iface_urbs(&mut self, iface: u8) {
+    fn end_iface_urbs(&mut self, iface: u8, dev: &dyn Dev) {
         let eps = self.eps_of(iface);
+        let mut tags = Vec::new();
         for i in 0..self.urbs.len() {
             let u = &self.urbs[i];
             if !u.done && u.kind != URB_TYPE_CONTROL && eps.contains(&u.ep) {
+                tags.extend(u.pieces.iter().filter(|p| p.sent && p.done.is_none()).map(|p| p.tag));
+                for p in self.urbs[i].pieces.iter_mut() {
+                    if p.done.is_none() {
+                        p.dropped = true;
+                    }
+                }
                 self.finish(i, ENOENT);
             }
+        }
+        if !tags.is_empty() {
+            dev.forget(&tags);
         }
     }
 
@@ -356,7 +403,7 @@ impl UsbGen {
         if !self.claimed.iter().any(|c| c.0 == iface) {
             return EINVAL;
         }
-        self.end_iface_urbs(iface);
+        self.end_iface_urbs(iface, dev);
         self.claimed.retain(|c| c.0 != iface);
         if !self.gone {
             dev.release(iface);
@@ -374,7 +421,7 @@ impl UsbGen {
         if r != 0 {
             return r;
         }
-        self.end_iface_urbs(iface);
+        self.end_iface_urbs(iface, dev);
         let r = dev.claim(self.info.config_value, iface, alt);
         if r == 0 {
             for c in self.claimed.iter_mut() {
@@ -382,6 +429,9 @@ impl UsbGen {
                     c.1 = alt;
                 }
             }
+        } else {
+            // (review 1, U7: the driver let the old claim go first: not ours any more)
+            self.claimed.retain(|c| c.0 != iface);
         }
         r
     }
@@ -471,10 +521,10 @@ impl UsbGen {
         if self.urbs.len() >= URBS_MAX {
             return ENOMEM;
         }
-        if uptr != 0 && self.urbs.iter().any(|u| u.uptr == uptr) {
+        if self.urbs.iter().any(|u| u.uptr == uptr && !u.sync) {
             return EINVAL;
         }
-        let mut u = Urb { uptr, kind, ep, flags, buffer, len, iso: Vec::new(), pieces: Vec::new(), done: false, status: 0, actual: 0, seq: 0, data: Vec::new(), iso_res: Vec::new(), discarded: false };
+        let mut u = Urb { uptr, kind, ep, flags, buffer, len, iso: Vec::new(), pieces: Vec::new(), done: false, status: 0, actual: 0, seq: 0, data: Vec::new(), iso_res: Vec::new(), discarded: false, sync: false };
         if kind == URB_TYPE_CONTROL {
             if ep & 0x7F != 0 || len < 8 {
                 return EINVAL;
@@ -548,6 +598,17 @@ impl UsbGen {
             if total > len as u64 || u.iso.iter().any(|&l| l as usize > USBDEV_XFER_MAX) {
                 return EINVAL;
             }
+            // (review 1, U1: a packet longer than the endpoint's interval payload is
+            // `EMSGSIZE` at once, as Linux's; usb-driver refuses it too)
+            let x = isoch::ep_extra(&self.info.conf, iface, self.alt_of(iface), ep);
+            let esit = isoch::ep_context(self.info.speed as u32, 1, ep, desc.interval, &x).esit;
+            if u.iso.iter().any(|&l| !isoch::iso_packet_fits(l, esit)) {
+                return isoch::EMSGSIZE;
+            }
+        }
+        // (review 1, U2: the budget before the data is copied in)
+        if mem_used() + len > MEM_BUDGET {
+            return ENOMEM;
         }
         let data = if !is_in && len > 0 {
             match mem.read(buffer, len) {
@@ -566,6 +627,7 @@ impl UsbGen {
         }
         u.kind = if dkind == 1 { URB_TYPE_ISO } else if dkind == 3 { URB_TYPE_INTERRUPT } else { URB_TYPE_BULK };
         self.urbs.push_back(u);
+        self.recharge();
         self.progress(dev);
         0
     }
@@ -742,7 +804,7 @@ impl UsbGen {
     /// length, error count, packets, IN data) and its address stored at `arg`.
     pub fn reap(&mut self, mem: &dyn UserMem, dev: &dyn Dev, arg: u64, nodelay: bool) -> Outcome {
         self.progress(dev);
-        let Some(i) = self.urbs.iter().enumerate().filter(|(_, u)| u.done && u.uptr != 0).min_by_key(|(_, u)| u.seq).map(|(i, _)| i) else {
+        let Some(i) = self.urbs.iter().enumerate().filter(|(_, u)| u.done && !u.sync).min_by_key(|(_, u)| u.seq).map(|(i, _)| i) else {
             if self.gone {
                 return Outcome::Ret(ENODEV);
             }
@@ -756,6 +818,7 @@ impl UsbGen {
             return Outcome::Ret(e);
         }
         self.urbs.remove(i);
+        self.recharge();
         Outcome::Ret(0)
     }
 
@@ -802,7 +865,7 @@ impl UsbGen {
     /// ends with `ECONNRESET` once they are back (reaped then); `EINVAL` when no such URB
     /// waits.
     pub fn discard(&mut self, dev: &dyn Dev, uptr: u64) -> i64 {
-        let Some(i) = self.urbs.iter().position(|u| u.uptr == uptr && uptr != 0) else { return EINVAL };
+        let Some(i) = self.urbs.iter().position(|u| u.uptr == uptr && !u.sync) else { return EINVAL };
         if self.urbs[i].done {
             return EINVAL;
         }
@@ -825,23 +888,35 @@ impl UsbGen {
 
     /// A synchronous transfer's URB (`USBDEVFS_BULK`): submitted with address 0; [`Self::sync_result`]
     /// reads it back.
-    pub fn sync_submit(&mut self, mem: &dyn UserMem, dev: &dyn Dev, ep: u8, len: usize, data: u64) -> i64 {
+    /// (`thread`: the calling thread; review 1, U11: one synchronous transfer per thread, as
+    /// Linux, not per file: a thread blocked in a BULK IN no longer makes another thread's
+    /// BULK OUT on the same file `EBUSY`.)
+    pub fn sync_submit(&mut self, mem: &dyn UserMem, dev: &dyn Dev, thread: u64, ep: u8, len: usize, data: u64) -> i64 {
         let mut raw = [0u8; URB_SIZE];
         raw[0] = URB_TYPE_BULK;
         raw[1] = ep;
         raw[16..24].copy_from_slice(&data.to_le_bytes());
         raw[24..28].copy_from_slice(&(len as i32).to_le_bytes());
-        if self.urbs.iter().any(|u| u.uptr == 0) {
+        if self.urbs.iter().any(|u| u.sync && u.uptr == thread) {
             return EBUSY;
         }
-        self.submit(mem, dev, 0, &raw)
+        let n = self.urbs.len();
+        let r = self.submit(mem, dev, u64::MAX, &raw);
+        if r == 0 && self.urbs.len() > n {
+            // (the new one is the last pushed)
+            if let Some(i) = self.urbs.iter().rposition(|u| u.uptr == u64::MAX && !u.sync) {
+                self.urbs[i].uptr = thread;
+                self.urbs[i].sync = true;
+            }
+        }
+        r
     }
 
     /// The synchronous transfer: `Some(bytes or errno)` once done (IN data written), `None`
     /// while in flight. `cancel`: its time ran out (cancelled; `ETIMEDOUT` once back).
-    pub fn sync_result(&mut self, mem: &dyn UserMem, dev: &dyn Dev, cancel: bool) -> Option<i64> {
+    pub fn sync_result(&mut self, mem: &dyn UserMem, dev: &dyn Dev, thread: u64, cancel: bool) -> Option<i64> {
         self.progress(dev);
-        let i = self.urbs.iter().position(|u| u.uptr == 0)?;
+        let i = self.urbs.iter().position(|u| u.sync && u.uptr == thread)?;
         if cancel && !self.urbs[i].done && !self.urbs[i].discarded {
             self.urbs[i].discarded = true;
             self.urbs[i].status = ETIMEDOUT;
@@ -856,11 +931,13 @@ impl UsbGen {
         if !self.urbs[i].done {
             if self.gone {
                 self.urbs.remove(i);
+                self.recharge();
                 return Some(ENODEV);
             }
             return None;
         }
         let u = self.urbs.remove(i)?;
+        self.recharge();
         if u.ep & 0x80 != 0 {
             for p in &u.pieces {
                 if let Some(d) = p.done.as_ref() {
@@ -883,6 +960,7 @@ impl UsbGen {
             }
         }
         self.urbs.clear();
+        self.recharge();
         let claimed = core::mem::take(&mut self.claimed);
         if !self.gone {
             for (iface, _) in claimed {
@@ -893,7 +971,7 @@ impl UsbGen {
 
     /// The tags of this file's pieces still in flight (the glue drops their late results).
     pub fn tags_in_flight(&self) -> Vec<u32> {
-        self.urbs.iter().flat_map(|u| u.pieces.iter().filter(|p| p.sent && p.done.is_none()).map(|p| p.tag)).collect()
+        self.urbs.iter().flat_map(|u| u.pieces.iter().filter(|p| p.sent && !p.dropped && p.done.is_none()).map(|p| p.tag)).collect()
     }
 }
 

@@ -50,7 +50,29 @@ since those lists may not be read yet at boot, by their interface class (8, 7:
   endpoint (`EAGAIN` from the driver holds the endpoint's later URBs back). A short bulk IN
   piece ends the URB and cancels the later ones; `USBDEVFS_URB_SHORT_NOT_OK` makes it
   `-EREMOTEIO`. Isochronous URBs keep each packet's actual length and status; the URB's
-  status is 0 and `error_count` counts failed packets (as Linux).
+  status is 0 and `error_count` counts failed packets (as Linux). An isochronous packet
+  longer than the endpoint's Max ESIT Payload is refused at submit with `-EMSGSIZE` (as
+  Linux; usb-driver refuses it too, `isoch::iso_packet_fits`, and masks TBC/TLBPC to their
+  2 and 4 bits). URB memory has a budget for all usbfs files together
+  (`usbgen::MEM_BUDGET`, 16 MiB, as Linux's `usbfs_memory_mb`): a URB past it is
+  `-ENOMEM`, and the copy of a program's data is a fallible allocation (`-ENOMEM`, not a
+  kernel panic). Synchronous `BULK` transfers are per thread (two threads of one program
+  may each have one).
+- **How the kernel calls usb-driver** (review round 1, the KDE freeze lead): usbfs's
+  requests are *queued* calls (`hold_window_queued` + `call_queued_uninterruptible`, 4 s
+  deadline): only the calling thread waits. They were hand-off calls, during which no other
+  task runs until usb-driver answers; a program's control transfer may take up to 2 s (a
+  device that NAKs) and the device list's refresh makes several calls, so a slow device
+  could stop the whole system (desktop included) for seconds. Only the calls made inside
+  `poll`/`epoll` (`poll_events`, which may run under the poller's locks) stay hand-offs.
+  Whether this was the freeze seen once in the first KDE run is not proven (it did not
+  come back in later runs either way).
+- **Plug and unplug**: usb-driver rings the kernel's doorbell (`USBDEV_SIGNAL_PLUG`) at
+  the end of the controller's events and now also after each pass of its port checks
+  (`background`, whose port changes come after the events). The kernel tells the sound
+  service at once (`NOTIFY_USB_PLUG`) and rereads the list 100 ms later in its
+  `usb-devices` task. VM (`device_del` during `aplay -D hw:1,0`): doorbell, sound service
+  and the task's "gone" all within about 100 ms.
 
 ### ioctls
 
@@ -66,18 +88,32 @@ URBs), `DROP_PRIVILEGES`, `read` of the descriptors. `poll`: `POLLOUT|POLLWRNORM
 URB can be reaped, `POLLERR|POLLHUP` once the device went (pending URBs end `-ENODEV`).
 
 An endpoint used without a claim claims its interface (as Linux). A device usb-driver
-drives itself (hub, keyboard, mouse, disk) is read-only (`0644 root`): descriptors and
-`GET_DESCRIPTOR`, every claim `EBUSY`. An interface a native client has (Bluetooth, Wi-Fi,
-the USB network driver, the printer driver, the sound service) is `EBUSY` until that client
-releases it. Device requests without a claim (`isoch::usbfs_device_request`): the standard
-reads always, class/vendor requests to the device only while no other client has an
-interface of it.
+drives itself (hub, keyboard, mouse, disk) is read-only: descriptors and `GET_DESCRIPTOR`,
+every claim `EBUSY`. A composite device whose HID interfaces usb-driver drives (a headset
+with volume buttons, a keyboard with a media part) is no longer all usb-driver's
+(`isoch::native_ifaces`): its HID interfaces are (`EBUSY` for others, `GETDRIVER` says
+`usbhid`), the others (the headset's audio interfaces) can be claimed by the sound service
+or usbfs. An interface a native client has (Bluetooth, Wi-Fi, the USB network driver, the
+printer driver, the sound service) is `EBUSY` until that client releases it. Device
+requests without a claim (`isoch::usbfs_device_request`): the standard reads always,
+class/vendor requests to the device only while no other client has an interface of it;
+and from usbfs, a class or vendor request to the *device* is refused (`EPERM`) whenever
+another driver holds any interface of it, claim or not (`isoch::usbfs_shared_refused`:
+Bluetooth's HCI commands are class requests to the device, so a usbfs program could
+otherwise inject them under btusb's feet). A file after `DROP_PRIVILEGES` with a mask gets
+`EACCES` for `SETCONFIGURATION` and `RESET` (as Linux). Releasing an interface in an
+alternate setting other than 0 selects alternate 0 again.
 
 ### Permissions and udev
 
-`/dev/bus/usb/BBB/DDD` is `crw-rw-r-- root plugdev` (gid 46); its udev record
-`/run/udev/data/c189:N` carries the `uaccess` tag, so hydra-logind gives the node to the
-active session's user on the "add" uevent (as systemd-logind). ABAC rules on the path apply
+As Ubuntu's rules (review round 1: no blanket write access): `/dev/bus/usb/BBB/DDD` is
+`crw-rw-r-- root root` (everyone reads the descriptors; only root writes, so `lsusb -v`
+works and libusb programs need root). Devices Ubuntu's udev rules give the desktop user
+(`69-libmtp.rules`, `libgphoto2`'s, `android-udev-rules`, `70-uaccess.rules`) are
+`root plugdev` and their udev record `/run/udev/data/c189:N` carries the `uaccess` tag, so
+hydra-logind gives the node to the active session's user on the "add" uevent (as
+systemd-logind): MTP and PTP devices, ADB interfaces, and smart-card readers (class 0x0B).
+Not Bluetooth adapters, Wi-Fi sticks, disks or HID devices. ABAC rules on the path apply
 as on any node. Records: `DEVTYPE`, `DRIVER=usb`, `PRODUCT`, `TYPE`, `BUSNUM`, `DEVNUM`,
 `ID_VENDOR_ID`, `ID_MODEL_ID`, `ID_REVISION`, `ID_VENDOR`, `ID_MODEL`, `ID_SERIAL`,
 `ID_SERIAL_SHORT`, and the hints programs look for: `ID_MTP_DEVICE=1`/`ID_MEDIA_PLAYER=1`
@@ -113,8 +149,17 @@ ones the device lists (`Engine::rates`, `Params::rates`).
   The ring is the service's own memory (mmap works as for card 0). `PREPARE` claims the
   interfaces (UAC2: the AudioControl one too, for the clock's requests), sets the rate
   (UAC1: `SET_CUR` to the endpoint when it has the control or several rates; UAC2:
-  `SET_CUR` to the clock; a refusal is logged and the stream plays anyway). `START` queues
-  up to `DEPTH` (6) transfers of 4 ms (`PACKETS` = 4 packets at full speed);
+  `SET_CUR` to the clock), after every claim and whenever the rate changes (the device may
+  have been reset or used by libusb at another rate meanwhile). A refused rate request
+  fails `PREPARE` with `EIO`, except on a device with that one rate. UAC2 rates are read
+  with the AudioControl interface claimed (usb-driver refuses requests to interfaces not
+  claimed); a device whose rates cannot be read is not card 1 (no rate is guessed). The
+  engine offers the device's rates only (`usbaudio::rates_of` into `Engine::rates` at
+  open: `aplay -D hw:1,0` of a 44.1 kHz file on a 48 kHz-only device gets 48 kHz with
+  aplay's "rate is not accurate" warning, `plughw:1,0` resamples). Card 1 is the
+  lowest-handle device that has such a stream, the same choice as the kernel's
+  `audio_card` (which announces it). `START` queues up to `DEPTH` (6) transfers of
+  `XFER_MS` (4) ms each (4 packets at full speed, 32 at high speed);
   `usbaudio::pump` (on the kernel's `NOTIFY_USB_XFER` and every tick) reaps and refills,
   copying the frames from the ring when a transfer is queued, but never past what the
   program wrote: the engine tells the hardware how far that is (`Hw::filled`, from
@@ -128,9 +173,22 @@ ones the device lists (`Engine::rates`, `Params::rates`).
   in 1 ms packets: `uac::Pacer` (44 frames nine times, 45 the tenth).
 - The interfaces go back when the last PCM file closes: usbfs (libusb) can have the device
   when nothing plays (and `usbfs_test audio` needs that).
-- No mixer controls on card 1 (PipeWire uses its software volume); no capture yet; an
-  asynchronous endpoint's feedback is not read (the nominal rate: a rare click over long
-  plays as the clocks drift).
+- Unplug (review round 1): the kernel's `NOTIFY_USB_PLUG`, a submit's `ENODEV`, a reaped
+  `ENODEV`, or no transfer finishing for 100 ms while some are queued (the device is then
+  asked for its descriptor: `ENODEV` = gone) end the stream: its state becomes
+  `DISCONNECTED`, writes return `ENODEV` (`aplay: write error: No such device`), poll says
+  `POLLERR`, `PREPARE` is `ENODEV`; the kernel's "remove" uevent for card 1 follows.
+- The service's locks (review round 1): card 1's state lock yields while it waits; the
+  position, the program's fill level, the ring and the last device found are atomics or
+  their own small locks, so card 1's engine never waits for a usb-driver call, and card 1's
+  waiting calls are stepped outside the waiters' lock (card 0's never wait for card 1).
+- No mixer controls on card 1 (PipeWire uses its software volume); no capture yet. An
+  asynchronous endpoint's feedback endpoint is **not read**: the stream is sent at the
+  nominal rate. The device's clock and the host's differ by 50-500 ppm, so its buffer
+  slowly over- or underflows: expect a click every few seconds to every few minutes on
+  long plays with such a device (adaptive and synchronous devices are not affected). A
+  feedback reader (an iso IN transfer on the feedback endpoint, 10.14 or 16.16 fixed
+  point, steering `uac::Pacer`) is the next step.
 
 Without an HDA controller the sound service now stays up for card 1 (it exited before).
 
@@ -153,7 +211,13 @@ Until then a UVC camera is a plain usbfs device (libusb programs, e.g. `libuvc`,
 
 ## 3. Tests
 
-- Host: `tests/host-w28-s` (31 tests): endpoint contexts (full-speed audio, high-bandwidth,
+- Host: `tests/host-w28-s` (36 tests; review round 1 added: a headset with a HID
+  interface keeps HID native and its audio claimable, a keyboard stays usb-driver's;
+  packets longer than the ESIT refused (`EMSGSIZE` at usbfs submit, TRB fields masked);
+  class/vendor device requests from usbfs refused while another driver shares the device
+  (the Bluetooth case); the 16 MiB URB budget (`ENOMEM`, given back at close); per-thread
+  synchronous bulk), and `tests/host-w8-s` (a disconnected stream ends with `ENODEV` and
+  `POLLERR`; a card offers its own rates only). Before: endpoint contexts (full-speed audio, high-bandwidth,
   SuperSpeed companion), interrupt intervals, TD burst counts, Isoch TRB control words,
   completion codes, request/reap record layouts (an iso OUT record carries no data: the
   first VM run found the kernel waiting for it), ring positions, the device-request rule,
@@ -163,7 +227,11 @@ Until then a UVC camera is a plain usbfs device (libusb programs, e.g. `libuvc`,
   control URBs with `SET_INTERFACE`/`SET_CONFIGURATION`, synchronous bulk timeout, bad
   URBs), window parts, UAC1/UAC2 parsing, rate requests, `Pacer`.
 - VM (`scratch/w28s_vm.sh`, QEMU qemu-xhci + usb-kbd/tablet + `usb-mtp` + `usb-audio`):
-  `usbfs_test list|busy|mtp|audio N` (`tests/linux/usbfs_test.c`, `esp/bin/usbfs.elf`),
+  `usbfs_test list|busy|mtp|audio N|unplug WAV|wav FILE SECS RATE`
+  (`tests/linux/usbfs_test.c`, `esp/bin/usbfs.elf`; `audio` also checks that a 3000-byte
+  packet is `EMSGSIZE`; `unplug` plays a WAV with `aplay -D hw:1,0` while the harness
+  removes the device, `@!device_del ua`, and wants aplay to end with an error and the node
+  to go within 1 s of each other),
   `usbfs_libusb` (`tests/linux/usbfs_libusb.c`, `esp/bin/usbfs_libusb.elf`), `aplay -l`
   and `aplay -D hw:1,0` of a 1 kHz tone into QEMU's WAV output.
 - KDE session (`scratch/w28s_session.py`, autologin, the desktop user's PipeWire):

@@ -343,7 +343,13 @@ fn main(args: &[&str]) {
         match svc.recv(timeout) {
             Event::Request(id, _) => svc.reply(id, &Message::new(MSG_LX_REPLY as u64, [ENOSYS as u64, 0, 0, 0])),
             // w28-s: usb-driver finished a transfer (card 1's stream)
-            Event::Notify(bits) if bits & NOTIFY_USB_XFER != 0 => usbaudio::pump(),
+            Event::Notify(bits) if bits & (NOTIFY_USB_XFER | NOTIFY_USB_PLUG) != 0 => {
+                // (review round 1, A4: a device plugged in or out may be card 1's)
+                if bits & NOTIFY_USB_PLUG != 0 {
+                    usbaudio::plug();
+                }
+                usbaudio::pump();
+            }
             Event::Notify(_) | Event::Idle => {}
         }
         svcrt::notes::drain_all();
@@ -633,7 +639,14 @@ fn tick() {
     };
     // w28-s: card 1 (its queue first, then the pointer)
     usbaudio::pump();
-    ENGINE1.lock().tick(&mut usbaudio::UsbHw);
+    {
+        let mut e1 = ENGINE1.lock();
+        if usbaudio::take_disconnect() {
+            // (review round 1, A4: its streams end with ENODEV, POLLERR)
+            e1.disconnect();
+        }
+        e1.tick(&mut usbaudio::UsbHw);
+    }
     // (w28-s: the waiters lock their card's engine themselves)
     let waiting = run_waiters();
     // (after the waiters: a transfer they finished may have started a stream)
@@ -683,19 +696,37 @@ fn check_driver(e: &mut Engine) {
 
 /// Serves the calls that wait; whether any still waits.
 fn run_waiters() -> bool {
-    // Under the lock throughout: a signal's `interrupted` must find a waiter that is being
-    // looked at (it waits for the lock), never miss it
+    // Card 0's under the lock throughout: a signal's `interrupted` must find a waiter that is
+    // being looked at (it waits for the lock), never miss it
     let mut ws = WAITERS.lock();
     if ws.is_empty() {
         return false;
     }
     let list: Vec<(u64, Wait)> = core::mem::take(&mut *ws);
+    let mut card1 = Vec::new();
     for (id, w) in list {
-        if let Some(w) = step_wait(id, w) {
+        if matches!(w, Wait::Xfer { card: 1, .. } | Wait::Drain { card: 1, .. }) {
+            card1.push((id, w));
+        } else if let Some(w) = step_wait(id, w) {
             ws.push((id, w));
         }
     }
-    !ws.is_empty()
+    drop(ws);
+    // w28-s review round 1 (A8): card 1's out of the lock (its engine's may wait for the USB
+    // device), back as `park` puts them: a signal that came meanwhile was noted
+    for (id, w) in card1 {
+        if let Some(w) = step_wait(id, w) {
+            if !park(id, w) {
+                match w {
+                    Wait::Xfer { arg, done, .. } if done > 0 => finish_xfer(id, arg, done as i64),
+                    _ => {
+                        let _ = sys::lx_complete(id, ERESTARTSYS);
+                    }
+                }
+            }
+        }
+    }
+    !WAITERS.lock().is_empty()
 }
 
 /// One waiting call: `None` when it was answered.
@@ -882,13 +913,13 @@ fn open(cx: &Cx, rdev: u64, flags: u64) -> i64 {
             (Obj::Ctl { card: 1, events: VecDeque::new(), subscribed: false }, LX_OBJ_KIND_SND_CTL, b"/dev/snd/controlC1")
         }
         48 => {
-            if usbaudio::device().is_none() {
-                return ENODEV;
-            }
+            let Some(d) = usbaudio::device() else { return ENODEV };
             let mut e = ENGINE1.lock();
             if let Err(err) = e.open(0, cx.c.tgid as u32, now_ns()) {
                 return err;
             }
+            // (the device's rates: review round 1, A2)
+            e.rates = usbaudio::rates_of(&d);
             (Obj::Pcm { card: 1, dir: 0 }, LX_OBJ_KIND_SND_PCM, b"/dev/snd/pcmC1D0p")
         }
         16 | 24 => {

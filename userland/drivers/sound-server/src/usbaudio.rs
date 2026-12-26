@@ -6,7 +6,7 @@
 //! ([`crate::pcm::Engine`]) through [`UsbHw`]. Its ring is this service's own memory (a
 //! program's `mmap` maps it as card 0's); the stream goes to the device as isochronous
 //! transfers of usb-driver's device protocol (`MSG_USBDEV_XFER`, this service's part 5 of
-//! the window): [`pump`] keeps [`DEPTH`] transfers of [`PACKETS`] packets queued, copying the
+//! the window): [`pump`] keeps [`DEPTH`] transfers of [`XFER_MS`] ms queued, copying the
 //! frames from the ring when it queues them, never past what the program wrote (the engine
 //! says how far, [`Hw::filled`]); the position is the ring's bytes played so far (the
 //! transfers finished), so frames queued to the device still count in the delay and a
@@ -19,6 +19,7 @@
 //! device's last PCM file closes, so usbfs (libusb) can have the device when nothing plays.
 
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -36,8 +37,9 @@ const EIO: i64 = -5;
 const EAGAIN: i64 = -11;
 const ETIMEDOUT: i64 = -110;
 
-/// Packets per transfer (4 ms at full speed), at most.
-pub const PACKETS: usize = 4;
+/// Milliseconds of sound per transfer (4 packets at full speed, 32 at high speed: review
+/// round 1, a high-speed device had 3 ms queued with 4 packets a transfer).
+pub const XFER_MS: usize = 4;
 /// Transfers queued at once (usb-driver keeps up to `USBDEV_XFER_SLOTS` per endpoint).
 pub const DEPTH: usize = 6;
 
@@ -66,10 +68,6 @@ struct State {
     ring_bytes: u64,
     /// Ring bytes queued since the start.
     cursor: u64,
-    /// Ring bytes played since the start (the transfers finished: the position).
-    played: u64,
-    /// Ring bytes the program wrote since the start (the most `cursor` may reach).
-    written: u64,
     inflight: VecDeque<(u32, usize)>,
     next_tag: u32,
     pacer: Pacer,
@@ -77,13 +75,28 @@ struct State {
     done: u64,
     failed: u64,
     logged_fail: bool,
+    /// When a transfer last finished (or the stream started), in ticks.
+    progress: u64,
 }
+
+// (review round 1, A8: what card 1's engine asks for under its lock is kept out of STATE,
+// whose holder may wait for usb-driver)
+/// Ring bytes played since the start (the transfers finished: the position).
+static PLAYED: AtomicU64 = AtomicU64::new(0);
+/// Ring bytes the program wrote since the start (the most `cursor` may reach).
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// The ring (null until made).
+static RING: AtomicPtr<u8> = AtomicPtr::new(core::ptr::null_mut());
+/// The device of card 1 as last found (`known`).
+static KNOWN: spin::Mutex<Option<Found>> = spin::Mutex::new(None);
+/// The device went while a stream had it (the engine's streams are told on the next tick).
+static DISCONNECTED: AtomicBool = AtomicBool::new(false);
 
 // SAFETY: the pointers name mappings that live as long as the process; STATE's lock
 // serializes their uses
 unsafe impl Send for State {}
 
-static STATE: spin::Mutex<State> = spin::Mutex::new(State {
+static STATE: crate::lock::YLock<State> = crate::lock::YLock::new(State {
     win: core::ptr::null_mut(),
     dev: None,
     ring: core::ptr::null_mut(),
@@ -93,17 +106,43 @@ static STATE: spin::Mutex<State> = spin::Mutex::new(State {
     rate: 0,
     ring_bytes: 0,
     cursor: 0,
-    played: 0,
-    written: 0,
     inflight: VecDeque::new(),
     next_tag: 1,
     pacer: Pacer::ZERO,
     done: 0,
     failed: 0,
     logged_fail: false,
+    progress: 0,
 });
 
 impl State {
+    fn set_dev(&mut self, d: Option<Found>) {
+        *KNOWN.lock() = d.clone();
+        self.dev = d;
+    }
+
+    /// The device is gone (unplugged, or usb-driver restarted): the stream ends, a stream
+    /// that had it is told (`ENODEV`, `POLLERR`: review round 1, A4).
+    fn lost(&mut self) {
+        if self.dev.is_some() {
+            println!("[sound-server] card 1: the device is gone");
+        }
+        if self.claimed || self.running {
+            DISCONNECTED.store(true, Ordering::Release);
+        }
+        self.running = false;
+        self.inflight.clear();
+        self.claimed = false;
+        self.rate = 0;
+        self.set_dev(None);
+    }
+
+    /// Whether usb-driver still has the device (`false` only when it says it has not).
+    fn present(&self) -> bool {
+        let Some(h) = self.dev.as_ref().map(|d| d.handle) else { return false };
+        !matches!(self.call(MSG_USBDEV_DESCRIPTOR, [h as u64, 1 << 8, 0, 0]), Err(ENODEV))
+    }
+
     fn region(&self) -> &'static mut [u8] {
         // SAFETY: the window is mapped for the process's life (USBDEV_WINDOW_PAGES); this
         // service's part of it is its own
@@ -162,6 +201,9 @@ impl State {
             let w = self.region();
             (0..n.min(USBDEV_REGION / USBDEV_RECORD)).map(|i| w[i * USBDEV_RECORD..(i + 1) * USBDEV_RECORD].try_into().unwrap_or([0; USBDEV_RECORD])).collect()
         };
+        // (the lowest handle first, as the kernel's `audio_card`: the card it announces)
+        let mut recs = recs;
+        recs.sort_by_key(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
         for e in recs {
             let handle = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
             if e[15] & USBDEV_F_INTERNAL != 0 || handle == 0 {
@@ -172,16 +214,25 @@ impl State {
             let Some(mut out) = uac::find_playback(&conf) else { continue };
             let speed = e[11];
             if out.uac2 {
-                // the clock's rates
-                if let Ok(b) = self.control(handle, uac::range_request(&out), &[]) {
-                    out.rates = uac::parse_ranges(&b);
-                }
-                if out.rates.is_empty() {
-                    out.rates = alloc::vec![48000];
+                // the clock's rates; the request goes to the AudioControl interface, which
+                // is claimed for it (usb-driver refuses requests to interfaces not claimed:
+                // review round 1, A6)
+                let cfg = conf.get(5).copied().unwrap_or(1) as u64;
+                match self.call(MSG_USBDEV_CLAIM, [handle as u64, cfg, out.ac_iface as u64, 0]) {
+                    Ok(_) => {
+                        match self.control(handle, uac::range_request(&out), &[]) {
+                            Ok(b) => out.rates = uac::parse_ranges(&b),
+                            Err(e) => println!("[sound-server] USB audio device {}: its rates not read: {}", handle, e),
+                        }
+                        let _ = self.call(MSG_USBDEV_RELEASE, [handle as u64, out.ac_iface as u64, 0, 0]);
+                    }
+                    Err(e) => println!("[sound-server] USB audio device {}: AudioControl interface {} not claimed: {}", handle, out.ac_iface, e),
                 }
             }
             if out.rates.is_empty() {
-                continue;
+                // (no rate guessed: not card 1 then, as the kernel's first such device is)
+                println!("[sound-server] USB audio device {}: no rate of {:?} it takes", handle, uac::RATES);
+                return None;
             }
             let name = if dd.len() >= 18 { self.string(handle, dd[15]) } else { String::new() };
             let maker = if dd.len() >= 18 { self.string(handle, dd[14]) } else { String::new() };
@@ -220,6 +271,8 @@ impl State {
         self.claimed = false;
         if let Some(d) = self.dev.as_ref() {
             let _ = self.call(MSG_USBDEV_RELEASE, [d.handle as u64, d.out.iface as u64, 0, 0]);
+            // (the next claim sets the rate again: A3)
+            self.rate = 0;
             if d.out.uac2 {
                 let _ = self.call(MSG_USBDEV_RELEASE, [d.handle as u64, d.out.ac_iface as u64, 0, 0]);
             }
@@ -245,14 +298,19 @@ impl State {
     fn reap(&mut self) {
         for _ in 0..4 {
             let Ok(a) = self.call(MSG_USBDEV_REAP, [0, USBDEV_REGION as u64, 0, 0]) else { return };
-            let recs = isoch::parse_reaped(self.region(), a[0] as usize, |_| 0);
+            let recs = isoch::parse_reaped(self.region(), a[0] as usize);
             for r in recs {
                 if let Some(i) = self.inflight.iter().position(|t| t.0 == r.tag) {
                     if let Some((_, n)) = self.inflight.remove(i) {
-                        self.played += n as u64;
+                        PLAYED.fetch_add(n as u64, Ordering::AcqRel);
                     }
                 }
                 self.done += 1;
+                self.progress = sys::uptime_ticks();
+                if r.status == ENODEV as i32 || r.packets.iter().any(|p| p.1 == ENODEV as i32) {
+                    self.lost();
+                    return;
+                }
                 let bad = r.packets.iter().filter(|p| p.1 != 0 && p.1 != isoch::ECONNRESET).count();
                 if bad > 0 || (r.status != 0 && r.status != isoch::ECONNRESET) {
                     self.failed += 1;
@@ -274,13 +332,22 @@ impl State {
             return;
         }
         self.reap();
+        // nothing finished for 100 ms with transfers queued: the device may have gone
+        // (an unplugged device's transfers never finish; A4)
+        if self.running && !self.inflight.is_empty() && sys::uptime_ticks() > self.progress + 10 {
+            self.progress = sys::uptime_ticks();
+            if !self.present() {
+                self.lost();
+                return;
+            }
+        }
         let Some(d) = self.dev.clone() else { return };
         while self.running && self.inflight.len() < DEPTH {
             let pps = d.out.packets_per_second(d.speed);
-            let most = (pps as usize * PACKETS / 1000).clamp(1, PACKETS.min(USBDEV_ISO_PACKETS));
+            let most = (pps as usize * XFER_MS / 1000).clamp(1, USBDEV_ISO_PACKETS);
             // only what the program wrote; less than a packet only when the device would
             // otherwise run dry (the end of a drain)
-            let room = self.written.saturating_sub(self.cursor) as usize;
+            let room = WRITTEN.load(Ordering::Acquire).saturating_sub(self.cursor) as usize;
             let mut lens = [0u32; USBDEV_ISO_PACKETS];
             let mut total = 0usize;
             let mut packets = 0usize;
@@ -315,7 +382,7 @@ impl State {
             }
             // the frames from the ring (wrapping at the stream's buffer)
             // SAFETY: the ring is mapped for the process's life, BUF_BYTES long
-            let ring = unsafe { core::slice::from_raw_parts(self.ring, BUF_BYTES as usize) };
+            let ring = unsafe { core::slice::from_raw_parts(self.ring as *const u8, BUF_BYTES as usize) };
             let rb = (self.ring_bytes as usize).min(ring.len());
             let mut from = (self.cursor % self.ring_bytes) as usize;
             let mut left = total;
@@ -341,8 +408,7 @@ impl State {
                     println!("[sound-server] card 1: the device took no transfer: {} (stopped)", e);
                     self.running = false;
                     if e == ENODEV {
-                        self.dev = None;
-                        self.claimed = false;
+                        self.lost();
                     }
                     return;
                 }
@@ -355,14 +421,39 @@ impl State {
 pub fn device() -> Option<Found> {
     let mut s = STATE.lock();
     if s.dev.is_none() {
-        s.dev = s.find();
+        let f = s.find();
+        s.set_dev(f);
     }
     s.dev.clone()
 }
 
 /// The device of card 1 as last found (no look).
 pub fn known() -> Option<Found> {
-    STATE.lock().dev.clone()
+    KNOWN.lock().clone()
+}
+
+/// The rates card 1's engine offers for the device (of [`uac::RATES`]: A2).
+pub fn rates_of(d: &Found) -> &'static [u32] {
+    static R44: [u32; 1] = [44100];
+    static R48: [u32; 1] = [48000];
+    match (d.out.rates.contains(&44100), d.out.rates.contains(&48000)) {
+        (true, true) => &uac::RATES,
+        (true, false) => &R44,
+        _ => &R48,
+    }
+}
+
+/// A device was plugged in or out (`NOTIFY_USB_PLUG`): card 1's device is looked at.
+pub fn plug() {
+    let mut s = STATE.lock();
+    if s.dev.is_some() && !s.present() {
+        s.lost();
+    }
+}
+
+/// Whether card 1's device went from a stream since the last call.
+pub fn take_disconnect() -> bool {
+    DISCONNECTED.swap(false, Ordering::AcqRel)
 }
 
 /// The ring's memory handle (for `mmap` answers; made on first use).
@@ -380,6 +471,7 @@ fn ensure_ring(s: &mut State) -> bool {
     let Ok(p) = o.map(0, BUF_BYTES as u64, hydra_rt::mem::PROT_RW) else { return false };
     s.ring = p;
     s.ring_handle = o.into_raw();
+    RING.store(p, Ordering::Release);
     true
 }
 
@@ -410,20 +502,19 @@ impl Hw for UsbHw {
     }
 
     fn position(&self, _slot: usize) -> u64 {
-        STATE.lock().played
+        PLAYED.load(Ordering::Acquire)
     }
 
     fn reset_position(&mut self, _slot: usize) {
         let mut s = STATE.lock();
         s.cursor = 0;
-        s.played = 0;
-        s.written = 0;
+        PLAYED.store(0, Ordering::Release);
+        WRITTEN.store(0, Ordering::Release);
     }
 
     fn filled(&mut self, dir: usize, bytes: u64) {
         if dir == 0 {
-            // (under the engine's lock, as `position`: the same order)
-            STATE.lock().written = bytes;
+            WRITTEN.store(bytes, Ordering::Release);
         }
     }
 
@@ -431,13 +522,17 @@ impl Hw for UsbHw {
         if dir != 0 {
             return None;
         }
-        let mut s = STATE.lock();
-        if !ensure_ring(&mut s) {
-            return None;
+        let mut p = RING.load(Ordering::Acquire);
+        if p.is_null() {
+            let mut s = STATE.lock();
+            if !ensure_ring(&mut s) {
+                return None;
+            }
+            p = s.ring;
         }
         // SAFETY: the ring is mapped read-write for the process's life; card 1's engine
-        // lock serializes this service's uses of it (pump reads it under STATE's lock only)
-        Some(unsafe { core::slice::from_raw_parts_mut(s.ring, BUF_BYTES as usize) })
+        // lock serializes this service's writes to it (pump only reads what was written)
+        Some(unsafe { core::slice::from_raw_parts_mut(p, BUF_BYTES as usize) })
     }
 
     fn setup(&mut self, dir: usize, hw: &HwSetup) -> Result<usize, i64> {
@@ -450,13 +545,15 @@ impl Hw for UsbHw {
         }
         s.stop();
         if s.dev.is_none() {
-            s.dev = s.find();
+            let f = s.find();
+            s.set_dev(f);
         }
         // (a device found before may have gone: unplugged, or usb-driver restarted)
         if !s.claimed {
             if let Some(h) = s.dev.as_ref().map(|d| d.handle) {
                 if s.descriptor(h, 1, 0).is_none() {
-                    s.dev = s.find();
+                    let f = s.find();
+                    s.set_dev(f);
                 }
             }
         }
@@ -465,6 +562,7 @@ impl Hw for UsbHw {
             println!("[sound-server] card 1: {} Hz is not a rate of the device ({:?})", hw.rate, d.out.rates);
             return Err(EINVAL);
         }
+        let fresh = !s.claimed;
         if !s.claimed {
             if d.out.uac2 {
                 // (the clock's requests go to the AudioControl interface)
@@ -475,25 +573,32 @@ impl Hw for UsbHw {
                 Err(e) => {
                     println!("[sound-server] card 1: interface {} not claimed: {}", d.out.iface, e);
                     if e == ENODEV {
-                        s.dev = None;
+                        s.lost();
                     }
                     return Err(if e == ETIMEDOUT { EIO } else { e });
                 }
             }
         }
-        if s.rate != hw.rate || !s.claimed {
+        // (after every claim too: the device may have been reset or used by libusb at
+        // another rate since: A3)
+        if s.rate != hw.rate || fresh {
             if let Some((setup, data)) = uac::rate_request(&d.out, hw.rate) {
                 if let Err(e) = s.control(d.handle, setup, &data) {
-                    // (devices with one rate may refuse the request: they play it anyway)
-                    println!("[sound-server] card 1: rate {} Hz not set ({}): played as it is", hw.rate, e);
+                    // (a device with one rate may refuse the request: it plays that rate)
+                    if d.out.rates.as_slice() != [hw.rate] {
+                        println!("[sound-server] card 1: rate {} Hz not set: {}", hw.rate, e);
+                        s.rate = 0;
+                        return Err(if e == ENODEV { ENODEV } else { EIO });
+                    }
+                    println!("[sound-server] card 1: rate {} Hz not set ({}): the device's only rate", hw.rate, e);
                 }
             }
         }
         s.rate = hw.rate;
         s.ring_bytes = hw.buffer_size * hw.frame_bytes;
         s.cursor = 0;
-        s.played = 0;
-        s.written = 0;
+        PLAYED.store(0, Ordering::Release);
+        WRITTEN.store(0, Ordering::Release);
         s.pacer = Pacer::new(hw.rate, d.out.packets_per_second(d.speed));
         Ok(0)
     }
@@ -511,6 +616,7 @@ impl Hw for UsbHw {
             s.done = 0;
             s.failed = 0;
             s.logged_fail = false;
+            s.progress = sys::uptime_ticks();
             s.running = true;
             s.pump();
             if s.inflight.is_empty() {

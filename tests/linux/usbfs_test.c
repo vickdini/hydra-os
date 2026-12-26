@@ -24,7 +24,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -337,6 +340,27 @@ static int audio(int seconds) {
     struct usbdevfs_ctrltransfer ct = {.bRequestType = 0x22, .bRequest = 1, .wValue = 0x0100, .wIndex = 0x01, .wLength = 3, .timeout = 1000, .data = f};
     int r = ioctl(fd, USBDEVFS_CONTROL, &ct);
     printf("SET_CUR sampling frequency: %d (%s)\n", r, r < 0 ? strerror(errno) : "ok");
+    {
+        /* review round 1 (U1): a packet longer than the endpoint's 192 bytes an interval */
+        static char big[3000];
+        struct {
+            struct usbdevfs_urb u;
+            struct usbdevfs_iso_packet_desc d[1];
+        } x = {0};
+        x.u.type = USBDEVFS_URB_TYPE_ISO;
+        x.u.endpoint = 0x01;
+        x.u.flags = USBDEVFS_URB_ISO_ASAP;
+        x.u.buffer = big;
+        x.u.buffer_length = sizeof big;
+        x.u.number_of_packets = 1;
+        x.d[0].length = sizeof big;
+        int e = ioctl(fd, USBDEVFS_SUBMITURB, &x.u);
+        CHECK(e < 0 && errno == EMSGSIZE, "a 3000-byte packet refused with EMSGSIZE (%s)", e < 0 ? strerror(errno) : "taken");
+        if (e == 0) {
+            struct usbdevfs_urb *u;
+            reap(fd, &u, 2);
+        }
+    }
     enum { NURB = 8, NPK = 8, PK = 192 };
     struct {
         struct usbdevfs_urb u;
@@ -445,6 +469,56 @@ static int busy(void) {
     return 0;
 }
 
+/* Review round 1 (A4): aplay on card 1 while the device is unplugged (the harness's
+ * device_del): aplay must end with an error soon after the device's node goes. */
+static int unplug(const char *wav) {
+    char path[96];
+    if (find_dev(0x46f4, 0x0002, path, sizeof path) < 0) {
+        CHECK(0, "QEMU usb-audio (46f4:0002) has a node");
+        return 1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("aplay", "aplay", "-D", "hw:1,0", wav, (char *)0);
+        _exit(127);
+    }
+    printf("UNPLUG-READY: aplay %d playing %s; unplug the device now\n", (int)pid, wav);
+    fflush(stdout);
+    double t0 = now(), gone = 0, ended = 0;
+    int st = 0, done = 0;
+    while (now() < t0 + 60) {
+        if (!gone && find_dev(0x46f4, 0x0002, path, sizeof path) < 0) {
+            gone = now();
+            printf("the node went after %.2f s\n", gone - t0);
+            fflush(stdout);
+        }
+        if (waitpid(pid, &st, WNOHANG) == pid) {
+            ended = now();
+            done = 1;
+            break;
+        }
+        usleep(10000);
+    }
+    if (!done) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &st, 0);
+    }
+    /* (aplay may end first: the sound service sees the device go before the node does) */
+    while (done && !gone && now() < ended + 5) {
+        if (find_dev(0x46f4, 0x0002, path, sizeof path) < 0) {
+            gone = now();
+            printf("the node went %.0f ms after aplay ended\n", (gone - ended) * 1000);
+        }
+        usleep(10000);
+    }
+    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    printf("aplay ended: %d, rc %d, %.0f ms after the node went\n", done, rc, gone && done ? (ended - gone) * 1000 : -1.0);
+    CHECK(gone > 0, "the device's node went");
+    CHECK(done && rc != 0, "aplay ended with an error (rc %d)", rc);
+    CHECK(gone > 0 && done && ended - gone < 1.0 && gone - ended < 1.0, "aplay and the node ended within 1 s of each other (%.0f ms)", (ended - gone) * 1000);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "list";
     if (!strcmp(m, "list"))
@@ -454,17 +528,20 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "wav") && argc > 2) {
         /* a 1 kHz tone, 48 kHz 16-bit stereo, for aplay/paplay (card 1's test) */
         int secs = argc > 3 ? atoi(argv[3]) : 3;
+        uint32_t rate = argc > 4 ? (uint32_t)atoi(argv[4]) : 48000;
         FILE *f = fopen(argv[2], "wb");
         if (!f)
             return 1;
-        uint32_t frames = 48000u * secs, bytes = frames * 4;
+        uint32_t frames = rate * secs, bytes = frames * 4, bps = rate * 4;
         unsigned char h[44] = "RIFF....WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data....";
         uint32_t riff = 36 + bytes;
         memcpy(h + 4, &riff, 4);
+        memcpy(h + 24, &rate, 4);
+        memcpy(h + 28, &bps, 4);
         memcpy(h + 40, &bytes, 4);
         fwrite(h, 1, 44, f);
         for (uint32_t i = 0; i < frames; i++) {
-            short v = (short)(12000 * sin(2 * M_PI * 1000 * i / 48000.0));
+            short v = (short)(12000 * sin(2 * M_PI * 1000 * i / (double)rate));
             short fr[2] = {v, v};
             fwrite(fr, 2, 2, f);
         }
@@ -475,8 +552,10 @@ int main(int argc, char **argv) {
         audio(argc > 2 ? atoi(argv[2]) : 3);
     else if (!strcmp(m, "busy"))
         busy();
+    else if (!strcmp(m, "unplug") && argc > 2)
+        unplug(argv[2]);
     else {
-        fprintf(stderr, "usage: usbfs_test list|mtp|audio [seconds]|busy\n");
+        fprintf(stderr, "usage: usbfs_test list|mtp|audio [seconds]|busy|wav FILE [secs [rate]]|unplug WAV\n");
         return 2;
     }
     if (fails)
