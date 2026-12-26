@@ -64,9 +64,11 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   is not a suspended driver. Evidence: `scratch/w28/w28net-after-1.log` (not in git).
 - `suspend rxdead=net_driver` (new test word) shuts the e1000's receive filter after the
   wake (RAH0's valid bit, RCTL's UPE/MPE/BAM), the same picture as the NUC: link up, tx
-  moving, nothing in. The watchdog logged `RECEIVE PATH DEAD: nothing comes in (78 frame(s)
-  sent, none received in 15 s, link up)` with the register dump, re-initialised the
-  adapter, and Linux's ping then got 80/80 answers.
+  moving, nothing in. In every run the watchdog logged `RECEIVE PATH DEAD: nothing comes in
+  (...)` with the register dump, `re-initialising the adapter (try 1)`, `re-init 1 done:
+  link up` and `receive path back after 1 re-init(s)`. Last run: `12 frame(s) sent, none
+  received in 36 s` (Linux sends only ARP requests once its gateway stops answering), then
+  72 of ping's 80 answers. After that came the usual checks (disk, ping, USB, keyboard).
 
 ### Fixes
 
