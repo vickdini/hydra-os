@@ -87,7 +87,10 @@ O=$(mktemp); trap 'cleanup; rm -f "$O"' EXIT
 run "sudo apt-get update -q > '$D/upd.log' 2>&1; rc=\$?; tail -3 '$D/upd.log'; [ \$rc = 0 ] || exit \$rc; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold hydra-system > '$D/apt4.log' 2>&1; rc=\$?; tail -15 '$D/apt4.log'; exit \$rc" \
     | tee "$O" >&2 || fail "apt-get update / install hydra-system"
 if ! grep -q "HYDRA-UPDATE KERNEL STAGED" "$O"; then
-    # A second run (the same version installed already): staged or the default from before (P6)
+    # A second run (the same version installed already: apt runs no postinst): stage it again
+    # (a first staging that failed, e.g. no room, is retried; review 2 Q8), then it must be
+    # staged or the default from before (P6)
+    run "sudo hydra-update kernel-stage /usr/lib/hydra/kernel 2>&1 | tail -3"
     run "v=\$(dpkg-query -W -f '\${Version}' hydra-kernel); sudo hydra-update status | grep -F -e \"staged kernel: \$v (\" -e \"default kernel (packaged): \$v (\"" \
         || fail "the kernel was not staged (sudo tail /var/log/hydra-update.log)"
     echo "(hydra-kernel was installed already: staged or the default from an earlier run)"

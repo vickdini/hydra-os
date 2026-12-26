@@ -15,7 +15,9 @@
 # boot files when kernel 3's staging stops half way (B1); an APT run that stages another
 # kernel during the boot step's settle time stops the promotion (B2); a trial whose stamp
 # the old kernel's boot sees is a failure, not an adoption (B3); setup's fingerprint check
-# fails closed (P1). Ends with ESP-TEST OK.
+# fails closed (P1). Review 2: a staged kernel is cancelled for a new one only when that
+# makes room (R1); refresh-running counts as pending, a failing step is one event (Q3, Q4);
+# an empty fingerprint is refused (Q2). Ends with ESP-TEST OK.
 set -u
 DEBS=$1
 T=$(mktemp -d /tmp/w28u-esp.XXXXXX); trap 'rm -rf "$T"' EXIT
@@ -199,6 +201,49 @@ HYDRA_UPDATE_TEST_EFIBOOT="0004 -" $HU boot
 [ "$(st 's["pending"]')" = None ] && [ "$(st 's["active"]["id"]')" = "$ID1" ] || fail "B3: adopted a kernel that is not hydra.efi"
 ok "B3: the trial's stamp seen by the old kernel's boot: recorded as failed, never adopted"
 
+# 9a. Review 2 R1: kernel 2 staged, kernel 3 has no room even if kernel 2 were cancelled:
+# kernel 2 stays staged; with room only without kernel 2: kernel 2 cancelled, kernel 3 staged
+fill_to() { # leave MiB free
+    mdel -i "$I" ::/fill.bin 2>/dev/null || true
+    local f; f=$(mdir -i "$I" ::/ | sed -n 's/^ *\([0-9 ]*\) bytes free.*/\1/p' | tr -d ' ')
+    dd if=/dev/zero of="$T/fill" bs=1M count=$(( f / 1048576 - $1 )) status=none
+    mcopy -i "$I" "$T/fill" ::/fill.bin
+}
+boot_as 0 "$ID1" 0
+$HU kernel-stage "$K2" | tail -1 | grep -q "STAGED $VER2" || fail "R1: kernel 2 not staged"
+fill_to 20
+$HU kernel-stage "$K3" > "$T/s6" 2>&1 && fail "R1: kernel 3 staged without room"
+grep -q "kernel $VER2 stays staged" "$T/s6" || fail "R1: no 'stays staged' message: $(tail -2 "$T/s6")"
+[ "$(st 's["pending"]["id"]')" = "$ID2" ] && ! grep -q "canceled $VER2 (replaced" "$R/var/lib/hydra-update/state.json" || fail "R1: kernel 2 was cancelled for nothing"
+kbin_ok "$ID2" "$K2" && mcopy -n -i "$I" ::/EFI/hydra/trial.efi "$T/tr" && cmp -s "$T/tr" "$K2/hydra.efi" || fail "R1: kernel 2's files after"
+ok "R1: no room for kernel 3 even without kernel 2: refused, kernel 2 still staged and whole"
+fill_to 45
+$HU kernel-stage "$K3" > "$T/s7" 2>&1; tail -1 "$T/s7" | grep -q "STAGED $VER3" || fail "R1: kernel 3 not staged in kernel 2's room: $(tail -2 "$T/s7")"
+[ "$(st 's["pending"]["id"]')" = "$ID3" ] && kbin_ok "$ID3" "$K3" || fail "R1: kernel 3 after"
+grep -q "canceled $VER2 (replaced by $VER3; no room for both)" "$R/var/lib/hydra-update/state.json" || fail "R1: no replaced event"
+ok "R1: room only without kernel 2: kernel 2 cancelled (event), kernel 3 staged"
+mdel -i "$I" ::/fill.bin
+$HU kernel-unstage >/dev/null
+
+# 9b. Review 2 Q3/Q4: refresh steps (stand-ins): a refresh killed half way runs again; a step
+# that keeps failing is one event, not one per APT run
+RD=$R/usr/lib/hydra/update/refresh.d; rm -f "$RD"/*.sh
+printf '#!/bin/bash\necho a done\n' > "$RD/10-a.sh"
+printf '#!/bin/bash\n[ -e %s/failb ] && { echo "FAILED: b"; exit 1; }\necho b done\n' "$T" > "$RD/20-b.sh"
+SD=$R/var/lib/hydra-update
+rm -f "$SD/refresh-pending"; : > "$SD/refresh-running"
+$HU refresh --after-apt >/dev/null
+grep -q "refresh: 2 step(s), 0 failed" "$R/var/log/hydra-update.log" && [ ! -e "$SD/refresh-running" ] && [ ! -e "$SD/refresh-pending" ] \
+    || fail "Q4: a refresh left running was not run again"
+ok "Q4: refresh-running (a refresh stopped half way) counts as pending: run again"
+touch "$T/failb"
+for i in 1 2 3; do : > "$SD/refresh-pending"; $HU refresh --after-apt >/dev/null; done
+[ -e "$SD/refresh-pending" ] || fail "Q3: a failed refresh is not pending any more"
+[ "$(grep -o 'refresh-failed 20-b.sh' "$SD/state.json" | wc -l)" = 1 ] || fail "Q3: $(grep -o 'refresh-failed 20-b.sh' "$SD/state.json" | wc -l) events for one failing step"
+rm -f "$T/failb"; $HU refresh --after-apt >/dev/null
+[ ! -e "$SD/refresh-pending" ] && [ "$(st 's.get("refresh_failed")')" = "[]" ] || fail "Q3: after the step works again"
+ok "Q3: a step failing three times: one event, pending kept; working again: cleared"
+
 # 9. P1: setup's fingerprint check fails closed
 G=$T/gnupg; mkdir -m 700 "$G"
 for u in a b; do gpg --homedir "$G" --batch --passphrase '' --quick-gen-key "W28U esp-test $u <$u@test.invalid>" ed25519 sign never 2>/dev/null; done
@@ -215,6 +260,8 @@ grep -q "holds 2 keys" "$T/k2" || fail "P1: no two-keys message: $(cat "$T/k2")"
 HYDRA_UPDATE_GPG=/nonexistent/gpg $HU setup http://repo.invalid/ "$T/a.asc" "$FA" > "$T/k3" 2>&1 && fail "P1: taken without gpg"
 grep -q "gpg could not read the key" "$T/k3" || fail "P1: no gpg message: $(cat "$T/k3")"
 $HU setup http://repo.invalid/ "$T/a.asc" "0000$FA" > /dev/null 2>&1 && fail "P1: a 44-digit fingerprint was taken"
+$HU setup http://repo.invalid/ "$T/a.asc" "" > "$T/k4" 2>&1 && fail "Q2: an empty fingerprint (setup URL KEY \$UNSET) was taken"
+grep -q "40 hex digits" "$T/k4" || fail "Q2: no message: $(cat "$T/k4")"
 [ -e "$KR" ] || [ -e "$R/etc/apt/sources.list.d/hydra.sources" ] && fail "P1: a refused setup wrote the keyring or the source"
 $HU setup http://repo.invalid/ "$T/a.asc" "$FA" | grep -q "HYDRA-UPDATE SETUP OK" || fail "P1: the right key was refused"
 cmp -s "$KR" "$T/a.asc" && grep -q "^Signed-By: /etc/apt/keyrings/hydra-archive.asc" "$R/etc/apt/sources.list.d/hydra.sources" || fail "P1: keyring/source after setup"

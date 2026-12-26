@@ -198,6 +198,16 @@ class Pins(unittest.TestCase):
         self.assertEqual(t2.count("# hydra-update rollback"), 1)
         self.assertEqual(hu.rollback_pins(t2, [("hydra-kernel", "0.28.4")]), t2)
 
+    def test_second_rollback_unpins(self):
+        # review 2 Q1: going back to 0.28.3 (a second rollback) takes its pins out and pins
+        # the versions left instead
+        t = hu.rollback_pins("", [("hydra-kernel", "0.28.3"), ("hydra-tools", "0.28.3")])
+        t2 = hu.rollback_pins(t, [("hydra-kernel", "0.28.2")], [("hydra-kernel", "0.28.3")])
+        self.assertNotIn("Package: hydra-kernel\nPin: version 0.28.3", t2)
+        self.assertIn("Package: hydra-tools\nPin: version 0.28.3", t2)
+        self.assertIn("Package: hydra-kernel\nPin: version 0.28.2", t2)
+        self.assertNotIn("0.28.3", hu.rollback_pins(t2, [], [("hydra-tools", "0.28.3")]))
+
 
 class Gc(unittest.TestCase):
     def test_keeps_the_kernels_dirs_only(self):
@@ -280,6 +290,9 @@ class Notices(unittest.TestCase):
                          {"when": "t2", "what": "refresh-failed 30-docker.sh failed (/var/log/hydra-update.log)."}]}
         titles = [t for _, t, _ in hu.notices(st, None, {})]
         self.assertEqual(titles, ["Hydra kernel update could not be prepared", "Hydra update: a feature's files were not refreshed"])
+        st = {"events": [{"when": "t1", "what": "canceled 0.28.2 (replaced by 0.28.3; no room for both)"},
+                         {"when": "t2", "what": "canceled 0.28.2 the trial entry of kernel 0.28.2 is gone (cancelled)"}]}
+        self.assertEqual([t for _, t, _ in hu.notices(st, None, {})], ["Hydra kernel update replaced"])
 
 
 if __name__ == "__main__":

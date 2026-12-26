@@ -43,6 +43,8 @@ P = os.environ.get("HYDRA_UPDATE_ROOT", "")  # tests: everything under another r
 STATE_DIR = P + "/var/lib/hydra-update"
 STATE = STATE_DIR + "/state.json"
 AVAILABLE = STATE_DIR + "/available.json"
+REFRESH_PENDING = STATE_DIR + "/refresh-pending"
+REFRESH_RUNNING = STATE_DIR + "/refresh-running"
 CONF = P + "/etc/hydra/update.conf"
 LOG = P + "/var/log/hydra-update.log"
 RUN = P + "/run/hydra"
@@ -226,22 +228,25 @@ PIN_HEAD = "# hydra-update rollback: versions rolled back from are never install
            "# Newer versions are. Remove this file (or a block) to allow one again.\n"
 
 
-def rollback_pins(text, rejected):
+def rollback_pins(text, rejected, allowed=()):
     """/etc/apt/preferences.d/hydra-rollback with the (package, version) pairs of rejected
-    added (Pin-Priority -1: APT never picks that version; any other one it may)."""
-    have = set()
+    added (Pin-Priority -1: APT never picks that version; any other one it may) and those of
+    allowed taken out (the versions a rollback goes back to: a second rollback undoes the
+    first, and its versions are no longer rejected; review 2 Q1)."""
+    allowed = set(allowed)
+    have = []
     for blk in re.split(r"\n\s*\n", text or ""):
         m1 = re.search(r"^Package: (\S+)$", blk, re.M)
         m2 = re.search(r"^Pin: version (\S+)$", blk, re.M)
         if m1 and m2:
-            have.add((m1.group(1), m2.group(1)))
-    out = (text or "").rstrip("\n")
-    if not out:
-        out = PIN_HEAD.rstrip("\n")
-    for p, v in sorted(rejected):
-        if (p, v) not in have:
-            out += "\n\nPackage: %s\nPin: version %s\nPin-Priority: -1" % (p, v)
-            have.add((p, v))
+            have.append((m1.group(1), m2.group(1)))
+    keep = [pv for pv in have if pv not in allowed]
+    for pv in sorted(rejected):
+        if pv not in keep and pv not in allowed:
+            keep.append(pv)
+    out = PIN_HEAD.rstrip("\n")
+    for p, v in keep:
+        out += "\n\nPackage: %s\nPin: version %s\nPin-Priority: -1" % (p, v)
     return out + "\n"
 
 
@@ -259,6 +264,9 @@ def notices(state, available, seen):
             out.append((key, "Hydra updated", "Hydra kernel %s is now the default kernel." % e["what"].split(" ", 2)[1]))
         elif e.get("what", "").startswith("failed "):
             out.append((key, "Hydra kernel update did not start", e["what"][len("failed "):]))
+        elif e.get("what", "").startswith("canceled ") and "(replaced by" in e.get("what", ""):
+            out.append((key, "Hydra kernel update replaced", "The staged Hydra kernel " + e["what"][len("canceled "):]
+                        + ": the newer one is tried at the next restart instead."))
         elif e.get("what", "").startswith("stage-failed "):
             out.append((key, "Hydra kernel update could not be prepared",
                         e["what"][len("stage-failed "):] + " The current kernel stays. Details: /var/log/hydra-update.log."))
@@ -728,8 +736,12 @@ def stage_locked(esp, efi, bindir, data, kid, ver, sha):
         write_kbin(esp, kid, bindir)
         p = state.get("pending")
         if p:
+            # (review 2 R3: said, recorded, and the restart sign goes)
             run([HYDRA_TRIAL, "cancel"])
             drop_trial_file(esp, p.get("id"))
+            add_event(state, "canceled %s (kernel %s, the default kernel, was installed again)" % (p.get("version"), ver), now())
+            log("kernel %s: the trial of kernel %s was cancelled: kernel %s is the default kernel" % (ver, p.get("version"), ver))
+            reboot_required(False)
         state["pending"] = None
         state["active"] = {"id": kid, "version": ver, "since": now()}
         state.pop("stage_error", None)
@@ -742,6 +754,8 @@ def stage_locked(esp, efi, bindir, data, kid, ver, sha):
             if esp.get("::/EFI/hydra/trial.efi", os.path.join(t, "k")) and open(os.path.join(t, "k"), "rb").read() == data:
                 write_kbin(esp, kid, bindir)
                 if trial_will_run():
+                    if state.pop("stage_error", None):
+                        save_state(state)
                     log("kernel %s is staged already: it is tried at the next restart" % ver)
                     print("HYDRA-UPDATE KERNEL STAGED %s" % ver)
                     return 0
@@ -764,7 +778,13 @@ def stage_locked(esp, efi, bindir, data, kid, ver, sha):
     free, old_trial = room()
     if free is not None and free + old_trial < need and p and p.get("id") != kid:
         # Room only without the kernel staged before: that one is cancelled first (its trial
-        # entry, BootNext, trial.efi, then its boot files), never left staged without them
+        # entry, BootNext, trial.efi, then its boot files), never left staged without them,
+        # and only when that really makes enough room (review 2 R1: else it stays staged)
+        frees = kbin_bytes_freed(esp, p.get("id"))
+        if free + old_trial + frees < need:
+            die("the EFI partition has %d MiB free; kernel %s and its boot files need %d MiB (with room for its "
+                "promotion), more than cancelling the staged kernel %s would free. Nothing staged; kernel %s stays "
+                "staged." % (free >> 20, ver, need >> 20, p.get("version"), p.get("version")))
         run([HYDRA_TRIAL, "cancel"])
         drop_trial_file(esp, p.get("id"))
         state["pending"] = None
@@ -794,6 +814,24 @@ def stage_locked(esp, efi, bindir, data, kid, ver, sha):
         "when it comes up (sshd, the login screen or the desktop); otherwise the current kernel starts again" % (ver, kid))
     print("HYDRA-UPDATE KERNEL STAGED %s" % ver)
     return 0
+
+
+def kbin_bytes_freed(esp, kid):
+    """Bytes \\hydra\\kbin\\kid takes in clusters (one more for the directory), when no kernel file
+    but trial.efi and not the running kernel use it; else 0."""
+    if not kid:
+        return 0
+    users = {k for n, (k, _v) in kernel_ids_on_esp(esp).items() if n != "trial"}
+    rs = running_stamp()
+    if rs:
+        users.add(rs[0])
+    if kid in users:
+        return 0
+    with tempfile.TemporaryDirectory() as t:
+        r = esp.m("mcopy", "-n", "-s", "-D", "o", "::/hydra/kbin/%s/*" % kid, t + "/")
+        if r.returncode != 0:
+            return 0
+        return sum((os.path.getsize(os.path.join(t, f)) + 32767) // 32768 * 32768 for f in os.listdir(t)) + 32768
 
 
 def stage_failed(kdir):
@@ -828,8 +866,9 @@ def cmd_kernel_unstage():
                 drop_trial_file(esp, p.get("id"))
             log("kernel %s: its pending trial was cancelled (hydra-kernel removed)" % p.get("version"))
             state["pending"] = None
-            save_state(state)
             reboot_required(False)
+        state.pop("stage_error", None)
+        save_state(state)
     return 0
 
 
@@ -874,8 +913,9 @@ def cmd_boot():
             return 0
     except OSError:
         pass
-    facts = trial_facts()
     with locked():
+        # (the facts under the lock: a kernel-stage that held it meanwhile changed them; review 2 R2)
+        facts = trial_facts()
         facts["default_id"] = default_id()
         state = load_state()
         action, text = boot_action(state, facts)
@@ -1004,6 +1044,10 @@ def promote(state):
     return True
 
 
+def refresh_pending():
+    return os.path.exists(REFRESH_PENDING) or os.path.exists(REFRESH_RUNNING)
+
+
 def apt_lock_free():
     for lockf in (P + "/var/lib/dpkg/lock-frontend", P + "/var/lib/dpkg/lock"):
         try:
@@ -1025,7 +1069,7 @@ def installed_versions():
     v = {}
     for line in r.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[2].startswith("ii"):
+        if len(parts) >= 3 and parts[2][1:2] == "i":
             v[parts[0]] = parts[1]
     return v
 
@@ -1038,7 +1082,7 @@ def cmd_apt_post():
         state = load_state()
         if record_versions(state, v, now()):
             save_state(state)
-    if os.path.exists(STATE_DIR + "/refresh-pending"):
+    if refresh_pending():
         # After APT lets go of its lock (the refresh may run apt-get itself)
         subprocess.Popen([sys.argv[0], "refresh", "--after-apt"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
@@ -1060,14 +1104,16 @@ def cmd_refresh(after_apt=False, only_pending=False):
             time.sleep(3)
     lk = open(STATE_DIR + "/refresh.lock", "w")
     fcntl.flock(lk, fcntl.LOCK_EX)
-    pend = STATE_DIR + "/refresh-pending"
-    if (after_apt or only_pending) and not os.path.exists(pend):
+    pend, running = REFRESH_PENDING, REFRESH_RUNNING
+    if (after_apt or only_pending) and not refresh_pending():
         log("refresh: done already (by APT's hook)", echo=not after_apt)
         return 0
+    # pending -> running while the steps run: a restart or a kill in the middle leaves
+    # refresh-running, which counts as pending (review 2 Q4)
     try:
-        os.remove(pend)
+        os.replace(pend, running)
     except OSError:
-        pass
+        open(running, "w").close()
     bad = 0
     failed = []
     names = sorted(n for n in os.listdir(REFRESH_D) if n.endswith(".sh")) if os.path.isdir(REFRESH_D) else []
@@ -1083,10 +1129,18 @@ def cmd_refresh(after_apt=False, only_pending=False):
     log("refresh: %d step(s), %d failed" % (len(names), bad), echo=not after_apt)
     if bad:
         open(pend, "w").close()
-        with locked():
-            state = load_state()
-            add_event(state, "refresh-failed %s failed (/var/log/hydra-update.log)." % ", ".join(failed), now())
+    with locked():
+        state = load_state()
+        # One event per new set of failing steps, not one per APT run (review 2 Q3)
+        if failed != state.get("refresh_failed", []):
+            if failed:
+                add_event(state, "refresh-failed %s failed (/var/log/hydra-update.log)." % ", ".join(failed), now())
+            state["refresh_failed"] = failed
             save_state(state)
+    try:
+        os.remove(running)
+    except OSError:
+        pass
     print("HYDRA-UPDATE REFRESH %s" % ("OK" if bad == 0 else "FAILED"))
     return 1 if bad else 0
 
@@ -1142,7 +1196,7 @@ def cmd_upgrade(yes=False, auto=False):
     if auto and rc != 0:
         for line in out.strip().splitlines()[-10:]:
             log("upgrade:   | " + line, echo=False)
-    if os.path.exists(STATE_DIR + "/refresh-pending"):
+    if refresh_pending():
         cmd_refresh(after_apt=True, only_pending=True)
     cmd_check(quiet=True)
     st = load_state()
@@ -1171,20 +1225,20 @@ def cmd_rollback(yes=False):
     if rc == 0:
         # The versions rolled back from are never installed again (an upgrade, automatic or
         # by hand, would bring them straight back; review 1 P3); newer ones are
-        rejected = sorted((p, cur[p]) for p, _v in install if p in cur)
-        if rejected:
+        rejected = sorted([(p, cur[p]) for p, _v in install if p in cur] + [(p, cur[p]) for p in remove])
+        if rejected or install:
             try:
                 old = open(PINS).read()
             except OSError:
                 old = ""
             os.makedirs(os.path.dirname(PINS), exist_ok=True)
             with open(PINS + ".new", "w") as f:
-                f.write(rollback_pins(old, rejected))
+                f.write(rollback_pins(old, rejected, install))
             os.chmod(PINS + ".new", 0o644)
             os.replace(PINS + ".new", PINS)
             log("rollback: %s will not be installed again (%s); newer versions will"
                 % (", ".join("%s %s" % pv for pv in rejected), PINS[len(P):]))
-        if os.path.exists(STATE_DIR + "/refresh-pending"):
+        if refresh_pending():
             cmd_refresh(after_apt=True, only_pending=True)
     return rc
 
@@ -1225,8 +1279,8 @@ def cmd_setup(url, keyfile, fpr=None):
         die("%s holds a private key: give the public key only" % keyfile)
     # gpg reads a private copy of exactly the bytes that are installed (not keyfile again)
     prim, err = key_primaries(key)
-    if fpr:
-        # Fail closed (review 1 P1): gpg must read it, and it must be exactly one key, FPR
+    if fpr is not None:
+        # Fail closed (an empty FINGERPRINT too: "setup URL KEY $UNSET"; review 2 Q2) (review 1 P1): gpg must read it, and it must be exactly one key, FPR
         want = fpr.replace(" ", "").upper()
         if not re.fullmatch(r"[0-9A-F]{40}", want):
             die("the fingerprint must be 40 hex digits")
@@ -1273,6 +1327,10 @@ def cmd_status():
         print("default kernel (packaged): %s (%s) since %s" % (a["version"], a["id"], a["since"]))
     p = state.get("pending")
     print("staged kernel: %s" % ("%s (%s), staged %s: tried at the next restart" % (p["version"], p["id"], p["staged"]) if p else "none"))
+    if refresh_pending():
+        print("refresh: pending (after the next APT run, or: sudo hydra-update refresh)")
+    for e in state.get("events", [])[-3:]:
+        print("event: %s %s" % (e.get("when"), e.get("what")))
     se = state.get("stage_error")
     if se:
         print("NOT STAGED: kernel %s, %s: %s" % (se.get("version"), se.get("when"), se.get("why")))

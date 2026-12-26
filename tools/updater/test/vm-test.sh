@@ -207,9 +207,9 @@ grep -qx "0.28.2" "$OUT/rollback.txt" && grep -q "hydra-kernel	0.28.2" "$OUT/rol
 [ "$(state 's["pending"]')" = None ] && step rollback-no-trial PASS "kernel N+1 is the default already: nothing staged" || step rollback-no-trial FAIL
 # review 1 P3: the versions rolled back from are pinned out: an upgrade (by hand or AUTO)
 # does not bring them back
-s "cat /etc/apt/preferences.d/hydra-rollback; sudo apt-get -s -o Debug::NoLocking=1 full-upgrade 2>&1 | grep '^Inst hydra-' ; echo sim-done" > "$OUT/pins.txt" 2>&1
+s "cat /etc/apt/preferences.d/hydra-rollback; sudo apt-get -s -o Debug::NoLocking=1 full-upgrade > /tmp/sim.txt 2>&1; echo \"sim-rc=\$?\"; grep '^Inst hydra-' /tmp/sim.txt; echo sim-done" > "$OUT/pins.txt" 2>&1
 cat "$OUT/pins.txt" >> "$RES"
-grep -q "Pin: version 0.28.3" "$OUT/pins.txt" && grep -q "^sim-done" "$OUT/pins.txt" && ! grep -q "^Inst hydra-" "$OUT/pins.txt" \
+grep -q "Pin: version 0.28.3" "$OUT/pins.txt" && grep -qx "sim-rc=0" "$OUT/pins.txt" && grep -q "^sim-done" "$OUT/pins.txt" && ! grep -q "^Inst hydra-" "$OUT/pins.txt" \
     && step rollback-pinned PASS "0.28.3 pinned out: an upgrade proposes no Hydra package" || step rollback-pinned FAIL
 
 # 9. A last normal restart

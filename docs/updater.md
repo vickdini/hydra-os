@@ -92,9 +92,11 @@ about 160 MiB plus the legacy `\bin`; installed systems have 512 MiB.
    `previous.efi` and one `.NEW` copy at a time) and its boot files, in 32 KiB clusters, plus
    2 MiB, against the free space plus the old `trial.efi` (about 82 MiB with a 14 MiB kernel
    and 38 MiB of boot files). A kernel staged earlier and not tried yet keeps its boot files;
-   only when there is no room for both is its trial cancelled first (event `canceled V
-   (replaced by W; no room for both)`), never left staged without them. Not enough room:
-   refused before anything is written.
+   only when there is no room for both, and cancelling it (its `trial.efi` and, when no
+   other kernel uses them, its boot files) really makes enough room, is its trial cancelled
+   first (event `canceled V (replaced by W; no room for both)`, the notifier's "Hydra kernel
+   update replaced"), never left staged without them. Otherwise: refused before anything is
+   written, and the earlier kernel stays staged (`... Nothing staged; kernel V stays staged.`).
 4. `\hydra\kbin\ID`: every file copied, read back and compared, then `FILES.TXT`.
 5. `hydra-trial install --wait TRIAL_WAIT KERNEL`: `\EFI\hydra\trial.efi`, the entry "Hydra
    trial" (not in BootOrder, boot words `trial trialwait=S watchdogtime=60`), BootNext once.
@@ -156,7 +158,8 @@ hydra-kernel`, or `hydra-update kernel-stage /usr/lib/hydra/kernel` stages one a
   the key signs nothing else). Ubuntu 26.04's apt checks with `sqv`. With FINGERPRINT the
   check fails closed: `gpg` (a dependency of `hydra-tools`) must read a private copy of the
   exact bytes that are installed, the file must hold exactly one primary key, and that key's
-  fingerprint must be FINGERPRINT; otherwise nothing changes. Without FINGERPRINT the key's
+  fingerprint must be FINGERPRINT (an empty FINGERPRINT argument is refused, not taken as
+  "none"); otherwise nothing changes. Without FINGERPRINT the key's
   fingerprint is printed for checking by hand (and more than one key is refused).
 - **Key rotation**: there is no delivery mechanism besides `hydra-update setup` again with
   the new key (by SSH, or a `hydra-tools` version that ships the new public key while the old
@@ -177,7 +180,9 @@ hydra-kernel`, or `hydra-update kernel-stage /usr/lib/hydra/kernel` stages one a
   `install-bluetooth.sh` and `install-services.sh`; Docker's and Bluetooth's steps also check
   that `docker.io` / `bluez` are installed), so software removed by hand stays removed. A
   failed step keeps the refresh pending (the next APT run tries again) and is an event for
-  the status and the notifier. When APT's hook ran it already, `upgrade`/`rollback` do not run
+  the status and the notifier, once per new set of failing steps. While the steps run the
+  marker is `refresh-running`, which counts as pending, so a refresh stopped half way (a
+  restart) runs again. Docker's step is skipped while `Manager=off`. When APT's hook ran it already, `upgrade`/`rollback` do not run
   it a second time.
 - **Rollback**: after each dpkg run APT's hook records the Hydra package versions when they
   changed (`pkg_history`, the last 20). `hydra-update rollback [-y]` installs the versions
@@ -187,7 +192,8 @@ hydra-kernel`, or `hydra-update kernel-stage /usr/lib/hydra/kernel` stages one a
   the default already, the usual case after a failed trial). The versions rolled back from
   are pinned out (`/etc/apt/preferences.d/hydra-rollback`, `Pin-Priority: -1` per version):
   neither an upgrade by hand nor AUTO installs them again, newer versions are installed as
-  usual; remove a block (or the file) to allow one again. A second rollback undoes the first.
+  usual; remove a block (or the file) to allow one again. A second rollback undoes the first
+  (and takes the pins of the versions it goes back to out again).
 - **ZFS snapshots: not used.** zfs-server has snapshots (`ADMIN_FS_OP` `FS_SNAPSHOT`, the
   Hydra shell) but no rollback, and nothing a Linux program can call. The rollback is
   therefore per package, which covers Hydra's own files but not what a buggy kernel or

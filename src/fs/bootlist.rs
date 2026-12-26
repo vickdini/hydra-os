@@ -442,8 +442,9 @@ impl ReadReport {
 //
 // A kernel packaged by `tools/updater/build-packages.sh` carries a stamp: the bytes after
 // [`KSTAMP`]'s 16-byte head are rewritten in the .efi file to "ID VERSION" (ID: 8 upper-case
-// hex digits, the first of SHA-256 over the unstamped file and the version; VERSION: the
-// package's). Such a kernel imports its boot files from `\hydra\kbin\ID` when that directory
+// hex digits, the first of SHA-256 over the unstamped file, the version and the digest of
+// its boot files (`tools/updater/kstamp.py` bin_digest); VERSION: the package's; the kernel
+// only parses it). Such a kernel imports its boot files from `\hydra\kbin\ID` when that directory
 // has a FILES.TXT (the package writes it before the kernel), so a kernel and its `\bin`
 // programs are one unit: a trial kernel, its fallback and `previous.efi` each bring their own.
 // An unstamped kernel (the build's `bootx64.efi`, an install stick) uses `\bin` as before.

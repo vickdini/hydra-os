@@ -5,7 +5,7 @@
 T=/usr/share/hydra/tools
 install -m 755 "$T/bluetooth/hydra-bt-status.sh" /usr/local/sbin/hydra-bt-status.sh || { echo "FAILED: hydra-bt-status.sh"; exit 1; }
 # (review 1 P2: after apt remove bluez/bluedevil nothing is installed again: HYDRA_NO_APT)
-if [ -e /usr/lib/hydra-bluetooth/obexd ] && dpkg-query -W -f '${db:Status-Abbrev}' bluez 2>/dev/null | grep -q '^ii'; then
+if [ -e /usr/lib/hydra-bluetooth/obexd ] && dpkg-query -W -f '${db:Status-Abbrev}' bluez 2>/dev/null | grep -q '^.i'; then
     HYDRA_NO_APT=1 bash "$T/bluetooth/install-bluetooth.sh" > /var/log/hydra-update-bluetooth.log 2>&1 || { tail -3 /var/log/hydra-update-bluetooth.log; echo "FAILED: install-bluetooth.sh"; exit 1; }
     echo "bluetooth refreshed ($(tail -1 /var/log/hydra-update-bluetooth.log))"
 else
