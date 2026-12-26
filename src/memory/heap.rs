@@ -252,9 +252,6 @@ unsafe impl core::alloc::GlobalAlloc for SizeClassHeap {
     }
 }
 
-/// Host build (unit tests): the kernel's size-class heap, which the host does not use as
-/// its allocator.
-#[cfg(not(target_os = "uefi"))]
 /// w28-f: whether no heap lock is held right now. An interrupt handler that allocates (the
 /// task dump) checks it first: a lock that the interrupted code on its own CPU holds would
 /// never be released. (Another CPU's lock is released soon; the caller tries again later.)
@@ -265,6 +262,9 @@ pub fn unlocked_now() -> bool {
     HEAP_ALLOCATOR.try_lock().is_some()
 }
 
+/// Host build (unit tests): the kernel's size-class heap, which the host does not use as
+/// its allocator.
+#[cfg(not(target_os = "uefi"))]
 pub fn kernel_heap() -> &'static SizeClassHeap {
     &KERNEL_HEAP
 }
