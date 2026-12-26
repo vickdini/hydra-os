@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w28_s"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 28-S's host unit tests (wave 28): usb-driver's isochronous and one-at-a-time transfer rules (isoch.rs: endpoint contexts, TD burst counts, reap records, the usbfs device-request rule) and the kernel's generic usbfs URB machine (src/compat/linux/usbgen.rs) driven like libusb against a fake driver"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

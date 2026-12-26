@@ -57,6 +57,9 @@ mod udesc; // wave16 GN
 #[path = "../../usb-printer/src/class.rs"]
 mod lpclass;
 mod usbdev; // wave16 GN
+#[allow(dead_code)] // (the kernel uses the rest: compat/linux/usbdevfs.rs)
+mod isoch; // w28-s
+mod xfer; // w28-s
 mod storage;
 
 use alloc::vec::Vec;
@@ -65,6 +68,7 @@ use core::sync::atomic::{fence, Ordering};
 use hydra_rt::protocol::{ENDPOINT_INPUT_DEV, ENDPOINT_USB_DISK, INPUT_READ_LEDS, MSG_BLOCK_REPLY, MSG_INPUT_READ, MSG_INPUT_REPLY};
 use hydra_rt::protocol::{MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG, RECV_POLL}; // wave17 GB
 use hydra_rt::protocol::ENDPOINT_USB_DEV; // wave16 GN
+use hydra_rt::protocol::{USBDEV_SIGNAL_PLUG, USBDEV_SIGNAL_URB}; // w28-s
 use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 use alloc::collections::VecDeque; // wave17 GB
@@ -729,6 +733,11 @@ impl Xhci {
         }
         wr(self.rt, IR_IMAN, rd(self.rt, IR_IMAN) | IMAN_IP);
         wr(self.op, OP_USBSTS, STS_EINT);
+        // w28-s: the kernel's doorbell: transfers of xfer.rs finished, devices came or went
+        let bits = if core::mem::take(&mut self.udev.xfer_signal) { USBDEV_SIGNAL_URB } else { 0 } | if self.ready && core::mem::take(&mut self.udev.plug_signal) { USBDEV_SIGNAL_PLUG } else { 0 };
+        if bits != 0 {
+            sys::svc_signal(ENDPOINT_USB_DEV, bits);
+        }
     }
 
     /// Whether endpoint `dci` of `slot` is a USB disk's bulk endpoint.

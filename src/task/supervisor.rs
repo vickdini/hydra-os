@@ -365,6 +365,9 @@ pub fn on_usbdev_signal(bits: u64) {
     if bits != u64::MAX && bits & crate::ipc::protocol::USBDEV_SIGNAL_BT != 0 {
         BT_START.store(true, core::sync::atomic::Ordering::Release);
     }
+    // w28-s: finished transfers and plugged devices for usbfs (and the driver's end)
+    #[cfg(target_os = "uefi")]
+    crate::compat::linux::usbdevfs::on_signal(bits);
 }
 
 /// Starts the Wi-Fi driver if an adapter was reported since the last look (the watchdog).

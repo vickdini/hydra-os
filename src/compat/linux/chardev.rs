@@ -280,6 +280,11 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         if let Some(r) = super::usblp::open_usbfs(minor as u32, flags) {
             return Some(r);
         }
+        // w28-s: any other device usb-driver lists (usbdevfs.rs)
+        #[cfg(target_os = "uefi")]
+        if let Some(r) = super::usbdevfs::open(minor as u32, flags) {
+            return Some(r);
+        }
         return Some(super::hwinfo::usb_open(minor as u32, flags));
     }
     // w26-d: /dev/usb/lpN

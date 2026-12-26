@@ -809,7 +809,7 @@ pub fn set_usb_disks(d: Vec<UsbDisk>) {
 
 // wave16 GM begin
 /// The xHCI controllers' PCI slots (the USB driver drives the first).
-fn xhci_slots() -> Vec<String> {
+pub fn xhci_slots() -> Vec<String> {
     crate::arch::hwsnap::pci().iter().filter(|f| f.config.len() >= 12 && f.config[0x0B] == 0x0C && f.config[0x0A] == 0x03 && f.config[0x09] == 0x30).map(slot).collect()
 }
 
@@ -825,9 +825,33 @@ pub fn usb_part() -> (Vec<Entry>, Vec<Stale>) {
         usb.extend(pe);
         nodes.extend(pn);
         stale.extend(ps);
+        usb_generic_into(&xhci_slots(), &mut usb, &mut nodes, &mut stale); // w28-s
     }
     *USB_NODES.lock() = nodes;
     (usb, stale)
+}
+
+/// w28-s: the USB disks' places `(root port, route)` (usbfs leaves them to this file).
+pub fn usb_disk_places() -> Vec<(u8, u32)> {
+    USB_DISKS.lock().iter().map(|d| (d.root_port, d.route)).collect()
+}
+
+/// w28-s: the other USB devices (`usbdevfs.rs`) into the USB part: their entries and
+/// nodes, and their names kept out of the stale lists (else every rewrite removed and made
+/// their nodes again, and the session user lost them).
+#[cfg(target_os = "uefi")]
+fn usb_generic_into(ctrls: &[String], usb: &mut Vec<Entry>, nodes: &mut Vec<(u32, Vec<u8>)>, stale: &mut Vec<Stale>) {
+    let (ge, gn, keep, gs) = super::usbdevfs::usb_generic_entries(ctrls);
+    usb.extend(ge);
+    nodes.extend(gn);
+    for st in stale.iter_mut() {
+        for (dir, name) in &keep {
+            if *dir == st.dir && name.starts_with(st.prefix.as_str()) {
+                st.keep.push(name.clone());
+            }
+        }
+    }
+    stale.extend(gs);
 }
 
 /// Where USB disk `disk` (the driver's number) sits in sysfs: its USB interface directory
@@ -888,6 +912,7 @@ pub fn entries() -> (Vec<Entry>, Vec<Stale>) {
         out.extend(pe);
         nodes.extend(pn);
         stale.extend(ps);
+        usb_generic_into(&ctrls, &mut out, &mut nodes, &mut stale); // w28-s
     }
     *USB_NODES.lock() = nodes;
     (out, stale)

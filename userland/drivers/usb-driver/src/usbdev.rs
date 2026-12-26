@@ -28,8 +28,9 @@ use alloc::vec::Vec;
 use hydra_rt::protocol::*;
 use hydra_rt::{println, Message, WINDOW_SIZE};
 
-// w27-f: four clients' parts fit in the window
-const _: () = assert!(4 * USBDEV_REGION <= WINDOW_SIZE);
+// w27-f: four clients' parts fit in the window (w28-s: eight, in its larger window)
+const _: () = assert!(8 * USBDEV_REGION <= USBDEV_WINDOW_PAGES as usize * 4096);
+const _: () = assert!(WINDOW_SIZE > 0);
 
 use crate::udesc::{self, span, Setup};
 use crate::{Dma, Ring, Xhci, CC_SHORT_PACKET, CC_STALL, CC_SUCCESS, DEV_CTL_BUF, DEV_IN_CTX, PAGE, TRB_CONFIGURE_EP, TRB_IOC, TRB_ISP, TRB_NORMAL};
@@ -84,15 +85,18 @@ pub struct OutSlots {
 pub struct Ep {
     pub addr: u8,
     pub dci: u32,
-    /// 2 bulk, 3 interrupt.
-    kind: u8,
-    mps: u16,
+    /// 2 bulk, 3 interrupt (w28-s: 1 isochronous).
+    pub(crate) kind: u8,
+    pub(crate) mps: u16,
     pub ring: Ring,
     inq: Option<InQueue>,
     out: Option<OutSlots>,
     /// A transfer failed: the endpoint is reset (and the device's halt cleared on a stall)
     /// at the next poll.
-    halted: Option<u32>,
+    pub(crate) halted: Option<u32>,
+    /// w28-s: transfers one at a time (`xfer.rs`), and the Max Burst Size of its context.
+    pub(crate) xf: Option<crate::xfer::XferEp>,
+    pub(crate) max_burst: u32,
     /// OUT transfers finished and failed since the last poll.
     tx_done: u32,
     tx_failed: u32,
@@ -121,7 +125,7 @@ pub struct DmaPool(Vec<(Dma, usize)>);
 
 impl DmaPool {
     /// `pages` zeroed pages: a kept block of that size, else a new one.
-    fn take(&mut self, pages: usize) -> Result<Dma, &'static str> {
+    pub(crate) fn take(&mut self, pages: usize) -> Result<Dma, &'static str> {
         match self.0.iter().position(|b| b.1 == pages) {
             Some(i) => {
                 let (d, n) = self.0.swap_remove(i);
@@ -144,6 +148,10 @@ impl DmaPool {
     fn give_claim(&mut self, c: Claim) {
         for e in c.eps {
             self.give(e.ring.mem, 1);
+            if let Some(x) = e.xf.as_ref() {
+                let (m, n) = x.memory(); // w28-s
+                self.give(m, n);
+            }
             if let Some(q) = e.inq {
                 self.give(q.base, q.pages);
             }
@@ -166,6 +174,12 @@ pub struct UsbDevState {
     pub lost_before: u32,
     /// Memory of released claims.
     pub pool: DmaPool,
+    /// w28-s: the last completion number of `xfer.rs`'s transfers, and whether some finished
+    /// since the kernel's doorbell last rang for them.
+    pub xfer_seq: u64,
+    pub xfer_signal: bool,
+    /// w28-s: devices came or went since the doorbell last rang for them.
+    pub plug_signal: bool,
 }
 
 impl UsbDevState {
@@ -176,7 +190,7 @@ impl UsbDevState {
         // which tell it the epoch changed (a restarted driver's numbers starting at 0 again
         // could match the old ones)
         let seq = ((epoch >> 12) as u32 & 0x3FFF_FFFF) | 0x100;
-        Self { window: core::ptr::null_mut(), next_handle: 1, seq, epoch, events: Vec::new(), lost_before: 0, pool: DmaPool(Vec::new()) }
+        Self { window: core::ptr::null_mut(), next_handle: 1, seq, epoch, events: Vec::new(), lost_before: 0, pool: DmaPool(Vec::new()), xfer_seq: 0, xfer_signal: false, plug_signal: false }
     }
 }
 
@@ -237,6 +251,7 @@ impl Xhci {
             self.udev.lost_before = gone.0;
         }
         self.udev.events.push((self.udev.seq, kind, handle, v, p));
+        self.udev.plug_signal = true; // w28-s
     }
 
     /// wave18 GB: the device slot a request is for (`nest.rs`): `None` for the requests that
@@ -275,6 +290,13 @@ impl Xhci {
     /// A transfer event of a claimed endpoint.
     pub(crate) fn usbdev_xfer(&mut self, slot: u32, dci: u32, trb: u64, code: u32, residual: u32) {
         let Some(di) = self.dev_of_slot(slot) else { return };
+        // w28-s: an endpoint with transfer slots
+        let at = self.devices[di].claims.iter().enumerate().find_map(|(ci, c)| c.eps.iter().position(|e| e.dci == dci).map(|ei| (ci, ei)));
+        if let Some((ci, ei)) = at {
+            if self.xfer_event(di, ci, ei, trb, code, residual) {
+                return;
+            }
+        }
         let Some(ep) = self.devices[di].claims.iter_mut().flat_map(|c| c.eps.iter_mut()).find(|e| e.dci == dci) else { return };
         let ok = code == CC_SUCCESS || code == CC_SHORT_PACKET;
         if let Some(q) = ep.inq.as_mut() {
@@ -325,6 +347,12 @@ impl Xhci {
             MSG_USBDEV_BULK_OUT => result(self.usbdev_bulk_out(w, a[0] as u32, a[1] as u8, a[2] as usize, caller)),
             MSG_USBDEV_IN_START => result(self.usbdev_in_start(a[0] as u32, a[1] as u8, a[2] as u32 as usize, (a[2] >> 32) as usize, caller)),
             MSG_USBDEV_POLL => self.usbdev_poll(w, a[0], a[1], caller),
+            // w28-s: transfers one at a time (xfer.rs)
+            MSG_USBDEV_XFER => result(self.xfer_submit(w, a, caller)),
+            MSG_USBDEV_REAP => self.xfer_reap(w, a[0], a[1], caller),
+            MSG_USBDEV_CANCEL => result(self.xfer_cancel(a[0] as u32, a[1] as u32, caller)),
+            MSG_USBDEV_CLEAR_HALT => result(self.xfer_clear_halt(a[0] as u32, a[1] as u8, (a[1] >> 8) & 1 != 0, caller)),
+            MSG_USBDEV_CLAIMS => result(self.xfer_claims(w, a[0] as u32, a[1])),
             _ => result(-38),
         };
         if let Some(irq) = self.irq {
@@ -443,8 +471,9 @@ impl Xhci {
         }
         let Some(conf) = self.config_with_value(di, value) else { return ENOENT };
         let Some(info) = udesc::find_alt(&conf, iface, alt) else { return ENOENT };
-        if info.eps.iter().any(|e| e.kind == 1 || e.kind == 0) {
-            return EOPNOTSUPP; // isochronous endpoints: not yet
+        // w28-s: isochronous endpoints are set up too (their transfers: xfer.rs)
+        if info.eps.iter().any(|e| e.kind == 0) {
+            return EOPNOTSUPP;
         }
         let configured = cur != value; // w27-f
         if cur != value {
@@ -465,16 +494,26 @@ impl Xhci {
             // (w27-f review 2: the descriptor's packet size as it is, at least 1: the endpoint
             // context must carry the device's own (xHCI 6.2.3), and an interrupt IN queue's
             // transfers are whole packets of it, udesc::in_buffer; it was raised to 8)
-            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(1), ring: Ring::new(mem), inq: None, out: None, halted: None, tx_done: 0, tx_failed: 0 });
+            eps.push(Ep { addr: e.addr, dci: udesc::dci_of(e.addr), kind: e.kind, mps: e.mps.max(1), ring: Ring::new(mem), inq: None, out: None, halted: None, xf: None, max_burst: 0, tx_done: 0, tx_failed: 0 });
         }
         let slot = self.devices[di].slot;
         let mut add = 1u32;
         self.clear_in_ctx(di);
-        for (e, d) in eps.iter().zip(info.eps.iter()) {
+        let speed = self.devices[di].speed;
+        for (e, d) in eps.iter_mut().zip(info.eps.iter()) {
             add |= 1 << e.dci;
             let ctx = self.in_ctx(di, 1 + e.dci as usize);
             let is_in = e.addr & 0x80 != 0;
-            if e.kind == 3 {
+            if e.kind == 1 {
+                // w28-s: isochronous (interval, Mult, Max Burst, ESIT payload: isoch.rs)
+                let x = crate::isoch::ep_extra(&conf, iface, alt, e.addr);
+                let c = crate::isoch::ep_context(speed, 1, e.addr, d.interval, &x);
+                e.max_burst = c.max_burst;
+                ctx.w32(0, c.dw0);
+                ctx.w32(4, c.dw1);
+                ctx.w32(16, c.dw4);
+                println!("[usb-driver] {}: isochronous endpoint {:#04x}: {} bytes, burst {}, {} bytes per interval, interval 2^{} x 125 us", self.loc(di), e.addr, e.mps, c.max_burst + 1, c.esit, (c.dw0 >> 16) & 0xFF);
+            } else if e.kind == 3 {
                 // Interrupt: as the HID endpoints (interval in 2^n * 125 us)
                 let speed = self.devices[di].speed;
                 let interval = if speed <= 2 { (31 - (d.interval.max(1) as u32 * 8).leading_zeros()).clamp(3, 10) } else { (d.interval.clamp(1, 16) as u32) - 1 };
@@ -592,7 +631,11 @@ impl Xhci {
         let shared = d.claims.iter().any(|c| c.owner != owner);
         let classes: Vec<u8> = ifaces.iter().map(|i| d.funcs.iter().find(|f| f.iface == *i).map_or(0xFF, |f| f.class)).collect();
         // w26-d: or a printer's GET_DEVICE_ID (its interface in the index's high byte)
-        if ifaces.is_empty() || !(udesc::control_allowed_shared(&s, &ifaces, &eps, &classes, shared) || udesc::printer_request(&s, &ifaces, &classes)) {
+        // w28-s: the kernel's usbfs may also send requests to the device itself without a
+        // claim (as Linux's usbfs): the standard reads always, class and vendor requests
+        // while no other client has an interface of it
+        let usbfs_dev = owner == ENDPOINT_USBFS && !d.internal && crate::isoch::usbfs_device_request(s.req_type, s.req, s.len as usize, d.claims.iter().any(|c| c.owner != owner));
+        if !usbfs_dev && (ifaces.is_empty() || !(udesc::control_allowed_shared(&s, &ifaces, &eps, &classes, shared) || udesc::printer_request(&s, &ifaces, &classes))) {
             return EPERM;
         }
         let len = s.len as usize;
@@ -723,6 +766,9 @@ impl Xhci {
         for di in 0..self.devices.len() {
             for ci in 0..self.devices[di].claims.len() {
                 for ei in 0..self.devices[di].claims[ci].eps.len() {
+                    if self.devices[di].claims[ci].eps[ei].xf.is_some() {
+                        continue; // w28-s: xfer.rs recovers those
+                    }
                     let Some(code) = self.devices[di].claims[ci].eps[ei].halted else { continue };
                     let (dci, addr) = (self.devices[di].claims[ci].eps[ei].dci, self.devices[di].claims[ci].eps[ei].addr);
                     self.stop_endpoint_ms(di, dci, 100);
