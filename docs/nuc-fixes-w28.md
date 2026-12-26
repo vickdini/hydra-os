@@ -52,8 +52,16 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   server 12 caller 24`, `hand-off call to 0x28 (label 0x9040) by task 22 took 5000 ms`,
   `hand-off call to 0x2e (label 0xa002) ... took 5010 ms`, `suspend ahci_driver: Suspended
   (10056 ms)` (4 s asked for).
-- After the fix: no hand-off expiry and no call of a second or more. The disk's suspend
-  took 4016 ms, as asked.
+- After the fix, three runs. While suspending there was never a hand-off expiry or a call
+  of a second or more. The disk's suspend took 4015-4050 ms, as asked.
+- Open, seen once in three runs after the fix (and in none of the before runs, of which
+  there was one): right after a wake, lx-net (process 24, endpoint 0x2e) stopped answering
+  the kernel's `/proc/net/dev` requests (`MSG_LX_PROC_NET`, label 0xa002). That gave five
+  hand-off expiries of 5 s, and then the supervisor restarted it (`service on endpoint 0x2e
+  (process 24) stopped answering`, `restarted 'lx_net' as process 549`). No call by lx-net
+  showed up in the log, so its main thread was not waiting in a service call. A worker
+  holding a lock across a call is a guess. The machine was running again by then, so this
+  is not a suspended driver. Evidence: `scratch/w28/w28net-after-1.log` (not in git).
 - `suspend rxdead=net_driver` (new test word) shuts the e1000's receive filter after the
   wake (RAH0's valid bit, RCTL's UPE/MPE/BAM), the same picture as the NUC: link up, tx
   moving, nothing in. The watchdog logged `RECEIVE PATH DEAD: nothing comes in (78 frame(s)
@@ -175,7 +183,7 @@ by SIGTTIN, then killed. Results:
 
 - Linux (WSL): PASS. Hydra VM: PASS with 2 and 4 CPUs, as user and root, 15 rounds.
 - `killwait hold 40` across two S3 cycles (16 parents waiting while the machine sleeps,
-  children killed after the wakes): see the result in the w28kill line below.
+  children killed after the wakes): PASS in two runs (`vm-sleep.sh w28kill`).
 
 **Not reproduced in the VM.** What only the NUC had: the wait came after many sleep cycles
 and sshd's own stdin. The next time it happens, these lines show the state without a kill:

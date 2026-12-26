@@ -20,6 +20,8 @@ pub const SILENT_TICKS: u64 = 15 * HZ;
 /// sends little is never "dead": ARP, DHCP and TCP retries all send; each normally gets an
 /// answer within a second).
 pub const MIN_TX: u64 = 12;
+/// The window of the sending rate over a longer silence: MIN_TX frames per minute.
+pub const RATE_TICKS: u64 = 60 * HZ;
 /// Pause after the n-th re-init that did not help before the next one (the last value
 /// repeats).
 pub const BACKOFF_TICKS: [u64; 4] = [30 * HZ, 120 * HZ, 600 * HZ, 1800 * HZ];
@@ -111,9 +113,10 @@ impl RxWatch {
             self.tx_since = 0;
         }
         let silent = now.saturating_sub(self.last_rx);
-        // (frames at MIN_TX per SILENT_TICKS on average over the silence at least: a card
-        // that sends a frame a minute with no answer, on a quiet cable, is not dead)
-        let busy = self.tx_since >= MIN_TX && self.tx_since.saturating_mul(SILENT_TICKS) >= MIN_TX.saturating_mul(silent);
+        // (and at MIN_TX per RATE_TICKS on average over the silence at least: a card that
+        // sends a frame a minute with no answer, on a quiet cable, is not dead; ARP retries
+        // to a gateway that never answers, about one a second, are)
+        let busy = self.tx_since >= MIN_TX && self.tx_since.saturating_mul(RATE_TICKS) >= MIN_TX.saturating_mul(silent);
         let dead = !rx_enabled || (silent >= SILENT_TICKS && busy);
         if !dead || now < self.not_before {
             return Action::Fine;

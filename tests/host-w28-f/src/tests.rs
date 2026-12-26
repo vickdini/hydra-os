@@ -141,3 +141,24 @@ fn the_rxdead_word_reaches_only_its_driver() {
     assert_eq!(none.rx_dead, None);
     assert_eq!(suspend_test_code(&none, "net_driver"), 0);
 }
+
+#[test]
+fn slow_arp_retries_still_count_as_traffic() {
+    // one frame every 3 s (ARP backing off) and nothing back: dead as soon as MIN_TX frames
+    // went out (36 s)
+    let mut now = 1000;
+    let mut w = RxWatch::new(now);
+    let mut when = None;
+    for i in 1..=120u64 {
+        now += S;
+        if i % 3 == 0 {
+            w.sent(1);
+        }
+        if let Action::Reinit { .. } = w.check(now, true, true, 0) {
+            when = Some(i);
+            break;
+        }
+    }
+    let t = when.expect("never seen dead");
+    assert!(t <= 3 * MIN_TX + 1, "{}", t);
+}
