@@ -7,9 +7,13 @@
 //! program's `mmap` maps it as card 0's); the stream goes to the device as isochronous
 //! transfers of usb-driver's device protocol (`MSG_USBDEV_XFER`, this service's part 5 of
 //! the window): [`pump`] keeps [`DEPTH`] transfers of [`PACKETS`] packets queued, copying the
-//! frames from the ring when it queues them, and the position is the ring's bytes queued so
-//! far (as Linux's snd-usb-audio, whose pointer moves when a URB is filled). The kernel's
-//! doorbell (`NOTIFY_USB_XFER`, a transfer finished) and the main thread's ticks call it.
+//! frames from the ring when it queues them, never past what the program wrote (the engine
+//! says how far, [`Hw::filled`]); the position is the ring's bytes played so far (the
+//! transfers finished), so frames queued to the device still count in the delay and a
+//! program that keeps less queued than the transfers in flight does not underrun at once
+//! (PipeWire keeps about one quantum: with the position at the bytes queued its stream
+//! ran dry every few hundred ms). The kernel's doorbell (`NOTIFY_USB_XFER`, a transfer
+//! finished) and the main thread's ticks call it.
 //!
 //! The interfaces are claimed while a stream is set up (`PREPARE`) and released when the
 //! device's last PCM file closes, so usbfs (libusb) can have the device when nothing plays.
@@ -32,8 +36,8 @@ const EIO: i64 = -5;
 const EAGAIN: i64 = -11;
 const ETIMEDOUT: i64 = -110;
 
-/// Packets per transfer (8 ms at full speed), at most.
-pub const PACKETS: usize = 8;
+/// Packets per transfer (4 ms at full speed), at most.
+pub const PACKETS: usize = 4;
 /// Transfers queued at once (usb-driver keeps up to `USBDEV_XFER_SLOTS` per endpoint).
 pub const DEPTH: usize = 6;
 
@@ -60,8 +64,12 @@ struct State {
     rate: u32,
     /// Bytes of the ring the stream uses (its buffer).
     ring_bytes: u64,
-    /// Ring bytes queued since the start (the position).
+    /// Ring bytes queued since the start.
     cursor: u64,
+    /// Ring bytes played since the start (the transfers finished: the position).
+    played: u64,
+    /// Ring bytes the program wrote since the start (the most `cursor` may reach).
+    written: u64,
     inflight: VecDeque<(u32, usize)>,
     next_tag: u32,
     pacer: Pacer,
@@ -85,6 +93,8 @@ static STATE: spin::Mutex<State> = spin::Mutex::new(State {
     rate: 0,
     ring_bytes: 0,
     cursor: 0,
+    played: 0,
+    written: 0,
     inflight: VecDeque::new(),
     next_tag: 1,
     pacer: Pacer::ZERO,
@@ -238,7 +248,9 @@ impl State {
             let recs = isoch::parse_reaped(self.region(), a[0] as usize, |_| 0);
             for r in recs {
                 if let Some(i) = self.inflight.iter().position(|t| t.0 == r.tag) {
-                    self.inflight.remove(i);
+                    if let Some((_, n)) = self.inflight.remove(i) {
+                        self.played += n as u64;
+                    }
                 }
                 self.done += 1;
                 let bad = r.packets.iter().filter(|p| p.1 != 0 && p.1 != isoch::ECONNRESET).count();
@@ -265,13 +277,32 @@ impl State {
         let Some(d) = self.dev.clone() else { return };
         while self.running && self.inflight.len() < DEPTH {
             let pps = d.out.packets_per_second(d.speed);
-            let packets = (pps as usize * 8 / 1000).clamp(1, PACKETS.min(USBDEV_ISO_PACKETS));
+            let most = (pps as usize * PACKETS / 1000).clamp(1, PACKETS.min(USBDEV_ISO_PACKETS));
+            // only what the program wrote; less than a packet only when the device would
+            // otherwise run dry (the end of a drain)
+            let room = self.written.saturating_sub(self.cursor) as usize;
             let mut lens = [0u32; USBDEV_ISO_PACKETS];
             let mut total = 0usize;
+            let mut packets = 0usize;
             let mut p = self.pacer;
-            for l in lens.iter_mut().take(packets) {
-                *l = p.next() * 4;
-                total += *l as usize;
+            while packets < most {
+                let mut q = p;
+                let l = q.next() * 4;
+                if total + l as usize > room {
+                    if packets == 0 && room >= 4 && self.inflight.is_empty() {
+                        lens[0] = (room & !3) as u32;
+                        total = room & !3;
+                        packets = 1;
+                    }
+                    break;
+                }
+                p = q;
+                lens[packets] = l;
+                total += l as usize;
+                packets += 1;
+            }
+            if packets == 0 {
+                return;
             }
             let data_at = (packets * 4 + 3) & !3;
             if self.ring_bytes == 0 || data_at + total > USBDEV_REGION {
@@ -379,11 +410,21 @@ impl Hw for UsbHw {
     }
 
     fn position(&self, _slot: usize) -> u64 {
-        STATE.lock().cursor
+        STATE.lock().played
     }
 
     fn reset_position(&mut self, _slot: usize) {
-        STATE.lock().cursor = 0;
+        let mut s = STATE.lock();
+        s.cursor = 0;
+        s.played = 0;
+        s.written = 0;
+    }
+
+    fn filled(&mut self, dir: usize, bytes: u64) {
+        if dir == 0 {
+            // (under the engine's lock, as `position`: the same order)
+            STATE.lock().written = bytes;
+        }
     }
 
     fn ring(&mut self, dir: usize) -> Option<&mut [u8]> {
@@ -451,6 +492,8 @@ impl Hw for UsbHw {
         s.rate = hw.rate;
         s.ring_bytes = hw.buffer_size * hw.frame_bytes;
         s.cursor = 0;
+        s.played = 0;
+        s.written = 0;
         s.pacer = Pacer::new(hw.rate, d.out.packets_per_second(d.speed));
         Ok(0)
     }

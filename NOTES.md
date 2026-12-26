@@ -1527,6 +1527,12 @@ usbfs for every USB device, isochronous transfers, USB audio as ALSA card 1
   kernel and sound-server together (the window grew, part 5 is new).
 - sound-server: `Engine::rates`/`Params::rates` (card 1 offers only the device's rates);
   `Obj` records carry the card; without an HDA card it stays up (card 1 only).
+  `pcm::Hw::filled` (default no-op; HDA unchanged): the engine tells a controller that
+  copies the frames itself how far the program wrote; card 1's position is the bytes
+  played (PipeWire's stream no longer runs dry: 58 xruns in 24 s before, 1 in 9 s after).
+- Host tests updated for the new names: `tests/host-w7-40` (/proc/asound has 24 files now,
+  the first unused identity is 24), `tests/host-t31` builds `supervisor.rs` (the xHCI check
+  is `cfg(target_os = "uefi")`), `tests/host-w8-s` (a test for `Hw::filled`).
 - New host crate `tests/host-w28-s` (30 tests).
 - New test ELFs to copy into esp/bin at merge: `usbfs.elf` (tests/linux/usbfs_test.c, built
   on Ubuntu 20.04: `gcc -O1 -w -o usbfs.elf usbfs_test.c -lm`), `usbfs_libusb.elf`

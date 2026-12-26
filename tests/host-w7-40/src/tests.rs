@@ -269,7 +269,7 @@ fn identity_round_trips() {
     // (wave16 GD: 49 is /proc/partitions now)
     // (w22-s: 62 is /proc/bus/input/devices now)
     // (w25-s: 63 with 0 or 1 is /proc/sys/kernel/{hostname,domainname} now; 63 with 2 nothing; w26-k: 63 with 2 is /proc/sys/net/ipv4/ip_forward, 3 nothing)
-    for id in [[63, 3, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 16, 0, 0], [48, 0, 3, 1]] {
+    for id in [[63, 3, 0, 0], [47, 0, 0, 0], [34, 1, 0, 0], [99, 1, 0, 0], [16, 0, 0, 1], [16, 1 << 31, 0, 1], [16, 5, 1 << 31, 1], [13, 24, 0, 0], [48, 0, 3, 1]] {
         assert_eq!(path::of_ident(id), None, "{:?}", id);
     }
 }
@@ -409,7 +409,7 @@ fn wave11_identities_round_trip() {
         assert_eq!(path::of_ident(id), Some((f, 0)), "{:?}", f);
     }
     assert_eq!(path::ident(File::BootId, 1)[0], 0); // (one per boot: never made again)
-    assert_eq!(path::of_ident(path::ident(File::Asound(16), 0)), None); // (wave13 GKW: 16 sound files)
+    assert_eq!(path::of_ident(path::ident(File::Asound(24), 0)), None); // (wave13 GKW: 16 sound files; w28-s: 24 with card 1's)
     let fi = File::FdInfo { who: Who::Pid(77), fd: 5 };
     assert_eq!(path::of_ident(path::ident(fi, 123)), Some((fi, 123)));
     for pf in [PidFile::Auxv, PidFile::Cgroup, PidFile::Mountinfo, PidFile::Mounts, PidFile::UidMap, PidFile::GidMap, PidFile::Setgroups, PidFile::OomScoreAdj, PidFile::OomScore] {

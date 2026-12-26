@@ -869,7 +869,11 @@ fn sound_server_args() -> Option<Vec<String>> {
     // (the card is asked for by `start_all` before this, without the supervisor's lock: a
     // restart while the driver itself restarts finds it known from that first probe)
     // (w28-s: or an xHCI controller: a USB audio device is card 1, plugged now or later)
-    if crate::compat::linux::snd::card().is_none() && crate::compat::linux::hwinfo::xhci_slots().is_empty() {
+    #[cfg(target_os = "uefi")]
+    let usb = !crate::compat::linux::hwinfo::xhci_slots().is_empty();
+    #[cfg(not(target_os = "uefi"))]
+    let usb = false;
+    if crate::compat::linux::snd::card().is_none() && !usb {
         return None;
     }
     Some(alloc::vec![String::from("workers=3")])

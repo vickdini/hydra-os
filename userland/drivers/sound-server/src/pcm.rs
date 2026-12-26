@@ -61,6 +61,9 @@ pub trait Hw {
     fn setup(&mut self, dir: usize, hw: &HwSetup) -> Result<usize, i64>;
     /// Starts or stops direction `dir`'s DMA (`MSG_SND_TRIGGER`).
     fn trigger(&mut self, dir: usize, run: bool) -> Result<(), i64>;
+    /// w28-s: the bytes the program has written since the stream started (playback): a
+    /// controller that copies the frames itself (USB audio) takes no more than these.
+    fn filled(&mut self, _dir: usize, _bytes: u64) {}
 }
 
 /// One direction's stream.
@@ -342,6 +345,16 @@ impl Engine {
         (hw.now_ns().saturating_sub(s.opened_ns) / 1_000_000_000, s.xruns)
     }
 
+    /// w28-s: tells `hw` how far the program wrote ([`Hw::filled`]), counted from the
+    /// stream's start (`start_hw`, or the hardware pointer for a stream starting now).
+    fn tell_filled(&self, dir: usize, from: u64, hw: &mut dyn Hw) {
+        let s = &self.streams[dir];
+        if let (0, Some(setup)) = (dir, s.hw) {
+            let b = s.boundary.max(1);
+            hw.filled(dir, (s.appl_ptr + b - from % b) % b * setup.frame_bytes);
+        }
+    }
+
     /// Advances the hardware pointer of a running stream; silences played playback data;
     /// detects underruns and the end of draining.
     pub fn update(&mut self, dir: usize, hw: &mut dyn Hw) -> Action {
@@ -378,6 +391,10 @@ impl Engine {
         // controller: gaps of silence. With the true position it keeps enough queued.)
         s.hw_ptr = (s.start_hw + s.dma_frames) % s.boundary.max(1);
         s.tstamp_ns = now;
+        if dir == 0 {
+            let b = s.boundary.max(1);
+            hw.filled(dir, (s.appl_ptr + b - s.start_hw % b) % b * setup.frame_bytes);
+        }
         let avail = s.avail(dir);
         s.avail_max = s.avail_max.max(avail);
         if s.state == ST_DRAINING && dir == 0 && avail >= setup.buffer_size {
@@ -553,6 +570,10 @@ impl Engine {
         }
         put_u64(b, 72, s.appl_ptr);
         put_u64(b, 80, s.avail_min);
+        if s.active() {
+            let from = s.start_hw;
+            self.tell_filled(dir, from, hw);
+        }
         0
     }
 
@@ -593,6 +614,7 @@ impl Engine {
             return EPIPE;
         }
         hw.reset_position(s.slot);
+        self.tell_filled(dir, s.hw_ptr, hw);
         if hw.trigger(dir, true).is_err() {
             return EIO;
         }
@@ -675,6 +697,10 @@ impl Engine {
         let room = if back { setup.buffer_size - s.avail(dir).min(setup.buffer_size) } else { s.avail(dir) };
         let n = frames.min(room);
         s.appl_ptr = if back { (s.appl_ptr + b - n) % b } else { (s.appl_ptr + n) % b };
+        if s.active() {
+            let from = s.start_hw;
+            self.tell_filled(dir, from, hw);
+        }
         Ok(n)
     }
 
@@ -767,6 +793,10 @@ impl Engine {
         let Some(setup) = s.hw else { return EBADFD };
         s.appl_ptr = (s.appl_ptr + n) % s.boundary.max(1);
         let start = dir == 0 && s.state == ST_PREPARED && (setup.buffer_size - s.avail(0).min(setup.buffer_size)) >= s.start_threshold;
+        if s.active() {
+            let from = s.start_hw;
+            self.tell_filled(dir, from, hw);
+        }
         if start {
             let r = self.start(dir, hw);
             if r < 0 {

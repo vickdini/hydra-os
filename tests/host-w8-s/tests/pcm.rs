@@ -13,11 +13,13 @@ struct Fake {
     triggers: Vec<(usize, bool)>,
     fail_setup: bool,
     fail_trigger: bool,
+    /// w28-s: the last `filled` (playback) the engine told
+    filled: Option<u64>,
 }
 
 impl Fake {
     fn new() -> Self {
-        Fake { now: 1_000_000_000, pos: [0; 4], rings: [vec![0; BUF_BYTES as usize], vec![0; BUF_BYTES as usize]], setups: vec![], triggers: vec![], fail_setup: false, fail_trigger: false }
+        Fake { now: 1_000_000_000, pos: [0; 4], rings: [vec![0; BUF_BYTES as usize], vec![0; BUF_BYTES as usize]], setups: vec![], triggers: vec![], fail_setup: false, fail_trigger: false, filled: None }
     }
 }
 
@@ -50,6 +52,10 @@ impl Hw for Fake {
         }
         self.triggers.push((dir, run));
         Ok(())
+    }
+    fn filled(&mut self, dir: usize, bytes: u64) {
+        assert_eq!(dir, 0);
+        self.filled = Some(bytes);
     }
 }
 
@@ -467,4 +473,39 @@ fn a_stale_position_is_cleared_before_a_run() {
     assert_eq!(e.streams[0].state, ST_RUNNING);
     e.tick(&mut hw);
     assert_eq!((e.streams[0].state, e.streams[0].hw_ptr), (ST_RUNNING, 0));
+}
+
+/// w28-s: a controller that copies the frames itself (USB audio) learns how far the program
+/// wrote, counted from the stream's start, before it starts and whenever that moves.
+#[test]
+fn the_controller_learns_how_far_the_program_wrote() {
+    let mut e = engine();
+    let mut hw = Fake::new();
+    setup(&mut e, 0, 512, 32, ACCESS_MMAP_INTERLEAVED);
+    assert_eq!(e.prepare(0, &mut hw), 0);
+    let mut sp = vec![0u8; 136];
+    put_u64(&mut sp, 72, 1024);
+    put_u64(&mut sp, 80, 512);
+    e.sync_ptr(0, &mut sp, &mut hw);
+    assert_eq!(hw.filled, None, "not before the start");
+    assert_eq!(e.start(0, &mut hw), 0);
+    assert_eq!(hw.filled, Some(1024 * 4), "told before the trigger");
+    // mmap + SYNC_PTR moves the application pointer
+    put_u64(&mut sp, 72, 3000);
+    e.sync_ptr(0, &mut sp, &mut hw);
+    assert_eq!(hw.filled, Some(3000 * 4));
+    // the position moving does not change it
+    hw.pos[1] = 512 * 4;
+    e.tick(&mut hw);
+    assert_eq!(e.streams[0].hw_ptr, 512);
+    assert_eq!(hw.filled, Some(3000 * 4));
+    // a read/write transfer, a rewind
+    e.xfer_commit(0, 100, &mut hw);
+    assert_eq!(hw.filled, Some(3100 * 4));
+    assert_eq!(e.move_appl(0, 50, true, &mut hw), Ok(50));
+    assert_eq!(hw.filled, Some(3050 * 4));
+    // the hardware reaching the application pointer is an underrun (the stream stops)
+    hw.pos[1] = 3050 * 4;
+    e.tick(&mut hw);
+    assert_eq!(e.streams[0].state, ST_XRUN);
 }

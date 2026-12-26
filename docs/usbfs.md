@@ -111,11 +111,18 @@ ones the device lists (`Engine::rates`, `Params::rates`).
   interfaces (UAC2: the AudioControl one too, for the clock's requests), sets the rate
   (UAC1: `SET_CUR` to the endpoint when it has the control or several rates; UAC2:
   `SET_CUR` to the clock; a refusal is logged and the stream plays anyway). `START` queues
-  `DEPTH` (6) transfers of 8 ms (8 packets at full speed; high speed: 8 ms or 32 packets,
-  whichever is less); `usbaudio::pump` (on the kernel's `NOTIFY_USB_XFER` and every 10 ms
-  tick) reaps and refills, copying the frames from the ring when a transfer is queued.
-  The position is the ring's bytes queued (as Linux's snd-usb-audio). 44.1 kHz in 1 ms
-  packets: `uac::Pacer` (44 frames nine times, 45 the tenth).
+  up to `DEPTH` (6) transfers of 4 ms (`PACKETS` = 4 packets at full speed);
+  `usbaudio::pump` (on the kernel's `NOTIFY_USB_XFER` and every tick) reaps and refills,
+  copying the frames from the ring when a transfer is queued, but never past what the
+  program wrote: the engine tells the hardware how far that is (`Hw::filled`, from
+  `SYNC_PTR`, transfers, rewinds, `START` and every update). Less than a packet is sent
+  only when nothing is in flight (the end of a drain). The position is the ring's bytes
+  *played* (the transfers finished), so the frames in flight count in the delay.
+  (The first version moved the position when a transfer was queued, as Linux's
+  snd-usb-audio does with its short queue: PipeWire keeps about one quantum, 21 ms,
+  queued, less than the 48 ms then in flight, and its stream ran dry ~2 times a second,
+  58 xruns in 24 s, the tone in pieces; the VM run with the fix is in section 3.) 44.1 kHz
+  in 1 ms packets: `uac::Pacer` (44 frames nine times, 45 the tenth).
 - The interfaces go back when the last PCM file closes: usbfs (libusb) can have the device
   when nothing plays (and `usbfs_test audio` needs that).
 - No mixer controls on card 1 (PipeWire uses its software volume); no capture yet; an
@@ -156,6 +163,11 @@ Until then a UVC camera is a plain usbfs device (libusb programs, e.g. `libuvc`,
   `usbfs_test list|busy|mtp|audio N` (`tests/linux/usbfs_test.c`, `esp/bin/usbfs.elf`),
   `usbfs_libusb` (`tests/linux/usbfs_libusb.c`, `esp/bin/usbfs_libusb.elf`), `aplay -l`
   and `aplay -D hw:1,0` of a 1 kHz tone into QEMU's WAV output.
+- KDE session (`scratch/w28s_session.py`, autologin, the desktop user's PipeWire):
+  `wpctl status` lists `QEMU_USB_Audio Analog Stereo` as the default sink
+  (`alsa_output.usb-46f4_0002-00.analog-stereo`), `pw-play --target` it plays a 4 s 1 kHz
+  tone: 4.06 s of tone in QEMU's WAV, 1 xrun (one ~80 ms gap), at PipeWire's volume 0.40.
+  (The pool has no `pactl`; `pw-play`/`wpctl` are there.)
 
 Build of the test ELFs:
 `gcc -O1 -w -o esp/bin/usbfs.elf tests/linux/usbfs_test.c -lm` (Ubuntu 20.04 WSL);
