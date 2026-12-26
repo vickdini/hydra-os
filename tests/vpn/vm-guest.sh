@@ -40,7 +40,7 @@ PY
 }
 export -f udp_send
 tools() {
-    fetch install-vpn.sh hydra-vpn hydra-tor-ctl resolvconf openvpn-dns wg-quick-fw hydra-vpn-switch hydra-vpn.desktop hydra-vpnctl.elf || return 1
+    fetch install-vpn.sh hydra-vpn hydra-tor-ctl resolvconf openvpn-dns wg-quick-fw hydra-vpn-import hydra-vpn-resolve hydra-vpn-switch hydra-vpn.desktop hydra-vpnctl.elf || return 1
     NO_APT=${1:-1} bash $W/install-vpn.sh $W > $W/install.out 2>&1
     local rc=$?
     tail -3 $W/install.out | sed 's/^/W28V   | /'
@@ -66,13 +66,14 @@ phase_tun() {
     grep -a '^PASS\|^FAIL' $W/tun.out | sed 's/^/W28V tun-case /'
     tail -1 $W/tun.out | sed 's/^/W28V tun /'
     [ $rc = 0 ] && ok "tun_test (rc 0)" || { bad "tun_test rc $rc"; grep -a -B3 '^FAIL' $W/tun.out | sed 's/^/W28V   | /' | head -60; }
+    grep -a '  child' $W/tun.out | sed 's/^/W28V   | /' | head -8
 }
 
 phase_wg() {
     tools || return
     fetch wg-split.conf wg-full.conf big.sha || return
-    install -m 600 $W/wg-split.conf $W/w28v.conf
-    install -m 600 $W/wg-full.conf $W/w28vf.conf
+    install -m 600 -o ${SUDO_UID:-0} $W/wg-split.conf $W/w28v.conf
+    install -m 600 -o ${SUDO_UID:-0} $W/wg-full.conf $W/w28vf.conf
     hydra-vpn killswitch off >/dev/null
     # ---- split tunnel ----
     t "wg up (split tunnel, wg-quick + wireguard-go)" hydra-vpn wg up $W/w28v.conf
@@ -113,9 +114,10 @@ phase_wg() {
     t "DNS through the tunnel: vpn.test -> 203.0.113.80" bash -c "getent hosts vpn.test | grep -q 203.0.113.80"
     t "curl http://vpn.test:8088/ok" bash -c "curl -fsS -m 15 http://vpn.test:8088/ok | grep -q w28v-peer-ok"
     t "a 2 MB download through the full tunnel is intact" bash -c "curl -fsS -m 60 http://203.0.113.80:8088/big.bin | sha256sum | grep -q $(cat $W/big.sha)"
-    t "policy: mode vpn, kill switch, wg-quick's mark, the endpoint allowed" bash -c "hydra-vpnctl show | tr '\n' ' ' | grep -q 'mode=vpn killswitch=1 allow_lan=1.*marks=0xca6c allow=10.0.2.2/32:udp:51888'"
+    t "policy: mode vpn, kill switch, wg-quick's mark, the endpoint allowed" bash -c "hydra-vpnctl show | tr '\n' ' ' | grep -q 'mode=vpn killswitch=1 allow_lan=1.*marks=[^ ]*0xca6c.* allow=10.0.2.2/32:udp:51888'"
     t "with the tunnel up a UDP send to 1.1.1.1 goes (into the tunnel)" bash -c "[ \"\$(udp_send 1.1.1.1)\" = sent ]"
     t "the LAN stays reachable (allow-lan)" curl -fsS -m 10 -o /dev/null $U/big.sha
+    t "K4: but not the LAN's DNS server (UDP 10.0.2.3:53: EPERM)" bash -c "[ \"\$(udp_send 10.0.2.3)\" = EPERM ]"
     hydra-vpn killswitch on --block-lan >/dev/null
     t "--block-lan: the LAN is blocked" bash -c "! curl -fsS -m 5 -o /dev/null $U/big.sha"
     t "--block-lan: the tunnel still works (its endpoint is allowed)" bash -c "curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
@@ -137,7 +139,7 @@ phase_wg() {
 phase_ovpn() {
     tools || return
     fetch client.ovpn big.sha || return
-    install -m 600 $W/client.ovpn $W/w28vo.ovpn
+    install -m 600 -o ${SUDO_UID:-0} $W/client.ovpn $W/w28vo.ovpn
     cp /etc/resolv.conf $W/resolv.before
     hydra-vpn killswitch on --allow-lan >/dev/null
     t "openvpn up (redirect-gateway def1, pushed DNS, kill switch)" hydra-vpn openvpn up $W/w28vo.ovpn
@@ -178,6 +180,7 @@ phase_tor() {
     t "UDP to 8.8.8.8:53 (a DNS leak) is refused (EPERM)" bash -c "[ \"\$(udp_send 8.8.8.8)\" = EPERM ]"
     t "Tor's own user may reach the card (no redirect, no EPERM)" bash -c "su -s /bin/bash debian-tor -c \"python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b\\\"x\\\",(\\\"8.8.8.8\\\",53));print(\\\"sent\\\")'\" | grep -q sent"
     t "the LAN is not redirected (allow-lan)" curl -fsS -m 10 -o /dev/null $U/torstub.py
+    t "K4: DNS to the LAN's resolver (UDP 10.0.2.3:53) is refused (EPERM)" bash -c "[ \"\$(udp_send 10.0.2.3)\" = EPERM ]"
     t "IPv6 has no route (nothing to leak)" bash -c "! curl -sS -6 -m 5 -o /dev/null http://[2606:4700:4700::1111]/"
     kill $stub 2>/dev/null
     resolvconf -d hydra-tor -f
@@ -207,12 +210,135 @@ phase_tor() {
     t "no Tor redirect after off" bash -c "[ \"\$(udp_send 8.8.8.8)\" = sent ]"
 }
 
+
+# ---- review 1: imports (tools 1) ----
+phase_sec() {
+    tools || return
+    local u=1000
+    id -u hydra >/dev/null 2>&1 && u=$(id -u hydra)
+    mkdir -p $W/sec; chmod 755 $W/sec
+    cat > $W/sec/evilwg.conf <<'C'
+[Interface]
+PrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=
+Address = 10.99.0.2/32
+PostUp = touch /tmp/w28v-pwned
+[Peer]
+PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=
+AllowedIPs = 10.99.0.0/24
+Endpoint = 10.0.2.2:51999
+C
+    rm -f /tmp/w28v-pwned
+    t "a WireGuard file with PostUp is refused" bash -c "! hydra-vpn wg import $W/sec/evilwg.conf > $W/sec/o 2>&1 && grep -q 'PostUp runs a command' $W/sec/o && [ ! -e /etc/wireguard/evilwg.conf ]"
+    t "wg up of it is refused too (nothing ran)" bash -c "! hydra-vpn wg up $W/sec/evilwg.conf >/dev/null 2>&1; [ ! -e /tmp/w28v-pwned ]"
+    local d
+    for d in "up /bin/sh" "script-security 3" "plugin /tmp/x.so" "config /etc/x.conf" "log /etc/passwd" "tls-verify /bin/sh" "route-up /bin/sh" "cd /etc" "setenv BASH_ENV /tmp/x" "management 127.0.0.1 7505"; do
+        printf 'client\ndev tun\nremote 10.0.2.2 1194\n%s\n' "$d" > $W/sec/evilov.ovpn
+        t "OpenVPN \"$d\" is refused" bash -c "! hydra-vpn openvpn import $W/sec/evilov.ovpn >/dev/null 2>&1 && [ ! -e /etc/openvpn/client/evilov.conf ]"
+    done
+    printf 'client\ndev tun\nremote 10.0.2.2 1194\nca /etc/shadow\n' > $W/sec/shadow.ovpn
+    t "an import as user $u cannot name a root-only file (ca /etc/shadow)" bash -c "! PKEXEC_UID=$u hydra-vpn openvpn import $W/sec/shadow.ovpn > $W/sec/o 2>&1 && grep -q 'readable by you' $W/sec/o && ! grep -q 'root:' $W/sec/o && [ ! -e /etc/openvpn/client/shadow.conf ]"
+    printf -- '-----BEGIN CERTIFICATE-----\nMIIBw28v\n-----END CERTIFICATE-----\n' > $W/sec/ca.crt
+    printf 'client\ndev tun\nproto udp\nremote 10.0.2.2\nport 1195\nca ca.crt\nuser nobody\ngroup nogroup\nauth-user-pass\nverb 3\n' > $W/sec/good.ovpn
+    chmod 644 $W/sec/*
+    t "an import as user $u: a file next to it is put inline" bash -c "PKEXEC_UID=$u hydra-vpn openvpn import $W/sec/good.ovpn > $W/sec/o 2>&1 && grep -q '^<ca>' /etc/openvpn/client/good.conf && grep -q MIIBw28v /etc/openvpn/client/good.conf && ! grep -q '^user ' /etc/openvpn/client/good.conf"
+    show cat $W/sec/o
+    t "the kept file is root's only (600)" bash -c "[ \"\$(stat -c %a /etc/openvpn/client/good.conf)\" = 600 ]"
+    t "auth-user-pass without a file: openvpn up says so (exit 4)" bash -c "hydra-vpn openvpn up good > $W/sec/o 2>&1; [ \$? = 4 ] && grep -q 'credentials good' $W/sec/o"
+    t "credentials kept (600)" bash -c "printf 'alice\nsecret\n' | hydra-vpn openvpn credentials good && [ \"\$(stat -c %a /etc/openvpn/client/good.auth)\" = 600 ]"
+    t "a bare name is only a kept one (not a file in the folder)" bash -c "cd $W/sec && ! hydra-vpn wg up evilwg > $W/sec/o 2>&1 && grep -q 'no configuration' $W/sec/o"
+    t "the polkit rule: passwordless only for kept names, imports ask an administrator" bash -c "grep -q AUTH_ADMIN_KEEP /etc/polkit-1/rules.d/49-hydra-vpn.rules && grep -q command_line /etc/polkit-1/rules.d/49-hydra-vpn.rules"
+    t "the boot unit is enabled" test -e /etc/systemd/system/multi-user.target.wants/hydra-vpn-boot.service
+    rm -f /etc/openvpn/client/good.conf /etc/openvpn/client/good.auth
+    hydra-vpn off >/dev/null 2>&1
+}
+
+# ---- review 1: switching between modes, failures, boot (tools 2-6, 12, 13; K4) ----
+phase_switch() {
+    tools || return
+    fetch wg-full.conf client.ovpn big.sha || return
+    install -m 600 -o ${SUDO_UID:-0} $W/wg-full.conf $W/w28vf.conf
+    install -m 600 -o ${SUDO_UID:-0} $W/client.ovpn $W/w28vo.ovpn
+    printf 'client\ndev tun\nproto udp\nremote 10.0.2.2 11999\nnobind\nconnect-retry-max 1\nverb 3\n' > $W/dead.ovpn
+    hydra-vpn wg import $W/w28vf.conf >/dev/null 2>&1
+    hydra-vpn openvpn import $W/w28vo.ovpn >/dev/null 2>&1
+    hydra-vpn openvpn import $W/dead.ovpn >/dev/null 2>&1
+    # (asked before any tunnel: the test peers have no internet behind them)
+    NET=0; curl -fsS -m 20 -o /dev/null https://check.torproject.org/api/ip && NET=1
+    hydra-vpn killswitch on --block-lan >/dev/null
+    t "tools 12: kill switch on, nothing chosen: \"armed\"" bash -c "hydra-vpn status | grep -q 'kill switch: armed'"
+    # blocked first: names still resolve for hydra-vpn (its marked resolver), not for others
+    hydra-vpn wg up w28vf >/dev/null 2>&1; hydra-vpn down >/dev/null 2>&1
+    t "down with the kill switch: blocked" bash -c "hydra-vpn status | grep -q '^mode: blocked' && [ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
+    t "blocked: other programs' DNS is refused" bash -c "! getent hosts example.com"
+    t "blocked: hydra-vpn's resolver still gets an answer (its mark)" bash -c "/usr/local/lib/hydra-vpn/hydra-vpn-resolve example.com | grep -qE '^[0-9.]+$'"
+    t "tools 2: from blocked, OpenVPN comes up (its server allowed first)" hydra-vpn openvpn up w28vo
+    N=12 show cat $W/last.out
+    t "  and works" bash -c "curl -fsS -m 15 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok"
+    t "tools 2: from OpenVPN, WireGuard comes up" hydra-vpn wg up w28vf
+    t "  and works (the old tunnel is gone)" bash -c "curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok && ! ip link show tun0 >/dev/null 2>&1"
+    if [ $NET = 1 ]; then
+        t "from WireGuard, Tor comes up" timeout 300 hydra-vpn tor on --country any
+        t "  IsTor" bash -c "curl -fsS -m 60 https://check.torproject.org/api/ip | grep -q '\"IsTor\":true'"
+        t "tools 13: down in Tor mode is refused, Tor stays" bash -c "! hydra-vpn down >/dev/null 2>&1 && hydra-vpn status | grep -q '^mode: tor'"
+        t "tools 2: from Tor, OpenVPN comes up (no redirect to a stopped Tor)" hydra-vpn openvpn up w28vo
+        N=12 show cat $W/last.out
+        t "  and works" bash -c "curl -fsS -m 15 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok"
+        t "from OpenVPN, Tor again" timeout 300 hydra-vpn tor on --country any
+        t "tools 2: from Tor, WireGuard comes up" hydra-vpn wg up w28vf
+        t "  and works" bash -c "curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
+        # tools 5: Tor mode blocks UDP even with the kill switch setting off
+        hydra-vpn killswitch off >/dev/null
+        t "tools 5: Tor mode with the kill switch setting off still blocks UDP" bash -c "timeout 300 hydra-vpn tor on >/dev/null 2>&1; hydra-vpnctl show | grep -q killswitch=1 && [ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
+        # tools 6: a failed switch with the kill switch off: no old policy left (no Tor redirect)
+        t "tools 6: from Tor, a VPN that cannot connect fails" bash -c "! timeout 120 hydra-vpn openvpn up dead"
+        t "  then the policy is off (no Tor redirect, no block)" bash -c "hydra-vpnctl show | grep -q '^mode=off' && [ \"\$(udp_send 1.1.1.1)\" = sent ] && ! pgrep -x tor >/dev/null"
+        hydra-vpn killswitch on --block-lan >/dev/null
+    else
+        note "SKIP the Tor steps: no internet in the VM"
+    fi
+    t "tools 3/6: with the kill switch on, a VPN that cannot connect leaves it blocking" bash -c "! timeout 120 hydra-vpn openvpn up dead >/dev/null 2>&1; hydra-vpnctl show | grep -q killswitch=1 && hydra-vpn status | grep -q '^mode: blocked' && [ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
+    # boot: the last choice comes back, stale DNS and Firefox settings go
+    hydra-vpn wg up w28vf >/dev/null 2>&1
+    echo 'pref("x", 1);' > /usr/lib/firefox/defaults/pref/hydra-tor.js 2>/dev/null
+    rm -rf /run/hydra-vpn/wg /run/hydra-vpn/mode
+    pkill -x wireguard-go; sleep 2
+    hydra-vpnctl off
+    t "tools 4: hydra-vpn boot brings the last choice (WireGuard) back" bash -c "timeout 200 hydra-vpn boot > $W/boot.out 2>&1; hydra-vpn status | grep -q '^mode: wg' && curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
+    N=10 show cat $W/boot.out
+    t "  with the kill switch" bash -c "hydra-vpnctl show | grep -q killswitch=1"
+    t "  and the stale Firefox Tor settings are gone" bash -c "[ ! -e /usr/lib/firefox/defaults/pref/hydra-tor.js ]"
+    t "off" hydra-vpn off
+    t "off: the network is direct" bash -c "[ \"\$(udp_send 1.1.1.1)\" = sent ]"
+    hydra-vpn killswitch off --allow-lan >/dev/null
+}
+
+# ---- review 1, K5: a net-server restart keeps the kill switch (two halves around it) ----
+phase_ksa() {
+    tools || return
+    t "kill switch set (mode vpn, blocked, LAN allowed)" hydra-vpnctl set --mode vpn --killswitch --allow-lan
+    t "blocked before the restart" bash -c "[ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
+    echo "W28V ksa ready for the net-server restart"
+}
+phase_ksb() {
+    sleep 5
+    show hydra-vpnctl show
+    t "K5: after net-server's restart the policy is back" bash -c "hydra-vpnctl show | grep -q killswitch=1"
+    t "K5: a UDP send to 1.1.1.1 is still refused" bash -c "[ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
+    t "K5: TCP to 1.1.1.1:80 still fails" bash -c "! curl -sS -m 5 -o /dev/null http://1.1.1.1/"
+    t "K5: the LAN works (the network came back)" curl -fsS -m 10 -o /dev/null $U/vm-guest.sh
+    t "off" bash -c "hydra-vpnctl off && [ \"\$(udp_send 1.1.1.1)\" = sent ]"
+}
+
 case "$P" in
     base) phase_base ;;
     tun) phase_tun ;;
     wg) phase_wg ;;
     ovpn) phase_ovpn ;;
     tor) phase_tor ;;
+    sec) phase_sec ;;
+    switch) phase_switch ;;
+    ksa) phase_ksa ;;
+    ksb) phase_ksb ;;
     all) P=tun; phase_tun; P=wg; phase_wg; P=ovpn; phase_ovpn; P=tor; phase_tor; P=all ;;
 esac
 finish

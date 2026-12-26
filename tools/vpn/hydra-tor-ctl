@@ -84,16 +84,30 @@ def bootstrap(secs):
 
 
 def exit_country(c, line):
-    """The country of a circuit-status line's last hop ("" if unknown)."""
+    """The country of a circuit-status line's last hop, if that relay is an exit ("" if
+    not, or unknown)."""
     try:
         hop = line.split(" ")[2].split(",")[-1]
         fp = hop.split("~")[0].lstrip("$")
-        r = c.get("ns/id/" + fp)
-        ip = r.strip().split("\n")[0].split(" ")[6]
+        r = c.get("ns/id/" + fp).strip().split("\n")
+        flags = next((l.split()[1:] for l in r if l.startswith("s ")), [])
+        if "Exit" not in flags or "BadExit" in flags:
+            return ""
+        ip = next(w for w in r[0].split(" ")[3:] if w.count(".") == 3)
         cc = c.get("ip-to-country/" + ip)
         return (cc.lower() if cc and cc != "??" else country(ip))
-    except (OSError, IndexError):
+    except (OSError, IndexError, StopIteration):
         return ""
+
+
+def exit_circuit(line):
+    """Whether circuit-status line `line` is a built circuit for normal sites: general
+    purpose, not internal (onion services, directory fetches) and not one hop (review 1,
+    tools 7: those do not end at an exit chosen by ExitNodes)."""
+    if " BUILT " not in line or "PURPOSE=GENERAL" not in line:
+        return False
+    flags = next((w[len("BUILD_FLAGS="):].split(",") for w in line.split() if w.startswith("BUILD_FLAGS=")), [])
+    return "IS_INTERNAL" not in flags and "ONEHOP_TUNNEL" not in flags
 
 
 def circuit(secs, cc=None):
@@ -106,7 +120,7 @@ def circuit(secs, cc=None):
                 # one whose exit is there (circuits made before a country change are not)
                 circs = c.get("circuit-status")
                 for l in circs.splitlines():
-                    if " BUILT " in l and "PURPOSE=GENERAL" in l and (cc is None or exit_country(c, l) == cc):
+                    if exit_circuit(l) and (exit_country(c, l) != "" if cc is None else exit_country(c, l) == cc):
                         return 0
         except OSError:
             pass

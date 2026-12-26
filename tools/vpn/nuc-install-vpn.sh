@@ -6,8 +6,9 @@
 #   tools/vpn/nuc-install-vpn.sh [-k KEY] [-K KNOWN_HOSTS] HOST
 #
 # Sends tools/vpn/* and esp/bin/hydra-vpnctl.elf as one tar over tools/remote/nuc-run.sh into
-# /tmp/hydra-vpn-kit there and runs install-vpn.sh as root (apt: wireguard-tools wireguard-go
-# openvpn tor tor-geoipdb kdialog; needs the machine's internet). Ends with the remote
+# a fresh mktemp -d folder there (review 1: no fixed /tmp name) and runs install-vpn.sh as
+# root (apt: wireguard-tools wireguard-go openvpn tor tor-geoipdb kdialog; needs the
+# machine's internet). Ends with the remote
 # "install-vpn: OK" and NUC-VPN-INSTALL-OK (exit 0), or NUC-VPN-INSTALL-FAIL.
 set -u
 KOPT=()
@@ -20,7 +21,7 @@ TREE=$(cd "$(dirname "$0")/../.." && pwd)
 L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
 cp "$TREE"/tools/vpn/* "$L/"; cp "$TREE/esp/bin/hydra-vpnctl.elf" "$L/"
 tar -C "$L" -cf - . | "$TREE/tools/remote/nuc-run.sh" "${KOPT[@]}" "$HOST" \
-    'rm -rf /tmp/hydra-vpn-kit && mkdir -p /tmp/hydra-vpn-kit && tar -C /tmp/hydra-vpn-kit -xf - && sudo bash /tmp/hydra-vpn-kit/install-vpn.sh /tmp/hydra-vpn-kit' \
+    'K=$(mktemp -d /tmp/hydra-vpn-kit.XXXXXX) && tar -C "$K" -xf - && sudo bash "$K/install-vpn.sh" "$K"; r=$?; rm -rf "$K"; exit $r' \
     | tee "$L/out.txt"
 grep -q "install-vpn: OK" "$L/out.txt" && { echo NUC-VPN-INSTALL-OK; exit 0; }
 echo NUC-VPN-INSTALL-FAIL; exit 1

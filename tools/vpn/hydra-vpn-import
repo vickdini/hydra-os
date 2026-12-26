@@ -1,0 +1,232 @@
+#!/usr/bin/python3
+"""hydra-vpn-import (w28-v review 1; docs/vpn.md): the import of a user's WireGuard or OpenVPN
+configuration into the files hydra-vpn keeps (run by hydra-vpn; not a command of its own).
+
+    hydra-vpn-import inline wg|openvpn FILE   (run as the user who asked: their own files)
+        prints FILE with every file it names put inline (OpenVPN's ca, cert, key, tls-auth,
+        tls-crypt, tls-crypt-v2, pkcs12, extra-certs, crl-verify, auth-user-pass FILE),
+        relative names taken from FILE's folder; WireGuard files are printed as they are
+    hydra-vpn-import check wg|openvpn         (run as root, on the output above, stdin)
+        prints the configuration as kept, or exits 1 with the reason: only directives that
+        configure the tunnel are taken. Anything that runs a program, loads a library, names
+        a file, writes a log or a pid file, or reads another configuration is refused, since
+        hydra-vpn runs wg-quick and openvpn as root and the desktop user may start them
+        without a password. `user`/`group`/`block-outside-dns` are left out (commented) with
+        a note on stderr.
+"""
+import os
+import re
+import sys
+
+# ---- WireGuard (wg-quick's format) ----
+WG_KEYS = {
+    "interface": {"privatekey", "address", "dns", "mtu", "listenport", "fwmark", "table", "saveconfig"},
+    "peer": {"publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive"},
+}
+B64KEY = re.compile(r"^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$")
+
+
+def check_wg(text):
+    out, section, peers, has_key = [], None, 0, False
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            out.append(raw.rstrip())
+            continue
+        m = re.match(r"^\[(\w+)\]$", line)
+        if m:
+            section = m.group(1).lower()
+            if section not in WG_KEYS:
+                fail(f"line {n}: section [{m.group(1)}] is not WireGuard's")
+            peers += section == "peer"
+            out.append(f"[{m.group(1)}]")
+            continue
+        if "=" not in line or section is None:
+            fail(f"line {n}: not \"Key = value\" inside [Interface] or [Peer]")
+        k, v = (x.strip() for x in line.split("=", 1))
+        kl = k.lower()
+        if kl in ("preup", "postup", "predown", "postdown"):
+            fail(f"line {n}: {k} runs a command as root; hydra-vpn does not take configurations with {k}")
+        if kl not in WG_KEYS[section]:
+            fail(f"line {n}: {k} is not a WireGuard setting hydra-vpn takes")
+        if kl in ("privatekey", "publickey", "presharedkey") and not B64KEY.match(v):
+            fail(f"line {n}: {k} is not a WireGuard key")
+        if kl == "saveconfig" and v.lower() != "false":
+            fail(f"line {n}: SaveConfig = {v}: only false")
+        if kl == "table" and not re.match(r"^(off|auto|\d{1,10})$", v):
+            fail(f"line {n}: Table = {v}: off, auto or a number")
+        if kl in ("mtu", "listenport", "persistentkeepalive") and not re.match(r"^\d{1,5}$", v):
+            fail(f"line {n}: {k} must be a number")
+        if kl == "fwmark" and not re.match(r"^(off|0x[0-9a-fA-F]{1,8}|\d{1,10})$", v):
+            fail(f"line {n}: FwMark = {v}")
+        if kl in ("address", "allowedips", "dns", "endpoint") and not re.match(r"^[0-9A-Za-z.:/,\[\] _-]+$", v):
+            fail(f"line {n}: {k} = {v}: unexpected characters")
+        has_key |= kl == "privatekey"
+        out.append(f"{k} = {v}")
+    if not has_key or peers == 0:
+        fail("not a WireGuard configuration (no PrivateKey, or no [Peer])")
+    return "\n".join(out).strip() + "\n"
+
+
+# ---- OpenVPN ----
+# Directives that only configure the tunnel (no files, programs, libraries or logs).
+OVPN_OK = set("""
+client dev dev-type proto remote remote-random remote-random-hostname resolv-retry nobind
+persist-key persist-tun persist-remote-ip remote-cert-tls cipher data-ciphers
+data-ciphers-fallback ncp-ciphers ncp-disable auth compress comp-lzo allow-compression verb
+mute mute-replay-warnings key-direction auth-nocache auth-retry reneg-sec reneg-bytes
+reneg-pkts tun-mtu tun-mtu-extra mssfix fragment link-mtu sndbuf rcvbuf ping ping-restart
+ping-exit ping-timer-rem keepalive explicit-exit-notify redirect-gateway redirect-private
+route route-ipv6 route-nopull route-metric route-delay pull pull-filter dhcp-option
+verify-x509-name tls-version-min tls-version-max tls-cipher tls-ciphersuites tls-groups
+tls-client ns-cert-type remote-cert-ku remote-cert-eku port rport lport float
+server-poll-timeout connect-retry connect-retry-max connect-timeout hand-window tran-window
+tun-ipv6 ifconfig-nowarn replay-window push-peer-info ignore-unknown-option topology inactive
+tls-timeout tls-exit single-session mtu-disc mtu-test passtos bind local auth-token
+auth-token-user tls-cert-profile ecdh-curve key-method http-proxy-retry socks-proxy-retry
+disable-occ opt-verify ifconfig route-gateway
+""".split())
+# Their only allowed argument is "[inline]" (put inline by `inline`), or none for auth-user-pass
+OVPN_INLINE = {"ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "pkcs12", "extra-certs", "crl-verify", "auth-user-pass"}
+# Left out with a note: they would drop root (the --down script fails then) or are Windows'
+OVPN_DROP = {"user", "group", "block-outside-dns", "register-dns", "route-method", "ip-win32", "dhcp-renew", "dhcp-release", "service", "win-sys"}
+SETENV_OK = re.compile(r"^(CLIENT_CERT|FORWARD_COMPATIBLE|UV_[A-Z0-9_]+|PUSH_PEER_INFO)$")
+
+
+def ovpn_words(line):
+    try:
+        import shlex
+        return shlex.split(line, comments=False, posix=True)
+    except ValueError:
+        fail(f"cannot read the line: {line}")
+
+
+def check_ovpn(text):
+    out, block, has_remote, has_client = [], None, False, False
+    for n, raw in enumerate(text.splitlines(), 1):
+        if block:
+            out.append(raw.rstrip())
+            if raw.strip() == f"</{block}>":
+                block = None
+            continue
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            out.append(line)
+            continue
+        m = re.match(r"^<([a-z0-9-]+)>$", line)
+        if m:
+            if m.group(1) not in OVPN_INLINE:
+                fail(f"line {n}: <{m.group(1)}> is not an inline block hydra-vpn takes")
+            block = m.group(1)
+            out.append(line)
+            continue
+        w = ovpn_words(line)
+        d = w[0].lstrip("-").lower()
+        if d == "setenv" and len(w) >= 3 and w[1] == "opt":
+            w, d = w[2:], w[2].lstrip("-").lower()
+            if d not in OVPN_OK and d not in OVPN_DROP:
+                fail(f"line {n}: setenv opt {d}: not a directive hydra-vpn takes")
+        if d in OVPN_DROP:
+            note(f"line {n}: \"{d}\" left out (not used on Hydra)")
+            out.append("# (left out by hydra-vpn) " + line)
+            continue
+        if d == "setenv":
+            if len(w) < 2 or not SETENV_OK.match(w[1]):
+                fail(f"line {n}: setenv {w[1] if len(w) > 1 else ''}: hydra-vpn takes only CLIENT_CERT, FORWARD_COMPATIBLE, UV_*")
+            out.append(line)
+            continue
+        if d in OVPN_INLINE:
+            if not (len(w) == 1 and d == "auth-user-pass") and not (len(w) >= 2 and w[1] == "[inline]"):
+                fail(f"line {n}: {d} names a file; it must be inline")
+            if d == "auth-user-pass":
+                out.append("auth-user-pass" if len(w) == 1 else line)
+                continue
+            out.append(line)
+            continue
+        if d not in OVPN_OK:
+            fail(f"line {n}: \"{d}\" is not an OpenVPN directive hydra-vpn takes (it may run a program, read a file or write one as root)")
+        if d in ("http-proxy", "socks-proxy") and len(w) > 3:
+            fail(f"line {n}: {d} with a credentials file")
+        if d == "auth-retry" and len(w) > 1 and w[1] == "interact":
+            out.append("auth-retry nointeract")
+            continue
+        has_remote |= d == "remote"
+        has_client |= d in ("client", "tls-client", "pull")
+        out.append(line)
+    if block:
+        fail(f"<{block}> is not closed")
+    if not has_remote:
+        fail("no \"remote\" (the server) in the configuration")
+    return "\n".join(out).strip() + "\n"
+
+
+# ---- inline (as the user) ----
+def inline_ovpn(path):
+    base = os.path.dirname(os.path.abspath(path))
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    out, block = [], None
+    for raw in text.splitlines():
+        if block:
+            out.append(raw)
+            if raw.strip() == f"</{block}>":
+                block = None
+            continue
+        line = raw.strip()
+        m = re.match(r"^<([a-z0-9-]+)>$", line)
+        if m:
+            block = m.group(1)
+            out.append(raw)
+            continue
+        if not line or line[0] in "#;":
+            out.append(raw)
+            continue
+        w = ovpn_words(line)
+        d = w[0].lstrip("-").lower()
+        if d in OVPN_INLINE and len(w) >= 2 and w[1] != "[inline]":
+            name = w[1]
+            p = name if os.path.isabs(name) else os.path.join(base, name)
+            try:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    body = f.read().strip("\n")
+            except OSError as e:
+                fail(f"{d} {name}: {e.strerror} (the file must be readable by you)")
+            if d == "tls-auth" and len(w) >= 3:
+                out.append(f"key-direction {w[2]}")
+            if d == "pkcs12":
+                fail("pkcs12 FILE: put the certificate and key in the configuration instead")
+            out.append(f"<{d}>")
+            out.append(body)
+            out.append(f"</{d}>")
+            continue
+        out.append(raw)
+    return "\n".join(out) + "\n"
+
+
+def fail(msg):
+    print(f"hydra-vpn-import: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def note(msg):
+    print(f"hydra-vpn-import: {msg}", file=sys.stderr)
+
+
+def main(a):
+    if len(a) == 3 and a[0] == "inline" and a[1] in ("wg", "openvpn"):
+        if a[1] == "wg":
+            with open(a[2], encoding="utf-8", errors="replace") as f:
+                sys.stdout.write(f.read())
+        else:
+            sys.stdout.write(inline_ovpn(a[2]))
+        return 0
+    if len(a) == 2 and a[0] == "check" and a[1] in ("wg", "openvpn"):
+        text = sys.stdin.read(1 << 20)
+        sys.stdout.write(check_wg(text) if a[1] == "wg" else check_ovpn(text))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -23,6 +23,8 @@ pub mod netc {
 pub mod rtroute;
 #[path = "../../../userland/drivers/lx-net/src/rtrule.rs"]
 pub mod rtrule;
+#[path = "../../../userland/drivers/lx-net/src/gso.rs"]
+pub mod gso;
 
 #[cfg(test)]
 mod tests;

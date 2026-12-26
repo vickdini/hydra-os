@@ -1,53 +1,88 @@
 #!/bin/bash
 # The desktop's VPN switch (w28-v; docs/vpn.md): Off / Private VPN / Tor, the Tor exit
 # country, the kill switch and an address check, as KDE dialogs (kdialog) around hydra-vpn
-# (run through pkexec; the polkit rule of install-vpn.sh lets the active desktop user).
+# (run through pkexec: kept VPNs, Tor, the kill switch and Off need no password; importing
+# a new file asks for an administrator's, as the polkit rule of install-vpn.sh says).
 T="Network privacy"
 K() { kdialog --title "$T" "$@"; }
-run() { # runs hydra-vpn as root, shows its output; returns its status
-    local out rc
-    out=$(pkexec /usr/local/bin/hydra-vpn "$@" 2>&1); rc=$?
-    out=$(sed 's/^hydra-vpn: //' <<<"$out" | grep -v '^wg-quick: \[#\]' | tail -15)
-    if [ $rc = 0 ]; then K --msgbox "$out"; else K --error "$out"; fi
+HV=/usr/local/bin/hydra-vpn
+OUT=
+run() { # runs hydra-vpn as root, keeps its output in OUT; returns its status
+    local rc
+    OUT=$(pkexec $HV "$@" 2>&1); rc=$?
+    OUT=$(sed 's/^hydra-vpn: //' <<<"$OUT" | grep -v '^wg-quick: \[#\]' | tail -15)
     return $rc
 }
-status=$(/usr/local/bin/hydra-vpn status 2>/dev/null)
+show() { if [ "$1" = 0 ]; then K --msgbox "$OUT"; else K --error "$OUT"; fi; }
+
+# an OpenVPN configuration that asks for a user name and password (hydra-vpn's exit 4)
+credentials() {
+    local u p
+    u=$(K --inputbox "User name for the VPN \"$1\":") || return 1
+    p=$(K --password "Password for the VPN \"$1\":") || return 1
+    printf '%s\n%s\n' "$u" "$p" | pkexec $HV openvpn credentials "$1" >/dev/null 2>&1
+}
+
+up() { # kind name
+    run "$1" up "$2"; local rc=$?
+    if [ $rc = 4 ] && [ "$1" = openvpn ]; then
+        credentials "$2" || exit 0
+        run "$1" up "$2"; rc=$?
+    fi
+    show $rc
+}
+
+status=$($HV status 2>/dev/null)
 mode=$(sed -n 's/^mode: //p' <<<"$status")
-ks=$(sed -n 's/^kill switch: \(on\|off\).*/\1/p' <<<"$status")
+ks=$(sed -n 's/^kill switch: \([a-z]*\).*/\1/p' <<<"$status")
 on() { [ "$mode" = "$1" ] && echo on || echo off; }
 vpn_on=$([ "$mode" = wg ] || [ "$mode" = openvpn ] && echo on || echo off)
-choice=$(K --radiolist "Now: ${mode:-off}, kill switch ${ks:-off}.
+now="Now: ${mode:-off}, kill switch ${ks:-off}."
+[ "$mode" = blocked ] && now="Now: no VPN or Tor connected - the kill switch blocks the internet until you choose."
+choice=$(K --radiolist "$now
 
-How should this computer reach the internet?" \
+How should this computer reach the internet?
+
+After a restart, Hydra connects to your last choice again. With the kill switch on (Tor mode always has it), nothing leaves by the network card until that connection is up; \"Off\" stays off." \
     off "Off - directly (no VPN, no Tor)" "$([ -z "$mode" ] || [ "$mode" = off ] || [ "$mode" = blocked ] && echo on || echo off)" \
     vpn "Private VPN - WireGuard or OpenVPN (your provider's configuration file)" "$vpn_on" \
     tor "Tor - all connections through the Tor network; .onion sites work" "$(on tor)" \
     check "Check my address (what websites see)" off \
-    killswitch "Kill switch: $([ "$ks" = on ] && echo "on - turn it off" || echo "off - turn it on")" off) || exit 0
+    killswitch "Kill switch: $([ "$ks" = off ] && echo "off - turn it on" || echo "$ks - turn it off")" off) || exit 0
 case "$choice" in
-    off) run off ;;
+    off) run off; show $? ;;
     check)
-        out=$(/usr/local/bin/hydra-vpn status --check 2>&1)
+        out=$($HV status --check 2>&1)
         K --msgbox "$out" ;;
     killswitch)
-        if [ "$ks" = on ]; then run killswitch off; else run killswitch on; fi ;;
+        if [ "$ks" = off ]; then run killswitch on; else run killswitch off; fi; show $? ;;
     vpn)
-        kept=$(/usr/local/bin/hydra-vpn list 2>/dev/null)
+        kept=$($HV list 2>/dev/null)
         args=()
-        while read -r n kind; do [ -n "$n" ] && args+=("$n" "$n $kind" off); done <<<"$kept"
-        args+=(import "Import a configuration file..." on)
+        # (review 1, tools 15: keyed by kind and name: a WireGuard and an OpenVPN file may
+        # share a name)
+        while read -r n kind; do
+            [ -n "$n" ] || continue
+            k=$([ "$kind" = "(WireGuard)" ] && echo wg || echo openvpn)
+            args+=("$k:$n" "$n $kind" off)
+        done <<<"$kept"
+        args+=(import "Import a configuration file... (asks for an administrator's password)" on)
         pick=$(K --radiolist "Which VPN?" "${args[@]}") || exit 0
         if [ "$pick" = import ]; then
             f=$(kdialog --title "$T" --getopenfilename "$HOME" "VPN configurations (*.conf *.ovpn)") || exit 0
-            if grep -qi '^\[Interface\]' "$f"; then run wg up "$f"
-            else run openvpn up "$f"; fi
+            case "$f" in /*) ;; *) f=$PWD/$f ;; esac
+            if grep -qi '^\[Interface\]' "$f"; then kind=wg; else kind=openvpn; fi
+            run "$kind" import "$f" || { show 1; exit 0; }
+            name=$(sed -n 's/^imported //p' <<<"$OUT" | tail -1)
+            [ -n "$name" ] || { show 1; exit 0; }
+            up "$kind" "$name"
         else
-            kind=$(grep "^$pick " <<<"$kept" | sed 's/.*(\(.*\))/\1/')
-            if [ "$kind" = WireGuard ]; then run wg up "$pick"; else run openvpn up "$pick"; fi
+            up "${pick%%:*}" "${pick#*:}"
         fi ;;
     tor)
         args=(any "Any country (fastest, recommended)" on)
-        exits=$(/usr/local/bin/hydra-tor-ctl exits 2>/dev/null | head -40)
+        # (review 1, tools 8: Tor's consensus is root's to read)
+        exits=$(pkexec $HV tor exits 2>/dev/null | head -40)
         if [ -n "$exits" ]; then
             while read -r cc n; do [ "$cc" = "??" ] || args+=("$cc" "$cc - $n exit relays" off); done <<<"$exits"
         else
@@ -58,7 +93,10 @@ case "$choice" in
 
 The country applies to ordinary sites only: they see a Tor exit relay in that country. .onion sites are reached inside Tor and never use an exit, so the country does not matter for them.
 
-A country with few exit relays makes connections slow, or Tor cannot connect at all; you will be told then. \"Any\" is the fastest." "${args[@]}") || exit 0
-        if [ "$cc" = other ]; then cc=$(K --inputbox "Two-letter country code (e.g. de, nl, us):") || exit 0; fi
-        if [ "$mode" = tor ]; then run tor country "$cc"; else run tor on --country "$cc"; fi ;;
+A country with few exit relays makes connections slow, or Tor cannot connect at all; you will be told then, and nothing leaves until you choose another country or Off. \"Any\" is the fastest.$([ -z "$exits" ] && echo "
+
+(The number of relays per country shows once Tor has run.)")" "${args[@]}") || exit 0
+        if [ "$cc" = other ]; then cc=$(K --inputbox "Two-letter country code (e.g. de, nl, us):") || exit 0; cc=${cc,,}; fi
+        if [ "$mode" = tor ]; then run tor country "$cc"; else run tor on --country "$cc"; fi
+        show $? ;;
 esac

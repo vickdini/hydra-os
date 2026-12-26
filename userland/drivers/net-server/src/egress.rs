@@ -18,8 +18,9 @@
 //!
 //! Tor mode (mode 2) is the same switch plus lx-net's part (`lx-net/src/tun.rs`): TCP
 //! connections of other users are made to Tor's `TransPort` instead and their original
-//! destination kept for Tor's `SO_ORIGINAL_DST`; DNS goes to Tor's `DNSPort` (lx-net sends
-//! datagrams for port 53 there, the resolver configuration names 127.0.0.1).
+//! destination kept for Tor's `SO_ORIGINAL_DST`; DNS goes to Tor's `DNSPort` because the
+//! resolver configuration names 127.0.0.1 (`hydra-vpn`); DNS sent anywhere else (a fixed
+//! 8.8.8.8, the router) is refused like any other packet, the LAN's resolvers included.
 
 use alloc::vec::Vec;
 
@@ -100,10 +101,19 @@ impl Egress {
         if mark != 0 && (mark == INBOUND_MARK || self.marks.contains(&mark)) {
             return true;
         }
-        if self.flags & F_ALLOW_LAN != 0 && is_lan(dst) {
+        // (review 1, K4: not DNS — port 53, DNS over TLS 853 — while on: the router's
+        // resolver would see every name, and in Tor mode leak them past Tor. A port not known
+        // yet passes here and is checked per packet.)
+        if self.flags & F_ALLOW_LAN != 0 && is_lan(dst) && !(port == 53 || port == 853) {
             return true;
         }
         self.allow.iter().any(|a| in_net(dst, a.ip, a.prefix) && (a.proto == 0 || proto == 0 || a.proto == proto) && (a.port == 0 || port == 0 || a.port == port))
+    }
+
+    /// Whether a packet for the LAN only (IPv6 link-local or multicast: no IPv4 address to
+    /// test) with `mark` may leave by a card (review 1, K7).
+    pub fn lan_ok(&self, mark: u32) -> bool {
+        !self.on() || self.flags & F_ALLOW_LAN != 0 || (mark != 0 && (mark == INBOUND_MARK || self.marks.contains(&mark)))
     }
 
     /// The record.

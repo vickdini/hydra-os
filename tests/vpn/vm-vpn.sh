@@ -177,7 +177,7 @@ for name in "$@"; do
     case $phase in
         wg) wg_peer_up ;;
         ovpn) ovpn_server_up ;;
-        all) wg_peer_up; ovpn_server_up ;;
+        all|switch) wg_peer_up; ovpn_server_up ;;
     esac
     if [ "$phase" = base ]; then
         rm -f $R$BASE
@@ -192,14 +192,29 @@ for name in "$@"; do
     fi
     RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout ${VM_TIMEOUT:-3000} python3 tools/hydra_run.py --accel kvm --smp ${SMP:-2} --mem ${MEM:-6G} --shared-host --disk $DISK --log /tmp/$TAG/vm-$name.log --wait ${VM_WAIT:-2800} --until 'Powering off|CPU EXCEPTION|KERNEL PANIC' ${VM_HARGS:-}"
     C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh $phase http://10.0.2.2:$PORT 2>&1|grep --line-buffered W28V;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
+    CMDS=$(printf '%q' "$C")
+    if [ "$phase" = nsrestart ]; then
+        # review 1, K5: the kill switch set, net-server killed (the watchdog restarts it, as
+        # after a crash), then checked; three commands with pauses between them
+        CA="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh ksa http://10.0.2.2:$PORT 2>&1|grep --line-buffered W28V'"
+        CB="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh ksb http://10.0.2.2:$PORT 2>&1|grep --line-buffered W28V;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
+        CMDS="$(printf '%q ' "$CA" "~75" "service kill net_server" "~25" "$CB")"
+    fi
     echo "== phase $name ($(date +%T))"
     t0=$(date +%s)
     rm -f $D/vm-$name.log
-    chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $(printf '%q' "$C") > /tmp/$TAG/harness-$name.txt 2>&1"
-    cp $D/vm-$name.log "$OUT/vm-$name.log" 2>/dev/null
+    chroot $R /usr/local/bin/vmslot /bin/bash -c "$RUN $CMDS > /tmp/$TAG/harness-$name.txt 2>&1"
+    cp $D/vm-$name.log "$OUT/vm-$name.log" 2>/dev/null; cp $D/harness-$name.txt "$OUT/harness-$name.txt" 2>/dev/null
     for f in ovpn.log relay.log dns.log dns2.log; do [ -e $D/peer/$f ] && cp $D/peer/$f "$OUT/host-$name-$f"; done
     tr -d '\000\r' <"$OUT/vm-$name.log" | grep -a 'W28V' | grep -av 'grep --line-buffered W28V' | sed 's/.*W28V/W28V/' >"$OUT/vm-$name.txt"
     cat "$OUT/vm-$name.txt"
+    if [ "$phase" = nsrestart ]; then
+        # (the guest's checks only mean something if net-server really restarted)
+        for l in "Terminated process PID .* for service 'net_server'" "\[lx-net\] net-server restarted: the egress policy \(kill switch\) set again"; do
+            if tr -d '\000\r' <"$OUT/vm-$name.log" | grep -aqE "$l"; then r=PASS; else r=FAIL; fi
+            echo "W28V-HOST nsrestart $r log: $l" | tee -a "$OUT/vm-$name.txt"
+        done
+    fi
     echo "W28V-HOST phase $name took $(($(date +%s) - t0)) s" | tee -a "$OUT/vm-$name.txt"
     grep -aE 'CPU EXCEPTION|KERNEL PANIC' "$OUT/vm-$name.log" | head -3
 done

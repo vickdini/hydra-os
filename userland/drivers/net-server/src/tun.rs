@@ -166,6 +166,59 @@ pub enum Drop {
     Fragment,
 }
 
+/// Lowers the MSS option of TCP segment `l4` (a SYN) to `max`, its checksum adjusted (RFC
+/// 1624); whether it changed. Review 1, K6: a container's connection forwarded into a
+/// tunnel of a smaller MTU (a 1500-byte veth into a 1420-byte wg0) would send segments the
+/// tunnel drops; Linux setups clamp the MSS of forwarded SYNs the same way.
+pub fn clamp_mss(l4: &mut [u8], max: u16) -> bool {
+    if l4.len() < 20 || l4[13] & 0x02 == 0 {
+        return false;
+    }
+    let doff = (l4[12] >> 4) as usize * 4;
+    if doff < 20 || doff > l4.len() {
+        return false;
+    }
+    let mut i = 20;
+    while i < doff {
+        match l4[i] {
+            0 => break,
+            1 => i += 1,
+            kind => {
+                if i + 1 >= doff {
+                    break;
+                }
+                let len = l4[i + 1] as usize;
+                if len < 2 || i + len > doff {
+                    break;
+                }
+                if kind == 2 && len == 4 {
+                    let old = u16::from_be_bytes([l4[i + 2], l4[i + 3]]);
+                    if old <= max {
+                        return false;
+                    }
+                    l4[i + 2..i + 4].copy_from_slice(&max.to_be_bytes());
+                    let ck = u16::from_be_bytes([l4[16], l4[17]]);
+                    let mut s = (!ck) as u32 + (!old) as u32 + max as u32;
+                    s = (s & 0xFFFF) + (s >> 16);
+                    s = (s & 0xFFFF) + (s >> 16);
+                    l4[16..18].copy_from_slice(&(!(s as u16)).to_be_bytes());
+                    return true;
+                }
+                i += len;
+            }
+        }
+    }
+    false
+}
+
+/// A packet written into a tun/tap that must not enter the stack (review 1, K3): a source
+/// of the loopback, "this network" (0/8), multicast or the broadcast address, or a
+/// destination of the loopback or 0/8. (A VPN peer must not reach services bound to
+/// 127.0.0.1 — Tor's control port, CUPS — nor pose as the machine itself.)
+pub fn martian(src: [u8; 4], dst: [u8; 4]) -> bool {
+    src[0] == 127 || src[0] == 0 || src[0] >= 224 || dst[0] == 127 || dst[0] == 0
+}
+
 /// Parses IPv4 packet `p` (bytes past its total length are padding and go).
 pub fn parse_ipv4(p: &[u8]) -> Result<Ip4<'_>, Drop> {
     if p.is_empty() || p[0] >> 4 != 4 {

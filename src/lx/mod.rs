@@ -995,6 +995,20 @@ pub fn call_obj_node(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux
     c.ino = ino;
     c.fh_off = gen;
     c.svc = x.id as u32;
+    // w28-v review 1: an `ioctl` on a network service's object (a /dev/net/tun descriptor,
+    // a socket) carries the caller's network namespace and its capabilities over it, as
+    // the socket calls of `call` do (TUNSETIFF in `unshare -Urn`)
+    if nr == 16 && o.svc() == svc::host_of(LXS_NET) {
+        let net = crate::compat::linux::ns::net_id();
+        c.net_ns = net as u32;
+        if net != 0 {
+            let nc = crate::compat::linux::ns::net_caps_current();
+            if nc != 0 {
+                c.caps |= nc;
+                c.obj_flags |= LX_OBJ_FLAGS_NSCAPS;
+            }
+        }
+    }
     call_ident(x, c, false)
 }
 

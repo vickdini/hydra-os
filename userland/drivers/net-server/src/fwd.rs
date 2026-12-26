@@ -96,16 +96,16 @@ fn card_if(c: usize) -> If {
 /// routes first, as the stack's own path (`stack::send_ip_on`: `lookup_from`, `route_from`):
 /// with two cards, a packet leaves by the card its source address belongs to.
 fn route(dst: [u8; 4], oif: u32, src: [u8; 4]) -> Option<(If, Hop)> {
-    route_m(dst, oif, src, 0)
+    route_m(dst, oif, src, 0, None)
 }
 
 /// w28-v: [`route`] for a packet with mark `mark` (the routing rules; a socket bound to a
 /// virtual link leaves by it).
-fn route_m(dst: [u8; 4], oif: u32, src: [u8; 4], mark: u32) -> Option<(If, Hop)> {
+fn route_m(dst: [u8; 4], oif: u32, src: [u8; 4], mark: u32, l4: Option<(u8, u16)>) -> Option<(If, Hop)> {
     let ns = netns::cur();
     let link = match netns::bound_link(oif) {
         Some(b) => Some(b),
-        None => match netns::pick(dst, src, mark, None) {
+        None => match netns::pick(dst, src, mark, l4) {
             netns::Pick::Link(via, pns) => Some((via, pns)),
             netns::Pick::Refuse(_) => return None,
             netns::Pick::Card => None,
@@ -188,7 +188,9 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
         forget(&p);
         return;
     }
-    let Some((out_if, hop)) = route(p.dst, 0, p.src) else {
+    // (w28-v review 1, K8: with the packet's protocol and port, for the kill switch's allow
+    // list: a container reaches an allowed VPN server only on its port)
+    let Some((out_if, hop)) = route_m(p.dst, 0, p.src, 0, netns::l4_of(p.proto, &p.l4)) else {
         forget(&p);
         return;
     };
@@ -196,6 +198,16 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
     // where the translated packet is routed)
     p.ttl -= 1;
     p.oif = Some(out_if);
+    // (w28-v review 1, K6: a SYN into or out of a link of a smaller MTU, a tunnel, gets an
+    // MSS that fits it)
+    if p.proto == 6 {
+        let mtu_of = |i: u32| netns::NET.lock().links.get(&i).map(|l| l.mtu);
+        let into = if let Hop::Link { via, .. } = hop { mtu_of(via) } else { None };
+        let from = mtu_of(iif);
+        if let Some(m) = into.into_iter().chain(from).min().filter(|&m| (68..1500).contains(&m)) {
+            crate::tun::clamp_mss(&mut p.l4, (m - 40) as u16);
+        }
+    }
     if hooked(ns, |f| f.forward(&mut p, &StackEnv) && f.postrouting(&mut p, &StackEnv, now)) {
         let _ = transmit(&p, hop);
     }
@@ -217,7 +229,7 @@ pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: 
         return Ok(());
     }
     // w28-v: the kill switch, for a packet leaving by a card
-    let Some((out_if, hop)) = route_m(p.dst, oif, p.src, p.mark).filter(|(_, hop)| !matches!(hop, Hop::Card { .. } | Hop::CardDirect { .. }) || netns::card_ok(p.mark, p.dst, netns::l4_of(p.proto, &p.l4))) else {
+    let Some((out_if, hop)) = route_m(p.dst, oif, p.src, p.mark, None).filter(|(_, hop)| !matches!(hop, Hop::Card { .. } | Hop::CardDirect { .. }) || netns::card_ok(p.mark, p.dst, netns::l4_of(p.proto, &p.l4))) else {
         hooked(ns, |f| {
             f.forget(&p);
             true

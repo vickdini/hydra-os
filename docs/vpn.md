@@ -13,7 +13,7 @@ network card, and a **status check** shows the address and country that websites
 | policy routing (`ip rule`), tables | `net-server/src/policy.rs`, `vnet.rs` (`Route::table`), `netns.rs` (`pick`) |
 | kill switch / Tor egress policy | `net-server/src/egress.rs`, `MSG_NETS_EGRESS`; tool `userland/hydra-vpn/hydra-vpnctl.c` |
 | rtnetlink: rules, tables, tun links | `lx-net/src/rtrule.rs`, `rtroute.rs`, `rtnl.rs` |
-| user tools | `tools/vpn/`: `hydra-vpn`, `hydra-vpn-switch` (+ `.desktop`), `hydra-tor-ctl`, `resolvconf`, `openvpn-dns`, `install-vpn.sh` |
+| user tools | `tools/vpn/`: `hydra-vpn`, `hydra-vpn-switch` (+ `.desktop`), `hydra-tor-ctl`, `hydra-vpn-import` (config checks), `hydra-vpn-resolve` (server lookups), `resolvconf`, `openvpn-dns`, `install-vpn.sh` (+ `hydra-vpn-boot.service`, polkit rule) |
 | tests | `tests/host-w28-v` (host), `tests/linux/tun_test.c` (`esp/bin/tun_test.elf`), `tests/vpn/vm-vpn.sh` (VM, peers in WSL namespaces) |
 
 Messages (`src/ipc/protocol.rs`, w28-v block): `MSG_NETS_TUN_OPEN..TUN_INFO` 0x90A0-0x90A5,
@@ -102,8 +102,34 @@ tunnel are not affected. Replies of accepted TCP connections (SSH into the machi
   redirected like the others. The LAN (RFC 1918, link-local) is reached directly when allowed
   (default), so printers and SSH keep working.
 
-The policy lives in net-server only (not kept across a net-server restart: `hydra-vpn`
-applies it again at its next command; until then the restarted net-server lets traffic out).
+The LAN exception never covers DNS (ports 53 and 853 to a LAN address are refused while the
+kill switch is on), so names cannot leak to the router's resolver. `hydra-vpn`'s own lookups
+of VPN server names (`hydra-vpn-resolve`) use the mark `0x48595253` ("HYRS"), which the policy
+lets out for DNS only. When a VPN gives no DNS servers, `hydra-vpn` sets 1.1.1.1 and 9.9.9.9
+through the tunnel instead of the LAN resolver.
+
+**Failing closed.** net-server keeps the policy in memory, and lx-net keeps the last record it
+set: when the watchdog restarts net-server, lx-net replays its journal and sets the policy
+again before any new socket is used (log line `[lx-net] net-server restarted: the egress policy
+(kill switch) set again`). `hydra-vpn` checks every `hydra-vpnctl set`; when one fails, or a
+mode switch fails, it blocks the card (`fail_closed`) instead of leaving the old policy.
+Switching modes or starting a tunnel from a blocked state first sets a blocked policy that lets
+only the new servers out, then starts the tunnel. Tor mode always has the kill switch.
+
+**After a restart** the unit `hydra-vpn-boot.service` (`hydra-vpn boot`) restores the last
+choice: Off stays off; with the kill switch on (or Tor, or a blocked state) it blocks the card
+first, then connects again (6 tries, 20 s apart). The seconds of boot before the unit runs are
+not covered (net-server starts with no policy).
+
+**Other checks in net-server**: packets written to a tun device with a source or destination
+in 127/8 or 0/8 (or a multicast source) are dropped (no reaching local services through a
+tunnel); forwarded TCP SYNs into a link with an MTU under 1500 get their MSS clamped; GSO
+packets from a tun with a TCP or IP header shorter than 20 bytes are refused (`EMSGSIZE`). As
+on Linux, a user may make a tun in a network namespace of their own user namespace
+(`unshare -Urn`): an `ioctl` on a network service's object carries the caller's capabilities
+over its own namespace. Not done:
+replies from published container ports pass a kill switch only for LAN clients (would need
+connection tracking direction at route time; it fails closed).
 
 ## Using it
 
@@ -122,8 +148,17 @@ hydra-vpn off                                  # everything off
 The desktop switch is **Network Privacy (VPN / Tor)** in the application menu
 (`hydra-vpn-switch`, KDE dialogs): Off / Private VPN / Tor, the exit country (with the number
 of exit relays per country from Tor's consensus), the kill switch, and "Check my address".
-It runs `hydra-vpn` through pkexec; the polkit rule of `install-vpn.sh` lets the active local
-desktop user (group sudo) do so without a password.
+It runs `hydra-vpn` through pkexec. The polkit rule of `install-vpn.sh` lets the active local
+desktop user (group sudo) run a fixed list of commands without a password (status, off, down,
+Tor on/off/country, kill switch, `up` of an already kept configuration, credentials); anything
+else, imports in particular, asks for an administrator password.
+
+**Imports** (`hydra-vpn wg|openvpn import FILE`, `hydra-vpn-import`): the file is read as the
+calling user (pkexec's or sudo's caller, not root: it must be readable by you), referenced files (keys, certificates) are inlined, and only an
+allowlist of directives is kept: WireGuard `PreUp/PostUp/PreDown/PostDown` are refused;
+OpenVPN scripts, plugins, `up`/`down`, `management` and file paths other than inline blocks are
+refused, and `user`/`group`/`block-outside-dns` are commented out. `auth-user-pass` passwords are
+asked by the switch and kept as `NAME.auth` (mode 600).
 
 **Exit country.** `ExitNodes {cc}` + `StrictNodes 1` in Tor's configuration, applied by
 `SIGHUP` and `SIGNAL NEWNYM` (new circuits). It applies to normal sites only: they see an exit
@@ -198,7 +233,7 @@ another app through WireGuard, the rest direct). Nothing above assumes one globa
 - Host: `tests/host-w28-v` (framing, virtio headers, GSO cutting, tap ARP, the tun registry,
   rules incl. wg-quick's, tables, the egress policy, rule encodings).
 - VM: `tests/linux/tun_test.c` (esp/bin `tun_test.elf`, in `scratch/run_suite.py`) and
-  `tests/vpn/vm-vpn.sh [base] tun wg ovpn tor` (needs WSL as root; a WireGuard peer
+  `tests/vpn/vm-vpn.sh [base] tun sec wg ovpn tor switch nsrestart` (needs WSL as root; a WireGuard peer
   (kernel WireGuard) and an OpenVPN server in WSL network namespaces, removed afterwards;
   test keys per run, deleted with the run).
   Results 2026-12-26 (KVM VM, QEMU user network): tun_test 75/75; base 9/9; wg 29/29 (split
@@ -207,6 +242,16 @@ another app through WireGuard, the rest direct). Nothing above assumes one globa
   automap, UDP/IPv6 blocked; then the real Tor network through the VM's NAT: IsTor true,
   an .onion site answered, exit country de checked by check.torproject.org + GeoIP, "aq"
   gave the clear error).
+  Review 1 (2026-12-26, same VM): tun_test 80/80 (adds K3 martians, K1: a crafted GSO write
+  with TCP data offset 0 from `unshare -Urn` is refused with EMSGSIZE and lx-net lives);
+  sec 20/20 (hostile WireGuard/OpenVPN directives refused, imports read as the caller, the
+  polkit rule, the boot unit); wg 30/30 (+ K4: no UDP to the LAN resolver); ovpn 11/11;
+  tor 21/21 (+ K4; exit de checked against the request); switch 25/25 (armed/blocked,
+  marked resolver while blocked, blocked→OpenVPN→WireGuard→Tor→OpenVPN→Tor→WireGuard, Tor
+  forces the kill switch, failed switches fail closed, `hydra-vpn boot` restores WireGuard
+  with the kill switch and drops stale Firefox prefs); nsrestart 7/7 (kill switch set,
+  `service kill net_server`, the watchdog's restart, policy back and still blocking: log
+  lines checked by the host side).
 - Not tested in a VM: plasma-nm/NetworkManager import of WireGuard/OpenVPN profiles (hydra-nm
   has no VPN connection types yet; the desktop switch `hydra-vpn-switch` is the UI), Firefox
   itself in Tor mode (the prefs are written; checked on the NUC).

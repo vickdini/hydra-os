@@ -237,6 +237,25 @@ fn replay_if_due() {
         Err(ENETDOWN) => Err(true),
         _ => Ok(()),
     });
+    // w28-v (review 1, K5): the egress policy (kill switch, Tor mode) comes back before
+    // anything else is served: a restarted net-server starts without one
+    let done = done && {
+        let rec = EGRESS_REC.lock().clone();
+        match rec {
+            Some(r) => match egress_send(Some(&r)) {
+                Err(ENETDOWN) => false,
+                Err(e) => {
+                    hydra_rt::println!("[lx-net] net-server restarted: the egress policy was refused ({})", e);
+                    true
+                }
+                Ok(_) => {
+                    hydra_rt::println!("[lx-net] net-server restarted: the egress policy (kill switch) set again");
+                    true
+                }
+            },
+            None => true,
+        }
+    };
     if done {
         REPLAY.store(false, Ordering::Release);
         if !j.entries.is_empty() {
@@ -1319,6 +1338,19 @@ pub fn rule_change(ns: u32, rec: &[u8], add: bool) -> Result<(), i64> {
 
 /// The egress policy record (`set`: replaced by `rec` first).
 pub fn egress(set: Option<&[u8]>) -> Result<Vec<u8>, i64> {
+    replay_if_due();
+    let r = egress_send(set)?;
+    if set.is_some() {
+        // (review 1, K5: kept for a restarted net-server, as the journal's changes)
+        *EGRESS_REC.lock() = Some(r.clone());
+    }
+    Ok(r)
+}
+
+/// The last egress policy net-server took (its record as net-server answered it).
+static EGRESS_REC: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+fn egress_send(set: Option<&[u8]>) -> Result<Vec<u8>, i64> {
     base().ok_or(ENETDOWN)?;
     let reg = Region::take();
     if let Some(r) = set {

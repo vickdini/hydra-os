@@ -1,0 +1,132 @@
+#!/usr/bin/python3
+"""hydra-vpn-resolve (w28-v review 1; docs/vpn.md): the IPv4 addresses of a VPN server's
+name, asked of the network's own DNS server (the one before any VPN or Tor), from a socket
+with hydra-vpn's resolver mark: the kill switch lets that mark out (only root can set a
+mark), so a VPN can be chosen while everything else is blocked, without letting other
+programs' DNS out. Used by hydra-vpn only.
+
+    hydra-vpn-resolve NAME      the addresses, one per line (exit 1: none)
+
+/etc/hosts first; then the servers: /var/lib/hydra-vpn/resolv.conf.orig (the file before a VPN's DNS replaced it),
+else /etc/resolv.conf; loopback servers (Tor's DNSPort) are skipped; 1.1.1.1 last.
+"""
+import ipaddress
+import os
+import random
+import socket
+import struct
+import sys
+
+MARK = 0x48595253  # "HYRS": hydra-vpn's resolver (tools/vpn/hydra-vpn RESOLVE_MARK)
+SO_MARK = 36
+
+
+def servers():
+    out = []
+    for f in ("/var/lib/hydra-vpn/resolv.conf.orig", "/etc/resolv.conf"):
+        try:
+            with open(f) as h:
+                for l in h:
+                    w = l.split()
+                    if len(w) >= 2 and w[0] == "nameserver":
+                        try:
+                            a = ipaddress.IPv4Address(w[1])
+                        except ValueError:
+                            continue
+                        if not a.is_loopback and str(a) not in out:
+                            out.append(str(a))
+        except OSError:
+            continue
+        if out:
+            break
+    if "1.1.1.1" not in out:
+        out.append("1.1.1.1")
+    return out
+
+
+def query(name, server):
+    qid = random.randrange(65536)
+    q = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+    for p in name.rstrip(".").split("."):
+        if not p or len(p) > 63:
+            return []
+        q += bytes([len(p)]) + p.encode("idna")
+    q += b"\0" + struct.pack(">HH", 1, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, SO_MARK, MARK)
+    except OSError:
+        pass  # (not root, or not Hydra: an ordinary query)
+    s.settimeout(3)
+    try:
+        s.sendto(q, (server, 53))
+        r, _ = s.recvfrom(4096)
+    except OSError:
+        return []
+    finally:
+        s.close()
+    if len(r) < 12 or struct.unpack(">H", r[:2])[0] != qid:
+        return []
+    qd, an = struct.unpack(">HH", r[4:8])
+    i = 12
+
+    def skip_name(i):
+        while i < len(r):
+            n = r[i]
+            if n == 0:
+                return i + 1
+            if n & 0xC0 == 0xC0:
+                return i + 2
+            i += n + 1
+        return len(r)
+
+    for _ in range(qd):
+        i = skip_name(i) + 4
+    out = []
+    for _ in range(an):
+        i = skip_name(i)
+        if i + 10 > len(r):
+            break
+        t, c, _ttl, ln = struct.unpack(">HHIH", r[i:i + 10])
+        i += 10
+        if t == 1 and c == 1 and ln == 4:
+            out.append(socket.inet_ntoa(r[i:i + 4]))
+        i += ln
+    return out
+
+
+def main(a):
+    if len(a) != 1:
+        print(__doc__, file=sys.stderr)
+        return 2
+    name = a[0]
+    try:
+        ipaddress.IPv4Address(name)
+        print(name)
+        return 0
+    except ValueError:
+        pass
+    # /etc/hosts first, as the system's resolver
+    try:
+        with open("/etc/hosts") as h:
+            for l in h:
+                w = l.split("#", 1)[0].split()
+                if len(w) >= 2 and name.lower() in (x.lower() for x in w[1:]):
+                    try:
+                        ipaddress.IPv4Address(w[0])
+                        print(w[0])
+                        return 0
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    for s in servers():
+        got = query(name, s)
+        if got:
+            print("\n".join(dict.fromkeys(got)))
+            return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

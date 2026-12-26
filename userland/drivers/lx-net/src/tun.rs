@@ -89,9 +89,6 @@ const IFF_VNET_HDR: u32 = 0x4000;
 const IFF_TUN_EXCL: u32 = 0x8000;
 const FEATURES: u32 = IFF_TUN | IFF_TAP | IFF_NO_PI | IFF_ONE_QUEUE | IFF_VNET_HDR | IFF_TUN_EXCL | IFF_NO_CARRIER;
 
-/// Packets taken ahead from net-server and kept here at most.
-const AHEAD_MAX: usize = 256;
-
 /// One open `/dev/net/tun`.
 struct Tun {
     /// The network namespace of the opener.
@@ -229,7 +226,7 @@ fn write(t: &Arc<YLock<Tun>>, d: &[u8], asked: usize) -> i64 {
             let s = t.lock();
             (if s.flags & IFF_VNET_HDR != 0 { s.vnet_sz as usize } else { 0 }, s.flags & IFF_NO_PI != 0)
         };
-        let Some((a, b)) = split_gso(d, vnet, if no_pi { 0 } else { 4 }, crate::netc::REGION) else { return EMSGSIZE };
+        let Some((a, b)) = crate::gso::split_gso(d, vnet, if no_pi { 0 } else { 4 }, crate::netc::REGION) else { return EMSGSIZE };
         return match crate::netc::tun_send(h, &a).and_then(|_| crate::netc::tun_send(h, &b)) {
             Ok(_) => d.len() as i64,
             Err(e) => e,
@@ -239,55 +236,6 @@ fn write(t: &Arc<YLock<Tun>>, d: &[u8], asked: usize) -> i64 {
         Ok(n) => n as i64,
         Err(e) => e,
     }
-}
-
-/// Cuts a TCP/IPv4 GSO write `d` (`pi` bytes of packet information, a `vnet`-byte
-/// virtio-net header, the IPv4 and TCP headers, the data) into two GSO writes each at most
-/// `max` bytes, at a multiple of the segment size: the second's sequence number moved on,
-/// FIN and PSH only on the second. `None` if it is not one.
-pub fn split_gso(d: &[u8], vnet: usize, pi: usize, max: usize) -> Option<(Vec<u8>, Vec<u8>)> {
-    if vnet < 10 || d.len() < pi + vnet + 40 {
-        return None;
-    }
-    let h = &d[pi..pi + vnet];
-    if h[1] & 0x7F != 1 {
-        return None; // (only VIRTIO_NET_HDR_GSO_TCPV4)
-    }
-    let mss = u16::from_le_bytes([h[4], h[5]]) as usize;
-    let l3 = pi + vnet;
-    let ip = &d[l3..];
-    if ip[0] >> 4 != 4 || ip[9] != 6 || mss == 0 {
-        return None;
-    }
-    let ihl = (ip[0] & 0xF) as usize * 4;
-    let doff = (*ip.get(ihl + 12)? >> 4) as usize * 4;
-    let hdrs = l3 + ihl + doff;
-    if d.len() < hdrs || max <= hdrs + mss {
-        return None;
-    }
-    let k = ((max - hdrs) / mss) * mss;
-    if k == 0 || hdrs + k >= d.len() {
-        return None;
-    }
-    let mut a = d[..hdrs + k].to_vec();
-    let mut b = d[..hdrs].to_vec();
-    b.extend_from_slice(&d[hdrs + k..]);
-    if b.len() > max {
-        return None;
-    }
-    for (p, first) in [(&mut a, true), (&mut b, false)] {
-        let len = (p.len() - l3) as u16;
-        p[l3 + 2..l3 + 4].copy_from_slice(&len.to_be_bytes());
-        let t = l3 + ihl;
-        if first {
-            p[t + 13] &= !(0x01 | 0x08);
-        } else {
-            let seq = u32::from_be_bytes([p[t + 4], p[t + 5], p[t + 6], p[t + 7]]).wrapping_add(k as u32);
-            p[t + 4..t + 8].copy_from_slice(&seq.to_be_bytes());
-            p[t + 13] &= !0x80; // CWR
-        }
-    }
-    Some((a, b))
 }
 
 /// `read`/`readv`: one packet (cut to the buffer, as Linux's tun), waiting for one unless
@@ -302,7 +250,9 @@ fn read(cx: &Cx, t: &Arc<YLock<Tun>>, prog: &mut Prog) -> Out {
     if s.ahead.is_empty() {
         let snap = crate::netc::word_raw(h);
         match crate::netc::tun_recv(h) {
-            Ok(v) => s.ahead.extend(v.into_iter().take(AHEAD_MAX)),
+            // (review 1, K2: all of the batch net-server took off its queue; a batch is
+            // bounded there, and the next is asked for only once these are read)
+            Ok(v) => s.ahead.extend(v),
             Err(e) => return Out::Done(e),
         }
         if s.ahead.is_empty() {
@@ -397,13 +347,17 @@ fn ioctl(cx: &Cx, t: &Arc<YLock<Tun>>, cmd: u64, arg: u64) -> i64 {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            if v < 10 {
+            // (review 1, K10: kept only once net-server took it; the same bounds before
+            // attaching)
+            if !(10..=128).contains(&v) {
                 return EINVAL;
             }
-            t.lock().vnet_sz = v;
             if let Ok(h) = handle(&t.lock()) {
-                return crate::netc::tun_set(h, NETS_TUN_VNETHDR, v as u64).map_or_else(|e| e, |()| 0);
+                if let Err(e) = crate::netc::tun_set(h, NETS_TUN_VNETHDR, v as u64) {
+                    return e;
+                }
             }
+            t.lock().vnet_sz = v;
             return 0;
         }
         TUNSETVNETLE => return int_at(cx, arg).map_or_else(|e| e, |v| if v != 0 { 0 } else { EINVAL }),
@@ -538,9 +492,16 @@ fn view() -> View {
             return v;
         }
     }
-    let v = crate::netc::egress(None).map(|r| view_of(&r)).unwrap_or_default();
-    *VIEW.lock() = Some((v, g));
-    v
+    // (review 1, K5: a failed read is not cached, and keeps the last policy known: Tor mode
+    // goes on redirecting until net-server answers)
+    match crate::netc::egress(None) {
+        Ok(r) => {
+            let v = view_of(&r);
+            *VIEW.lock() = Some((v, crate::netc::gen()));
+            v
+        }
+        Err(_) => VIEW.lock().map(|(v, _)| v).unwrap_or_default(),
+    }
 }
 
 /// `HYDRA_TUNSETEGRESS` / `HYDRA_TUNGETEGRESS`: root of the first namespace only.

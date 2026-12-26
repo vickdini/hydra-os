@@ -7,18 +7,25 @@
 #   resolvconf -d IFACE [-f]                                  (remove IFACE's)
 #   resolvconf -l [IFACE]                                     (list)
 #   resolvconf -u                                             (rewrite)
+#
+# The entries live in /run/hydra-vpn/resolv (gone with their tunnels); the earlier file is
+# kept in /var/lib/hydra-vpn (review 1: kept across a restart, so the boot of hydra-vpn
+# puts it back if the machine went down with a VPN's DNS in /etc/resolv.conf).
 set -u
 DIR=/run/hydra-vpn/resolv
-SAVE=/run/hydra-vpn/resolv.conf.orig
+SAVE=/var/lib/hydra-vpn/resolv.conf.orig
 RESOLV=/etc/resolv.conf
-mkdir -p "$DIR"
+mkdir -p "$DIR" "${SAVE%/*}"
 write() {
     local f files=("$DIR"/*)
     if [ ! -e "${files[0]}" ]; then
         if [ -e "$SAVE" ]; then cat "$SAVE" > "$RESOLV" && rm -f "$SAVE"; fi
         return 0
     fi
-    [ -e "$SAVE" ] || cp -p "$RESOLV" "$SAVE" 2>/dev/null || : > "$SAVE"
+    # (review 1: never a file this script wrote itself as "the earlier one")
+    if [ ! -e "$SAVE" ] && ! head -1 "$RESOLV" 2>/dev/null | grep -q "^# Written by Hydra's resolvconf"; then
+        cp -p "$RESOLV" "$SAVE" 2>/dev/null || : > "$SAVE"
+    fi
     {
         echo "# Written by Hydra's resolvconf for ${files[*]##*/} (the VPN's DNS; the earlier file comes back when it goes)"
         for f in "${files[@]}"; do grep -E '^(nameserver|search|domain|options)[[:space:]]' "$f"; done

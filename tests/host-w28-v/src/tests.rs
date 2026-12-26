@@ -449,7 +449,8 @@ fn egress_policy_kill_switch() {
     // an accepted connection's replies (SSH in from anywhere) pass
     assert!(e.card_ok(INBOUND_MARK, [198, 51, 100, 9], 6, 50000));
     e.flags |= F_ALLOW_LAN;
-    assert!(e.card_ok(0, [192, 168, 1, 1], 17, 53));
+    assert!(e.card_ok(0, [192, 168, 1, 1], 17, 123));
+    assert!(!e.card_ok(0, [192, 168, 1, 1], 17, 53), "review 1, K4: no DNS to the LAN while on");
     assert!(e.card_ok(0, [10, 1, 1, 1], 6, 22));
     assert!(!e.card_ok(0, [100, 64, 0, 1], 6, 22), "CGNAT is not the LAN");
     // off: everything
@@ -476,4 +477,132 @@ fn egress_policy_kill_switch() {
     let mut b = e.bytes();
     b[4] = 9;
     assert_eq!(Egress::parse(&b), Err(EINVAL));
+}
+
+// ---- review 1 regressions ----
+
+/// A GSO TCP/IPv4 write of `len` data bytes after a 10-byte virtio header.
+fn gso_write(data_len: usize) -> Vec<u8> {
+    let data = vec![7u8; data_len];
+    let p = tcp_packet(A, B, 1, 0x10, &data);
+    let mut f = vec![VNET_F_NEEDS_CSUM, GSO_TCPV4];
+    f.extend_from_slice(&40u16.to_le_bytes());
+    f.extend_from_slice(&1400u16.to_le_bytes());
+    f.extend_from_slice(&20u16.to_le_bytes());
+    f.extend_from_slice(&16u16.to_le_bytes());
+    f.extend_from_slice(&p);
+    f
+}
+
+#[test]
+fn k1_split_gso_refuses_short_headers_without_panicking() {
+    let max = 61440;
+    let good = gso_write(64000);
+    let (a, b) = crate::gso::split_gso(&good, 10, 0, max).expect("a real GSO write is cut");
+    assert!(a.len() <= max && b.len() <= max);
+    // TCP data offset 0 and 1..4 words, IPv4 header length 0..4 words: None, no panic
+    for doff in 0u8..5 {
+        let mut f = good.clone();
+        f[10 + 20 + 12] = doff << 4;
+        assert!(crate::gso::split_gso(&f, 10, 0, max).is_none(), "doff {doff}");
+    }
+    for ihl in 0u8..5 {
+        let mut f = good.clone();
+        f[10] = 0x40 | ihl;
+        assert!(crate::gso::split_gso(&f, 10, 0, max).is_none(), "ihl {ihl}");
+    }
+    // the attack of review 1: segment size 1, one byte past the window, data offset 0 (the
+    // second half one byte past the headers: its TCP fields were out of bounds)
+    let mut f = vec![0u8; 61441];
+    f[0] = VNET_F_NEEDS_CSUM;
+    f[1] = GSO_TCPV4;
+    f[4] = 1;
+    f[10] = 0x45;
+    f[10 + 9] = 6;
+    assert!(crate::gso::split_gso(&f, 10, 0, max).is_none());
+    f[10 + 20 + 12] = 5 << 4; // a real header: cut, in bounds
+    let (a, b) = crate::gso::split_gso(&f, 10, 0, max).expect("cut");
+    assert_eq!(a.len() + b.len() - 50, f.len());
+    // a short buffer with a large header length claimed
+    let mut f = good[..10 + 60].to_vec();
+    f[10] = 0x4F;
+    assert!(crate::gso::split_gso(&f, 10, 0, 50).is_none());
+}
+
+#[test]
+fn k3_martians_from_a_tunnel() {
+    let peer = [10, 66, 0, 1];
+    let me = [10, 66, 0, 2];
+    assert!(!martian(peer, me));
+    assert!(!martian([203, 0, 113, 80], [10, 66, 0, 2]));
+    assert!(martian(peer, [127, 0, 0, 1]), "to the loopback");
+    assert!(martian(peer, [127, 9, 9, 9]));
+    assert!(martian([127, 0, 0, 1], me), "from the loopback");
+    assert!(martian([0, 0, 0, 0], me));
+    assert!(martian([224, 0, 0, 1], me), "from a group");
+    assert!(martian([255, 255, 255, 255], me));
+    assert!(martian(peer, [0, 1, 2, 3]));
+}
+
+#[test]
+fn k4_no_dns_to_the_lan_while_on() {
+    let e = Egress { mode: MODE_VPN, flags: F_KILLSWITCH | F_ALLOW_LAN, marks: vec![51820], ..Default::default() };
+    let router = [192, 168, 1, 1];
+    assert!(e.card_ok(0, router, 6, 22), "SSH to the LAN");
+    assert!(e.card_ok(0, router, 6, 631), "printing");
+    assert!(!e.card_ok(0, router, 17, 53), "DNS to the router");
+    assert!(!e.card_ok(0, router, 6, 53));
+    assert!(!e.card_ok(0, router, 6, 853), "DNS over TLS");
+    assert!(e.card_ok(0, router, 0, 0), "port not known yet: checked per packet");
+    // the marked sockets (hydra-vpn's own resolver, wireguard-go) still may
+    assert!(e.card_ok(51820, router, 17, 53));
+    // a Tor-mode LAN exception likewise
+    let t = Egress { mode: MODE_TOR, flags: F_KILLSWITCH | F_ALLOW_LAN, tor_uid: 120, trans_port: 9040, dns_port: 53, marks: vec![TOR_MARK], ..Default::default() };
+    assert!(!t.card_ok(0, [10, 0, 0, 1], 17, 53));
+    assert!(t.card_ok(TOR_MARK, [10, 0, 0, 1], 17, 53));
+    // off: anything
+    let off = Egress { mode: MODE_VPN, flags: F_ALLOW_LAN, ..Default::default() };
+    assert!(off.card_ok(0, router, 17, 53));
+}
+
+#[test]
+fn k7_lan_only_ipv6_follows_the_lan_rule() {
+    let allow = Egress { mode: MODE_VPN, flags: F_KILLSWITCH | F_ALLOW_LAN, ..Default::default() };
+    let block = Egress { mode: MODE_VPN, flags: F_KILLSWITCH, marks: vec![51820], ..Default::default() };
+    assert!(allow.lan_ok(0));
+    assert!(!block.lan_ok(0));
+    assert!(block.lan_ok(51820));
+    assert!(block.lan_ok(INBOUND_MARK));
+    let off = Egress::default();
+    assert!(off.lan_ok(0));
+    // with --block-lan, a multicast group by the card is refused too
+    assert!(!block.card_ok(0, [224, 0, 0, 251], 17, 5353));
+    assert!(allow.card_ok(0, [224, 0, 0, 251], 17, 5353));
+}
+
+#[test]
+fn k6_mss_of_a_forwarded_syn_is_clamped() {
+    // a SYN with MSS 1460 (option kind 2, length 4) then NOP NOP SACK-permitted
+    let mut t = vec![0u8; 28];
+    t[0..2].copy_from_slice(&40000u16.to_be_bytes());
+    t[2..4].copy_from_slice(&80u16.to_be_bytes());
+    t[12] = 7 << 4;
+    t[13] = 0x02;
+    t[20..24].copy_from_slice(&[2, 4, 0x05, 0xB4]);
+    t[24..28].copy_from_slice(&[1, 1, 4, 2]);
+    let c = !fold(sum(pseudo(A, B, 6, t.len()), &t));
+    t[16..18].copy_from_slice(&c.to_be_bytes());
+    let mut s = t.clone();
+    assert!(clamp_mss(&mut s, 1380));
+    assert_eq!(u16::from_be_bytes([s[22], s[23]]), 1380);
+    assert_eq!(fold(sum(pseudo(A, B, 6, s.len()), &s)), 0xFFFF, "checksum still right");
+    // not lowered when already small enough; not a SYN: left alone
+    assert!(!clamp_mss(&mut s, 1400));
+    let mut ack = t.clone();
+    ack[13] = 0x10;
+    assert!(!clamp_mss(&mut ack, 1000));
+    // a bad option length does not run off the header
+    let mut bad = t.clone();
+    bad[21] = 40;
+    assert!(!clamp_mss(&mut bad, 1000));
 }

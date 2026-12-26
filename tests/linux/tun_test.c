@@ -512,6 +512,85 @@ static void netns(void) {
     check(WIFEXITED(st) && WEXITSTATUS(st) == 0, what);
 }
 
+/* Review 1: a VPN peer cannot reach the loopback (K3); a crafted GSO write by an
+ * unprivileged user's namespace does not take lx-net down (K1). */
+static void hardening(void) {
+    const uint8_t me[4] = {10, 207, 0, 1}, peer[4] = {10, 207, 0, 2}, lo[4] = {127, 0, 0, 1};
+    int fd = tun_open("thard0", IFF_TUN | IFF_NO_PI, 0);
+    check(fd >= 0 && sh("ip addr add 10.207.0.1/24 dev thard0 && ip link set thard0 up") == 0, "thard0 up");
+    set_nonblock(fd, 1);
+    int one = 1;
+    int l1 = socket(AF_INET, SOCK_STREAM, 0), l2 = socket(AF_INET, SOCK_STREAM, 0);
+    setsockopt(l1, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(l2, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in a1 = {AF_INET, htons(8099)}, a2 = {AF_INET, htons(8098)};
+    a1.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(l1, (void *)&a1, sizeof a1);
+    bind(l2, (void *)&a2, sizeof a2);
+    listen(l1, 4);
+    listen(l2, 4);
+    static uint8_t buf[70000], pk[2048];
+    size_t pl = tcp4(pk, peer, lo, 41000, 8099, 5000, 0, 0x02, 0, 0, 1);
+    write(fd, pk, pl);
+    check(read_for(fd, buf, sizeof buf, 6, 41000, 0, 1000) == 0, "K3: a SYN from the tunnel to 127.0.0.1:8099 gets no answer");
+    pl = tcp4(pk, lo, me, 41001, 8098, 5000, 0, 0x02, 0, 0, 1);
+    write(fd, pk, pl);
+    check(read_for(fd, buf, sizeof buf, 6, 41001, 0, 1000) == 0, "K3: a SYN from the tunnel with source 127.0.0.1 is dropped");
+    pl = tcp4(pk, peer, me, 41002, 8098, 5000, 0, 0x02, 0, 0, 1);
+    write(fd, pk, pl);
+    check(read_for(fd, buf, sizeof buf, 6, 41002, 0, 2000) > 0, "K3: the same SYN to the tunnel's own address is answered");
+    close(l1);
+    close(l2);
+    close(fd);
+    /* K1 */
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(10);
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) _exit(11);
+        /* as unshare -Urn: root in the new user namespace is the caller */
+        static const char *maps[3][2] = {{"/proc/self/setgroups", "deny"}, {"/proc/self/uid_map", "0 65534 1"}, {"/proc/self/gid_map", "0 65534 1"}};
+        for (int i = 0; i < 3; i++) {
+            int m = open(maps[i][0], O_WRONLY);
+            if (m < 0 || write(m, maps[i][1], strlen(maps[i][1])) < 0) printf("  child: %s: %s\n", maps[i][0], strerror(errno));
+            if (m >= 0) close(m);
+        }
+        int t = tun_open("tk1", IFF_TUN | IFF_NO_PI | IFF_VNET_HDR, 0);
+        if (t < 0) { printf("  child: tun_open: %s\n", strerror(-t)); fflush(stdout); _exit(12); }
+        ioctl(t, TUNSETOFFLOAD, TUN_F_CSUM | TUN_F_TSO4);
+        /* up by SIOCSIFFLAGS (no exec: the capabilities of this process are what counts) */
+        int sk = socket(AF_INET, SOCK_DGRAM, 0);
+        struct ifreq ur;
+        memset(&ur, 0, sizeof ur);
+        strcpy(ur.ifr_name, "tk1");
+        ur.ifr_flags = IFF_UP;
+        if (sk < 0 || ioctl(sk, SIOCSIFFLAGS, &ur) != 0) { printf("  child: SIOCSIFFLAGS: %s\n", strerror(errno)); fflush(stdout); _exit(13); }
+        close(sk);
+        if (system("grep CapEff /proc/self/status; ip link set tk1 up && echo '  child: ip link set up (after exec): ok'") != 0) printf("  child: note: ip link set up after exec refused\n");
+        static uint8_t g[66000];
+        memset(g, 0, sizeof g);
+        g[0] = 1;  /* NEEDS_CSUM */
+        g[1] = 1;  /* GSO TCPV4 */
+        g[4] = 1; g[5] = 0;  /* gso_size 1: the second half 1 byte past the headers */
+        uint8_t *ip = g + 10;
+        ip[0] = 0x45; ip[9] = 6;
+        ip[2] = 0xff; ip[3] = 0xff;
+        ip[12] = 10; ip[15] = 1; ip[16] = 10; ip[19] = 2;
+        ip[20 + 12] = 0;  /* TCP data offset 0 */
+        ssize_t w = write(t, g, 61441);  /* one past the window to net-server */
+        printf("  child: the crafted write -> %zd (%s)\n", w, w < 0 ? strerror(errno) : "taken");
+        fflush(stdout);
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    printf("  child exit %d (0 ok, 10 setuid, 11 unshare, 12 open, 13 ip)\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    usleep(300000);
+    int f = open("/dev/net/tun", O_RDWR);
+    unsigned feat = 0;
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0 && f >= 0 && ioctl(f, TUNGETFEATURES, &feat) == 0, "K1: after a crafted GSO write (TCP data offset 0) from a user's namespace, lx-net still answers");
+    if (f >= 0) close(f);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IOLBF, 0);
     if (geteuid() != 0) {
@@ -524,6 +603,7 @@ int main(int argc, char **argv) {
     tap();
     policy();
     netns();
+    hardening();
     printf("tun_test: %d passed, %d failed\n", passed, failed);
     return failed != 0;
 }

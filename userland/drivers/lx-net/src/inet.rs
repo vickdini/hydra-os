@@ -1503,6 +1503,9 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
                     };
                     match stack::route_get_m(s.ns, ip, dev, [0; 4], mark_of(&s)) { // (w28-v: the mark)
                         Ok(r) => s.route.conn_src = r.src,
+                        // (w28-v review 1, K11: the kill switch refuses the sends, not the
+                        // connect, as Linux's nftables reject does)
+                        Err(-1) => {}
                         Err(e) if e != stack::ENETDOWN => return Out::Done(e),
                         Err(_) => {}
                     }

@@ -62,6 +62,7 @@ mod pktfmt; // wave15 GE
 mod socket;
 mod sockkept;
 mod sockopt;
+mod gso;
 mod tun; // w28-v: /dev/net/tun, the VPN modes' egress policy
 
 use alloc::vec::Vec;

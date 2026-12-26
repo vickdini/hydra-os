@@ -1526,3 +1526,14 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
   `scratch/run_suite.py` (not in git) gets the `tun_test` line (in the report).
 - Install-side: `tools/vpn/install-vpn.sh` (packages wireguard-tools wireguard-go openvpn tor
   tor-geoipdb; tools to /usr/local; polkit rule), `tools/vpn/nuc-install-vpn.sh HOST`.
+- Review 1: `src/lx/mod.rs` `call_obj_node` (an `ioctl` on a network service's object carries
+  the caller's net namespace and its capabilities over it, `LX_OBJ_FLAGS_NSCAPS`: TUNSETIFF in
+  `unshare -Urn`). lx-net: new `gso.rs` (split_gso with header-length checks), netc.rs (the
+  egress record kept and set again after a net-server restart), tun.rs, inet.rs (UDP connect
+  under the kill switch). net-server: egress.rs (no LAN DNS, `lan_ok`), tun.rs (`martian`,
+  `clamp_mss`), netns.rs (martians dropped from tuns, RULES reaped), mcnet.rs (multicast under
+  the policy), fwd.rs (proto/port of forwarded packets, MSS clamp). Install-side: new
+  `tools/vpn/hydra-vpn-import`, `hydra-vpn-resolve` (mark 0x48595253), the unit
+  `hydra-vpn-boot.service` (recorded after the unit baseline), a narrower polkit rule
+  (passwordless only for a fixed command list; imports need an administrator),
+  `/var/lib/hydra-vpn` (700).
