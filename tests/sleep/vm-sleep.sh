@@ -357,21 +357,29 @@ for mode in "$@"; do
     w28net)
         shell_boot w28net "--nic ${NIC:-e1000}" || continue
         # (a) the stall
-        # (review 1: the Linux programs run for 25 s, through the sleep; the loop's file says so)
-        step "linux chroot /ubuntu /usr/bin/bash -c 'rm -f /tmp/w28loop; (e=\$((\$(date +%s)+25)); while [ \$(date +%s) -lt \$e ]; do ip -o link >/dev/null 2>&1; cat /proc/net/dev >/dev/null; date +%s >>/tmp/w28loop; done &) ; (timeout 8 ping -q -i 0.2 10.0.2.2 >/dev/null 2>&1 &)'" "~2" >/dev/null
+        # (review 1: the Linux programs run for 25 s, through the sleep; the loop's file says so.
+        # It is in /dev/shm: on the pool its writes made zfs-server write to the disk while the
+        # disk driver was in its 4 s suspend, a disk stall, not the network's)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'rm -f /dev/shm/w28loop; (e=\$((\$(date +%s)+25)); while [ \$(date +%s) -lt \$e ]; do ip -o link >/dev/null 2>&1; cat /proc/net/dev >/dev/null; date +%s >>/dev/shm/w28loop; done &) ; (timeout 8 ping -q -i 0.2 10.0.2.2 >/dev/null 2>&1 &)'" "~2" >/dev/null
         m=$(size)
         CLOCKCHECK=0 shell_cycle 1 "slowsuspend=ahci_driver:4000"
         sleep 15
-        step "linux chroot /ubuntu /usr/bin/bash -c 'echo W28LOOP=\$(( \$(tail -1 /tmp/w28loop) - \$(head -1 /tmp/w28loop) ))s,\$(wc -l </tmp/w28loop)'" >/dev/null
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo W28LOOP=\$(( \$(tail -1 /dev/shm/w28loop) - \$(head -1 /dev/shm/w28loop) ))s,\$(wc -l </dev/shm/w28loop)'" >/dev/null
         since $m | grep -a 'suspend [a-z_]*: \|hand-off call to\|inside a hand-off\|no reply (cpu\|\[handoff\] expired\|answered EAGAIN' | sed 's/.*\(\[sleep\]\|\[service\]\|\[handoff\]\|\[wifi\]\|\[usbnet\]\|\[bt\]\)/\1/' | head -24 | tee -a $SUMMARY
         loop=$(since $m | grep -a 'W28LOOP=[0-9]' | grep -av echo | tail -1 | sed 's/.*W28LOOP=//')
         W "  the Linux loop ran ${loop:-?} (seconds, rounds)"
-        if since $m | grep -aqE '\[handoff\] expired|inside a hand-off|took [0-9]{4,} ms|no reply \(.*Handoff\)' || since $m | grep -aqE 'suspend ahci_driver: Suspended \(([6-9][0-9]{3}|[0-9]{5,}) ms'; then
+        # (a disk write after the sleep's pool commit waits on the suspending AHCI driver: a
+        # disk-path stall, reported apart; the network's calls are endpoints 0x22 0x28 0x2e
+        # 0x38 0x39 0x3a)
+        held=$(since $m | grep -aE '\[handoff\] expired|inside a hand-off|took [0-9]{4,} ms|no reply \(.*Handoff\)')
+        netheld=$(echo "$held" | grep -avE '(hand-off call to|endpoint) 0x2[01]\b' | grep -a .)
+        if [ -n "$netheld" ] || since $m | grep -aqE 'suspend ahci_driver: Suspended \(([6-9][0-9]{3}|[0-9]{5,}) ms'; then
             W "w28net stall: FAIL (a call to the suspended network driver held the system)"
         elif ! since $m | grep -aqE 'suspend ahci_driver: Suspended \((4[0-9]{3}|5[0-9]{3}) ms' || [ "${loop%%s*}" -lt 15 ] 2>/dev/null || [ -z "$loop" ]; then
             W "w28net stall: FAIL (the test did not happen: no 4 s disk suspend, or the Linux programs did not run through the sleep)"
         else
-            W "w28net stall: PASS (no call to a suspended driver held the system)"
+            W "w28net stall: PASS (no call to a suspended network driver held the system)"
+            [ -n "$held" ] && W "  NOTE: a disk call waited for the suspending disk driver (not the network's; see the lines above)"
         fi
         # (b) the dead receive path on an idle machine (review 1): nothing from Linux after the
         # wake; net-server's wake probe (ARP for the gateway) gives the watchdog its frames
@@ -396,6 +404,7 @@ for mode in "$@"; do
         # (review 1: every child must still be alive after the second wake: killed after it)
         m2=$(size)
         step "linux chroot /ubuntu /usr/bin/bash -c 'echo KWEARLY=\$(grep -c -e \": ok\" -e \"FAIL (\" /tmp/kwh.out)'" >/dev/null
+        wait_log 'KWEARLY=[0-9]' 30 $m2
         early=$(since $m2 | grep -a 'KWEARLY=[0-9]' | grep -av echo | tail -1 | sed 's/.*KWEARLY=//')
         W "  cases over before the second wake was done: ${early:-?}"
         sleep ${HOLD:-70}

@@ -66,9 +66,22 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   card's requests have no deadline either). A worker holding a lock across a call is
   another possibility. The machine was running again by then, so no suspended driver was
   involved. No deadlines were added here: every lx-net request goes through that one
-  `request()`, and lx-net is shared code. Next time, the supervisor's restart line plus
-  `[handoff] slow call` (the kernel's task dump after 30 s, if a call lasts that long) are
-  the evidence to keep. Evidence: `scratch/w28/w28net-after-1.log` (not in git).
+  `request()`, and lx-net is shared code. Instead the supervisor now writes the kernel's task
+  dump before it restarts a service that stopped answering (`[supervisor] the tasks before
+  the restart of endpoint 0x2e:`, then `[tasks] id state ... syscall ...` with each task's
+  pending call; the first 3 times per boot), so a repeat shows where lx-net waited. (The 5 s
+  calls were too short for the `[handoff] slow call` dump, which comes only for calls with
+  deadlines over 30 s.) Evidence: `scratch/w28/w28net-after-1.log` (not in git).
+- Review 1 runs (the Linux programs now run 25 s, through the whole sleep; two runs): no
+  network call held anything. A different stall showed up in both: a disk write after the
+  sleep's pool commit (`hand-off call to 0x21 (label 0x2002) by task 7 took 3480 ms`, `task
+  3 (endpoint 0x21) waits for the wake inside a hand-off call`). zfs-server keeps committing
+  while the machine is suspending (the running programs change files, e.g. access times),
+  and the write reaches the AHCI driver during its 4 s test delay, so it waits there for the
+  wake. Not fixed here (zfs-server and ahci-driver are outside this group's items; on the
+  NUC the disk suspends in milliseconds, so the window is short). A fix would hold
+  zfs-server's commits from the sleep's commit until the wake. The test reports it as `NOTE:
+  a disk call waited ...` and judges only the network's calls.
 - `suspend rxdead=net_driver` (new test word) shuts the e1000's receive filter after the
   wake (RAH0's valid bit, RCTL's UPE/MPE/BAM), the same picture as the NUC: link up, tx
   moving, nothing in. In every run the watchdog logged `RECEIVE PATH DEAD: nothing comes in
@@ -76,6 +89,9 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   link up` and `receive path back after 1 re-init(s)`. Last run: `12 frame(s) sent, none
   received in 36 s` (Linux sends only ARP requests once its gateway stops answering), then
   72 of ping's 80 answers. After that came the usual checks (disk, ping, USB, keyboard).
+  Since review 1 this case runs idle (nothing from Linux after the wake): net-server's wake
+  probe sends the ARP requests, and the watchdog found the dead path and brought it back in
+  both runs (`receive path back after 1 re-init(s)`).
 
 ### Fixes
 

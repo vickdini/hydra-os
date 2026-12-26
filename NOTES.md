@@ -1548,6 +1548,8 @@ Shared-file changes (small):
     2 min after each wake an ARP request for the default gateway once a second on the wired
     card, until it receives a frame (an idle machine sends nothing the watchdog could
     judge).
+  - `src/task/supervisor.rs`: before restarting a service that stopped answering, the task
+    dump (first 3 times per boot, via `keyboard::TASK_DUMP_REQUESTED`).
   - `src/compat/linux/admin.rs`: the klog's line-start flag is `mid_line` (false at boot,
     correct for an all-zero static); `Klog::copy` copies in two slices.
   - intel-gpu: SFUSE_STRAP bit 6 (not 7) for the CRT fuse.
