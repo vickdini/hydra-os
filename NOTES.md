@@ -1500,3 +1500,29 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
   test hooks `failqrep`, `lateq=N` (supervisor.rs passes them); `tests/zfs/writev_vm.sh`
   modes plain/failq/failqrep/lateq/all. usb-driver endpoints keep their real packet size
   (was raised to 8). wifi-rtw88/usbnet stop draining at half their receive queue.
+
+## w28-v
+
+28-V: /dev/net/tun, policy routing, WireGuard (wireguard-go), OpenVPN, Tor mode, kill switch
+(`docs/vpn.md`).
+- Shared files: `src/ipc/protocol.rs` (block "w28-v begin/end": MSG_NETS_TUN_* 0x90A0..0x90A5,
+  MSG_NETS_RULE 0x90A6, MSG_NETS_EGRESS 0x90A7, NETS_LINK_TUN/TAP, LX_OBJ_KIND_TUN 78; doc of the
+  mark in MSG_NETS_ROUTE_GET `args[0]` bits 32..64, MSG_NETS_SOCK_ROUTE `args[3]`,
+  MSG_NETS_TCP_CONNECT `args[1]` bits 48..64 + `args[2]` bits 16..32);
+  `src/compat/linux/chardev.rs` (10:200 to lx-net), `src/compat/linux/devices.rs` (`tun_node`:
+  /dev/net/tun + sysfs misc/tun), `src/compat/linux/mod.rs` (syscall 16: SIOCGIFHWADDR on a tun
+  fd goes to lx-net), `src/compat/linux/rtnetlink.rs` (an isolated namespace's own links from
+  `iflist_in`; tun ARPHRD_NONE), `src/lx/obj.rs` (`current_kind`), `src/lx/mod.rs`
+  (`dev_open_to` passes the opener's net namespace), `Makefile` (`VPNCTL` =
+  esp/bin/hydra-vpnctl.elf in `userland`/`build`), `.gitattributes` (`tools/vpn/*` LF),
+  `tests/host-w23-r` (numbered tables now parse; 253/255 refused).
+- net-server: new `tun.rs`, `policy.rs`, `egress.rs`; vnet.rs (tun/tap links, route tables),
+  netns.rs, stack.rs (marks, route MSS, INBOUND_MARK on accepted TCP), main.rs. lx-net: new
+  `tun.rs`, `rtrule.rs`; inet.rs (SO_MARK, Tor redirect, SO_ORIGINAL_DST, SIOCSIFMTU/
+  SIOCSIFFLAGS), rtnl.rs (RTM_*RULE, tun links), rtroute.rs (tables, RTA_MARK), netc.rs,
+  netsvc.rs, socket.rs.
+- New host crate `tests/host-w28-v`. New ELFs for esp/bin at merge: `tun_test.elf`
+  (tests/linux/tun_test.c, `gcc -O1 -w -pthread`, stripped) and `hydra-vpnctl.elf` (make).
+  `scratch/run_suite.py` (not in git) gets the `tun_test` line (in the report).
+- Install-side: `tools/vpn/install-vpn.sh` (packages wireguard-tools wireguard-go openvpn tor
+  tor-geoipdb; tools to /usr/local; polkit rule), `tools/vpn/nuc-install-vpn.sh HOST`.

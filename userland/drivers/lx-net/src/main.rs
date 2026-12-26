@@ -55,12 +55,14 @@ mod netlink;
 mod nfnl; // w26-k: NETLINK_NETFILTER, relayed to net-server
 mod rtnl; // wave13 GFX: routing netlink per network namespace
 mod rtroute; // w23-r: routes, neighbours, /proc/net texts
+mod rtrule; // w28-v: ip rule
 mod netsvc;
 mod packet; // wave15 GE: AF_PACKET
 mod pktfmt; // wave15 GE
 mod socket;
 mod sockkept;
 mod sockopt;
+mod tun; // w28-v: /dev/net/tun, the VPN modes' egress policy
 
 use alloc::vec::Vec;
 

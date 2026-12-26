@@ -1,0 +1,49 @@
+#!/bin/bash
+# resolvconf for Hydra (w28-v; docs/vpn.md): the part of resolvconf(8) that wg-quick and
+# OpenVPN's DNS script use. Hydra has no resolvconf or systemd-resolved: /etc/resolv.conf
+# is a plain file. While a VPN interface has DNS servers, /etc/resolv.conf holds only them
+# (wg-quick asks for -x, exclusive); when the last one goes, the file as it was comes back.
+#   resolvconf -a IFACE [-m N] [-x]   < resolv.conf lines    (add or replace IFACE's)
+#   resolvconf -d IFACE [-f]                                  (remove IFACE's)
+#   resolvconf -l [IFACE]                                     (list)
+#   resolvconf -u                                             (rewrite)
+set -u
+DIR=/run/hydra-vpn/resolv
+SAVE=/run/hydra-vpn/resolv.conf.orig
+RESOLV=/etc/resolv.conf
+mkdir -p "$DIR"
+write() {
+    local f files=("$DIR"/*)
+    if [ ! -e "${files[0]}" ]; then
+        if [ -e "$SAVE" ]; then cat "$SAVE" > "$RESOLV" && rm -f "$SAVE"; fi
+        return 0
+    fi
+    [ -e "$SAVE" ] || cp -p "$RESOLV" "$SAVE" 2>/dev/null || : > "$SAVE"
+    {
+        echo "# Written by Hydra's resolvconf for ${files[*]##*/} (the VPN's DNS; the earlier file comes back when it goes)"
+        for f in "${files[@]}"; do grep -E '^(nameserver|search|domain|options)[[:space:]]' "$f"; done
+    } > "$RESOLV.hydra-vpn" && cat "$RESOLV.hydra-vpn" > "$RESOLV" && rm -f "$RESOLV.hydra-vpn"
+}
+op=${1:-}
+case "$op" in
+    -a)
+        [ $# -ge 2 ] || { echo "resolvconf: -a needs an interface" >&2; exit 1; }
+        iface=${2//\//_}
+        cat > "$DIR/$iface"
+        write ;;
+    -d)
+        [ $# -ge 2 ] || { echo "resolvconf: -d needs an interface" >&2; exit 1; }
+        iface=${2//\//_}
+        if [ ! -e "$DIR/$iface" ]; then
+            [ "${3:-}" = -f ] && exit 0
+            echo "resolvconf: no record for $2" >&2; exit 1
+        fi
+        rm -f "$DIR/$iface"
+        write ;;
+    -l)
+        if [ $# -ge 2 ]; then cat "$DIR/${2//\//_}" 2>/dev/null; else cat "$DIR"/* 2>/dev/null; fi ;;
+    -u)
+        write ;;
+    *)
+        echo "usage: resolvconf -a IFACE [-m N] [-x] | -d IFACE [-f] | -l [IFACE] | -u" >&2; exit 1 ;;
+esac

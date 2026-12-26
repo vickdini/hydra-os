@@ -4260,12 +4260,15 @@ pub const NETS_ROUTE2_RECORD: usize = 32;
 /// (0: none)]` -> `[0, interface index | type << 32 | linkdown << 40, source, next hop (0:
 /// on the link)]`, or `-ENETUNREACH` and the table's other answers (`ip route get`, a UDP
 /// socket's source after `connect`). With a record offset the matching route goes there.
+/// (w28-v: `args[0]` bits 32..64 the packet mark, `SO_MARK` / `ip route get ... mark M`, for
+/// the routing rules.)
 pub const MSG_NETS_ROUTE_GET: u32 = 0x9069;
 /// A UDP or ICMP socket's routing hint `[handle, bound address (0: none), device index (0:
 /// none)]`: its sends leave through that device's routes with that source
 /// (`SO_BINDTODEVICE`, `IP_UNICAST_IF`, `bind` to an address). TCP's goes with
 /// [`MSG_NETS_TCP_CONNECT`]: `args[1]` bits 16..48 the bound address, `args[2]` bits 32..64
-/// the device index.
+/// the device index. (w28-v: `args[3]` the socket's mark; on [`MSG_NETS_TCP_CONNECT`] the
+/// mark's low 16 bits are `args[1]` bits 48..64 and its high 16 bits `args[2]` bits 16..32.)
 pub const MSG_NETS_SOCK_ROUTE: u32 = 0x906A;
 // w26-k begin: netfilter (0x9070..=0x907F are w26-k's; net-server `nft/`, lx-net `nfnl.rs`)
 /// One `NETLINK_NETFILTER` datagram `[ns | admin << 32, data offset, length | capacity << 32,
@@ -4357,6 +4360,68 @@ pub const NETS_SEND2_V6WIRE: u8 = 1;
 pub const NETS_SEND2_TTL: u8 = 2;
 // w27-m end
 // w23-r end
+// w28-v begin: /dev/net/tun, policy routing, the egress policy (VPN kill switch, Tor mode)
+// (0x90A0..=0x90AF are w28-v's; net-server `tun.rs`, `policy.rs`, `egress.rs`; lx-net
+// `tun.rs`, `rtrule.rs`; docs/vpn.md)
+/// A tun/tap interface for an open `/dev/net/tun` (`TUNSETIFF`) `[ns | admin << 32, flags
+/// (Linux `IFF_TUN` 1, `IFF_TAP` 2, `IFF_NO_PI` 0x1000, `IFF_VNET_HDR` 0x4000) | euid << 32,
+/// data offset of a 16-byte name (in: empty or a `%d` pattern or a name; out: the name) |
+/// egid << 32, client tag]` -> `[handle, interface index, flags kept, 0]`. An existing tun
+/// link of that name is attached (`EBUSY` when attached already, `EINVAL` when of the other
+/// type, `EPERM` when the caller is neither admin nor its owner/group). The handle's
+/// readiness word is `NETS_R_IN` while packets wait for the reader.
+pub const MSG_NETS_TUN_OPEN: u32 = 0x90A0;
+/// Writes one packet `[handle, data offset, length]` -> length (with the handle's PI or
+/// vnet header first, as the program wrote it; a vnet GSO packet is cut in segments here):
+/// `-EIO` while the link is down, `-EINVAL` for a bad packet (and for an empty one).
+pub const MSG_NETS_TUN_SEND: u32 = 0x90A1;
+/// Takes waiting packets `[handle, data offset, capacity]` -> `[packets, bytes written, 0,
+/// 0]`: each as a little-endian u16 length and the packet as the reader gets it (PI or
+/// vnet header first). `-EAGAIN` when none waits, `-EBADFD` when the link was deleted.
+pub const MSG_NETS_TUN_RECV: u32 = 0x90A2;
+/// Changes a handle's interface `[handle, op, value]`: [`NETS_TUN_PERSIST`] ..
+/// [`NETS_TUN_CARRIER`].
+pub const MSG_NETS_TUN_SET: u32 = 0x90A3;
+/// Detaches handle `[handle]` (a link that is not persistent goes with it).
+pub const MSG_NETS_TUN_CLOSE: u32 = 0x90A4;
+/// The handle's interface `[handle, data offset (16-byte name out)]` -> `[interface index,
+/// flags, owner | group << 32, vnet header size | offloads << 32]`.
+pub const MSG_NETS_TUN_INFO: u32 = 0x90A5;
+/// [`MSG_NETS_TUN_SET`] ops: persist (value 0/1), owner uid (`u32::MAX`: none), group gid,
+/// offload flags (`TUN_F_*`: `-EINVAL` for those not offered), vnet header size, carrier.
+pub const NETS_TUN_PERSIST: u64 = 1;
+/// See [`NETS_TUN_PERSIST`].
+pub const NETS_TUN_OWNER: u64 = 2;
+/// See [`NETS_TUN_PERSIST`].
+pub const NETS_TUN_GROUP: u64 = 3;
+/// See [`NETS_TUN_PERSIST`].
+pub const NETS_TUN_OFFLOAD: u64 = 4;
+/// See [`NETS_TUN_PERSIST`].
+pub const NETS_TUN_VNETHDR: u64 = 5;
+/// See [`NETS_TUN_PERSIST`].
+pub const NETS_TUN_CARRIER: u64 = 6;
+/// Link kinds of tun and tap interfaces (`MSG_NETS_IFLIST`).
+pub const NETS_LINK_TUN: u32 = 5;
+/// See [`NETS_LINK_TUN`].
+pub const NETS_LINK_TAP: u32 = 6;
+/// Policy routing rules (`ip rule`) of a namespace `[ns, op (0 list, 1 add, 2 delete), data
+/// offset, length or capacity]` -> list: count ([`NETS_RULE_RECORD`] bytes each); add and
+/// delete: 0 or an errno (`-EEXIST`, `-ENOENT`).
+pub const MSG_NETS_RULE: u32 = 0x90A6;
+/// Bytes per [`MSG_NETS_RULE`] record: `priority u32, table u32, fwmark u32, fwmask u32,
+/// suppress_prefixlength i32 (-1 none), src u32, dst u32, src_len u8, dst_len u8, action u8,
+/// flags u8 (1 invert, 2 fwmark given, 4 priority given, 8 suppress given), protocol u8, pad
+/// to 40`.
+pub const NETS_RULE_RECORD: usize = 40;
+/// The egress policy of the first namespace `[0, 1 set / 0 get, data offset, length]` -> the
+/// record's length; [`NETS_EGRESS_RECORD`] bytes (net-server `egress.rs`): the VPN kill
+/// switch and Tor mode.
+pub const MSG_NETS_EGRESS: u32 = 0x90A7;
+/// Bytes of an egress policy record.
+pub const NETS_EGRESS_RECORD: usize = 256;
+/// lx-net object kind: an open `/dev/net/tun`.
+pub const LX_OBJ_KIND_TUN: u32 = 78;
+// w28-v end
 /// Native system call `SYS_MSR_READ(msr, cpu)` (services only): the last sample of
 /// `IA32_THERM_STATUS` (0x19C, CPU `cpu`'s, its core number at bits 40..48),
 /// `IA32_PACKAGE_THERM_STATUS` (0x1B1) or `MSR_TEMPERATURE_TARGET` (0x1A2); bit 62 set once

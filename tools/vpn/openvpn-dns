@@ -1,0 +1,23 @@
+#!/bin/bash
+# OpenVPN's --up/--down script of hydra-vpn (w28-v; docs/vpn.md): the DNS servers and
+# search domains the server pushed ("dhcp-option DNS/DOMAIN", foreign_option_N) go to
+# Hydra's resolvconf while the tunnel is up, and away when it goes down.
+dev=${dev:-tun0}
+case "${script_type:-}" in
+    up)
+        out=
+        for i in $(seq 1 100); do
+            v="foreign_option_$i"; o=${!v:-}
+            [ -n "$o" ] || continue
+            case "$o" in
+                "dhcp-option DNS "*) out+="nameserver ${o#dhcp-option DNS }"$'\n' ;;
+                "dhcp-option DOMAIN "*|"dhcp-option DOMAIN-SEARCH "*) out+="search ${o##* }"$'\n' ;;
+            esac
+        done
+        [ -n "$out" ] && printf '%s' "$out" | /usr/local/sbin/resolvconf -a "openvpn.$dev" -x
+        exit 0 ;;
+    down)
+        /usr/local/sbin/resolvconf -d "openvpn.$dev" -f
+        exit 0 ;;
+esac
+exit 0

@@ -13,7 +13,7 @@ use crate::client::Cx;
 
 /// Whether `kind` is an object kind of this service.
 pub fn owns_kind(kind: u32) -> bool {
-    matches!(kind, LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK | LX_OBJ_KIND_PACKET | LX_OBJ_KIND_BT) // (wave15 GE: AF_PACKET; w24-t: AF_BLUETOOTH)
+    matches!(kind, LX_OBJ_KIND_INET | LX_OBJ_KIND_NETLINK | LX_OBJ_KIND_PACKET | LX_OBJ_KIND_BT | LX_OBJ_KIND_TUN) // (wave15 GE: AF_PACKET; w24-t: AF_BLUETOOTH; w28-v: /dev/net/tun)
 }
 
 /// Serves forwarded call `cx` if it is one of this service's: `Some((result, flags))`.
@@ -30,6 +30,8 @@ pub fn dispatch(cx: &Cx) -> Option<(i64, u64)> {
             Ok(d) => (crate::netlink::deliver_slot(c.obj as u32, &d), 0),
             Err(e) => (e, 0),
         },
+        // w28-v: open("/dev/net/tun") (the kernel routes 10:200 here)
+        LX_KCALL_DEVOPEN if c.dev == crate::tun::RDEV => (crate::tun::dev_open(cx, cx.args[1]), 0),
         // wave15 GE: `mmap` of a packet socket (its receive ring)
         9 if kind == LX_OBJ_KIND_PACKET => (crate::packet::mmap(cx), 0),
         42..=52 | 54 | 55 | 288 | 299 | 307 | 0 | 1 | 16 | 19 | 20 | 276 | LX_KCALL_REOPEN | LX_KCALL_FCNTL | LX_KCALL_PSEEK | LX_KCALL_PREAD if owns_kind(kind) => crate::socket::by_kind(cx),
@@ -54,6 +56,8 @@ pub fn closed(slot: u32, kind: u32) -> bool {
         crate::packet::closed(slot); // wave15 GE
     } else if kind == LX_OBJ_KIND_BT {
         crate::bt::closed(slot); // w24-t
+    } else if kind == LX_OBJ_KIND_TUN {
+        crate::tun::closed(slot); // w28-v
     } else {
         crate::netlink::closed(slot);
     }

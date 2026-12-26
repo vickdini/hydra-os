@@ -3627,6 +3627,8 @@ pub fn dev_open_to(s: SvcId, rdev: u64, flags: u32) -> Result<Arc<dyn crate::com
     c.nr = crate::ipc::protocol::LX_KCALL_DEVOPEN;
     c.args = [rdev, flags as u64, 0, 0, 0, 0];
     c.dev = rdev;
+    // (w28-v: the opener's network namespace: a /dev/net/tun interface is made in it)
+    c.net_ns = crate::compat::linux::ns::net_id() as u32;
     c.svc = s as u32;
     let fd = call_ident(x, c, true);
     if fd < 0 {

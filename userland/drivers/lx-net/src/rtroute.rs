@@ -30,6 +30,8 @@ pub const RTA_CACHEINFO: u16 = 12;
 pub const RTA_TABLE: u16 = 15;
 pub const RTA_VIA: u16 = 18;
 pub const RTA_UID: u16 = 25;
+/// w28-v: `RTA_MARK`.
+pub const RTA_MARK: u16 = 16;
 pub const RTA_NH_ID: u16 = 30;
 
 /// `rtm_flags`: `RTM_F_CLONED` (an `ip route get` answer), `RTM_F_FIB_MATCH` (asks for the
@@ -39,6 +41,8 @@ pub const RTM_F_FIB_MATCH: u32 = 0x2000;
 /// `RT_TABLE_UNSPEC`, `RT_TABLE_LOCAL`.
 pub const RT_TABLE_UNSPEC: u32 = 0;
 pub const RT_TABLE_LOCAL: u32 = 255;
+/// w28-v: `RT_TABLE_DEFAULT`.
+pub const RT_TABLE_DEFAULT: u32 = 253;
 /// `RTN_LOCAL`.
 pub const RTN_LOCAL: u8 = 2;
 
@@ -129,7 +133,8 @@ const RTN_MAX: u8 = 11;
 /// The `RTM_NEWROUTE` body of route `r` (a dump or a notice).
 pub fn route_body(r: &Rec) -> Vec<u8> {
     let table = if r.table == 0 { RT_TABLE_MAIN } else { r.table };
-    let mut b = alloc::vec![AF_INET, r.prefix, 0, 0, table.min(255) as u8, r.proto, r.scope, r.kind];
+    // (w28-v: a table past 255 is RT_TABLE_COMPAT in rtm_table, the number in RTA_TABLE)
+    let mut b = alloc::vec![AF_INET, r.prefix, 0, 0, if table > 255 { 252 } else { table as u8 }, r.proto, r.scope, r.kind];
     // (a single next hop's flags show in rtm_flags: iproute2 prints `onlink`, `linkdown`)
     let flags = (r.nhflags & (RTNH_F_ONLINK | RTNH_F_LINKDOWN)) as u32;
     b.extend_from_slice(&flags.to_le_bytes());
@@ -176,9 +181,12 @@ pub fn parse_route(body: &[u8], nlflags: u16) -> Result<Rec, i32> {
         _ => return Err(EOPNOTSUPP),
     }
     let table = u32_attr(&a, RTA_TABLE)?.unwrap_or(body[4] as u32);
-    if table != RT_TABLE_MAIN && table != RT_TABLE_UNSPEC {
+    // (w28-v: numbered tables too, for policy routing: wg-quick's 51820; not the default
+    // and local tables)
+    if table == RT_TABLE_DEFAULT || table == RT_TABLE_LOCAL {
         return Err(EOPNOTSUPP);
     }
+    let table = if table == RT_TABLE_UNSPEC { RT_TABLE_MAIN } else { table };
     if body[2] != 0 || find(&a, RTA_SRC).is_some() || find(&a, RTA_MULTIPATH).is_some() || find(&a, RTA_VIA).is_some() || find(&a, RTA_NH_ID).is_some() {
         return Err(EOPNOTSUPP);
     }
@@ -196,7 +204,7 @@ pub fn parse_route(body: &[u8], nlflags: u16) -> Result<Rec, i32> {
         nlflags,
         nhflags: if rtm_flags & RTNH_F_ONLINK as u32 != 0 { RTNH_F_ONLINK } else { 0 },
         rflags: 0,
-        table: RT_TABLE_MAIN,
+        table,
     })
 }
 
@@ -208,6 +216,8 @@ pub struct Get {
     pub oif: u32,
     /// `fibmatch`: the table's route, not the route the packet takes.
     pub fib_match: bool,
+    /// w28-v: `mark` (`RTA_MARK`), for the routing rules.
+    pub mark: u32,
 }
 
 /// The `RTM_GETROUTE` question in `body`.
@@ -227,6 +237,7 @@ pub fn parse_get(body: &[u8]) -> Result<Get, i32> {
         src: ip_attr(&a, RTA_SRC)?.unwrap_or([0; 4]),
         oif: u32_attr(&a, RTA_OIF)?.unwrap_or(0),
         fib_match: rtm_flags & RTM_F_FIB_MATCH != 0,
+        mark: u32_attr(&a, RTA_MARK)?.unwrap_or(0),
     })
 }
 

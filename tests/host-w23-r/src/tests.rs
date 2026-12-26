@@ -336,14 +336,21 @@ fn refuses_what_the_table_does_not_do() {
     let mut other = iproute2_add_body();
     other[0] = 7;
     assert_eq!(rtroute::parse_route(&other, 0), Err(rtroute::EAFNOSUPPORT));
+    // (w28-v: numbered tables are taken, for policy routing; the default and local ones
+    // are not)
     let mut t = iproute2_add_body();
     t[4] = 100;
-    assert_eq!(rtroute::parse_route(&t, 0), Err(rtroute::EOPNOTSUPP));
+    assert_eq!(rtroute::parse_route(&t, 0).unwrap().table, 100);
     // a table >= 256 goes in RTA_TABLE
     let mut t = iproute2_add_body();
     t[4] = 252;
-    rtroute::attr(&mut t, rtroute::RTA_TABLE, &1000u32.to_le_bytes());
-    assert_eq!(rtroute::parse_route(&t, 0), Err(rtroute::EOPNOTSUPP));
+    rtroute::attr(&mut t, rtroute::RTA_TABLE, &51820u32.to_le_bytes());
+    assert_eq!(rtroute::parse_route(&t, 0).unwrap().table, 51820);
+    for bad in [253u8, 255] {
+        let mut t = iproute2_add_body();
+        t[4] = bad;
+        assert_eq!(rtroute::parse_route(&t, 0), Err(rtroute::EOPNOTSUPP));
+    }
     let mut mp = iproute2_add_body();
     rtroute::attr(&mut mp, rtroute::RTA_MULTIPATH, &[0; 8]);
     assert_eq!(rtroute::parse_route(&mp, 0), Err(rtroute::EOPNOTSUPP));
@@ -393,7 +400,7 @@ fn ip_route_get_question_and_answer() {
     rtroute::attr(&mut q, rtroute::RTA_DST, &[1, 0, 0, 1]);
     rtroute::attr(&mut q, rtroute::RTA_OIF, &4u32.to_le_bytes());
     let g = rtroute::parse_get(&q).unwrap();
-    assert_eq!(g, rtroute::Get { dst: [1, 0, 0, 1], src: [0; 4], oif: 4, fib_match: true });
+    assert_eq!(g, rtroute::Get { dst: [1, 0, 0, 1], src: [0; 4], oif: 4, fib_match: true, ..Default::default() });
     q[0] = 10;
     assert_eq!(rtroute::parse_get(&q), Err(rtroute::EOPNOTSUPP));
     // 1.0.0.1 via 172.20.10.1 dev wlan0 src 172.20.10.5 uid 1000 / cache

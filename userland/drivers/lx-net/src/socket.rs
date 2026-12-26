@@ -106,7 +106,7 @@ pub fn relay_check() {
     let w = WAITERS.lock();
     // (wave15 GE: kept on while packet sockets are open: their frames come as net-server's
     // events)
-    if w.is_empty() && RELAY.load(Ordering::Acquire) && !crate::packet::any() {
+    if w.is_empty() && RELAY.load(Ordering::Acquire) && !crate::packet::any() && !crate::tun::any() {
         RELAY.store(false, Ordering::Release);
         let _ = sys::lx_obj(LX_OBJ_RELAY, 0, 0, 0);
     }
@@ -138,6 +138,7 @@ fn run(cx: &Cx, prog: &mut Prog) -> Out {
         LX_OBJ_KIND_NETLINK => crate::netlink::call(cx, prog),
         LX_OBJ_KIND_PACKET => crate::packet::call(cx, prog), // wave15 GE
         LX_OBJ_KIND_BT => crate::bt::call(cx, prog), // w24-t
+        LX_OBJ_KIND_TUN => crate::tun::call(cx, prog), // w28-v
         _ => Out::Done(ENOTSOCK),
     }
 }
@@ -149,6 +150,7 @@ fn refresh(slot: u32, event: bool) {
         LX_OBJ_KIND_NETLINK => crate::netlink::refresh(slot),
         LX_OBJ_KIND_PACKET => crate::packet::refresh(slot, event), // wave15 GE
         LX_OBJ_KIND_BT => crate::bt::refresh(slot, event), // w24-t
+        LX_OBJ_KIND_TUN => crate::tun::refresh(slot, event), // w28-v
         _ => {}
     }
 }
@@ -408,7 +410,8 @@ pub fn notified(bits: u64) {
         crate::netc::gone();
         crate::packet::gone(); // wave15 GE
         crate::inet::net_gone(); // w27-m: sockets made again once the new one answers
-        let slots = crate::inet::all_slots();
+        let mut slots = crate::inet::all_slots();
+        slots.extend(crate::tun::notified(None)); // w28-v: reads fail with EBADFD
         for &s in &slots {
             SEQ[s as usize].fetch_add(1, Ordering::AcqRel);
             refresh(s, true);
@@ -423,6 +426,7 @@ pub fn notified(bits: u64) {
         };
         // wave15 GE: packet sockets take their frames; those that got some are tried again
         wake(&crate::packet::pump_all(events.as_deref()));
+        wake(&crate::tun::notified(events.as_deref())); // w28-v
         crate::netlink::iface_changes(); // wave16 GN: rtnetlink change notices
         if !slots.is_empty() {
             for &s in &slots {

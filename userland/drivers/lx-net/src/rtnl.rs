@@ -54,6 +54,10 @@ const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWNEIGH: u16 = 28; // w23-r
 const RTM_GETNEIGH: u16 = 30;
+// w28-v: policy routing rules
+const RTM_NEWRULE: u16 = 32;
+const RTM_DELRULE: u16 = 33;
+const RTM_GETRULE: u16 = 34;
 
 const IFLA_ADDRESS: u16 = 1;
 const IFLA_BROADCAST: u16 = 2;
@@ -148,9 +152,11 @@ fn ip4(b: &[u8]) -> Option<[u8; 4]> {
 /// The `RTM_NEWLINK` body of interface `i`.
 pub fn link_body(i: &IfRec) -> Vec<u8> {
     let lo = i.kind == NETS_LINK_LO;
+    // w28-v: a tun interface has no link layer (ARPHRD_NONE, no address)
+    let tun = i.kind == NETS_LINK_TUN;
     let mut b = Vec::new();
     b.extend_from_slice(&[0, 0]);
-    b.extend_from_slice(&(if lo { 772u16 } else { 1 }).to_le_bytes());
+    b.extend_from_slice(&(if lo { 772u16 } else if tun { 65534 } else { 1 }).to_le_bytes());
     b.extend_from_slice(&(i.index as i32).to_le_bytes());
     let flags = i.flags | if i.flags & IFF_RUNNING != 0 { IFF_LOWER_UP } else { 0 };
     b.extend_from_slice(&flags.to_le_bytes());
@@ -161,17 +167,20 @@ pub fn link_body(i: &IfRec) -> Vec<u8> {
     attr(&mut b, IFLA_MTU, &i.mtu.to_le_bytes());
     // w27-m: every link kind has one (`ip link` printed "ioctl(SIOCGIFTXQLEN) failed" without)
     attr(&mut b, IFLA_TXQLEN, &i.txqlen.to_le_bytes());
-    attr(&mut b, IFLA_ADDRESS, &i.mac);
-    attr(&mut b, IFLA_BROADCAST, if lo { &[0; 6] } else { &[0xff; 6] });
+    if !tun {
+        attr(&mut b, IFLA_ADDRESS, &i.mac);
+        attr(&mut b, IFLA_BROADCAST, if lo { &[0; 6] } else { &[0xff; 6] });
+    }
     attr(&mut b, IFLA_OPERSTATE, &[if i.flags & IFF_RUNNING != 0 { 6 } else { 2 }]); // up / down
     if i.peer != 0 {
         attr(&mut b, IFLA_LINK, &i.peer.to_le_bytes());
     }
-    if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR || i.kind == NETS_LINK_BRIDGE {
+    if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR || i.kind == NETS_LINK_BRIDGE || tun || i.kind == NETS_LINK_TAP {
         let mut info = Vec::new();
         attr(&mut info, IFLA_INFO_KIND, match i.kind {
             NETS_LINK_VETH => b"veth\0".as_slice(),
             NETS_LINK_BRIDGE => b"bridge\0".as_slice(), // w26-k
+            NETS_LINK_TUN | NETS_LINK_TAP => b"tun\0".as_slice(), // w28-v
             _ => b"epair\0".as_slice(),
         });
         attr(&mut b, IFLA_LINKINFO, &info);
@@ -251,7 +260,7 @@ pub fn neigh_bodies(ns: u32, body: &[u8]) -> Vec<Vec<u8>> {
 /// `ip route get`: the answer's body, or an errno.
 fn get_route(cx: &Cx, ns: u32, body: &[u8]) -> Result<Vec<u8>, i32> {
     let g = crate::rtroute::parse_get(body)?;
-    let to = netc::route_get(ns, g.dst, g.oif, g.src).map_err(|e| e as i32)?;
+    let to = netc::route_get_m(ns, g.dst, g.oif, g.src, g.mark).map_err(|e| e as i32)?;
     if g.fib_match {
         return match to.rec {
             Some(r) if to.kind != crate::rtroute::RTN_LOCAL => Ok(crate::rtroute::route_body(&r)),
@@ -348,6 +357,13 @@ pub fn answer(cx: &Cx, ns: u32, port: u32, msg: &[u8], reply: &mut Vec<u8>) {
             return done(reply, if fam == AF_INET6 { Vec::new() } else { route_bodies(ns) }, RTM_NEWROUTE);
         }
         RTM_GETNEIGH if dump => return done(reply, neigh_bodies(ns, body), RTM_NEWNEIGH), // w23-r
+        // w28-v: `ip rule show` (IPv6: none)
+        RTM_GETRULE if dump => {
+            let fam = body.first().copied().unwrap_or(0);
+            let list = if fam == 10 { Vec::new() } else { netc::rules(ns).unwrap_or_default() };
+            let bodies = list.iter().filter_map(|r| crate::rtrule::Rule::parse(r)).map(|r| crate::rtrule::rule_body(&r)).collect();
+            return done(reply, bodies, RTM_NEWRULE);
+        }
         RTM_GETROUTE => {
             // w23-r: `ip route get`
             match get_route(cx, ns, body) {
@@ -370,7 +386,7 @@ pub fn answer(cx: &Cx, ns: u32, port: u32, msg: &[u8], reply: &mut Vec<u8>) {
         _ => {}
     }
     let e = match ty {
-        RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE => {
+        RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE | RTM_NEWRULE | RTM_DELRULE => {
             if !crate::inet::cap_over(cx, CAP_NET_ADMIN, ns) { // wave16 GS
                 EPERM
             } else {
@@ -506,7 +522,7 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
             let index = body.get(4..8).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
             let a = attrs(body.get(16..).unwrap_or(&[]));
             match which(ns, index, &a) {
-                Some(i) if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR || i.kind == NETS_LINK_BRIDGE => errno(netc::link_del(ns, i.index)),
+                Some(i) if i.kind == NETS_LINK_VETH || i.kind == NETS_LINK_EPAIR || i.kind == NETS_LINK_BRIDGE || i.kind == NETS_LINK_TUN || i.kind == NETS_LINK_TAP => errno(netc::link_del(ns, i.index)),
                 Some(_) => EOPNOTSUPP,
                 None => ENODEV,
             }
@@ -516,7 +532,10 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
                 return EINVAL;
             }
             if body[0] == AF_INET6 {
-                return EOPNOTSUPP;
+                // w28-v: taken and dropped on a tun interface (no IPv6 is routed: a VPN
+                // config's IPv6 address must not stop it)
+                let index = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                return if is_tun(ns, index) { 0 } else { EOPNOTSUPP };
             }
             if body[0] != AF_INET {
                 return EAFNOSUPPORT;
@@ -533,11 +552,32 @@ fn change(cx: &Cx, ns: u32, ty: u16, flags: u16, body: &[u8]) -> i32 {
         RTM_NEWROUTE | RTM_DELROUTE => {
             // w23-r: every field (metric, source, protocol, scope, type, onlink, the flags of
             // replace/append/exclusive), to net-server's routing table (or VNET's)
+            // w28-v: an IPv6 route through a tun interface is taken and dropped (as its
+            // addresses)
+            if body.len() >= 12 && body[0] == AF_INET6 {
+                let oif = crate::rtroute::attrs(&body[12..]).iter().find(|x| x.0 == crate::rtroute::RTA_OIF).and_then(|x| u32_of(x.1));
+                if oif.is_some_and(|o| is_tun(ns, o)) {
+                    return 0;
+                }
+            }
             match crate::rtroute::parse_route(body, flags) {
                 Ok(r) => errno(netc::route_rec(ns, &r, ty == RTM_NEWROUTE)),
                 Err(e) => e,
             }
         }
+        // w28-v: `ip rule add|del` (IPv6 ones taken and dropped)
+        RTM_NEWRULE | RTM_DELRULE => match crate::rtrule::parse_rule(body) {
+            Ok(Some(r)) => errno(netc::rule_change(ns, &r.bytes(), ty == RTM_NEWRULE)),
+            Ok(None) => 0,
+            Err(e) => e,
+        },
         _ => EOPNOTSUPP,
     }
 }
+
+// w28-v begin
+/// Whether interface `index` of namespace `ns` is a tun or tap interface.
+fn is_tun(ns: u32, index: u32) -> bool {
+    netc::iflist(ns).iter().any(|i| i.index == index && (i.kind == NETS_LINK_TUN || i.kind == NETS_LINK_TAP))
+}
+// w28-v end

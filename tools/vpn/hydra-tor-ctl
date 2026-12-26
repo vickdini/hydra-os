@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""hydra-tor-ctl (w28-v; docs/vpn.md): talks to the Tor of Hydra's Tor mode (its control
+port, cookie authentication) and reads its consensus.
+
+    hydra-tor-ctl bootstrap SECONDS     waits for 100 %; prints the progress; exit 1 on timeout
+    hydra-tor-ctl newnym                new circuits (after a country change)
+    hydra-tor-ctl circuit SECONDS       waits until a circuit for normal sites is built
+                                        (exit 1: none could be, e.g. no usable exit there)
+    hydra-tor-ctl country IP            the country code Tor's GeoIP gives IP ("??": none)
+    hydra-tor-ctl exits                 exit relays per country in the consensus, most first
+    hydra-tor-ctl get KEY               GETINFO KEY
+
+The control port and cookie are the ones hydra-vpn writes into /etc/hydra/tor/torrc."""
+import bisect
+import glob
+import ipaddress
+import os
+import socket
+import sys
+import time
+
+PORT = int(os.environ.get("HYDRA_TOR_CONTROL", "9051"))
+COOKIE = os.environ.get("HYDRA_TOR_COOKIE", "/run/hydra-vpn/tor/control.authcookie")
+DATA = os.environ.get("HYDRA_TOR_DATA", "/var/lib/tor")
+GEOIP = "/usr/share/tor/geoip"
+
+
+class Ctl:
+    def __init__(self):
+        self.s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
+        self.f = self.s.makefile("rb")
+        with open(COOKIE, "rb") as c:
+            cookie = c.read().hex()
+        self.cmd("AUTHENTICATE " + cookie)
+
+    def cmd(self, line):
+        self.s.sendall((line + "\r\n").encode())
+        out = []
+        while True:
+            l = self.f.readline().decode("utf-8", "replace").rstrip("\r\n")
+            if not l:
+                raise OSError("control port closed")
+            code, sep, rest = l[:3], l[3:4], l[4:]
+            if sep == "+":
+                body = []
+                while True:
+                    b = self.f.readline().decode("utf-8", "replace").rstrip("\r\n")
+                    if b == ".":
+                        break
+                    body.append(b)
+                out.append(rest + "\n" + "\n".join(body))
+                continue
+            out.append(rest)
+            if sep == " ":
+                if not code.startswith("2"):
+                    raise OSError(f"tor: {code} {rest}")
+                return out
+
+    def get(self, key):
+        r = self.cmd("GETINFO " + key)
+        for x in r:
+            if x.startswith(key + "="):
+                return x[len(key) + 1:]
+        return ""
+
+
+def bootstrap(secs):
+    t0 = time.time()
+    last = None
+    while time.time() - t0 < secs:
+        try:
+            c = Ctl()
+            st = c.get("status/bootstrap-phase")
+            if st != last:
+                print(st, flush=True)
+                last = st
+            if "PROGRESS=100" in st:
+                return 0
+        except OSError:
+            pass
+        time.sleep(1)
+    return 1
+
+
+def circuit(secs):
+    t0 = time.time()
+    while time.time() - t0 < secs:
+        try:
+            c = Ctl()
+            if c.get("status/circuit-established") == "1":
+                # a built general-purpose circuit (one that ends at an exit)
+                circs = c.get("circuit-status")
+                if any(" BUILT " in l and "PURPOSE=GENERAL" in l for l in circs.splitlines()):
+                    return 0
+        except OSError:
+            pass
+        time.sleep(1)
+    return 1
+
+
+def load_geoip():
+    lows, rows = [], []
+    try:
+        with open(GEOIP) as f:
+            for l in f:
+                if l[0] == "#":
+                    continue
+                a, b, cc = l.strip().split(",")
+                lows.append(int(a))
+                rows.append((int(b), cc.lower()))
+    except OSError:
+        pass
+    return lows, rows
+
+
+def country(ip, geo=None):
+    lows, rows = geo or load_geoip()
+    n = int(ipaddress.IPv4Address(ip))
+    i = bisect.bisect_right(lows, n) - 1
+    if i >= 0 and n <= rows[i][0]:
+        return rows[i][1]
+    return "??"
+
+
+def exits():
+    geo = load_geoip()
+    counts = {}
+    files = [p for p in (DATA + "/cached-microdesc-consensus", DATA + "/cached-consensus") if os.path.exists(p)]
+    if not files:
+        print("no consensus yet", file=sys.stderr)
+        return 1
+    ip = None
+    with open(files[0], errors="replace") as f:
+        for l in f:
+            if l.startswith("r "):
+                p = l.split()
+                ip = p[5] if len(p) > 6 and p[0] == "r" and "." in p[5] else (p[6] if len(p) > 6 and "." in p[6] else None)
+            elif l.startswith("s ") and ip:
+                fl = l.split()[1:]
+                if "Exit" in fl and "BadExit" not in fl and "Running" in fl and "Valid" in fl:
+                    cc = country(ip, geo)
+                    counts[cc] = counts.get(cc, 0) + 1
+                ip = None
+    for cc, n in sorted(counts.items(), key=lambda x: -x[1]):
+        print(cc, n)
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        print(__doc__)
+        return 1
+    if a[0] == "bootstrap":
+        return bootstrap(float(a[1]) if len(a) > 1 else 120)
+    if a[0] == "circuit":
+        return circuit(float(a[1]) if len(a) > 1 else 60)
+    if a[0] == "newnym":
+        Ctl().cmd("SIGNAL NEWNYM")
+        return 0
+    if a[0] == "country":
+        try:
+            r = Ctl().get("ip-to-country/" + a[1])
+        except OSError:
+            r = ""
+        print(r.lower() if r and r != "??" else country(a[1]))
+        return 0
+    if a[0] == "exits":
+        return exits()
+    if a[0] == "get":
+        print(Ctl().get(a[1]))
+        return 0
+    print(__doc__)
+    return 1
+
+
+sys.exit(main())

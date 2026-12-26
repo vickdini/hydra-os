@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w28_v"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group V's host unit tests (wave 28): net-server's tun/tap interfaces (tun.rs: framing, virtio-net headers, GSO, tap ARP, the registry), policy routing rules (policy.rs), the VPN modes' egress policy (egress.rs), the tun links of vnet.rs; lx-net's ip rule encodings (rtrule.rs) and numbered route tables (rtroute.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

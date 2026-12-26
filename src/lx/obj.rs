@@ -612,6 +612,15 @@ pub(super) fn current_fd(fd: u64) -> Option<super::HeldObj> {
     crate::task::with_current_fds_mut(|fds| object_in(fds, fd))
 }
 
+/// w28-v: the kind of the server object at descriptor `fd` of the calling thread (`None`:
+/// not a server object).
+pub fn current_kind(fd: u64) -> Option<u32> {
+    crate::task::with_current_fds_mut(|fds| match fds.get(fd as i32 as usize) {
+        Some(FileDescriptor::Device(d)) => d.as_server().map(|o| o.kind()),
+        _ => None,
+    })
+}
+
 /// [`current_fd`] in descriptor table `fds` (locked by the caller): the lock-free path of
 /// `crate::lx` takes the table's lock with `try_lock` and calls this.
 pub(super) fn object_in(fds: &crate::fs::FdTable, fd: u64) -> Option<super::HeldObj> {

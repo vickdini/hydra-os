@@ -1,0 +1,64 @@
+#!/bin/bash
+# The desktop's VPN switch (w28-v; docs/vpn.md): Off / Private VPN / Tor, the Tor exit
+# country, the kill switch and an address check, as KDE dialogs (kdialog) around hydra-vpn
+# (run through pkexec; the polkit rule of install-vpn.sh lets the active desktop user).
+T="Network privacy"
+K() { kdialog --title "$T" "$@"; }
+run() { # runs hydra-vpn as root, shows its output; returns its status
+    local out rc
+    out=$(pkexec /usr/local/bin/hydra-vpn "$@" 2>&1); rc=$?
+    out=$(sed 's/^hydra-vpn: //' <<<"$out" | grep -v '^wg-quick: \[#\]' | tail -15)
+    if [ $rc = 0 ]; then K --msgbox "$out"; else K --error "$out"; fi
+    return $rc
+}
+status=$(/usr/local/bin/hydra-vpn status 2>/dev/null)
+mode=$(sed -n 's/^mode: //p' <<<"$status")
+ks=$(sed -n 's/^kill switch: \(on\|off\).*/\1/p' <<<"$status")
+on() { [ "$mode" = "$1" ] && echo on || echo off; }
+vpn_on=$([ "$mode" = wg ] || [ "$mode" = openvpn ] && echo on || echo off)
+choice=$(K --radiolist "Now: ${mode:-off}, kill switch ${ks:-off}.
+
+How should this computer reach the internet?" \
+    off "Off - directly (no VPN, no Tor)" "$([ -z "$mode" ] || [ "$mode" = off ] || [ "$mode" = blocked ] && echo on || echo off)" \
+    vpn "Private VPN - WireGuard or OpenVPN (your provider's configuration file)" "$vpn_on" \
+    tor "Tor - all connections through the Tor network; .onion sites work" "$(on tor)" \
+    check "Check my address (what websites see)" off \
+    killswitch "Kill switch: $([ "$ks" = on ] && echo "on - turn it off" || echo "off - turn it on")" off) || exit 0
+case "$choice" in
+    off) run off ;;
+    check)
+        out=$(/usr/local/bin/hydra-vpn status --check 2>&1)
+        K --msgbox "$out" ;;
+    killswitch)
+        if [ "$ks" = on ]; then run killswitch off; else run killswitch on; fi ;;
+    vpn)
+        kept=$(/usr/local/bin/hydra-vpn list 2>/dev/null)
+        args=()
+        while read -r n kind; do [ -n "$n" ] && args+=("$n" "$n $kind" off); done <<<"$kept"
+        args+=(import "Import a configuration file..." on)
+        pick=$(K --radiolist "Which VPN?" "${args[@]}") || exit 0
+        if [ "$pick" = import ]; then
+            f=$(kdialog --title "$T" --getopenfilename "$HOME" "VPN configurations (*.conf *.ovpn)") || exit 0
+            if grep -qi '^\[Interface\]' "$f"; then run wg up "$f"
+            else run openvpn up "$f"; fi
+        else
+            kind=$(grep "^$pick " <<<"$kept" | sed 's/.*(\(.*\))/\1/')
+            if [ "$kind" = WireGuard ]; then run wg up "$pick"; else run openvpn up "$pick"; fi
+        fi ;;
+    tor)
+        args=(any "Any country (fastest, recommended)" on)
+        exits=$(/usr/local/bin/hydra-tor-ctl exits 2>/dev/null | head -40)
+        if [ -n "$exits" ]; then
+            while read -r cc n; do [ "$cc" = "??" ] || args+=("$cc" "$cc - $n exit relays" off); done <<<"$exits"
+        else
+            for cc in de nl us fr ch se fi gb ca at ro no; do args+=("$cc" "$cc" off); done
+        fi
+        args+=(other "Another country code..." off)
+        cc=$(K --radiolist "Exit country for normal websites.
+
+The country applies to ordinary sites only: they see a Tor exit relay in that country. .onion sites are reached inside Tor and never use an exit, so the country does not matter for them.
+
+A country with few exit relays makes connections slow, or Tor cannot connect at all; you will be told then. \"Any\" is the fastest." "${args[@]}") || exit 0
+        if [ "$cc" = other ]; then cc=$(K --inputbox "Two-letter country code (e.g. de, nl, us):") || exit 0; fi
+        if [ "$mode" = tor ]; then run tor country "$cc"; else run tor on --country "$cc"; fi ;;
+esac

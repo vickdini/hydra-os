@@ -96,8 +96,21 @@ fn card_if(c: usize) -> If {
 /// routes first, as the stack's own path (`stack::send_ip_on`: `lookup_from`, `route_from`):
 /// with two cards, a packet leaves by the card its source address belongs to.
 fn route(dst: [u8; 4], oif: u32, src: [u8; 4]) -> Option<(If, Hop)> {
+    route_m(dst, oif, src, 0)
+}
+
+/// w28-v: [`route`] for a packet with mark `mark` (the routing rules; a socket bound to a
+/// virtual link leaves by it).
+fn route_m(dst: [u8; 4], oif: u32, src: [u8; 4], mark: u32) -> Option<(If, Hop)> {
     let ns = netns::cur();
-    let link = netns::NET.lock().out_link(ns, dst);
+    let link = match netns::bound_link(oif) {
+        Some(b) => Some(b),
+        None => match netns::pick(dst, src, mark, None) {
+            netns::Pick::Link(via, pns) => Some((via, pns)),
+            netns::Pick::Refuse(_) => return None,
+            netns::Pick::Card => None,
+        },
+    };
     if let Some((via, pns)) = link {
         let peer = netns::NET.lock().links.get(&via).map_or(0, |l| l.peer);
         return Some((link_if(via), Hop::Link { via, peer, ns: pns }));
@@ -195,15 +208,16 @@ pub fn input(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], iif:
 pub fn output(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) -> Result<(), i64> {
     let ns = netns::cur();
     let now = now_ms();
-    let mut p = Packet { src, dst, proto: proto.as_u8(), ttl: 64, l4: payload.to_vec(), ..Default::default() };
+    let mut p = Packet { src, dst, proto: proto.as_u8(), ttl: 64, l4: payload.to_vec(), mark: stack::send_mark(), ..Default::default() };
     if p.src == [0; 4] {
         // (review 1: with the socket's bound device, as the stack's own path chooses)
-        p.src = stack::route_source(dst, stack::Hint { src: [0; 4], oif }).unwrap_or([0; 4]);
+        p.src = stack::route_source(dst, stack::Hint { src: [0; 4], oif, mark: stack::send_mark() }).unwrap_or([0; 4]);
     }
     if !hooked(ns, |f| f.output(&mut p, &StackEnv, now)) {
         return Ok(());
     }
-    let Some((out_if, hop)) = route(p.dst, oif, p.src) else {
+    // w28-v: the kill switch, for a packet leaving by a card
+    let Some((out_if, hop)) = route_m(p.dst, oif, p.src, p.mark).filter(|(_, hop)| !matches!(hop, Hop::Card { .. } | Hop::CardDirect { .. }) || netns::card_ok(p.mark, p.dst, netns::l4_of(p.proto, &p.l4))) else {
         hooked(ns, |f| {
             f.forget(&p);
             true

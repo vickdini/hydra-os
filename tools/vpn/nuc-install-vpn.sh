@@ -1,0 +1,26 @@
+#!/bin/bash
+# w28-v (docs/vpn.md): installs the VPN modes on a Hydra machine over SSH (the NUC), from the
+# tree (WSL or Linux), after the boot files with the w28-v kernel and drivers are staged
+# (tools/remote/nuc-stage-bin.sh):
+#
+#   tools/vpn/nuc-install-vpn.sh [-k KEY] [-K KNOWN_HOSTS] HOST
+#
+# Sends tools/vpn/* and esp/bin/hydra-vpnctl.elf as one tar over tools/remote/nuc-run.sh into
+# /tmp/hydra-vpn-kit there and runs install-vpn.sh as root (apt: wireguard-tools wireguard-go
+# openvpn tor tor-geoipdb kdialog; needs the machine's internet). Ends with the remote
+# "install-vpn: OK" and NUC-VPN-INSTALL-OK (exit 0), or NUC-VPN-INSTALL-FAIL.
+set -u
+KOPT=()
+while getopts "k:K:" o; do case $o in k|K) KOPT+=(-$o "$OPTARG") ;; *) exit 2 ;; esac; done
+shift $((OPTIND - 1))
+[ $# -ge 1 ] || { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+HOST=$1
+TREE=$(cd "$(dirname "$0")/../.." && pwd)
+[ -e "$TREE/esp/bin/hydra-vpnctl.elf" ] || { echo "NUC-VPN-INSTALL-FAIL: build first (make build: esp/bin/hydra-vpnctl.elf)"; exit 1; }
+L=$(mktemp -d); trap 'rm -rf "$L"' EXIT
+cp "$TREE"/tools/vpn/* "$L/"; cp "$TREE/esp/bin/hydra-vpnctl.elf" "$L/"
+tar -C "$L" -cf - . | "$TREE/tools/remote/nuc-run.sh" "${KOPT[@]}" "$HOST" \
+    'rm -rf /tmp/hydra-vpn-kit && mkdir -p /tmp/hydra-vpn-kit && tar -C /tmp/hydra-vpn-kit -xf - && sudo bash /tmp/hydra-vpn-kit/install-vpn.sh /tmp/hydra-vpn-kit' \
+    | tee "$L/out.txt"
+grep -q "install-vpn: OK" "$L/out.txt" && { echo NUC-VPN-INSTALL-OK; exit 0; }
+echo NUC-VPN-INSTALL-FAIL; exit 1
