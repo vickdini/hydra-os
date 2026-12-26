@@ -134,6 +134,8 @@ def boot_action(state, facts):
         return "waiting", "kernel %s is staged: it is tried at the next restart" % v
     if p.get("promote_error"):
         why = "its trial boot came up but the promotion failed (%s)" % p["promote_error"]
+    elif p.get("up_at"):
+        why = "its trial boot came up but did not stay well until its promotion (it panicked, hung, restarted or a core service failed)"
     elif p.get("tried"):
         why = "its trial boot started the Linux layer but did not reach sshd, the login screen or the desktop in time (or it hung or restarted)"
     else:
@@ -702,6 +704,8 @@ def cmd_boot():
             return 0
         # Up is not enough: it must stay healthy for a while (a kernel that reaches sshd and
         # panics a minute later must not become the default)
+        state["pending"]["up_at"] = now()
+        save_state(state)
         settle = settle_seconds(load_conf())
         log("boot: the trial of kernel %s is up; promoted after %d s more of health" % (state["pending"].get("version"), settle), echo=False)
         end = time.time() + settle

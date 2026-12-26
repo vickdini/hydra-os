@@ -104,6 +104,8 @@ class BootAction(unittest.TestCase):
         self.assertIn("did not get as far as the Linux layer", text)
         a, text = hu.boot_action({"pending": dict(P, tried="t2")}, f)
         self.assertIn("did not reach sshd", text)
+        a, text = hu.boot_action({"pending": dict(P, tried="t2", up_at="t3")}, f)
+        self.assertIn("came up but did not stay well", text)
         a, text = hu.boot_action({"pending": dict(P, tried="t2", promote_error="no space")}, f)
         self.assertIn("promotion failed (no space)", text)
         # BootNext pointing elsewhere (another entry chosen once) counts as not tried = failed

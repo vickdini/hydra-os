@@ -100,7 +100,7 @@ boot: `boot_id` or `btime`, under a lock; logic `boot_action`, host-tested):
 |---|---|---|
 | a trial boot of the staged kernel (`/run/hydra/kernel-stamp` = its ID) | pending | wait for `trial-ok` and the kernel's `up=1`, then `PROMOTE_SETTLE` seconds (120) in which the kernel must stay well (`/run/hydra/watchdog`: `up=1`, `feeding=yes`; else no promotion, and the watchdog falls back), then `hydra-trial promote`: `hydra.efi` = the trial, the old default kept as `previous.efi` (entry "Hydra previous"), `BOOTX64.EFI` updated; state `active`; `gc` |
 | a normal boot, BootNext still the trial entry | pending | nothing (the restart has not happened) |
-| a normal boot, BootNext used, the old kernel runs | pending | **failed**: `hydra-trial cancel`, the reason (did not reach the Linux layer / did not come up in time / the promotion failed), the trial boot's log lines into `/var/log/hydra-update.log`, `gc` (its boot files go), the notifier's "Hydra kernel update did not start" |
+| a normal boot, BootNext used, the old kernel runs | pending | **failed**: `hydra-trial cancel`, the reason (did not reach the Linux layer / did not come up in time / came up but did not stay well / the promotion failed), the trial boot's log lines into `/var/log/hydra-update.log`, `gc` (its boot files go), the notifier's "Hydra kernel update did not start" |
 | a normal boot of the staged kernel | pending | promoted by hand (`hydra-trial promote`): recorded |
 | the trial entry is gone | pending | cancelled by hand: forgotten |
 | a trial boot of another kernel | any | nothing (a manual `nuc-push.sh` trial) |
