@@ -1171,7 +1171,164 @@ pub fn usb_generic_entries(controllers: &[String]) -> (Vec<Entry>, Vec<(u32, Vec
         records.push(format!("c189:{}", minor));
     }
     stale.push(Stale { dir: String::from("/run/udev/data"), prefix: String::from("c189:"), keep: records });
+    sound_entries(&list, slot, &mut out, &mut stale);
     (out, nodes, keep, stale)
+}
+
+/// w28-s: the USB audio device that is ALSA card 1, as the sound service picks it
+/// (`userland/drivers/sound-server/src/usbaudio.rs`: the first with a 16-bit stereo playback
+/// stream), and that stream.
+pub fn audio_card(list: &[GenDev]) -> Option<(GenDev, usbgen::uac::UacOut)> {
+    for d in list {
+        if d.internal || d.dev == 0 {
+            continue;
+        }
+        let conf = d.confs.first().cloned().unwrap_or_default();
+        if let Some(o) = usbgen::uac::find_playback(&conf) {
+            if o.uac2 || !o.rates.is_empty() {
+                return Some((d.clone(), o));
+            }
+        }
+    }
+    None
+}
+
+/// Card 1's sysfs path below `/sys` (under its AudioControl interface, as Linux).
+fn card1_path(d: &GenDev, o: &usbgen::uac::UacOut, slot: &str) -> String {
+    let name = d.sysname();
+    format!("devices/pci0000:00/{}/usb{}/{}/{}:{}.{}/sound/card1", slot, d.bus, name, name, d.config_value(), o.ac_iface)
+}
+
+/// Card 1's nodes: (name, minor).
+const CARD1_NODES: [(&str, u32); 2] = [("controlC1", 32), ("pcmC1D0p", 48)];
+
+/// Card 1's udev records: the card, then its nodes.
+fn sound_records(d: &GenDev, o: &usbgen::uac::UacOut, slot: &str, usec: u64) -> Vec<crate::lx::uevent::DevRecord> {
+    let p = |k: &str, v: String| (String::from(k), v);
+    let id_path = format!("pci-{}-usb-0:{}:{}.{}", slot, d.sysname().split_once('-').map_or("1", |x| x.1), d.config_value(), o.ac_iface);
+    let tag: String = id_path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let model = if d.strings[1].is_empty() { String::from("USB_Audio") } else { d.strings[1].replace(' ', "_") };
+    let vendor = if d.strings[0].is_empty() { format!("{:04x}", d.vid) } else { d.strings[0].replace(' ', "_") };
+    let card = format!("/{}", card1_path(d, o, slot));
+    let mut props = alloc::vec![
+        p("ID_PATH", id_path.clone()),
+        p("ID_PATH_TAG", tag.clone()),
+        p("SOUND_INITIALIZED", String::from("1")),
+        p("ID_BUS", String::from("usb")),
+        p("ID_VENDOR_ID", format!("{:04x}", d.vid)),
+        p("ID_MODEL_ID", format!("{:04x}", d.pid)),
+        p("ID_VENDOR", vendor),
+        p("ID_MODEL", model),
+        p("ID_ID", format!("usb-{:04x}_{:04x}-{:02x}", d.vid, d.pid, o.ac_iface)),
+        p("ID_USB_INTERFACE_NUM", format!("{:02x}", o.ac_iface)),
+        p("ID_USB_DRIVER", String::from("snd-usb-audio")),
+    ];
+    let lower = d.strings[1].to_ascii_lowercase();
+    if lower.contains("headset") {
+        props.push(p("SOUND_FORM_FACTOR", String::from("headset")));
+    } else if lower.contains("speaker") {
+        props.push(p("SOUND_FORM_FACTOR", String::from("speaker")));
+    }
+    let mut v = alloc::vec![crate::lx::uevent::DevRecord { devpath: card.clone(), subsystem: "sound", devtype: None, node: None, props, tags: alloc::vec!["seat"], usec }];
+    for (name, minor) in CARD1_NODES {
+        v.push(crate::lx::uevent::DevRecord {
+            devpath: format!("{}/{}", card, name),
+            subsystem: "sound",
+            devtype: None,
+            node: Some((format!("snd/{}", name), 116, minor)),
+            props: alloc::vec![p("ID_PATH", id_path.clone()), p("ID_PATH_TAG", tag.clone())],
+            tags: alloc::vec!["seat", "uaccess"],
+            usec,
+        });
+    }
+    v
+}
+
+/// Card 1's sysfs files, nodes and udev records; the stale lists take them away with the
+/// device.
+fn sound_entries(list: &[GenDev], slot: &str, out: &mut Vec<Entry>, stale: &mut Vec<Stale>) {
+    let card = audio_card(list);
+    let mut keep_class: Vec<String> = Vec::new();
+    let mut keep_snd: Vec<String> = Vec::new();
+    let mut keep_char: Vec<String> = Vec::new();
+    let mut keep_db: Vec<String> = Vec::new();
+    if let Some((d, o)) = card.as_ref() {
+        let rel = card1_path(d, o, slot);
+        let cdir = format!("/sys/{}", rel);
+        let id = usbgen::uac::card_id(if d.strings[1].is_empty() { "USB Audio" } else { &d.strings[1] });
+        out.push(file(format!("{}/uevent", cdir), "", 0o644));
+        out.push(file(format!("{}/id", cdir), format!("{}\n", id), 0o444));
+        out.push(file(format!("{}/number", cdir), "1\n", 0o444));
+        out.push(Entry::Link(format!("{}/subsystem", cdir), String::from("../../../../../../../../class/sound")));
+        out.push(Entry::Link(format!("{}/device", cdir), format!("../../../{}:{}.{}", d.sysname(), d.config_value(), o.ac_iface)));
+        out.push(Entry::Link(String::from("/sys/class/sound/card1"), format!("../../{}", rel)));
+        keep_class.push(String::from("card1"));
+        for (name, minor) in CARD1_NODES {
+            let ndir = format!("{}/{}", cdir, name);
+            out.push(file(format!("{}/uevent", ndir), format!("MAJOR=116\nMINOR={}\nDEVNAME=snd/{}\n", minor, name), 0o644));
+            out.push(file(format!("{}/dev", ndir), format!("116:{}\n", minor), 0o444));
+            if name.starts_with("pcm") {
+                out.push(file(format!("{}/pcm_class", ndir), "generic\n", 0o444));
+            }
+            out.push(Entry::Link(format!("{}/subsystem", ndir), String::from("../../../../../../../../../class/sound")));
+            out.push(Entry::Link(format!("{}/device", ndir), String::from("../../card1")));
+            out.push(Entry::Link(format!("/sys/class/sound/{}", name), format!("../../{}/{}", rel, name)));
+            out.push(Entry::Link(format!("/sys/dev/char/116:{}", minor), format!("../../{}/{}", rel, name)));
+            // anyone may play sound, as card 0 (the desktop's user owns the seat)
+            out.push(Entry::NodeGid(format!("/dev/snd/{}", name), super::chardev::makedev(116, minor as u64), 29, 0o666));
+            keep_class.push(String::from(name));
+            keep_snd.push(String::from(name));
+            keep_char.push(format!("116:{}", minor));
+        }
+        for rec in sound_records(d, o, slot, 1_000_000) {
+            out.push(file(format!("/run/udev/data/{}", rec.db_name()), rec.db_text().into_bytes(), 0o644));
+            keep_db.push(rec.db_name());
+        }
+        // (/proc/asound/card1: lx-proc's names, the text from asound_text)
+    }
+    stale.push(Stale { dir: String::from("/sys/class/sound"), prefix: String::from("card1"), keep: keep_class.iter().filter(|n| n.as_str() == "card1").cloned().collect() });
+    for (name, minor) in CARD1_NODES {
+        let k = |v: &Vec<String>, n: &str| v.iter().filter(|x| x.as_str() == n).cloned().collect::<Vec<String>>();
+        stale.push(Stale { dir: String::from("/sys/class/sound"), prefix: String::from(name), keep: k(&keep_class, name) });
+        stale.push(Stale { dir: String::from("/dev/snd"), prefix: String::from(name), keep: k(&keep_snd, name) });
+        stale.push(Stale { dir: String::from("/sys/dev/char"), prefix: format!("116:{}", minor), keep: k(&keep_char, &format!("116:{}", minor)) });
+        stale.push(Stale { dir: String::from("/run/udev/data"), prefix: format!("c116:{}", minor), keep: k(&keep_db, &format!("c116:{}", minor)) });
+    }
+    stale.push(Stale { dir: String::from("/run/udev/data"), prefix: String::from("+sound:card1"), keep: keep_db.iter().filter(|n| n.starts_with('+')).cloned().collect() });
+}
+
+/// w28-s: the text of card 1's `/proc/asound` files (`path` after `/proc/asound/`), and its
+/// lines of the shared ones (`cards`, `devices`, `pcm`); `None`: not card 1's.
+pub fn asound_text(path: &str) -> Option<String> {
+    let (d, o) = audio_card(&DEVS.lock())?;
+    let product = if d.strings[1].is_empty() { String::from("USB Audio") } else { d.strings[1].clone() };
+    let id = usbgen::uac::card_id(&product);
+    let speed = match d.speed {
+        3 => "high speed",
+        4.. => "super speed",
+        _ => "full speed",
+    };
+    Some(match path {
+        "cards" => format!(" 1 [{:<15}]: USB-Audio - {}\n                      {} {} at usb-hydra-{}, {}\n", id, product, d.strings[0], product, d.sysname(), speed),
+        "devices" => String::from(" 32: [ 1]   : control\n 48: [ 1- 0]: digital audio playback\n"),
+        "pcm" => String::from("01-00: USB Audio : USB Audio : playback 1\n"),
+        "card1/id" => format!("{}\n", id),
+        "card1/usbid" => format!("{:04x}:{:04x}\n", d.vid, d.pid),
+        "card1/stream0" => format!(
+            "{} {} at usb-hydra-{}, {}\n\nPlayback:\n  Interface {}\n    Altset {}\n    Format: S16_LE\n    Channels: 2\n    Endpoint: {:#04x} (OUT)\n    Rates: {}\n",
+            d.strings[0],
+            product,
+            d.sysname(),
+            speed,
+            o.iface,
+            o.alt,
+            o.ep,
+            if o.rates.is_empty() { String::from("(the clock's)") } else { o.rates.iter().map(|r| format!("{}", r)).collect::<Vec<_>>().join(", ") }
+        ),
+        "card1/pcm0p/info" | "card1/pcm0p/sub0/info" => String::from("card: 1\ndevice: 0\nsubdevice: 0\nstream: PLAYBACK\nid: USB Audio\nname: USB Audio\nsubname: subdevice #0\nclass: 0\nsubclass: 0\nsubdevices_count: 1\nsubdevices_avail: 1\n"),
+        "card1/pcm0p/sub0/status" | "card1/pcm0p/sub0/hw_params" | "card1/pcm0p/sub0/sw_params" => String::from("closed\n"),
+        _ => return None,
+    })
 }
 
 /// Device `d`'s udev record (its database file, its announcements).
@@ -1191,11 +1348,21 @@ fn record(d: &GenDev, slot: &str, usec: u64) -> crate::lx::uevent::DevRecord {
 fn announce(added: &[GenDev], removed: &[GenDev]) {
     let Some(slot) = super::hwinfo::xhci_slots().into_iter().next() else { return };
     let usec = crate::arch::pit::ticks() * 10_000;
-    let gone: Vec<_> = removed.iter().filter(|d| d.dev != 0).map(|d| record(d, &slot, usec)).collect();
+    // (w28-s: card 1's records go before its device, and come after it)
+    let mut gone: Vec<_> = Vec::new();
+    if let Some((d, o)) = audio_card(removed) {
+        let mut recs = sound_records(&d, &o, &slot, usec);
+        recs.reverse();
+        gone.extend(recs);
+    }
+    gone.extend(removed.iter().filter(|d| d.dev != 0).map(|d| record(d, &slot, usec)));
     if !gone.is_empty() {
         crate::lx::hotplug::announce_now("remove", &gone);
     }
-    let new: Vec<_> = added.iter().map(|d| record(d, &slot, usec)).collect();
+    let mut new: Vec<_> = added.iter().map(|d| record(d, &slot, usec)).collect();
+    if let Some((d, o)) = audio_card(added) {
+        new.extend(sound_records(&d, &o, &slot, usec));
+    }
     if !new.is_empty() {
         crate::lx::hotplug::announce_now("add", &new);
     }

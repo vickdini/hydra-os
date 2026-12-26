@@ -279,6 +279,8 @@ pub struct Params {
     pub raw: Vec<u8>,
     pub masks: [[u32; 8]; 3],
     pub ivs: [Iv; 12],
+    /// w28-s: the rates the card takes (card 1, a USB device, may take one of [`RATES`]).
+    pub rates: &'static [u32],
 }
 
 pub const HW_PARAMS_SIZE: usize = 608;
@@ -306,7 +308,7 @@ impl Params {
             let bits = get_u32(&raw, o + 8);
             *iv = Iv { min: get_u32(&raw, o), max: get_u32(&raw, o + 4), openmin: bits & 1 != 0, openmax: bits & 2 != 0, integer: bits & 4 != 0, empty: bits & 8 != 0 };
         }
-        Params { raw, masks, ivs }
+        Params { raw, masks, ivs, rates: &RATES }
     }
 
     pub fn encode(&mut self) -> &[u8] {
@@ -361,7 +363,8 @@ impl Params {
         // The device: 16-bit stereo, periods of 128 bytes multiples, 2..=32 of them
         self.set(P_SAMPLE_BITS, Iv::new(16, 16, true), &mut c)?;
         self.set(P_CHANNELS, Iv::new(2, 2, true), &mut c)?;
-        self.set(P_RATE, Iv::new(RATES[0], RATES[RATES.len() - 1], true), &mut c)?;
+        let rates = self.rates;
+        self.set(P_RATE, Iv::new(rates[0], rates[rates.len() - 1], true), &mut c)?;
         self.set(P_PERIODS, Iv::new(2, 32, true), &mut c)?;
         self.set(P_PERIOD_BYTES, Iv::new(128, BUF_BYTES / 2, true), &mut c)?;
         // At least 16 KiB: QEMU's codec fetches 8 KiB ahead the moment a stream starts
@@ -408,7 +411,7 @@ impl Params {
             self.set(P_BUFFER_BYTES, v, &mut c)?;
             let v = iv_mulkdiv(&g(self, P_BUFFER_SIZE), 1_000_000, &g(self, P_RATE));
             self.set(P_BUFFER_TIME, v, &mut c)?;
-            if self.iv(P_RATE).list(&RATES)? {
+            if self.iv(P_RATE).list(rates)? {
                 c = true;
             }
             if self.iv(P_PERIOD_BYTES).step(128)? {

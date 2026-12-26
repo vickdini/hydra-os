@@ -378,7 +378,7 @@ pub const MORE_SYS: [(&str, &[u8]); 6] = [
 ];
 
 /// The `/proc/asound` files (`snd::proc_text` of the kernel's sound card).
-pub const ASOUND: [&str; 16] = [
+pub const ASOUND: [&str; 24] = [
     "cards",
     "version",
     "devices",
@@ -396,13 +396,22 @@ pub const ASOUND: [&str; 16] = [
     "card0/pcm0c/sub0/status",
     "card0/pcm0c/sub0/hw_params",
     "card0/pcm0c/sub0/sw_params",
+    // w28-s: card 1, a USB audio device (the kernel's usbdevfs makes their text)
+    "card1/id",
+    "card1/usbid",
+    "card1/stream0",
+    "card1/pcm0p/info",
+    "card1/pcm0p/sub0/info",
+    "card1/pcm0p/sub0/status",
+    "card1/pcm0p/sub0/hw_params",
+    "card1/pcm0p/sub0/sw_params",
 ];
 
 /// wave13 GKW: the directories [`Dir::Named`] names (below `/proc`).
 /// (w26-k: and `fs`, `irq`, empty: runc binds them read-only in a container and fails when they
 /// are missing; `.empty`, not listed: what a tmpfs mounted below /proc shows, vfs-server's
 /// `ktab::PROC_EMPTY`)
-pub const NAMED_DIRS: [&str; 9] = ["net", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0p/sub0", "asound/card0/pcm0c", "asound/card0/pcm0c/sub0", "fs", "irq", ".empty"];
+pub const NAMED_DIRS: [&str; 12] = ["net", "asound/card0", "asound/card0/pcm0p", "asound/card0/pcm0p/sub0", "asound/card0/pcm0c", "asound/card0/pcm0c/sub0", "fs", "irq", ".empty", "asound/card1", "asound/card1/pcm0p", "asound/card1/pcm0p/sub0"]; // (w28-s: card1)
 
 /// A magic link of a process: what it leads to is a kernel handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

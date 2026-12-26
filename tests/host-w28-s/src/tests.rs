@@ -611,3 +611,121 @@ fn window_parts_do_not_overlap() {
     assert!(USBDEV_XFER_MAX + USBDEV_XFER_HEADER + USBDEV_ISO_PACKETS * 8 <= USBDEV_REGION, "a reaped transfer fits one part");
     assert!(USBDEV_XFER_MAX + USBDEV_ISO_PACKETS * 4 + 4 <= USBDEV_REGION, "a submitted one too");
 }
+
+// ---------------------------------------------------------------------------------------
+// uac.rs (the sound service's USB audio card, in the kernel through usbgen)
+// ---------------------------------------------------------------------------------------
+
+use crate::linux::usbgen::uac;
+
+/// QEMU's `usb-audio` (UAC1, stereo): AudioControl interface 0, AudioStreaming interface 1
+/// (alternate 1: 48 kHz 16-bit stereo on isochronous OUT 0x01, 192 bytes, synchronous).
+fn qemu_audio_conf() -> Vec<u8> {
+    vec![
+        9, 2, 0x64, 0, 2, 1, 0, 0xC0, 1, //
+        9, 4, 0, 0, 0, 1, 1, 0, 0, // AudioControl
+        9, 0x24, 1, 0x00, 0x01, 0x27, 0, 1, 1, // header 1.00, interface 1
+        12, 0x24, 2, 1, 0x01, 0x01, 0, 2, 3, 0, 0, 0, // input terminal (USB streaming)
+        9, 0x24, 6, 2, 1, 1, 3, 0, 0, // feature unit
+        9, 0x24, 3, 3, 0x01, 0x03, 0, 2, 0, // output terminal (speaker)
+        9, 4, 1, 0, 0, 1, 2, 0, 0, // AudioStreaming alternate 0
+        9, 4, 1, 1, 1, 1, 2, 0, 0, // alternate 1
+        7, 0x24, 1, 1, 1, 1, 0, // AS_GENERAL: terminal 1, PCM
+        11, 0x24, 2, 1, 2, 2, 16, 1, 0x80, 0xBB, 0x00, // type I: 2 ch, 2 bytes, 16 bits, 48000
+        9, 5, 0x01, 0x0D, 0xC0, 0x00, 1, 0, 0, // iso OUT, synchronous, 192 bytes
+        7, 0x25, 1, 0x00, 0, 0, 0, // EP_GENERAL: no sampling frequency control
+    ]
+}
+
+#[test]
+fn qemu_usb_audio_is_found() {
+    let o = uac::find_playback(&qemu_audio_conf()).expect("a playback stream");
+    assert!(!o.uac2);
+    assert_eq!((o.ac_iface, o.iface, o.alt, o.ep), (0, 1, 1, 0x01));
+    assert_eq!(o.max_packet(), 192);
+    assert_eq!(o.sync, 3);
+    assert_eq!(o.rates, vec![48000]);
+    assert!(!o.freq_ctl);
+    assert_eq!(o.packets_per_second(1), 1000);
+    assert!(o.takes(48000, 1));
+    assert!(!o.takes(44100, 1), "not a rate of it");
+    assert!(uac::rate_request(&o, 48000).is_none(), "one rate, no control: no request");
+}
+
+#[test]
+fn uac1_rates_and_the_endpoint_request() {
+    let mut c = qemu_audio_conf();
+    // two rates (44100, 48000) and the sampling frequency control
+    let at = c.iter().position(|&b| b == 11).unwrap();
+    c.splice(at..at + 11, [14u8, 0x24, 2, 1, 2, 2, 16, 2, 0x44, 0xAC, 0x00, 0x80, 0xBB, 0x00]);
+    let n = c.len();
+    c[n - 4] = 1;
+    let o = uac::find_playback(&c).unwrap();
+    assert_eq!(o.rates, vec![44100, 48000]);
+    assert!(o.freq_ctl);
+    let (setup, data) = uac::rate_request(&o, 44100).unwrap();
+    assert_eq!(setup, [0x22, 1, 0, 1, 0x01, 0, 3, 0]);
+    assert_eq!(data, vec![0x44, 0xAC, 0x00]);
+    // 24-bit or mono streams are not taken
+    let mut m = qemu_audio_conf();
+    let at = m.iter().position(|&b| b == 11).unwrap();
+    m[at + 4] = 1;
+    assert!(uac::find_playback(&m).is_none());
+}
+
+#[test]
+fn uac2_clock_and_ranges() {
+    let c: Vec<u8> = vec![
+        9, 2, 0, 0, 2, 1, 0, 0x80, 50, //
+        9, 4, 0, 0, 0, 1, 1, 0x20, 0, // AudioControl, UAC2
+        9, 0x24, 1, 0x00, 0x02, 8, 0, 0, 0, // header 2.00
+        8, 0x24, 0x0A, 0x29, 1, 7, 0, 0, // clock source 0x29
+        17, 0x24, 2, 2, 0x01, 0x01, 0, 0x29, 2, 3, 0, 0, 0, 0, 0, 0, 0, // input terminal 2, clock 0x29
+        9, 4, 1, 0, 0, 1, 2, 0x20, 0, //
+        9, 4, 1, 1, 2, 1, 2, 0x20, 0, //
+        16, 0x24, 1, 2, 0, 1, 1, 0, 0, 0, 2, 3, 0, 0, 0, 0, // AS_GENERAL: terminal 2, PCM, 2 ch
+        6, 0x24, 2, 1, 2, 16, // type I: 2-byte subslots, 16 bits
+        7, 5, 0x01, 0x05, 0x00, 0x01, 1, // iso OUT, asynchronous, 256 bytes, every microframe
+        8, 0x25, 1, 0, 0, 0, 0, 0, // CS endpoint
+        7, 5, 0x81, 0x11, 4, 0, 4, // feedback IN (skipped)
+    ];
+    let mut o = uac::find_playback(&c).unwrap();
+    assert!(o.uac2);
+    assert_eq!((o.ac_iface, o.clock, o.iface, o.alt, o.ep, o.sync), (0, 0x29, 1, 1, 0x01, 1));
+    assert_eq!(uac::range_request(&o), [0xA1, 2, 0, 1, 0, 0x29, 98, 0]);
+    // one range 44100..48000 step 3900: 44100 and 48000 both on it
+    let mut b = vec![1u8, 0];
+    for v in [44100u32, 48000, 3900] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(uac::parse_ranges(&b), vec![44100, 48000]);
+    // discrete rates 32000, 48000, 96000
+    let mut b = vec![3u8, 0];
+    for r in [32000u32, 48000, 96000] {
+        for v in [r, r, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    o.rates = uac::parse_ranges(&b);
+    assert_eq!(o.rates, vec![48000]);
+    assert_eq!(o.packets_per_second(3), 8000);
+    assert!(o.takes(48000, 3), "6 frames in 256 bytes");
+    let (setup, data) = uac::rate_request(&o, 48000).unwrap();
+    assert_eq!(setup, [0x21, 1, 0, 1, 0, 0x29, 4, 0]);
+    assert_eq!(data, 48000u32.to_le_bytes().to_vec());
+    assert_eq!(uac::parse_ranges(&[5, 0, 1]), Vec::<u32>::new(), "cut short");
+}
+
+#[test]
+fn pacer_spreads_the_frames() {
+    let mut p = uac::Pacer::new(44100, 1000);
+    let v: Vec<u32> = (0..10).map(|_| p.next()).collect();
+    assert_eq!(v.iter().sum::<u32>(), 441);
+    assert!(v.iter().all(|&n| n == 44 || n == 45));
+    let mut p = uac::Pacer::new(48000, 1000);
+    assert!((0..100).all(|_| p.next() == 48));
+    let mut p = uac::Pacer::new(48000, 8000);
+    assert!((0..100).all(|_| p.next() == 6));
+    assert_eq!(uac::card_id("QEMU USB Audio"), "QEMUUSBAudio");
+    assert_eq!(uac::card_id("--"), "Device");
+}

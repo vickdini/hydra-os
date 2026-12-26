@@ -296,6 +296,8 @@ pub struct Engine {
     /// Directions the card has (bit 0 playback, bit 1 capture).
     pub dirs: u32,
     pub controls: Vec<Control>,
+    /// w28-s: the rates the card takes (`params::RATES`, or a USB device's).
+    pub rates: &'static [u32],
 }
 
 /// Linux's boundary for a buffer of `buffer_size` frames: the largest power-of-two
@@ -310,7 +312,7 @@ pub fn boundary_for(buffer_size: u64) -> u64 {
 
 impl Engine {
     pub const fn new() -> Self {
-        Engine { streams: [Stream::new(), Stream::new()], dirs: 0, controls: Vec::new() }
+        Engine { streams: [Stream::new(), Stream::new()], dirs: 0, controls: Vec::new(), rates: &crate::params::RATES }
     }
 
     /// Opens direction `dir` for process `owner`.
@@ -413,6 +415,7 @@ impl Engine {
             return Err(EINVAL);
         }
         let mut p = Params::parse(raw);
+        p.rates = self.rates;
         if set {
             if !matches!(self.streams[dir].state, ST_OPEN | ST_SETUP | ST_PREPARED) {
                 return Err(EBADFD);

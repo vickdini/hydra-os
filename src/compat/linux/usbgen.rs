@@ -37,6 +37,10 @@ pub mod udesc;
 #[path = "../../../userland/drivers/usb-driver/src/isoch.rs"]
 pub mod isoch;
 
+#[allow(dead_code, missing_docs, clippy::all)]
+#[path = "../../../userland/drivers/sound-server/src/uac.rs"]
+pub mod uac;
+
 pub use isoch::Reaped;
 
 pub const EPERM: i64 = -1;

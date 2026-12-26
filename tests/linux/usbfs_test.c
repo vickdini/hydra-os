@@ -89,6 +89,11 @@ static int find_dev(unsigned vid, unsigned pid, char *path, size_t len) {
 
 static int list(void) {
     DIR *b = opendir("/dev/bus/usb");
+    if (!b && access("/sys/bus/usb/devices", F_OK) != 0) {
+        /* (the suite's VM has no USB controller) */
+        printf("SKIP no USB controller\n");
+        return 0;
+    }
     CHECK(b != NULL, "/dev/bus/usb is there");
     if (!b)
         return 1;
@@ -440,7 +445,27 @@ int main(int argc, char **argv) {
         list();
     else if (!strcmp(m, "mtp"))
         mtp();
-    else if (!strcmp(m, "audio"))
+    else if (!strcmp(m, "wav") && argc > 2) {
+        /* a 1 kHz tone, 48 kHz 16-bit stereo, for aplay/paplay (card 1's test) */
+        int secs = argc > 3 ? atoi(argv[3]) : 3;
+        FILE *f = fopen(argv[2], "wb");
+        if (!f)
+            return 1;
+        uint32_t frames = 48000u * secs, bytes = frames * 4;
+        unsigned char h[44] = "RIFF....WAVEfmt \x10\0\0\0\x01\0\x02\0\x80\xbb\0\0\0\xee\x02\0\x04\0\x10\0data....";
+        uint32_t riff = 36 + bytes;
+        memcpy(h + 4, &riff, 4);
+        memcpy(h + 40, &bytes, 4);
+        fwrite(h, 1, 44, f);
+        for (uint32_t i = 0; i < frames; i++) {
+            short v = (short)(12000 * sin(2 * M_PI * 1000 * i / 48000.0));
+            short fr[2] = {v, v};
+            fwrite(fr, 2, 2, f);
+        }
+        fclose(f);
+        printf("wrote %s: %u frames\n", argv[2], frames);
+        return 0;
+    } else if (!strcmp(m, "audio"))
         audio(argc > 2 ? atoi(argv[2]) : 3);
     else if (!strcmp(m, "busy"))
         busy();

@@ -39,6 +39,13 @@ mod intr;
 mod lock;
 mod params;
 mod pcm;
+// w28-s: USB audio as card 1
+#[allow(dead_code)]
+#[path = "../../usb-driver/src/isoch.rs"]
+mod isoch;
+#[allow(dead_code)]
+mod uac;
+mod usbaudio;
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -170,14 +177,48 @@ impl Hw for Real {
 
 /// The streams and the mixer.
 static ENGINE: YLock<Engine> = YLock::new(Engine::new());
+/// w28-s: card 1, a USB audio device ([`usbaudio`]).
+static ENGINE1: YLock<Engine> = YLock::new(Engine::new());
+
+/// Card `card`'s engine.
+fn engine(card: usize) -> &'static YLock<Engine> {
+    if card == 1 {
+        &ENGINE1
+    } else {
+        &ENGINE
+    }
+}
+
+/// w28-s: the hardware of card `card` (the HDA controller, or a USB device).
+enum AnyHw {
+    Hda(Real),
+    Usb(usbaudio::UsbHw),
+}
+
+impl AnyHw {
+    fn of(card: usize) -> Self {
+        if card == 1 {
+            AnyHw::Usb(usbaudio::UsbHw)
+        } else {
+            AnyHw::Hda(Real)
+        }
+    }
+
+    fn get(&mut self) -> &mut dyn Hw {
+        match self {
+            AnyHw::Hda(h) => h,
+            AnyHw::Usb(u) => u,
+        }
+    }
+}
 /// The card the kernel found: codec vendor, register address.
 static VENDOR: AtomicU64 = AtomicU64::new(0);
 static MMIO: AtomicU64 = AtomicU64::new(0);
 
 /// An open device.
 enum Obj {
-    Ctl { events: VecDeque<[u8; 72]>, subscribed: bool },
-    Pcm { dir: usize },
+    Ctl { card: usize, events: VecDeque<[u8; 72]>, subscribed: bool },
+    Pcm { card: usize, dir: usize },
 }
 
 /// The objects, by slot.
@@ -188,9 +229,9 @@ static OBJECTS: YLock<BTreeMap<u32, Obj>> = YLock::new(BTreeMap::new());
 enum Wait {
     /// `WRITEI`/`READI`: the transfer record at `arg`, `frames` at `buf`, `done` so far;
     /// the hardware pointer last seen and since when (a stalled stream ends it after 10 s).
-    Xfer { dir: usize, arg: u64, buf: u64, frames: u64, done: u64, last_hw: u64, since: u64 },
+    Xfer { card: usize, dir: usize, arg: u64, buf: u64, frames: u64, done: u64, last_hw: u64, since: u64 },
     /// `DRAIN` until the stream stops draining or `deadline` (ticks).
-    Drain { dir: usize, deadline: u64 },
+    Drain { card: usize, dir: usize, deadline: u64 },
     /// `read` of a control file: `len` bytes at `buf`.
     CtlRead { slot: u32, buf: u64, len: usize },
 }
@@ -271,8 +312,12 @@ fn main(args: &[&str]) {
     svcrt::notes::init(svc.window().as_mut_ptr(), on_note);
     objs::init(svc.area, ENDPOINT_LX_SOUND);
     if let Err(e) = map_card() {
-        println!("[sound-server] no sound card memory: {}", e);
-        sys::exit_group(1);
+        // w28-s: no HDA card; a USB audio device may still be card 1
+        println!("[sound-server] no sound card memory: {} (USB audio only)", e);
+    }
+    {
+        let mut e1 = ENGINE1.lock();
+        e1.dirs = 1;
     }
     kept_init();
     adopt_objects();
@@ -297,6 +342,8 @@ fn main(args: &[&str]) {
         let timeout = if BUSY.load(Ordering::Acquire) || !WAITERS.lock().is_empty() { 1 } else { 100 };
         match svc.recv(timeout) {
             Event::Request(id, _) => svc.reply(id, &Message::new(MSG_LX_REPLY as u64, [ENOSYS as u64, 0, 0, 0])),
+            // w28-s: usb-driver finished a transfer (card 1's stream)
+            Event::Notify(bits) if bits & NOTIFY_USB_XFER != 0 => usbaudio::pump(),
             Event::Notify(_) | Event::Idle => {}
         }
         svcrt::notes::drain_all();
@@ -417,12 +464,18 @@ fn adopt_objects() {
             continue;
         }
         let minor = (o.key & 0xFF) | (o.key >> 12) & !0xFF;
+        if minor >= 32 {
+            // w28-s: card 1's devices are not adopted (its stream went with the instance)
+            let _ = sys::lx_svc_dead(o.slot);
+            objs::free(o.slot);
+            continue;
+        }
         let obj = if o.kind == LX_OBJ_KIND_SND_CTL {
-            Obj::Ctl { events: VecDeque::new(), subscribed: subs.contains(&o.slot) }
+            Obj::Ctl { card: 0, events: VecDeque::new(), subscribed: subs.contains(&o.slot) }
         } else {
             let dir = (minor.saturating_sub(MINOR_PLAYBACK) / 8).min(1) as usize;
             have[dir] = true;
-            Obj::Pcm { dir }
+            Obj::Pcm { card: 0, dir }
         };
         objects.insert(o.slot, obj);
     }
@@ -446,7 +499,7 @@ fn adopt_objects() {
     keep_subs(&objects);
     drop(objects);
     // Their readiness at once (a program may be polling), and the main thread ticks
-    update_ready(&e);
+    update_ready(0, &e);
     objs::flush();
     BUSY.store(true, Ordering::Release);
     let objects = OBJECTS.lock();
@@ -502,12 +555,13 @@ fn write_status(e: &Engine, dir: usize) {
     }
 }
 
-/// The readiness words of every open device.
-fn update_ready(e: &Engine) {
+/// The readiness words of every open device of card `card` (`e`: its engine).
+fn update_ready(card: usize, e: &Engine) {
     let objects = OBJECTS.lock();
     for (slot, o) in objects.iter() {
         let bits = match o {
-            Obj::Pcm { dir } => e.poll_bits(*dir),
+            Obj::Pcm { card: c, .. } | Obj::Ctl { card: c, .. } if *c != card => continue,
+            Obj::Pcm { dir, .. } => e.poll_bits(*dir),
             Obj::Ctl { events, .. } => {
                 if events.is_empty() {
                     0
@@ -566,26 +620,42 @@ fn report(e: &Engine) {
 
 fn tick() {
     let mut hw = Real;
-    let mut e = ENGINE.lock();
-    report(&e);
-    let before = [e.streams[0].state, e.streams[1].state];
-    e.tick(&mut hw);
-    // The sound driver restarted: its streams are gone (the controller was reset). Looked
-    // at idle too, so a restart while nothing plays restores the volume and is not taken
-    // for one later
-    check_driver(&mut e);
-    let waiting = run_waiters(&mut e, &mut hw);
+    let before = {
+        let mut e = ENGINE.lock();
+        report(&e);
+        let before = [e.streams[0].state, e.streams[1].state];
+        e.tick(&mut hw);
+        // The sound driver restarted: its streams are gone (the controller was reset).
+        // Looked at idle too, so a restart while nothing plays restores the volume and is
+        // not taken for one later
+        check_driver(&mut e);
+        before
+    };
+    // w28-s: card 1 (its queue first, then the pointer)
+    usbaudio::pump();
+    ENGINE1.lock().tick(&mut usbaudio::UsbHw);
+    // (w28-s: the waiters lock their card's engine themselves)
+    let waiting = run_waiters();
     // (after the waiters: a transfer they finished may have started a stream)
-    let running = e.streams.iter().any(|s| s.active());
-    for dir in 0..2 {
-        if e.streams[dir].open {
-            write_status(&e, dir);
+    let mut running = false;
+    {
+        let e = ENGINE.lock();
+        running |= e.streams.iter().any(|s| s.active());
+        for dir in 0..2 {
+            if e.streams[dir].open {
+                write_status(&e, dir);
+            }
+            if e.streams[dir].state != before[dir] {
+                keep_stream(&e, dir);
+            }
         }
-        if e.streams[dir].state != before[dir] {
-            keep_stream(&e, dir);
-        }
+        update_ready(0, &e);
     }
-    update_ready(&e);
+    {
+        let e = ENGINE1.lock();
+        running |= e.streams.iter().any(|s| s.active());
+        update_ready(1, &e);
+    }
     BUSY.store(running || waiting, Ordering::Release);
 }
 
@@ -612,7 +682,7 @@ fn check_driver(e: &mut Engine) {
 }
 
 /// Serves the calls that wait; whether any still waits.
-fn run_waiters(e: &mut Engine, hw: &mut Real) -> bool {
+fn run_waiters() -> bool {
     // Under the lock throughout: a signal's `interrupted` must find a waiter that is being
     // looked at (it waits for the lock), never miss it
     let mut ws = WAITERS.lock();
@@ -621,7 +691,7 @@ fn run_waiters(e: &mut Engine, hw: &mut Real) -> bool {
     }
     let list: Vec<(u64, Wait)> = core::mem::take(&mut *ws);
     for (id, w) in list {
-        if let Some(w) = step_wait(e, hw, id, w) {
+        if let Some(w) = step_wait(id, w) {
             ws.push((id, w));
         }
     }
@@ -629,9 +699,17 @@ fn run_waiters(e: &mut Engine, hw: &mut Real) -> bool {
 }
 
 /// One waiting call: `None` when it was answered.
-fn step_wait(e: &mut Engine, hw: &mut Real, id: u64, w: Wait) -> Option<Wait> {
+fn step_wait(id: u64, w: Wait) -> Option<Wait> {
+    let card = match w {
+        Wait::Xfer { card, .. } | Wait::Drain { card, .. } => card,
+        Wait::CtlRead { .. } => 0,
+    };
+    let mut e = engine(card).lock();
+    let mut any = AnyHw::of(card);
+    let hw = any.get();
+    let e = &mut *e;
     match w {
-        Wait::Xfer { dir, arg, buf, frames, mut done, mut last_hw, mut since } => {
+        Wait::Xfer { card, dir, arg, buf, frames, mut done, mut last_hw, mut since } => {
             match xfer_run(e, hw, id, dir, buf, frames, &mut done, false) {
                 Some(r) => {
                     finish_xfer(id, arg, r);
@@ -648,18 +726,22 @@ fn step_wait(e: &mut Engine, hw: &mut Real, id: u64, w: Wait) -> Option<Wait> {
                         finish_xfer(id, arg, if done > 0 { done as i64 } else { EIO });
                         return None;
                     }
-                    Some(Wait::Xfer { dir, arg, buf, frames, done, last_hw, since })
+                    Some(Wait::Xfer { card, dir, arg, buf, frames, done, last_hw, since })
                 }
             }
         }
-        Wait::Drain { dir, deadline } => {
+        Wait::Drain { card, dir, deadline } => {
             if e.drained(dir, hw) {
-                keep_stream(e, dir);
+                if card == 0 {
+                    keep_stream(e, dir);
+                }
                 let _ = sys::lx_complete(id, 0);
                 None
             } else if sys::uptime_ticks() >= deadline {
                 e.drop_stream(dir, hw);
-                keep_stream(e, dir);
+                if card == 0 {
+                    keep_stream(e, dir);
+                }
                 let _ = sys::lx_complete(id, EIO);
                 None
             } else {
@@ -742,7 +824,14 @@ fn closed(slot: u32) {
         // (not one of ours: an object of a previous instance this one did not adopt)
         return;
     }
-    if let Some(Obj::Pcm { dir }) = o {
+    if let Some(Obj::Pcm { card: 1, dir }) = o {
+        // w28-s: card 1: the stream stops, the device's interfaces go back
+        let (secs, xruns) = ENGINE1.lock().close(dir, &mut usbaudio::UsbHw);
+        usbaudio::closed();
+        if xruns > 0 || secs >= 5 {
+            println!("[sound-server] card 1 pcm{} closed after {} s: {} xruns", dir, secs, xruns);
+        }
+    } else if let Some(Obj::Pcm { dir, .. }) = o {
         let mut e = ENGINE.lock();
         let (secs, xruns) = e.close(dir, &mut Real);
         if xruns > 0 || secs >= 5 {
@@ -784,7 +873,24 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
 fn open(cx: &Cx, rdev: u64, flags: u64) -> i64 {
     let minor = (rdev & 0xFF) | (rdev >> 12) & !0xFF;
     let (obj, kind, name): (Obj, u32, &[u8]) = match minor {
-        MINOR_CONTROL => (Obj::Ctl { events: VecDeque::new(), subscribed: false }, LX_OBJ_KIND_SND_CTL, b"/dev/snd/controlC0"),
+        MINOR_CONTROL => (Obj::Ctl { card: 0, events: VecDeque::new(), subscribed: false }, LX_OBJ_KIND_SND_CTL, b"/dev/snd/controlC0"),
+        // w28-s: card 1, a USB audio device
+        32 => {
+            if usbaudio::device().is_none() {
+                return ENODEV;
+            }
+            (Obj::Ctl { card: 1, events: VecDeque::new(), subscribed: false }, LX_OBJ_KIND_SND_CTL, b"/dev/snd/controlC1")
+        }
+        48 => {
+            if usbaudio::device().is_none() {
+                return ENODEV;
+            }
+            let mut e = ENGINE1.lock();
+            if let Err(err) = e.open(0, cx.c.tgid as u32, now_ns()) {
+                return err;
+            }
+            (Obj::Pcm { card: 1, dir: 0 }, LX_OBJ_KIND_SND_PCM, b"/dev/snd/pcmC1D0p")
+        }
         16 | 24 => {
             let dir = ((minor - 16) / 8) as usize;
             let mut e = ENGINE.lock();
@@ -794,12 +900,15 @@ fn open(cx: &Cx, rdev: u64, flags: u64) -> i64 {
             LAST_SYNC[dir].store(0, Ordering::Relaxed);
             keep_stream(&e, dir);
             write_status(&e, dir);
-            (Obj::Pcm { dir }, LX_OBJ_KIND_SND_PCM, if dir == 0 { b"/dev/snd/pcmC0D0p" } else { b"/dev/snd/pcmC0D0c" })
+            (Obj::Pcm { card: 0, dir }, LX_OBJ_KIND_SND_PCM, if dir == 0 { b"/dev/snd/pcmC0D0p" } else { b"/dev/snd/pcmC0D0c" })
         }
         _ => return ENXIO,
     };
     let undo = |obj: &Obj| {
-        if let Obj::Pcm { dir } = obj {
+        if let Obj::Pcm { card: 1, dir } = obj {
+            ENGINE1.lock().close(*dir, &mut usbaudio::UsbHw);
+            usbaudio::closed();
+        } else if let Obj::Pcm { dir, .. } = obj {
             let mut e = ENGINE.lock();
             e.close(*dir, &mut Real);
             keep_stream(&e, *dir);
@@ -816,7 +925,7 @@ fn open(cx: &Cx, rdev: u64, flags: u64) -> i64 {
     let dev = makedev(MAJOR, minor);
     // Known before the descriptor exists: another thread may use or close it at once
     let ready = match &obj {
-        Obj::Pcm { dir } => ENGINE.lock().poll_bits(*dir),
+        Obj::Pcm { card, dir } => engine(*card).lock().poll_bits(*dir),
         Obj::Ctl { .. } => 0,
     };
     objs::set(slot, ready, 0);
@@ -837,30 +946,39 @@ fn open(cx: &Cx, rdev: u64, flags: u64) -> i64 {
 /// `mmap` of a PCM device: its ring at offset 0 (the status and control records at
 /// 0x80000000 and 0x81000000 are not mappable: libasound then uses `SYNC_PTR`).
 fn mmap(cx: &Cx) -> i64 {
-    let Some(dir) = pcm_dir(cx.c.obj as u32) else { return ENODEV };
+    let Some((card, dir)) = pcm_dir(cx.c.obj as u32) else { return ENODEV };
     let (len, offset) = (cx.args[1], cx.args[5]);
     if offset != 0 {
         return ENXIO;
     }
-    if ENGINE.lock().streams[dir].hw.is_none() {
+    if engine(card).lock().streams[dir].hw.is_none() {
         return EBADFD;
     }
-    let h = RING_HANDLE[dir].load(Ordering::Acquire) as u32;
+    let h = if card == 1 { usbaudio::ring_handle() } else { RING_HANDLE[dir].load(Ordering::Acquire) as u32 };
     if h == 0 || len == 0 || len > SND_RING_BYTES {
         return if h == 0 { ENODEV } else { EINVAL };
     }
     hydra_rt::mem::lx_mmap_answer(h, 0, false)
 }
 
-fn pcm_dir(slot: u32) -> Option<usize> {
+/// A PCM device's card and direction.
+fn pcm_dir(slot: u32) -> Option<(usize, usize)> {
     match OBJECTS.lock().get(&slot) {
-        Some(Obj::Pcm { dir }) => Some(*dir),
+        Some(Obj::Pcm { card, dir }) => Some((*card, *dir)),
         _ => None,
     }
 }
 
 fn is_ctl(slot: u32) -> bool {
     matches!(OBJECTS.lock().get(&slot), Some(Obj::Ctl { .. }))
+}
+
+/// A control device's card.
+fn ctl_card(slot: u32) -> usize {
+    match OBJECTS.lock().get(&slot) {
+        Some(Obj::Ctl { card, .. }) => *card,
+        _ => 0,
+    }
 }
 
 /// `read`: control events (72 bytes each).
@@ -890,7 +1008,7 @@ fn ctl_read_now(slot: u32, buf: u64, len: usize, id: u64, _later: bool) -> i64 {
     let mut out = Vec::new();
     {
         let mut objects = OBJECTS.lock();
-        let Some(Obj::Ctl { events, subscribed }) = objects.get_mut(&slot) else { return EBADF };
+        let Some(Obj::Ctl { events, subscribed, .. }) = objects.get_mut(&slot) else { return EBADF };
         while out.len() + 72 <= len {
             match events.pop_front() {
                 Some(e) => out.extend_from_slice(&e),
@@ -916,7 +1034,7 @@ fn notify(e: &Engine, numid: u32) {
     let id = e.elem_id(numid);
     let mut objects = OBJECTS.lock();
     for o in objects.values_mut() {
-        if let Obj::Ctl { events, subscribed: true } = o {
+        if let Obj::Ctl { card: 0, events, subscribed: true } = o {
             let mut ev = [0u8; 72];
             ev[4..8].copy_from_slice(&1u32.to_le_bytes()); // SNDRV_CTL_EVENT_MASK_VALUE
             ev[8..72].copy_from_slice(&id);
@@ -965,8 +1083,8 @@ fn out(cx: &Cx, arg: u64, b: &[u8]) -> i64 {
 
 fn ioctl(cx: &Cx) -> Answer {
     let slot = cx.c.obj as u32;
-    if let Some(dir) = pcm_dir(slot) {
-        return pcm_ioctl(cx, dir);
+    if let Some((card, dir)) = pcm_dir(slot) {
+        return pcm_ioctl(cx, card, dir);
     }
     if is_ctl(slot) {
         return (ctl_ioctl(cx, slot), 0);
@@ -978,9 +1096,22 @@ fn ioctl(cx: &Cx) -> Answer {
 fn ctl_ioctl(cx: &Cx, slot: u32) -> i64 {
     let (cmd, arg) = (cx.args[1] as u32, cx.args[2]);
     let vendor = VENDOR.load(Ordering::Relaxed) as u32;
+    // w28-s: card 1 (a USB audio device) has no mixer controls: its volume is the program's
+    let card = ctl_card(slot);
+    let usb = if card == 1 {
+        match usbaudio::known() {
+            Some(d) => Some(d),
+            None => return ENODEV,
+        }
+    } else {
+        None
+    };
     match cmd {
         0x8004_5500 => write_int(cx, arg, 0x0002_0009), // PVERSION 2.0.9
-        0x8178_5501 => out(cx, arg, &card_info(vendor, MMIO.load(Ordering::Relaxed))), // CARD_INFO
+        0x8178_5501 => match &usb {
+            Some(d) => out(cx, arg, &usbaudio::card_info(d)),
+            None => out(cx, arg, &card_info(vendor, MMIO.load(Ordering::Relaxed))), // CARD_INFO
+        },
         0xC050_5510 => {
             // ELEM_LIST
             let mut b = match cx.copy_in(arg, 80) {
@@ -989,7 +1120,7 @@ fn ctl_ioctl(cx: &Cx, slot: u32) -> i64 {
             };
             let (offset, space, pids) = (get_u32(&b, 0), get_u32(&b, 4), get_u64(&b, 16));
             let ids: Vec<[u8; 64]> = {
-                let e = ENGINE.lock();
+                let e = engine(card).lock();
                 let count = e.controls.len() as u32;
                 put_u32(&mut b, 12, count);
                 (offset..count).take(space as usize).map(|i| e.elem_id(i + 1)).collect()
@@ -1003,26 +1134,26 @@ fn ctl_ioctl(cx: &Cx, slot: u32) -> i64 {
             put_u32(&mut b, 8, ids.len() as u32);
             out(cx, arg, &b)
         }
-        0xC110_5511 => inout(cx, arg, 272, |b| ENGINE.lock().elem_info(b)),
-        0xC4C8_5512 => inout(cx, arg, 1224, |b| ENGINE.lock().elem_read(b)),
+        0xC110_5511 => inout(cx, arg, 272, |b| engine(card).lock().elem_info(b)),
+        0xC4C8_5512 => inout(cx, arg, 1224, |b| engine(card).lock().elem_read(b)),
         0xC4C8_5513 => {
             let b = match cx.copy_in(arg, 1224) {
                 Ok(b) => b,
                 Err(e) => return e,
             };
-            let mut e = ENGINE.lock();
+            let mut e = engine(card).lock();
             match e.elem_write(&b) {
-                Ok(Some((numid, dir))) => {
+                Ok(Some((numid, dir))) if card == 0 => {
                     let (l, r, m) = e.volume_of(dir).unwrap_or((0, 0, 0));
                     println!("[sound-server] {} volume {}/{}{}", if dir == 0 { "playback" } else { "capture" }, l, r, if m != 0 { " muted" } else { "" });
                     apply_volume(&e, dir);
                     kept_put(REC_MIXER, &e.mixer_encode());
                     notify(&e, numid);
                     drop(e);
-                    update_ready(&ENGINE.lock());
+                    update_ready(0, &ENGINE.lock());
                     0
                 }
-                Ok(None) => 0,
+                Ok(_) => 0,
                 Err(err) => err,
             }
         }
@@ -1055,7 +1186,7 @@ fn ctl_ioctl(cx: &Cx, slot: u32) -> i64 {
                 Ok(b) => b,
                 Err(e) => return e,
             };
-            match ENGINE.lock().tlv(get_u32(&hdr, 0), get_u32(&hdr, 4)) {
+            match engine(card).lock().tlv(get_u32(&hdr, 0), get_u32(&hdr, 4)) {
                 Ok(t) => out(cx, arg + 8, &t),
                 Err(e) => e,
             }
@@ -1081,13 +1212,16 @@ fn ctl_ioctl(cx: &Cx, slot: u32) -> i64 {
                 return ENXIO;
             }
             let (dirs, busy) = {
-                let e = ENGINE.lock();
+                let e = engine(card).lock();
                 (e.dirs, e.streams[stream].open)
             };
             if dirs & (1 << stream) == 0 {
                 return ENOENT;
             }
-            out(cx, arg, &pcm_info(stream, vendor, busy))
+            match &usb {
+                Some(d) => out(cx, arg, &usbaudio::pcm_info(d, busy)),
+                None => out(cx, arg, &pcm_info(stream, vendor, busy)),
+            }
         }
         0x4004_5532 | 0x4004_5542 => 0,      // PCM/RAWMIDI_PREFER_SUBDEVICE
         0xC004_55D0 => 0,                    // POWER
@@ -1106,21 +1240,25 @@ fn boost(cx: &Cx, dir: usize) {
 }
 
 /// `ioctl` on a PCM device.
-fn pcm_ioctl(cx: &Cx, dir: usize) -> Answer {
+fn pcm_ioctl(cx: &Cx, card: usize, dir: usize) -> Answer {
     let (cmd, arg) = (cx.args[1] as u32, cx.args[2]);
-    let mut hw = Real;
+    let mut any = AnyHw::of(card);
+    let hw = any.get();
     let vendor = VENDOR.load(Ordering::Relaxed) as u32;
     let frequent = matches!(cmd, 0xC088_4123 | 0x0000_4122 | 0x8008_4121 | 0x8098_4120 | 0xC098_4124);
     let r = match cmd {
         0x8004_4100 => write_int(cx, arg, 0x0002_000F), // PVERSION 2.0.15
         0x8120_4101 => {
-            let busy = ENGINE.lock().streams[dir].open;
-            out(cx, arg, &pcm_info(dir, vendor, busy))
+            let busy = engine(card).lock().streams[dir].open;
+            match usbaudio::known().filter(|_| card == 1) {
+                Some(d) => out(cx, arg, &usbaudio::pcm_info(&d, busy)),
+                None => out(cx, arg, &pcm_info(dir, vendor, busy)),
+            }
         }
         0x4004_4102 => match read_int(cx, arg) {
             // TSTAMP (old): 0 none, 1 enabled
             Ok(v) => {
-                ENGINE.lock().streams[dir].tstamp_mode = (v != 0) as u32;
+                engine(card).lock().streams[dir].tstamp_mode = (v != 0) as u32;
                 0
             }
             Err(e) => e,
@@ -1128,7 +1266,7 @@ fn pcm_ioctl(cx: &Cx, dir: usize) -> Answer {
         0x4004_4103 => match read_int(cx, arg) {
             // TTSTAMP: the timestamp clock
             Ok(v) if (0..=2).contains(&v) => {
-                ENGINE.lock().streams[dir].tstamp_type = v as u32;
+                engine(card).lock().streams[dir].tstamp_type = v as u32;
                 0
             }
             Ok(_) => EINVAL,
@@ -1141,7 +1279,7 @@ fn pcm_ioctl(cx: &Cx, dir: usize) -> Answer {
                 Err(e) => return (e, 0),
             };
             let set = cmd == 0xC260_4111;
-            let r = ENGINE.lock().hw_refine(dir, raw, set);
+            let r = engine(card).lock().hw_refine(dir, raw, set);
             match r {
                 Ok(b) => out(cx, arg, &b),
                 Err(e) => {
@@ -1152,23 +1290,25 @@ fn pcm_ioctl(cx: &Cx, dir: usize) -> Answer {
                 }
             }
         }
-        0x0000_4112 => ENGINE.lock().hw_free(dir), // HW_FREE
-        0xC088_4113 => inout(cx, arg, 136, |b| ENGINE.lock().sw_params(dir, b)),
+        0x0000_4112 => engine(card).lock().hw_free(dir), // HW_FREE
+        0xC088_4113 => inout(cx, arg, 136, |b| engine(card).lock().sw_params(dir, b)),
         0x8098_4120 | 0xC098_4124 => {
-            let b = ENGINE.lock().status(dir, &mut hw);
+            let b = engine(card).lock().status(dir, hw);
             out(cx, arg, &b)
         }
         0x8008_4121 => {
             // DELAY
-            let d = ENGINE.lock().delay(dir, &mut hw);
+            let d = engine(card).lock().delay(dir, hw);
             match d {
                 Ok(d) => out(cx, arg, &d.to_le_bytes()),
                 Err(e) => e,
             }
         }
-        0x0000_4122 => ENGINE.lock().hwsync(dir, &mut hw), // HWSYNC
+        0x0000_4122 => engine(card).lock().hwsync(dir, hw), // HWSYNC
         0xC088_4123 => {
-            boost(cx, dir);
+            if card == 0 {
+                boost(cx, dir);
+            }
             SYNCS[dir].fetch_add(1, Ordering::Relaxed);
             let t0 = now_ns();
             let last = LAST_SYNC[dir].swap(t0, Ordering::Relaxed);
@@ -1179,13 +1319,13 @@ fn pcm_ioctl(cx: &Cx, dir: usize) -> Answer {
                     LATE[dir].fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let r = inout(cx, arg, 136, |b| ENGINE.lock().sync_ptr(dir, b, &mut hw));
+            let r = inout(cx, arg, 136, |b| engine(card).lock().sync_ptr(dir, b, hw));
             MAX_SERVE[dir].fetch_max(now_ns().saturating_sub(t0), Ordering::Relaxed);
             r
         }
         0x8018_4132 | 0xC018_4132 => {
             // CHANNEL_INFO
-            let has = ENGINE.lock().streams[dir].hw.is_some();
+            let has = engine(card).lock().streams[dir].hw.is_some();
             inout(cx, arg, 24, |b| {
                 let ch = get_u32(b, 0);
                 if ch >= 2 || !has {
@@ -1199,29 +1339,29 @@ fn pcm_ioctl(cx: &Cx, dir: usize) -> Answer {
         }
         0x0000_4140 => {
             PREPS[dir].fetch_add(1, Ordering::Relaxed);
-            ENGINE.lock().prepare(dir, &mut hw)
+            engine(card).lock().prepare(dir, hw)
         }
-        0x0000_4141 => ENGINE.lock().reset(dir, &mut hw),
+        0x0000_4141 => engine(card).lock().reset(dir, hw),
         0x0000_4142 => {
-            let r = ENGINE.lock().start(dir, &mut hw);
-            if r == 0 {
+            let r = engine(card).lock().start(dir, hw);
+            if r == 0 && card == 0 {
                 boost(cx, dir);
             }
             r
         }
-        0x0000_4143 => ENGINE.lock().drop_stream(dir, &mut hw),
+        0x0000_4143 => engine(card).lock().drop_stream(dir, hw),
         0x0000_4144 => {
             // DRAIN
-            let r = ENGINE.lock().drain_begin(dir, cx.nonblock(), &mut hw);
+            let r = engine(card).lock().drain_begin(dir, cx.nonblock(), hw);
             match r {
                 Some(r) => r,
                 None => {
-                    if !park(cx.id, Wait::Drain { dir, deadline: sys::uptime_ticks() + 1000 }) {
-                        after_pcm(dir, true);
+                    if !park(cx.id, Wait::Drain { card, dir, deadline: sys::uptime_ticks() + 1000 }) {
+                        after_pcm(card, dir, true);
                         return (ERESTARTSYS, 0);
                     }
                     let _ = sys::lx_ctl(LX_CTL_WAKE);
-                    after_pcm(dir, false);
+                    after_pcm(card, dir, false);
                     return (0, LX_REPLY_PENDING);
                 }
             }
@@ -1235,28 +1375,39 @@ fn pcm_ioctl(cx: &Cx, dir: usize) -> Answer {
                 Ok(b) => get_u64(&b, 0),
                 Err(e) => return (e, 0),
             };
-            let m = ENGINE.lock().move_appl(dir, frames, cmd == 0x4008_4146, &mut hw);
+            let m = engine(card).lock().move_appl(dir, frames, cmd == 0x4008_4146, hw);
             match m {
                 Ok(n) => out(cx, arg, &n.to_le_bytes()),
                 Err(e) => e,
             }
         }
         0x0000_4147 => EINVAL, // RESUME: never suspended
-        0x0000_4148 => ENGINE.lock().force_xrun(dir, &mut hw),
-        0x4018_4150 if dir == 0 => return transfer(cx, dir, arg),
-        0x8018_4151 if dir == 1 => return transfer(cx, dir, arg),
+        0x0000_4148 => engine(card).lock().force_xrun(dir, hw),
+        0x4018_4150 if dir == 0 => return transfer(cx, card, dir, arg),
+        0x8018_4151 if dir == 1 => return transfer(cx, card, dir, arg),
         0x4018_4150 | 0x8018_4151 => EINVAL,
         0x4018_4152 | 0x8018_4153 => EINVAL, // non-interleaved: not offered
         0x4004_4160 | 0x0000_4161 => ENOTTY, // LINK / UNLINK
         _ => ENOTTY,
     };
-    after_pcm(dir, !frequent);
+    after_pcm(card, dir, !frequent);
     (r, 0)
 }
 
 /// After a PCM call: the status page, the readiness words, the kept stream (`keep`: a
 /// call that may have changed more than the pointers), the main thread's ticking.
-fn after_pcm(dir: usize, keep: bool) {
+fn after_pcm(card: usize, dir: usize, keep: bool) {
+    if card == 1 {
+        // w28-s: card 1 has no status page or kept stream
+        let e = ENGINE1.lock();
+        let active = e.streams.iter().any(|s| s.active());
+        update_ready(1, &e);
+        drop(e);
+        if active && !BUSY.swap(true, Ordering::AcqRel) {
+            let _ = sys::lx_ctl(LX_CTL_WAKE);
+        }
+        return;
+    }
     let e = ENGINE.lock();
     write_status(&e, dir);
     // (a frequent call that changed the state, as SYNC_PTR finding an underrun, is kept too)
@@ -1266,7 +1417,7 @@ fn after_pcm(dir: usize, keep: bool) {
         keep_stream(&e, dir);
     }
     let active = e.streams.iter().any(|s| s.active());
-    update_ready(&e);
+    update_ready(0, &e);
     drop(e);
     if active && !BUSY.swap(true, Ordering::AcqRel) {
         let _ = sys::lx_ctl(LX_CTL_WAKE);
@@ -1276,7 +1427,7 @@ fn after_pcm(dir: usize, keep: bool) {
 /// Runs a transfer as far as it goes now: `Some(result)` when it ended, `None` when it
 /// must wait for the position to move (`done` frames are done).
 #[allow(clippy::too_many_arguments)]
-fn xfer_run(e: &mut Engine, hw: &mut Real, id: u64, dir: usize, buf: u64, frames: u64, done: &mut u64, nonblock: bool) -> Option<i64> {
+fn xfer_run(e: &mut Engine, hw: &mut dyn Hw, id: u64, dir: usize, buf: u64, frames: u64, done: &mut u64, nonblock: bool) -> Option<i64> {
     loop {
         match e.xfer_next(dir, frames, *done, nonblock, hw) {
             Xfer::Done(r) => return Some(r),
@@ -1301,7 +1452,7 @@ fn xfer_run(e: &mut Engine, hw: &mut Real, id: u64, dir: usize, buf: u64, frames
 
 /// `WRITEI_FRAMES` / `READI_FRAMES`: copies frames between the program and the ring
 /// (waiting for room or data unless the descriptor is non-blocking).
-fn transfer(cx: &Cx, dir: usize, arg: u64) -> Answer {
+fn transfer(cx: &Cx, card: usize, dir: usize, arg: u64) -> Answer {
     let x = match cx.copy_in(arg, 24) {
         Ok(b) => b,
         Err(e) => return (e, 0),
@@ -1309,22 +1460,23 @@ fn transfer(cx: &Cx, dir: usize, arg: u64) -> Answer {
     let (buf, frames) = (get_u64(&x, 8), get_u64(&x, 16));
     let mut done = 0u64;
     let r = {
-        let mut e = ENGINE.lock();
-        xfer_run(&mut e, &mut Real, cx.id, dir, buf, frames, &mut done, cx.nonblock())
+        let mut e = engine(card).lock();
+        let mut any = AnyHw::of(card);
+        xfer_run(&mut e, any.get(), cx.id, dir, buf, frames, &mut done, cx.nonblock())
     };
     match r {
         Some(r) => {
-            after_pcm(dir, true);
+            after_pcm(card, dir, true);
             if cx.copy_out(arg, &r.to_le_bytes()).is_err() {
                 return (EFAULT, 0);
             }
             (r.min(0), 0)
         }
         None => {
-            let hw_ptr = ENGINE.lock().streams[dir].hw_ptr;
-            if !park(cx.id, Wait::Xfer { dir, arg, buf, frames, done, last_hw: hw_ptr, since: sys::uptime_ticks() }) {
+            let hw_ptr = engine(card).lock().streams[dir].hw_ptr;
+            if !park(cx.id, Wait::Xfer { card, dir, arg, buf, frames, done, last_hw: hw_ptr, since: sys::uptime_ticks() }) {
                 // Interrupted while it was being served: what was copied, or ERESTARTSYS
-                after_pcm(dir, true);
+                after_pcm(card, dir, true);
                 if done == 0 {
                     return (ERESTARTSYS, 0);
                 }
@@ -1334,7 +1486,7 @@ fn transfer(cx: &Cx, dir: usize, arg: u64) -> Answer {
                 return (0, 0);
             }
             let _ = sys::lx_ctl(LX_CTL_WAKE);
-            after_pcm(dir, true);
+            after_pcm(card, dir, true);
             (0, LX_REPLY_PENDING)
         }
     }
