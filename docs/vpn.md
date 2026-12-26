@@ -201,4 +201,27 @@ another app through WireGuard, the rest direct). Nothing above assumes one globa
   `tests/vpn/vm-vpn.sh [base] tun wg ovpn tor` (needs WSL as root; a WireGuard peer
   (kernel WireGuard) and an OpenVPN server in WSL network namespaces, removed afterwards;
   test keys per run, deleted with the run).
-- NUC: see the test plan in the 28-V report / `docs/nuc-checklist.md` style steps.
+  Results 2026-12-26 (KVM VM, QEMU user network): tun_test 75/75; base 9/9; wg 29/29 (split
+  tunnel, full tunnel with DNS and kill switch, a namespace, 2 MB intact); ovpn 11/11 (def1,
+  pushed DNS, 2 MB intact); tor 20/20 (stub plumbing: SO_ORIGINAL_DST, DNSPort, .onion
+  automap, UDP/IPv6 blocked; then the real Tor network through the VM's NAT: IsTor true,
+  an .onion site answered, exit country de checked by check.torproject.org + GeoIP, "aq"
+  gave the clear error).
+- Not tested in a VM: plasma-nm/NetworkManager import of WireGuard/OpenVPN profiles (hydra-nm
+  has no VPN connection types yet; the desktop switch `hydra-vpn-switch` is the UI), Firefox
+  itself in Tor mode (the prefs are written; checked on the NUC).
+
+## NUC test (over SSH)
+
+```
+tools/vpn/nuc-install-vpn.sh -k KEY HOST      # ends NUC-VPN-INSTALL-OK
+ssh NUC sudo hydra-vpn tor on --country any   # "Tor mode is on (exit country: any)"
+ssh NUC hydra-vpn status --check              # "IsTor"/exit IP + country
+ssh NUC sudo hydra-vpn tor country de         # "exit now <ip> de"
+ssh NUC sudo hydra-vpn off                    # "mode: off" in status
+```
+
+At the screen: Network Privacy (VPN / Tor) from the menu, Tor, a country; Firefox opens
+check.torproject.org ("Congratulations") and an .onion site. A WireGuard or OpenVPN file of
+the user's own provider is copied by the user to the NUC (never into the repository) and
+started with `sudo hydra-vpn wg up FILE` / `openvpn up FILE`.
