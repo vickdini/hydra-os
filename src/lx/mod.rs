@@ -995,10 +995,14 @@ pub fn call_obj_node(nr: u64, args: [u64; 6], dev: &Arc<dyn crate::compat::linux
     c.ino = ino;
     c.fh_off = gen;
     c.svc = x.id as u32;
-    // w28-v review 1: an `ioctl` on a network service's object (a /dev/net/tun descriptor,
-    // a socket) carries the caller's network namespace and its capabilities over it, as
-    // the socket calls of `call` do (TUNSETIFF in `unshare -Urn`)
-    if nr == 16 && o.svc() == svc::host_of(LXS_NET) {
+    // w28-v review 1: an `ioctl` on a /dev/net/tun descriptor or an IP socket carries the
+    // caller's network namespace and its capabilities over it, as the socket calls of `call`
+    // do (TUNSETIFF, SIOCSIFFLAGS in `unshare -Urn`). Review 2 (V2): only these two kinds,
+    // whose handlers in lx-net check with `cap_over` against the object's namespace; other
+    // objects' ioctls (Bluetooth's HCIDEVDOWN, any service sharing the host) keep seeing no
+    // namespace capabilities.
+    let k = o.kind();
+    if nr == 16 && (k == crate::ipc::protocol::LX_OBJ_KIND_TUN || k == crate::ipc::protocol::LX_OBJ_KIND_INET) && o.svc() == svc::host_of(LXS_NET) {
         let net = crate::compat::linux::ns::net_id();
         c.net_ns = net as u32;
         if net != 0 {

@@ -578,8 +578,20 @@ static void hardening(void) {
         ip[20 + 12] = 0;  /* TCP data offset 0 */
         ssize_t w = write(t, g, 61441);  /* one past the window to net-server */
         printf("  child: the crafted write -> %zd (%s)\n", w, w < 0 ? strerror(errno) : "taken");
+        /* review 2, V2: root of a user namespace is not root of the host's Bluetooth */
+        int hs = socket(31 /* AF_BLUETOOTH */, SOCK_RAW | SOCK_CLOEXEC, 1 /* BTPROTO_HCI */);
+        int v2 = 0;
+        if (hs < 0) {
+            printf("  child: V2: no Bluetooth socket (%s)\n", strerror(errno));
+            v2 = errno == EPERM ? 0 : 21;
+        } else {
+            int r = ioctl(hs, 0x400448ca /* HCIDEVDOWN */, 0);
+            printf("  child: V2: HCIDEVDOWN -> %d (%s)\n", r, r < 0 ? strerror(errno) : "done");
+            v2 = (r < 0 && errno == EPERM) ? 0 : 20;
+            close(hs);
+        }
         fflush(stdout);
-        _exit(0);
+        _exit(v2);
     }
     int st = 0;
     waitpid(pid, &st, 0);
@@ -587,7 +599,10 @@ static void hardening(void) {
     usleep(300000);
     int f = open("/dev/net/tun", O_RDWR);
     unsigned feat = 0;
-    check(WIFEXITED(st) && WEXITSTATUS(st) == 0 && f >= 0 && ioctl(f, TUNGETFEATURES, &feat) == 0, "K1: after a crafted GSO write (TCP data offset 0) from a user's namespace, lx-net still answers");
+    int ce = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    check((ce == 0 || ce == 20 || ce == 21) && f >= 0 && ioctl(f, TUNGETFEATURES, &feat) == 0, "K1: after a crafted GSO write (TCP data offset 0) from a user's namespace, lx-net still answers");
+    if (ce == 21) printf("  note: V2 not checked (no Bluetooth sockets here)\n");
+    else check(ce == 0, "V2: HCIDEVDOWN from root of a user namespace: EPERM");
     if (f >= 0) close(f);
 }
 

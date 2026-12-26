@@ -24,11 +24,13 @@ credentials() {
 }
 
 up() { # kind name
-    run "$1" up "$2"; local rc=$?
-    if [ $rc = 4 ] && [ "$1" = openvpn ]; then
+    run "$1" up "$2"; local rc=$? n=0
+    # (exit 4: none kept, or the server refused them and hydra-vpn forgot them: review 2, W3)
+    while [ $rc = 4 ] && [ "$1" = openvpn ] && [ $n -lt 3 ]; do
+        [ $n -gt 0 ] && K --sorry "The VPN server refused the user name or password. Please enter them again."
         credentials "$2" || exit 0
-        run "$1" up "$2"; rc=$?
-    fi
+        run "$1" up "$2"; rc=$?; n=$((n + 1))
+    done
     show $rc
 }
 
@@ -39,15 +41,23 @@ on() { [ "$mode" = "$1" ] && echo on || echo off; }
 vpn_on=$([ "$mode" = wg ] || [ "$mode" = openvpn ] && echo on || echo off)
 now="Now: ${mode:-off}, kill switch ${ks:-off}."
 [ "$mode" = blocked ] && now="Now: no VPN or Tor connected - the kill switch blocks the internet until you choose."
+# (review 2, W7: what the restart tried)
+bootfail=$(sed -n 's/^at boot: //p' <<<"$status")
+[ -n "$bootfail" ] && now="$now
+
+At the last start: $bootfail."
+# (review 2, W6: while blocked, OK alone must not open the network: "Check" is preselected)
+sel_off=$([ -z "$mode" ] || [ "$mode" = off ] && echo on || echo off)
+sel_check=$([ "$mode" = blocked ] && echo on || echo off)
 choice=$(K --radiolist "$now
 
 How should this computer reach the internet?
 
 After a restart, Hydra connects to your last choice again. With the kill switch on (Tor mode always has it), nothing leaves by the network card until that connection is up; \"Off\" stays off." \
-    off "Off - directly (no VPN, no Tor)" "$([ -z "$mode" ] || [ "$mode" = off ] || [ "$mode" = blocked ] && echo on || echo off)" \
+    off "Off - directly (no VPN, no Tor)" "$sel_off" \
     vpn "Private VPN - WireGuard or OpenVPN (your provider's configuration file)" "$vpn_on" \
     tor "Tor - all connections through the Tor network; .onion sites work" "$(on tor)" \
-    check "Check my address (what websites see)" off \
+    check "Check my address (what websites see)" "$sel_check" \
     killswitch "Kill switch: $([ "$ks" = off ] && echo "off - turn it on" || echo "$ks - turn it off")" off) || exit 0
 case "$choice" in
     off) run off; show $? ;;

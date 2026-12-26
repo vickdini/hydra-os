@@ -160,6 +160,7 @@ fn restore() {
     }
     // The kept handles belong to this net-server instance from now on
     sockkept::set_epoch(netc::epoch());
+    netc::egress_adopt(); // w28-v (review 2, V1)
 }
 
 /// The kernel's list of this service's live objects, rebuilt from their records and

@@ -32,6 +32,12 @@ elif [ -e "$SRC/hydra-vpnctl" ]; then install -m 755 "$SRC/hydra-vpnctl" /usr/lo
 else echo "install-vpn: hydra-vpnctl(.elf) missing in $SRC" >&2; exit 1; fi
 [ -e "$SRC/hydra-vpn-switch" ] && install -m 755 "$SRC/hydra-vpn-switch" /usr/local/bin/
 [ -e "$SRC/hydra-vpn.desktop" ] && install -m 644 "$SRC/hydra-vpn.desktop" /usr/share/applications/
+# (review 2, W7: a notice in the desktop session when the last choice did not connect at boot)
+if [ -e "$SRC/hydra-vpn-notify" ]; then
+    install -m 755 "$SRC/hydra-vpn-notify" /usr/local/bin/
+    install -d /etc/xdg/autostart
+    install -m 644 "$SRC/hydra-vpn-notify.desktop" /etc/xdg/autostart/
+fi
 install -d -m 700 /etc/wireguard /etc/openvpn/client
 install -d -o debian-tor -g debian-tor -m 2750 /var/log/tor 2>/dev/null || true
 install -m 755 "$SRC/hydra-vpn-import" "$SRC/hydra-vpn-resolve" /usr/local/lib/hydra-vpn/

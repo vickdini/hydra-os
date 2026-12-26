@@ -1,0 +1,17 @@
+#!/bin/bash
+# hydra-vpn-notify (w28-v review 2, W7; docs/vpn.md): started with the desktop session
+# (/etc/xdg/autostart/hydra-vpn-notify.desktop). Waits for hydra-vpn-boot.service to finish
+# (/run/hydra-vpn/boot-done, at most 10 minutes) and, when the last choice did not connect,
+# says so in a notification that points at the switch.
+RUN=/run/hydra-vpn
+for _ in $(seq 1 600); do [ -e "$RUN/boot-done" ] && break; sleep 1; done
+[ -s "$RUN/boot-failed" ] || exit 0
+what=$(head -1 "$RUN/boot-failed"); why=$(sed -n 2p "$RUN/boot-failed")
+case "$what" in wg\ *) what="WireGuard ${what#wg }" ;; openvpn\ *) what="OpenVPN ${what#openvpn }" ;; tor) what="Tor" ;; esac
+msg="$what did not connect at start: $why. Open \"Network Privacy (VPN / Tor)\" to choose again."
+if command -v notify-send >/dev/null; then
+    notify-send -a "Network privacy" -i network-vpn -u critical "Network privacy" "$msg"
+elif command -v kdialog >/dev/null; then
+    kdialog --title "Network privacy" --passivepopup "$msg" 60
+fi
+echo "hydra-vpn-notify: $msg"

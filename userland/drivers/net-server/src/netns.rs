@@ -287,8 +287,8 @@ pub fn card_ok(mark: u32, dst: [u8; 4], l4: Option<(u8, u16)>) -> bool {
 
 /// Whether the kill switch lets a LAN-only packet (IPv6 link-local or multicast) of the first
 /// namespace with `mark` leave by a card.
-pub fn lan_ok(mark: u32) -> bool {
-    EGRESS.lock().as_ref().is_none_or(|e| e.lan_ok(mark))
+pub fn lan_ok(mark: u32, port: u16) -> bool {
+    EGRESS.lock().as_ref().is_none_or(|e| e.lan_ok(mark, port))
 }
 
 fn card_ok_in(ns: u32, mark: u32, dst: [u8; 4], l4: Option<(u8, u16)>) -> bool {
@@ -449,8 +449,14 @@ pub fn tun_write(h: u32, data: &[u8]) -> Result<usize, i64> {
         match crate::tun::parse_ipv4(p) {
             Ok(ip) if crate::tun::martian(ip.src, ip.dst) => TUNS.lock().dropped_in(iif),
             Ok(ip) => {
-                NET.lock().count_in(iif, p.len());
                 enter(ns);
+                // (review 2, V5: a source that is one of this namespace's own addresses is a
+                // martian too, as on Linux)
+                if stack::is_local(ip.src) {
+                    TUNS.lock().dropped_in(iif);
+                    continue;
+                }
+                NET.lock().count_in(iif, p.len());
                 stack::link_input(ip.src, ip.dst, IpProtocol::from_u8(ip.proto), ip.payload, iif, ip.ttl);
             }
             Err(_) => TUNS.lock().dropped_in(iif),

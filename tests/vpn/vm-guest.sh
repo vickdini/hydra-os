@@ -28,6 +28,16 @@ PY
 }
 export -f onion_get
 fetch() { for f in "$@"; do curl -fsS -m 30 "$U/$f" -o "$W/$f" || { bad "fetch $f"; return 1; }; done; }
+# The same for UDP to [fe80::2%eth0]:PORT (a link-local neighbour)
+udp6_send() { python3 - "$1" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+try:
+    s.sendto(b"x", ("fe80::2", int(sys.argv[1]), 0, socket.if_nametoindex("eth0"))); print("sent")
+except PermissionError: print("EPERM")
+except OSError as e: print("error", e.errno)
+PY
+}
 # EPERM from a UDP send to ADDR (the kill switch), "sent" when it went
 udp_send() { python3 - "$1" <<'PY'
 import socket, sys
@@ -38,9 +48,9 @@ except PermissionError: print("EPERM")
 except OSError as e: print("error", e.errno)
 PY
 }
-export -f udp_send
+export -f udp_send udp6_send
 tools() {
-    fetch install-vpn.sh hydra-vpn hydra-tor-ctl resolvconf openvpn-dns wg-quick-fw hydra-vpn-import hydra-vpn-resolve hydra-vpn-switch hydra-vpn.desktop hydra-vpnctl.elf || return 1
+    fetch install-vpn.sh hydra-vpn hydra-tor-ctl resolvconf openvpn-dns wg-quick-fw hydra-vpn-import hydra-vpn-resolve hydra-vpn-switch hydra-vpn.desktop hydra-vpn-notify hydra-vpn-notify.desktop hydra-vpnctl.elf || return 1
     NO_APT=${1:-1} bash $W/install-vpn.sh $W > $W/install.out 2>&1
     local rc=$?
     tail -3 $W/install.out | sed 's/^/W28V   | /'
@@ -66,7 +76,7 @@ phase_tun() {
     grep -a '^PASS\|^FAIL' $W/tun.out | sed 's/^/W28V tun-case /'
     tail -1 $W/tun.out | sed 's/^/W28V tun /'
     [ $rc = 0 ] && ok "tun_test (rc 0)" || { bad "tun_test rc $rc"; grep -a -B3 '^FAIL' $W/tun.out | sed 's/^/W28V   | /' | head -60; }
-    grep -a '  child' $W/tun.out | sed 's/^/W28V   | /' | head -8
+    grep -a '  child\|  note' $W/tun.out | sed 's/^/W28V   | /' | head -8
 }
 
 phase_wg() {
@@ -235,6 +245,18 @@ C
         printf 'client\ndev tun\nremote 10.0.2.2 1194\n%s\n' "$d" > $W/sec/evilov.ovpn
         t "OpenVPN \"$d\" is refused" bash -c "! hydra-vpn openvpn import $W/sec/evilov.ovpn >/dev/null 2>&1 && [ ! -e /etc/openvpn/client/evilov.conf ]"
     done
+    # review 2, W1: the reviewer's two ways past the block check (OpenVPN closes a block at
+    # a line that only starts with the tag, and reads 256-byte pieces of a longer line)
+    printf 'client\nremote 1.2.3.4 1194\n<ca>\n</ca> x\nplugin /tmp/evil.so\n<ca>\n</ca>\n' > $W/sec/w1a.ovpn
+    t "W1: a closing tag with more after it is refused" bash -c "! hydra-vpn openvpn import $W/sec/w1a.ovpn >/dev/null 2>&1 && [ ! -e /etc/openvpn/client/w1a.conf ]"
+    { printf 'client\nremote 1.2.3.4 1194\n<ca>\n'; head -c 255 /dev/zero | tr '\0' A; printf '\n</ca>\nroute-up /tmp/evil.sh\n</ca>\n'; } > $W/sec/w1b.ovpn
+    t "W1: a 255-byte line in a block is refused" bash -c "! hydra-vpn openvpn import $W/sec/w1b.ovpn >/dev/null 2>&1 && [ ! -e /etc/openvpn/client/w1b.conf ]"
+    printf -- '-----BEGIN CERTIFICATE-----\nMIIB\n</ca> x\nplugin /tmp/evil.so\n<ca>\n-----END CERTIFICATE-----\n' > $W/sec/evilca.crt
+    printf 'client\nremote 1.2.3.4 1194\nca evilca.crt\n' > $W/sec/w1c.ovpn
+    chmod 644 $W/sec/*
+    t "W1: a referenced ca.crt carrying the payload is refused" bash -c "! PKEXEC_UID=$u hydra-vpn openvpn import $W/sec/w1c.ovpn >/dev/null 2>&1 && [ ! -e /etc/openvpn/client/w1c.conf ]"
+    fetch import_fuzz.py && t "W1: 398 hostile variants (tags, whitespace, tabs, NUL, control characters, long lines; WireGuard too) all refused" bash -c "python3 $W/import_fuzz.py /usr/local/lib/hydra-vpn/hydra-vpn-import > $W/sec/fz 2>&1"
+    show cat $W/sec/fz
     printf 'client\ndev tun\nremote 10.0.2.2 1194\nca /etc/shadow\n' > $W/sec/shadow.ovpn
     t "an import as user $u cannot name a root-only file (ca /etc/shadow)" bash -c "! PKEXEC_UID=$u hydra-vpn openvpn import $W/sec/shadow.ovpn > $W/sec/o 2>&1 && grep -q 'readable by you' $W/sec/o && ! grep -q 'root:' $W/sec/o && [ ! -e /etc/openvpn/client/shadow.conf ]"
     printf -- '-----BEGIN CERTIFICATE-----\nMIIBw28v\n-----END CERTIFICATE-----\n' > $W/sec/ca.crt
@@ -245,6 +267,7 @@ C
     t "the kept file is root's only (600)" bash -c "[ \"\$(stat -c %a /etc/openvpn/client/good.conf)\" = 600 ]"
     t "auth-user-pass without a file: openvpn up says so (exit 4)" bash -c "hydra-vpn openvpn up good > $W/sec/o 2>&1; [ \$? = 4 ] && grep -q 'credentials good' $W/sec/o"
     t "credentials kept (600)" bash -c "printf 'alice\nsecret\n' | hydra-vpn openvpn credentials good && [ \"\$(stat -c %a /etc/openvpn/client/good.auth)\" = 600 ]"
+    t "W3: importing again forgets the old credentials" bash -c "PKEXEC_UID=$u hydra-vpn openvpn import $W/sec/good.ovpn >/dev/null 2>&1 && [ ! -e /etc/openvpn/client/good.auth ]"
     t "a bare name is only a kept one (not a file in the folder)" bash -c "cd $W/sec && ! hydra-vpn wg up evilwg > $W/sec/o 2>&1 && grep -q 'no configuration' $W/sec/o"
     t "the polkit rule: passwordless only for kept names, imports ask an administrator" bash -c "grep -q AUTH_ADMIN_KEEP /etc/polkit-1/rules.d/49-hydra-vpn.rules && grep -q command_line /etc/polkit-1/rules.d/49-hydra-vpn.rules"
     t "the boot unit is enabled" test -e /etc/systemd/system/multi-user.target.wants/hydra-vpn-boot.service
@@ -309,6 +332,21 @@ phase_switch() {
     t "  and the stale Firefox Tor settings are gone" bash -c "[ ! -e /usr/lib/firefox/defaults/pref/hydra-tor.js ]"
     t "off" hydra-vpn off
     t "off: the network is direct" bash -c "[ \"\$(udp_send 1.1.1.1)\" = sent ]"
+    # review 2, W2: the user's Off while the boot unit retries a choice that cannot connect
+    hydra-vpn openvpn up dead >/dev/null 2>&1
+    hydra-vpn boot > $W/boot2.out 2>&1 &
+    local B=$!
+    sleep 8
+    t "W2: Off during the boot retries is taken" timeout 150 hydra-vpn off
+    wait $B
+    N=12 show cat $W/boot2.out
+    t "W2: the boot retries stopped, Off stays (mode, settings, policy)" bash -c "grep -q 'another choice was made meanwhile' $W/boot2.out && hydra-vpn status | grep -q '^mode: off' && ! grep -q dead /etc/hydra/vpn.conf && [ \"\$(udp_send 1.1.1.1)\" = sent ]"
+    # review 2, W7: a boot that gives up says so (status, the switch, the session's notice)
+    hydra-vpn openvpn up dead >/dev/null 2>&1
+    t "W7: a boot that cannot connect gives up blocking" bash -c "! HYDRA_VPN_BOOT_TRIES=1 timeout 150 hydra-vpn boot > $W/boot3.out 2>&1; hydra-vpn status | grep -q '^mode: blocked'"
+    t "W7: status names the failed choice" bash -c "hydra-vpn status | grep -q '^at boot: openvpn dead did not connect'"
+    t "W7: the session notice says it" bash -c "PATH=/nonexistent:/usr/bin:/bin /usr/local/bin/hydra-vpn-notify | grep -q 'OpenVPN dead did not connect'"
+    t "W7: a choice clears it" bash -c "hydra-vpn off >/dev/null && ! hydra-vpn status | grep -q '^at boot:'"
     hydra-vpn killswitch off --allow-lan >/dev/null
 }
 
@@ -322,9 +360,13 @@ phase_ksa() {
 phase_ksb() {
     sleep 5
     show hydra-vpnctl show
-    t "K5: after net-server's restart the policy is back" bash -c "hydra-vpnctl show | grep -q killswitch=1"
-    t "K5: a UDP send to 1.1.1.1 is still refused" bash -c "[ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
-    t "K5: TCP to 1.1.1.1:80 still fails" bash -c "! curl -sS -m 5 -o /dev/null http://1.1.1.1/"
+    t "K5/V1: after lx-net's and then net-server's restart the policy is back" bash -c "hydra-vpnctl show | grep -q killswitch=1"
+    t "K5/V1: a UDP send to 1.1.1.1 is still refused" bash -c "[ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
+    t "K5/V1: TCP to 1.1.1.1:80 still fails" bash -c "! curl -sS -m 5 -o /dev/null http://1.1.1.1/"
+    # review 2, V4: IPv6 link-local DNS (the router's resolver) refused with the LAN allowed
+    show udp6_send 53; show udp6_send 5355
+    t "V4: UDP to [fe80::2%eth0]:53 is refused (EPERM)" bash -c "[ \"\$(udp6_send 53)\" = EPERM ]"
+    t "V4: UDP to [fe80::2%eth0]:5355 (LLMNR) is not refused by the policy" bash -c "[ \"\$(udp6_send 5355)\" = sent ]"
     t "K5: the LAN works (the network came back)" curl -fsS -m 10 -o /dev/null $U/vm-guest.sh
     t "off" bash -c "hydra-vpnctl off && [ \"\$(udp_send 1.1.1.1)\" = sent ]"
 }

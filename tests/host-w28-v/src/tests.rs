@@ -1,7 +1,7 @@
 //! w28-v: tun/tap framing and the registry, policy rules, the egress policy, ip rule and
 //! numbered route tables.
 
-use crate::egress::{Allow, Egress, F_ALLOW_LAN, F_KILLSWITCH, INBOUND_MARK, MODE_TOR, MODE_VPN, TOR_MARK};
+use crate::egress::{Allow, Egress, F_ALLOW_LAN, F_KILLSWITCH, INBOUND_MARK, MODE_TOR, RESOLVE_MARK, MODE_VPN, TOR_MARK};
 use crate::policy::{self, Found, Rules};
 use crate::rtrule;
 use crate::tun::*;
@@ -569,12 +569,12 @@ fn k4_no_dns_to_the_lan_while_on() {
 fn k7_lan_only_ipv6_follows_the_lan_rule() {
     let allow = Egress { mode: MODE_VPN, flags: F_KILLSWITCH | F_ALLOW_LAN, ..Default::default() };
     let block = Egress { mode: MODE_VPN, flags: F_KILLSWITCH, marks: vec![51820], ..Default::default() };
-    assert!(allow.lan_ok(0));
-    assert!(!block.lan_ok(0));
-    assert!(block.lan_ok(51820));
-    assert!(block.lan_ok(INBOUND_MARK));
+    assert!(allow.lan_ok(0, 5353));
+    assert!(!block.lan_ok(0, 5353));
+    assert!(block.lan_ok(51820, 5353));
+    assert!(block.lan_ok(INBOUND_MARK, 5353));
     let off = Egress::default();
-    assert!(off.lan_ok(0));
+    assert!(off.lan_ok(0, 5353));
     // with --block-lan, a multicast group by the card is refused too
     assert!(!block.card_ok(0, [224, 0, 0, 251], 17, 5353));
     assert!(allow.card_ok(0, [224, 0, 0, 251], 17, 5353));
@@ -605,4 +605,43 @@ fn k6_mss_of_a_forwarded_syn_is_clamped() {
     let mut bad = t.clone();
     bad[21] = 40;
     assert!(!clamp_mss(&mut bad, 1000));
+}
+
+#[test]
+fn v3_mss_at_an_odd_offset_keeps_the_checksum_right() {
+    // one NOP before the MSS option: its value at offsets 23..25 (odd)
+    for (val, max) in [(1460u16, 1380u16), (0x05B4, 0x0101), (0xFFFF, 0x00FF), (1460, 536)] {
+        let mut t = vec![0u8; 28];
+        t[0..2].copy_from_slice(&40000u16.to_be_bytes());
+        t[2..4].copy_from_slice(&443u16.to_be_bytes());
+        t[12] = 7 << 4;
+        t[13] = 0x02;
+        t[20] = 1;
+        t[21..25].copy_from_slice(&[2, 4, (val >> 8) as u8, val as u8]);
+        t[25..28].copy_from_slice(&[1, 1, 0]);
+        let c = !fold(sum(pseudo(A, B, 6, t.len()), &t));
+        t[16..18].copy_from_slice(&c.to_be_bytes());
+        assert!(clamp_mss(&mut t, max));
+        assert_eq!(u16::from_be_bytes([t[23], t[24]]), max);
+        assert_eq!(fold(sum(pseudo(A, B, 6, t.len()), &t)), 0xFFFF, "checksum still right for {val:#x} -> {max:#x}");
+    }
+}
+
+#[test]
+fn v4_v7_ipv6_lan_dns_refused_and_the_resolver_mark_is_dns_only() {
+    let allow = Egress { mode: MODE_VPN, flags: F_KILLSWITCH | F_ALLOW_LAN, marks: vec![RESOLVE_MARK], ..Default::default() };
+    // V4: [fe80::router]:53 and :853 with the LAN allowed: refused; other LAN ports pass
+    assert!(!allow.lan_ok(0, 53));
+    assert!(!allow.lan_ok(0, 853));
+    assert!(allow.lan_ok(0, 5353));
+    // V7: the resolver's mark: DNS anywhere, nothing else
+    assert!(allow.card_ok(RESOLVE_MARK, [1, 1, 1, 1], 17, 53));
+    assert!(allow.card_ok(RESOLVE_MARK, [9, 9, 9, 9], 6, 853));
+    assert!(!allow.card_ok(RESOLVE_MARK, [1, 1, 1, 1], 6, 443));
+    assert!(!allow.card_ok(RESOLVE_MARK, [1, 1, 1, 1], 17, 51820));
+    assert!(allow.lan_ok(RESOLVE_MARK, 53));
+    assert!(!allow.lan_ok(RESOLVE_MARK, 5353));
+    // not among the marks: an ordinary socket
+    let other = Egress { mode: MODE_VPN, flags: F_KILLSWITCH, ..Default::default() };
+    assert!(!other.card_ok(RESOLVE_MARK, [1, 1, 1, 1], 17, 53));
 }

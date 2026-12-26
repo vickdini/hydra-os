@@ -43,6 +43,9 @@ pub const TOR_MARK: u32 = 0x4859_5452;
 /// the kill switch on (whoever connected knows the address already; SSH from the LAN or
 /// a remote shell keeps working). The routing rules see it as any other mark.
 pub const INBOUND_MARK: u32 = 0x4859_494E;
+/// hydra-vpn's own resolver's mark ("HYRS", `tools/vpn/hydra-vpn-resolve`): when it is
+/// among the marks, it lets out DNS only (ports 53 and 853; review 2, V7).
+pub const RESOLVE_MARK: u32 = 0x4859_5253;
 /// Most marks and allowed destinations.
 pub const MAX_MARKS: usize = 4;
 pub const MAX_ALLOW: usize = 16;
@@ -98,6 +101,9 @@ impl Egress {
         if !self.on() {
             return true;
         }
+        if mark == RESOLVE_MARK && self.marks.contains(&mark) {
+            return port == 0 || port == 53 || port == 853;
+        }
         if mark != 0 && (mark == INBOUND_MARK || self.marks.contains(&mark)) {
             return true;
         }
@@ -110,10 +116,18 @@ impl Egress {
         self.allow.iter().any(|a| in_net(dst, a.ip, a.prefix) && (a.proto == 0 || proto == 0 || a.proto == proto) && (a.port == 0 || port == 0 || a.port == port))
     }
 
-    /// Whether a packet for the LAN only (IPv6 link-local or multicast: no IPv4 address to
-    /// test) with `mark` may leave by a card (review 1, K7).
-    pub fn lan_ok(&self, mark: u32) -> bool {
-        !self.on() || self.flags & F_ALLOW_LAN != 0 || (mark != 0 && (mark == INBOUND_MARK || self.marks.contains(&mark)))
+    /// Whether a UDP packet to `port` for the LAN only (IPv6 link-local or multicast: no
+    /// IPv4 address to test) with `mark` may leave by a card (review 1, K7; review 2, V4:
+    /// not DNS, as for the IPv4 LAN).
+    pub fn lan_ok(&self, mark: u32, port: u16) -> bool {
+        let dns = port == 53 || port == 853;
+        if !self.on() {
+            return true;
+        }
+        if mark == RESOLVE_MARK && self.marks.contains(&mark) {
+            return dns;
+        }
+        (mark != 0 && (mark == INBOUND_MARK || self.marks.contains(&mark))) || (self.flags & F_ALLOW_LAN != 0 && !dns)
     }
 
     /// The record.

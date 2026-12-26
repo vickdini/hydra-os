@@ -198,7 +198,10 @@ pub fn clamp_mss(l4: &mut [u8], max: u16) -> bool {
                     }
                     l4[i + 2..i + 4].copy_from_slice(&max.to_be_bytes());
                     let ck = u16::from_be_bytes([l4[16], l4[17]]);
-                    let mut s = (!ck) as u32 + (!old) as u32 + max as u32;
+                    // (review 2, V3: at an odd offset the field's bytes sit in two of the
+                    // checksum's 16-bit words, high byte low: the same sum byte-swapped)
+                    let (o, m) = if (i + 2) % 2 == 1 { (old.swap_bytes(), max.swap_bytes()) } else { (old, max) };
+                    let mut s = (!ck) as u32 + (!o) as u32 + m as u32;
                     s = (s & 0xFFFF) + (s >> 16);
                     s = (s & 0xFFFF) + (s >> 16);
                     l4[16..18].copy_from_slice(&(!(s as u16)).to_be_bytes());

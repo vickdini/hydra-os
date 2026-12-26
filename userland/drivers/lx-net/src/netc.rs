@@ -233,13 +233,11 @@ fn replay_if_due() {
         return; // (another thread did it meanwhile)
     }
     let mut j = JOURNAL.lock();
-    let done = j.replay(|e| match send_entry(e) {
-        Err(ENETDOWN) => Err(true),
-        _ => Ok(()),
-    });
     // w28-v (review 1, K5): the egress policy (kill switch, Tor mode) comes back before
-    // anything else is served: a restarted net-server starts without one
-    let done = done && {
+    // anything else is served: a restarted net-server starts without one. Review 2 (V6):
+    // before the journal too (its links and routes would carry forwarded traffic first;
+    // the record names its interface for the status only)
+    let pol = {
         let rec = EGRESS_REC.lock().clone();
         match rec {
             Some(r) => match egress_send(Some(&r)) {
@@ -256,6 +254,10 @@ fn replay_if_due() {
             None => true,
         }
     };
+    let done = pol && j.replay(|e| match send_entry(e) {
+        Err(ENETDOWN) => Err(true),
+        _ => Ok(()),
+    });
     if done {
         REPLAY.store(false, Ordering::Release);
         if !j.entries.is_empty() {
@@ -1349,6 +1351,18 @@ pub fn egress(set: Option<&[u8]>) -> Result<Vec<u8>, i64> {
 
 /// The last egress policy net-server took (its record as net-server answered it).
 static EGRESS_REC: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+/// Review 2 (V1): at lx-net's start, the policy net-server holds (set through the previous
+/// lx-net instance) is kept as if set here, so a later net-server restart gets it again.
+/// A policy that is off is not kept (nothing to bring back).
+pub fn egress_adopt() {
+    if let Ok(r) = egress_send(None) {
+        if r.len() >= 8 && u32::from_le_bytes([r[4], r[5], r[6], r[7]]) != 0 {
+            *EGRESS_REC.lock() = Some(r);
+            hydra_rt::println!("[lx-net] started: net-server's egress policy (kill switch) kept for its restarts");
+        }
+    }
+}
 
 fn egress_send(set: Option<&[u8]>) -> Result<Vec<u8>, i64> {
     base().ok_or(ENETDOWN)?;

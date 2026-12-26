@@ -303,7 +303,7 @@ pub fn send_udp6(ns: u32, oif: u32, dst: [u8; 16], sport: u16, dport: u16, data:
         return Err(if exists(0, ifindex) { ENETUNREACH } else { ENODEV });
     };
     // (w28-v review 1, K7: link-local and multicast IPv6 count as the LAN for the kill switch)
-    if !crate::netns::lan_ok(stack::send_mark()) {
+    if !crate::netns::lan_ok(stack::send_mark(), dport) {
         return Err(-1); // EPERM
     }
     let src = link_local(c);

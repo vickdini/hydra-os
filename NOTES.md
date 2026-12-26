@@ -1537,3 +1537,10 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
   `hydra-vpn-boot.service` (recorded after the unit baseline), a narrower polkit rule
   (passwordless only for a fixed command list; imports need an administrator),
   `/var/lib/hydra-vpn` (700).
+- Review 2: the `call_obj_node` change is limited to `LX_OBJ_KIND_TUN` objects; lx-net bt.rs
+  checks its capabilities over the first namespace (`cap_over(cx, .., 0)`); netc.rs
+  `egress_adopt` (at start) and the policy before the journal; net-server egress.rs
+  (`RESOLVE_MARK` DNS only, `lan_ok(mark, port)`), tun.rs (odd-offset MSS), netns.rs (own
+  source addresses dropped from tuns). Install-side: `tools/vpn/hydra-vpn-notify` +
+  `/etc/xdg/autostart/hydra-vpn-notify.desktop`; `/run/hydra-vpn.lock`, `/run/hydra-vpn.gen`.
+  New test file `tests/vpn/import_fuzz.py`.

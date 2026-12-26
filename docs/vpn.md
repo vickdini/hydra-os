@@ -13,7 +13,7 @@ network card, and a **status check** shows the address and country that websites
 | policy routing (`ip rule`), tables | `net-server/src/policy.rs`, `vnet.rs` (`Route::table`), `netns.rs` (`pick`) |
 | kill switch / Tor egress policy | `net-server/src/egress.rs`, `MSG_NETS_EGRESS`; tool `userland/hydra-vpn/hydra-vpnctl.c` |
 | rtnetlink: rules, tables, tun links | `lx-net/src/rtrule.rs`, `rtroute.rs`, `rtnl.rs` |
-| user tools | `tools/vpn/`: `hydra-vpn`, `hydra-vpn-switch` (+ `.desktop`), `hydra-tor-ctl`, `hydra-vpn-import` (config checks), `hydra-vpn-resolve` (server lookups), `resolvconf`, `openvpn-dns`, `install-vpn.sh` (+ `hydra-vpn-boot.service`, polkit rule) |
+| user tools | `tools/vpn/`: `hydra-vpn`, `hydra-vpn-switch` (+ `.desktop`), `hydra-tor-ctl`, `hydra-vpn-import` (config checks), `hydra-vpn-resolve` (server lookups), `hydra-vpn-notify` (+ `.desktop`), `resolvconf`, `openvpn-dns`, `install-vpn.sh` (+ `hydra-vpn-boot.service`, polkit rule) |
 | tests | `tests/host-w28-v` (host), `tests/linux/tun_test.c` (`esp/bin/tun_test.elf`), `tests/vpn/vm-vpn.sh` (VM, peers in WSL namespaces) |
 
 Messages (`src/ipc/protocol.rs`, w28-v block): `MSG_NETS_TUN_OPEN..TUN_INFO` 0x90A0-0x90A5,
@@ -105,13 +105,16 @@ tunnel are not affected. Replies of accepted TCP connections (SSH into the machi
 The LAN exception never covers DNS (ports 53 and 853 to a LAN address are refused while the
 kill switch is on), so names cannot leak to the router's resolver. `hydra-vpn`'s own lookups
 of VPN server names (`hydra-vpn-resolve`) use the mark `0x48595253` ("HYRS"), which the policy
-lets out for DNS only. When a VPN gives no DNS servers, `hydra-vpn` sets 1.1.1.1 and 9.9.9.9
+lets out for DNS only (ports 53/853; review 2). IPv6 link-local DNS (`[fe80::...]:53`) is
+refused like the IPv4 LAN's. When a VPN gives no DNS servers, `hydra-vpn` sets 1.1.1.1 and 9.9.9.9
 through the tunnel instead of the LAN resolver.
 
 **Failing closed.** net-server keeps the policy in memory, and lx-net keeps the last record it
 set: when the watchdog restarts net-server, lx-net replays its journal and sets the policy
-again before any new socket is used (log line `[lx-net] net-server restarted: the egress policy
-(kill switch) set again`). `hydra-vpn` checks every `hydra-vpnctl set`; when one fails, or a
+again before any new socket is used and before the journal's links and routes (log line
+`[lx-net] net-server restarted: the egress policy (kill switch) set again`). A restarted lx-net
+takes the policy net-server holds (`[lx-net] started: net-server's egress policy (kill switch)
+kept for its restarts`), so lx-net's restart followed by net-server's keeps it too. `hydra-vpn` checks every `hydra-vpnctl set`; when one fails, or a
 mode switch fails, it blocks the card (`fail_closed`) instead of leaving the old policy.
 Switching modes or starting a tunnel from a blocked state first sets a blocked policy that lets
 only the new servers out, then starts the tunnel. Tor mode always has the kill switch.
@@ -119,15 +122,21 @@ only the new servers out, then starts the tunnel. Tor mode always has the kill s
 **After a restart** the unit `hydra-vpn-boot.service` (`hydra-vpn boot`) restores the last
 choice: Off stays off; with the kill switch on (or Tor, or a blocked state) it blocks the card
 first, then connects again (6 tries, 20 s apart). The seconds of boot before the unit runs are
-not covered (net-server starts with no policy).
+not covered (net-server starts with no policy). Every command that changes something holds
+`/run/hydra-vpn.lock` and counts up `/run/hydra-vpn.gen`; the boot retries hold the lock per
+attempt and stop as soon as the count moved, so a choice made meanwhile (Off included) wins.
+A boot that gives up is shown by `hydra-vpn status` (`at boot: ... did not connect`), the
+switch, and a notification at login (`hydra-vpn-notify`, XDG autostart).
 
 **Other checks in net-server**: packets written to a tun device with a source or destination
 in 127/8 or 0/8 (or a multicast source) are dropped (no reaching local services through a
 tunnel); forwarded TCP SYNs into a link with an MTU under 1500 get their MSS clamped; GSO
-packets from a tun with a TCP or IP header shorter than 20 bytes are refused (`EMSGSIZE`). As
+packets from a tun with a TCP or IP header shorter than 20 bytes are refused (`EMSGSIZE`); a
+source that is one of the namespace's own addresses is dropped too. As
 on Linux, a user may make a tun in a network namespace of their own user namespace
 (`unshare -Urn`): an `ioctl` on a network service's object carries the caller's capabilities
-over its own namespace. Not done:
+over its own namespace (only a tun's: Bluetooth's HCI checks hold over the host's namespace).
+Not done:
 replies from published container ports pass a kill switch only for LAN clients (would need
 connection tracking direction at route time; it fails closed).
 
@@ -157,8 +166,12 @@ else, imports in particular, asks for an administrator password.
 calling user (pkexec's or sudo's caller, not root: it must be readable by you), referenced files (keys, certificates) are inlined, and only an
 allowlist of directives is kept: WireGuard `PreUp/PostUp/PreDown/PostDown` are refused;
 OpenVPN scripts, plugins, `up`/`down`, `management` and file paths other than inline blocks are
-refused, and `user`/`group`/`block-outside-dns` are commented out. `auth-user-pass` passwords are
-asked by the switch and kept as `NAME.auth` (mode 600).
+refused, and `user`/`group`/`block-outside-dns` are commented out. Lines are read as OpenVPN
+reads them: a control character, a line of 254 bytes or more, or a line in an inline block
+that starts with `</` but is not exactly its closing tag is refused (review 2). `auth-user-pass`
+passwords are asked by the switch and kept as `NAME.auth` (mode 600); a server's
+`AUTH_FAILED` forgets them (the switch asks again), and an import under the same name drops
+the old ones.
 
 **Exit country.** `ExitNodes {cc}` + `StrictNodes 1` in Tor's configuration, applied by
 `SIGHUP` and `SIGNAL NEWNYM` (new circuits). It applies to normal sites only: they see an exit
@@ -252,6 +265,13 @@ another app through WireGuard, the rest direct). Nothing above assumes one globa
   with the kill switch and drops stale Firefox prefs); nsrestart 7/7 (kill switch set,
   `service kill net_server`, the watchdog's restart, policy back and still blocking: log
   lines checked by the host side).
+  Review 2 (same VM): tun 80/80 (V2's HCIDEVDOWN check is skipped there: no Bluetooth in the
+  VM); sec 25/25 (+ W1: both bypasses, a payload in a referenced ca.crt, and
+  `tests/vpn/import_fuzz.py`'s 398 variants all refused; W3: an import forgets old
+  credentials); wg 30/30; ovpn 11/11; tor 21/21; switch 31/31 (+ W2: Off during the boot
+  retries wins; W7: a boot that gives up is shown); nsrestart 9/9 (+ V1: lx-net killed, then
+  net-server: the policy stays; V4: `[fe80::2%eth0]:53` refused, `:5355` sent). Host:
+  host-w28-v 21/21 (+ V3 odd-offset MSS checksum, V4/V7).
 - Not tested in a VM: plasma-nm/NetworkManager import of WireGuard/OpenVPN profiles (hydra-nm
   has no VPN connection types yet; the desktop switch `hydra-vpn-switch` is the UI), Firefox
   itself in Tor mode (the prefs are written; checked on the NUC).

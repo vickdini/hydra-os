@@ -198,7 +198,9 @@ for name in "$@"; do
         # after a crash), then checked; three commands with pauses between them
         CA="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh ksa http://10.0.2.2:$PORT 2>&1|grep --line-buffered W28V'"
         CB="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S bash /tmp/g.sh ksb http://10.0.2.2:$PORT 2>&1|grep --line-buffered W28V;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
-        CMDS="$(printf '%q ' "$CA" "~75" "service kill net_server" "~25" "$CB")"
+        # (review 2, V1: lx-net killed first: the new instance takes the policy net-server
+        # holds, then net-server's restart gets it back from that one)
+        CMDS="$(printf '%q ' "$CA" "~75" "service kill lx_net" "~20" "service kill net_server" "~25" "$CB")"
     fi
     echo "== phase $name ($(date +%T))"
     t0=$(date +%s)
@@ -210,7 +212,7 @@ for name in "$@"; do
     cat "$OUT/vm-$name.txt"
     if [ "$phase" = nsrestart ]; then
         # (the guest's checks only mean something if net-server really restarted)
-        for l in "Terminated process PID .* for service 'net_server'" "\[lx-net\] net-server restarted: the egress policy \(kill switch\) set again"; do
+        for l in "Terminated process PID .* for service 'lx_net'" "\[lx-net\] started: net-server's egress policy \(kill switch\) kept for its restarts" "Terminated process PID .* for service 'net_server'" "\[lx-net\] net-server restarted: the egress policy \(kill switch\) set again"; do
             if tr -d '\000\r' <"$OUT/vm-$name.log" | grep -aqE "$l"; then r=PASS; else r=FAIL; fi
             echo "W28V-HOST nsrestart $r log: $l" | tee -a "$OUT/vm-$name.txt"
         done

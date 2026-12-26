@@ -65,10 +65,25 @@ class Ctl:
         return ""
 
 
+def superseded():
+    """review 2, W2: a boot attempt of hydra-vpn (HYDRA_VPN_BOOTGEN set) stops waiting once
+    the user chose something else (the generation file changed)."""
+    g = os.environ.get("HYDRA_VPN_BOOTGEN")
+    if not g:
+        return False
+    try:
+        with open(os.environ.get("HYDRA_VPN_GENFILE", "/run/hydra-vpn.gen")) as f:
+            return f.read().strip() != g
+    except OSError:
+        return g != "0"
+
+
 def bootstrap(secs):
     t0 = time.time()
     last = None
     while time.time() - t0 < secs:
+        if superseded():
+            return 2
         try:
             c = Ctl()
             st = c.get("status/bootstrap-phase")
@@ -113,6 +128,8 @@ def exit_circuit(line):
 def circuit(secs, cc=None):
     t0 = time.time()
     while time.time() - t0 < secs:
+        if superseded():
+            return 2
         try:
             c = Ctl()
             if c.get("status/circuit-established") == "1":
