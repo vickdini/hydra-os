@@ -233,6 +233,9 @@ struct Nic {
     /// w28-f: the sleep test word `rxdead=net_driver` (suspend test code 3): after the next
     /// wake the receive filter is left shut, as the NUC's dead receive path looked.
     rxdead_test: bool,
+    /// w28-f review 1: a re-init the watchdog asked for, done after the reply (try, PHY
+    /// power cycle).
+    reinit_due: Option<(u32, bool)>,
 }
 
 const RX_DESC_OFF: usize = 0;
@@ -418,7 +421,10 @@ impl Nic {
             return false;
         }
         println!("[e1000-driver] the PHY does not answer; power-cycling it (LANPHYPC)");
-        self.toggle_lanphypc();
+        let how = self.lanphypc_cycle(); // w28-f review 1: under the semaphore
+        if how != "done" {
+            println!("[e1000-driver] PHY power cycle: {}", how);
+        }
         // The power cycle takes the PHY out of SMBus mode: the MAC too
         self.write(REG_CTRL_EXT, self.read(REG_CTRL_EXT) & !CTRL_EXT_FORCE_SMBUS);
         match self.phy_id() {
@@ -881,8 +887,8 @@ impl Nic {
     /// `phy_cycle` the PCH PHY is power-cycled first (LANPHYPC).
     fn reinit(&mut self, phy_cycle: bool) {
         self.sample_stats();
-        if phy_cycle && self.model == Model::Pch && self.read(REG_FWSM) & FWSM_RSPCIPHY != 0 {
-            self.toggle_lanphypc();
+        if phy_cycle && self.model == Model::Pch {
+            println!("[e1000-driver] PHY power cycle: {}", self.lanphypc_cycle());
         }
         self.tx_cur = 0;
         self.rx_cur = 0;
@@ -905,6 +911,9 @@ impl Nic {
         if let rxwatch::Action::Back(n) = act {
             println!("[e1000-driver] receive path back after {} re-init(s)", n);
         }
+        if let rxwatch::Action::GaveUp(n) = act {
+            println!("[e1000-driver] receive path still dead after {} re-init(s): no more re-inits until a frame comes in ({})", n, self.rx_state());
+        }
         if let rxwatch::Action::Reinit { attempt, phy_cycle, silent_ticks, tx, rx_off } = act {
             println!(
                 "[e1000-driver] RECEIVE PATH DEAD: {} ({} frame(s) sent, none received in {} s, link up): {}",
@@ -913,10 +922,32 @@ impl Nic {
                 silent_ticks / rxwatch::HZ,
                 self.rx_state()
             );
-            println!("[e1000-driver] re-initialising the adapter (try {}{})", attempt, if phy_cycle && self.model == Model::Pch { ", PHY power cycle" } else { "" });
-            self.reinit(phy_cycle);
-            println!("[e1000-driver] re-init {} done: link {}", attempt, if self.link_up() { "up" } else { "down" });
+            // (review 1: after the reply, see `reinit_due`: the caller may be in a hand-off)
+            self.reinit_due = Some((attempt, phy_cycle));
         }
+    }
+
+    /// The re-init [`Nic::rx_check`] asked for (after the request's reply).
+    fn reinit_pending(&mut self) {
+        let Some((attempt, phy_cycle)) = self.reinit_due.take() else { return };
+        println!("[e1000-driver] re-initialising the adapter (try {}{})", attempt, if phy_cycle && self.model == Model::Pch { ", PHY power cycle" } else { "" });
+        self.reinit(phy_cycle);
+        println!("[e1000-driver] re-init {} done: link {}", attempt, if self.link_up() { "up" } else { "down" });
+    }
+
+    /// w28-f review 1: a LANPHYPC power cycle of the PCH PHY under the software semaphore
+    /// (as Linux), not when the management firmware blocks PHY resets. What happened, for
+    /// the log.
+    fn lanphypc_cycle(&self) -> &'static str {
+        if self.read(REG_FWSM) & FWSM_RSPCIPHY == 0 {
+            return "blocked by the management firmware (FWSM), not done";
+        }
+        if !self.acquire_swflag() {
+            return "the PHY semaphore stayed taken, not done";
+        }
+        self.toggle_lanphypc();
+        self.release_swflag();
+        "done"
     }
 
     /// The `rxdead=` sleep test: the receive filter shut (no unicast match, no promiscuous,
@@ -988,7 +1019,7 @@ fn main(args: &[&str]) {
     // Test only (QEMU opt/hydra/iommu=test): accept MSG_NET_DMA_TEST
     let dma_test = arg(args, "dma_test") == Some(1);
     let dev_id = arg(args, "dev").unwrap_or(0) as u16;
-    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false, watch: rxwatch::RxWatch::new(0), rxdead_test: false };
+    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false, watch: rxwatch::RxWatch::new(0), rxdead_test: false, reinit_due: None };
     nic.init();
     nic.watch = rxwatch::RxWatch::new(sys::uptime_ticks()); // w28-f
     if let Some(irq) = arg(args, "irq") {
@@ -1014,7 +1045,12 @@ fn main(args: &[&str]) {
         }
     );
     let mut asleep = false; // w26-p: suspended for a sleep (S3)
-    server.serve(|srv, msg| {
+    server.serve_after(|srv, msg| {
+    // w28-f review 1: after each reply: a re-init the watchdog asked for
+    if msg.label == hydra_rt::SERVE_AFTER {
+        nic.reinit_pending();
+        return reply([0; 4]);
+    }
     // w26-p: the sleep's messages; any other request first brings a suspended adapter back
     if let Some(r) = power_msg(&mut asleep, &mut nic, msg) {
         return r;

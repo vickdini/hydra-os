@@ -25,8 +25,14 @@ pub const RATE_TICKS: u64 = 60 * HZ;
 /// Pause after the n-th re-init that did not help before the next one (the last value
 /// repeats).
 pub const BACKOFF_TICKS: [u64; 4] = [30 * HZ, 120 * HZ, 600 * HZ, 1800 * HZ];
-/// From this try on the re-init power-cycles the PHY too (PCH adapters).
+/// From this try on the re-init power-cycles the PHY too (PCH adapters)...
 pub const PHY_CYCLE_FROM: u32 = 2;
+/// ...up to this try (review 1: a healthy but silent segment, a cable to a peer that never
+/// answers, must not get its carrier dropped every 30 min for ever).
+pub const PHY_CYCLE_TO: u32 = 3;
+/// After this many fruitless re-inits the watch gives up until a frame comes in (about
+/// 73 min with the pauses above).
+pub const MAX_ATTEMPTS: u32 = 6;
 
 /// What the driver should do after a check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +41,8 @@ pub enum Action {
     Fine,
     /// Frames come in again after `n` re-inits (for the log).
     Back(u32),
+    /// `n` re-inits did not help: no more until a frame comes in (logged once).
+    GaveUp(u32),
     /// Re-initialise the adapter: try `attempt` (1, 2, ...), with a PHY power cycle when
     /// `phy_cycle`. `silent_ticks`: how long nothing came in; `tx`: frames sent meanwhile;
     /// `rx_off`: the receive unit was found switched off.
@@ -80,7 +88,7 @@ impl RxWatch {
         }
         self.last_rx = now;
         self.tx_since = 0;
-        let a = core::mem::take(&mut self.attempts);
+        let a = core::mem::take(&mut self.attempts).min(MAX_ATTEMPTS);
         self.not_before = 0;
         a
     }
@@ -121,10 +129,17 @@ impl RxWatch {
         if !dead || now < self.not_before {
             return Action::Fine;
         }
+        if self.attempts >= MAX_ATTEMPTS {
+            if self.attempts == MAX_ATTEMPTS {
+                self.attempts += 1; // (logged once)
+                return Action::GaveUp(MAX_ATTEMPTS);
+            }
+            return Action::Fine;
+        }
         self.attempts += 1;
         let i = (self.attempts as usize - 1).min(BACKOFF_TICKS.len() - 1);
         self.not_before = now + BACKOFF_TICKS[i];
-        let a = Action::Reinit { attempt: self.attempts, phy_cycle: self.attempts >= PHY_CYCLE_FROM, silent_ticks: silent, tx: self.tx_since, rx_off: !rx_enabled };
+        let a = Action::Reinit { attempt: self.attempts, phy_cycle: (PHY_CYCLE_FROM..=PHY_CYCLE_TO).contains(&self.attempts), silent_ticks: silent, tx: self.tx_since, rx_off: !rx_enabled };
         self.restart(now, 0);
         a
     }

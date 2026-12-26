@@ -158,6 +158,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     sys::exit_group(101)
 }
 
+/// w28-f: the label of [`Server::serve_after`]'s after-reply call (no real request has it).
+pub const SERVE_AFTER: u64 = u64::MAX;
+
 /// The server of a driver service: receives requests and answers them; bulk data is in
 /// the service window shared with the kernel.
 pub struct Server {
@@ -205,6 +208,25 @@ impl Server {
     /// Does not return (`!`).
     pub fn serve(&mut self, mut handle: impl FnMut(&mut Self, &Message) -> Message) -> ! {
         self.serve_ids(|srv, _, msg| handle(srv, msg))
+    }
+
+    /// w28-f: as [`Self::serve`], and after each reply (a supervisor ping's excepted)
+    /// `handle` is called once more with a message labelled [`SERVE_AFTER`], whose result
+    /// is dropped: work that must not hold up the caller (a driver's re-init) runs then.
+    pub fn serve_after(&mut self, mut handle: impl FnMut(&mut Self, &Message) -> Message) -> ! {
+        loop {
+            let (id, req) = match sys::svc_recv(self.endpoint) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            if req.label == protocol::MSG_SUPERVISOR_PING as u64 {
+                let _ = sys::svc_reply(self.endpoint, id, &Message::new(protocol::MSG_SUPERVISOR_PONG as u64, [req.args[0], 1, 0, 0]));
+                continue;
+            }
+            let reply = handle(self, &req);
+            let _ = sys::svc_reply(self.endpoint, id, &reply);
+            let _ = handle(self, &Message::new(SERVE_AFTER, [0; 4]));
+        }
     }
 
     /// As [`Self::serve`], also passing each request's ID (for [`sys::svc_grant`]).

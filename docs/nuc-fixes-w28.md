@@ -58,10 +58,17 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   there was one): right after a wake, lx-net (process 24, endpoint 0x2e) stopped answering
   the kernel's `/proc/net/dev` requests (`MSG_LX_PROC_NET`, label 0xa002). That gave five
   hand-off expiries of 5 s, and then the supervisor restarted it (`service on endpoint 0x2e
-  (process 24) stopped answering`, `restarted 'lx_net' as process 549`). No call by lx-net
-  showed up in the log, so its main thread was not waiting in a service call. A worker
-  holding a lock across a call is a guess. The machine was running again by then, so this
-  is not a suspended driver. Evidence: `scratch/w28/w28net-after-1.log` (not in git).
+  (process 24) stopped answering`, `restarted 'lx_net' as process 549`). The cause is open.
+  lx-net may well have been waiting in a service call. `/proc/net/dev` goes
+  `rtnl::proc_net` -> `netc::iflist` -> `svc_call(ENDPOINT_NET_SERVER, ..., 0)`
+  (`lx-net/src/netc.rs` `request`): a queued call without a deadline of its own, so a wait
+  there is never logged. net-server may itself have been in a call to a driver (the wired
+  card's requests have no deadline either). A worker holding a lock across a call is
+  another possibility. The machine was running again by then, so no suspended driver was
+  involved. No deadlines were added here: every lx-net request goes through that one
+  `request()`, and lx-net is shared code. Next time, the supervisor's restart line plus
+  `[handoff] slow call` (the kernel's task dump after 30 s, if a call lasts that long) are
+  the evidence to keep. Evidence: `scratch/w28/w28net-after-1.log` (not in git).
 - `suspend rxdead=net_driver` (new test word) shuts the e1000's receive filter after the
   wake (RAH0's valid bit, RCTL's UPE/MPE/BAM), the same picture as the NUC: link up, tx
   moving, nothing in. In every run the watchdog logged `RECEIVE PATH DEAD: nothing comes in
@@ -90,10 +97,20 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   - logs `[e1000-driver] RECEIVE PATH DEAD: ...` with RCTL, CTRL, STATUS, CTRL_EXT, the
     ring's registers, RAH0, IMS, the counters' deltas, PHY BMCR/BMSR, and on PCH parts
     FEXTNVM6, FWSM and K1;
-  - re-initialises the adapter (try 2 on also power-cycles the PHY on PCH parts through
-    LANPHYPC);
-  - tries again after 30 s, 2 min, 10 min, then every 30 min while the path stays dead;
+  - re-initialises the adapter after the reply to the request that found it (review 1:
+    the caller may be inside a hand-off call). Tries 2 and 3 also power-cycle the PHY on
+    PCH parts through LANPHYPC, under the PHY semaphore. They log `PHY power cycle: done`,
+    `blocked by the management firmware (FWSM), not done` or `the PHY semaphore stayed
+    taken, not done`;
+  - tries again after 30 s, 2 min, 10 min, 30 min and 30 min. After 6 fruitless tries it
+    gives up until a frame comes in (`receive path still dead after 6 re-init(s): no more
+    re-inits ...`), so a healthy but silent segment does not lose its carrier for ever;
   - logs `receive path back after N re-init(s)` at the first frame.
+- net-server's wake probe (review 1: an idle machine sends too little after a wake for the
+  watchdog's rule): for 2 minutes after each wake it sends an ARP request for the default
+  gateway once a second, until the wired card has received a frame. When the path works,
+  the gateway's answer ends the probe at once. When it is dead, these are the frames out
+  the watchdog needs.
 - The register dump on the NUC answers the open question: RCTL.EN off means our resume path
   lost the receive set-up; RCTL fine but the PHY's BMSR or K1 state odd means the PHY or
   LPLU/K1 path. Whether a re-init or the PHY cycle brings the path back says the same from
@@ -126,26 +143,63 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   fits both pictures: the leftover is hydra-docker-start's own (docker.service's KillMode
   leaves it). The next start removes it through the pid file, and then everything worked.
 
-**NUC-only: the NUC's failure was not reproduced in the VM** (normal boots, a missing
-drop-in, stale /run state). Which containerd dockerd talked to at the NUC's boot is the open
-question. The likeliest cause is that containerd.service ran a real containerd there: its
-drop-in was missing or not in effect, or a package upgrade replaced it. The fix closes that
-path whatever the cause, and the new start log records it. Check on the NUC: `ls -l /etc/systemd/system/containerd.service*
-/etc/systemd/system/containerd.service.d/`. Then right after a cold boot run `sudo bash
-bootdocker.sh`, which prints each containerd's parent, unit and mount namespace.
+**The likely NUC cause (review 1, reproduced in the VM): a second, manual
+`hydra-docker-start` while the boot's dockerd ran.** On the NUC a check script ran
+`hydra-docker-start` by hand while the boot's dockerd was active. It printed `process with PID
+345 is still running` (rc 1), and only after that did `docker run` fail with the empty rootfs.
+The 0b7bbd58 script did its work before dockerd's own check: it killed the running containerd
+(the pid file), started a new one in a new private mount namespace, and only then the new
+dockerd refused to start. The boot's dockerd reconnected to the new containerd over the
+same socket, so the rootfs mounts it makes in its own namespace are not where the new
+containerd's shims and runc look.
+
+VM (`vm-bootdocker.sh`, `BOOTS=2`, boot 1 installs the 0b7bbd58 script and drop-in, boot 2
+runs the check script's steps; `PRE_FILE=` / `PRE2_FILE=`):
+
+```
+XPRE2:boot dockerd: 195  195 190 dockerd; 200 195 containerd;
+XPRE2:before: 1 hello
+XPRE2:manual start rc=1: ... failed to start daemon, ensure docker is not running or delete /var/run/docker.pid: process with PID 195 is still running
+XPRE2:procs:  195 190 dockerd; 662 1 containerd;
+BOOTDOCKER containerd 662: parent 1 (idle), mount namespace mnt:[4026532207], cgroup 0::/
+BOOTDOCKER   this containerd is NOT in dockerd's mount namespace
+BOOTDOCKER docker run --rm hello-world: 0/3
+journal: level=error msg="failed to remove mount temp dir" dir=/var/lib/docker/rootfs/native/...
+BOOTDOCKER FAIL: containerd-outside hello-world=0/3 busybox
+```
+
+That is the NUC's picture: dockerd up, images listed, every run failing, one containerd
+outside dockerd's namespace. (The exact `stat /hello` text was not captured: the test kept
+only the last line of `docker run`'s error.) The same steps with the fixed script: the manual
+start is refused and touches nothing (`start refused: Docker runs already (dockerd 231
+(/run/docker.pid)): nothing touched`, rc 1), Docker 3/3, `VM-BOOTDOCKER PASS`.
+
+Still open (NUC-only): whether a boot alone also broke Docker on the NUC. Normal boots, a
+missing drop-in and stale /run state did not reproduce it in the VM. Right after a cold boot,
+before anything else touches Docker, run `sudo bash bootdocker.sh`.
 
 ### Fix (`tools/services/install-services.sh docker`)
 
-- hydra-docker-start uses its own socket, `/run/hydra-docker/containerd.sock`. It replaces
-  any `--containerd=` the unit passes, so no other containerd can take over dockerd's
-  connection.
-- It stops any other containerd before starting its own and logs it
-  (`/var/log/hydra-docker/start.log`: time, namespace, `another containerd PID (parent ...,
-  mount namespace ..., cgroup ...): stopped`, `containerd PID up after N s (socket ready)`).
+- hydra-docker-start takes a lock (`flock` on `/run/hydra-docker/start.lock`, 60 s) and
+  refuses while Docker runs: a live dockerd in `/run/docker.pid`, any root `dockerd`, or the
+  containerd of its pid file whose parent is a dockerd or a start in progress. It then exits
+  1 and touches nothing (stderr `hydra-docker-start: Docker runs already (...): stop
+  docker.service first`, start.log `start refused: Docker runs already (...): nothing
+  touched`).
+- It uses its own socket, `/run/hydra-docker/containerd.sock`, and replaces any
+  `--containerd=` the unit passes, so no other containerd can take over dockerd's
+  connection. When `/run/containerd/containerd.sock` is free it is linked to that socket
+  (for `ctr` and other clients).
+- It stops the earlier start's containerd, and another containerd only if it is Docker's:
+  in the `containerd.service` or `docker.service` cgroup, under `/run/hydra-docker/`, or
+  started without its own `--address`/`--root`/`--config`/`--state`. Others (k3s, a test
+  daemon) are left alone. Logged in `/var/log/hydra-docker/start.log`: time, namespace,
+  `another containerd PID (parent ..., mount namespace ..., cgroup ...): stopped` or `...:
+  not Docker's, left alone`, `containerd PID up after N s (socket ready)`.
 - With no dockerd and no containerd shim running, the last boot's runtime state in `/run`
-  is stale and is removed (`/run/containerd`, `/run/docker`, `/run/runc`, `/run/docker.pid`;
-  logged `stale runtime state of an earlier boot removed: ...`). docker.sock stays: it is
-  docker.socket's listening socket.
+  is stale and is removed (`/run/containerd`, `/run/docker`, `/run/docker.pid`; logged
+  `stale runtime state of an earlier boot removed: ...`). `/run/runc` stays (other runc
+  users keep state there). docker.sock stays: it is docker.socket's listening socket.
 - containerd.service is not masked. In the VM a masked containerd.service made the manager
   stop docker.service right after its start (`deactivating`, no dockerd), so the drop-in
   (an "active" no-op) stays the way to keep it out. A mask left by a test build is removed.
@@ -159,8 +213,11 @@ bootdocker.sh`, which prints each containerd's parent, unit and mount namespace.
   then (`containerd-count=2 containerd-outside`): a second containerd is not the intended
   state, and the drop-in is what keeps it away.
 - Test: `tests/containers/bootdocker.sh` (boot-time check, also for the NUC) and
-  `vm-bootdocker.sh` (two real boots, `PRE=` for a command in the first one). Last line
-  `BOOTDOCKER PASS` or `BOOTDOCKER FAIL: why`.
+  `vm-bootdocker.sh` (real boots; `PRE=`/`PRE_FILE=` for boot 1, `PRE2_FILE=` for boot 2).
+  Last line `BOOTDOCKER PASS` or `BOOTDOCKER FAIL: why`; on FAIL it also prints the drop-ins,
+  the mask link, the start.log tail, a detached container's error, every dockerd, containerd
+  and shim (parent, namespace, rootfs mounts), the manager's log and the journal.
+  `vm-bootdocker.sh` ends with `VM-BOOTDOCKER PASS` or `FAIL` (exit 1).
 
 ## 3. A parent never woken after its child's SIGKILL
 
@@ -183,6 +240,10 @@ the kernel's exit wait queue is global. It also runs the real chain (`bash -c 'C
 after'` with CHILD reading the terminal, with bash killed, under sudo) and a child stopped
 by SIGTTIN, then killed. Results:
 
+Since review 1 a wakeup counts only if it comes within 1.5 s of the kill (`FAIL (seen X s
+after the kill: the wakeup was lost, the wait ended by its own timeout)`), and the wait4 and
+waitpid(-1) cases also run with SIGCHLD at SIG_DFL (`-dfl`), as bash under sudo has it.
+
 - Linux (WSL): PASS. Hydra VM: PASS with 2 and 4 CPUs, as user and root, 15 rounds.
 - `killwait hold 40` across two S3 cycles (16 parents waiting while the machine sleeps,
   children killed after the wakes): PASS in two runs (`vm-sleep.sh w28kill`).
@@ -196,7 +257,7 @@ and sudo are single-threaded; a second thread would point to a lost signal targe
 ## 4. intel-gpu: port E "READ BACK WRONG" on every wake
 
 Haswell ULT/ULX (device ids 0x0Axx; the NUC's HD 5000 is 0x0A26) has no DDI E (the CRT/FDI
-port). Linux's `intel_ddi_crt_present()` says the same, and also checks SFUSE_STRAP bit 7
+port). Linux's `intel_ddi_crt_present()` says the same, and also checks SFUSE_STRAP bit 6
 (CRT fused off). Port E's DDI_BUF_TRANS does not keep what is written there, so the read-back
 failed on every wake: a false failure. The driver now leaves port E alone when there is no
 DDI E (`resume::ddi_e_present()`, from the `pciid` argument and SFUSE_STRAP). Step 5 logs
@@ -210,7 +271,8 @@ Drivers print with `sys::write(1, ...)` (SYS_WRITE to the console). That reaches
 console and the boot log but not the kernel log ring behind `/dev/kmsg` and `dmesg`. Now
 SYS_WRITE of a service to fds 0-2 also goes into the kernel log ring, and the ring grew from
 64 KiB to 256 KiB (the drivers' 60 s stat lines included). hydra-sleep-test reads `dmesg`
-as before and now finds `[intel-gpu]`, `[e1000-driver]`, `[sleep]` and the other lines.
+as before and now finds `[intel-gpu]`, `[e1000-driver]`, `[sleep]` and the other lines. A
+line written in pieces gets one timestamp (the ring tracks whether it is in mid-line).
 VM check: `vm-sleep.sh w28kill`, line `driver lines in dmesg`.
 
 ## 6. tests/linux ptyjob: `sudo: unknown user hydra`

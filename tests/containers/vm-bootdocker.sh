@@ -34,11 +34,24 @@ trap 'kill $HTTP 2>/dev/null; [ "${KEEP_OVERLAY:-0}" = 1 ] || rm -f $R$RUNOV; rm
 # (PRE: a command run as root in the first boot before its check, e.g. the tree's
 # install-services.sh docker: the later boots start with what it wrote)
 PRE1=${PRE:-true}
+# (PRE_FILE: a script run as root the same way, for commands with quotes or $: fetched as
+# /tmp/pre.sh)
+if [ -n "${PRE_FILE:-}" ]; then
+    cp "$PRE_FILE" $D/www/pre.sh
+    PRE1="curl -sf http://10.0.2.2:$PORT/pre.sh -o /tmp/pre.sh; bash /tmp/pre.sh 2>&1 | sed s/^/XPRE:/"
+fi
+# (PRE2_FILE: the same for the second boot, e.g. a check of what boot 1 installed)
+PRE2=true
+if [ -n "${PRE2_FILE:-}" ]; then
+    cp "$PRE2_FILE" $D/www/pre2.sh
+    PRE2="curl -sf http://10.0.2.2:$PORT/pre2.sh -o /tmp/pre2.sh; bash /tmp/pre2.sh 2>&1 | sed s/^/XPRE2:/"
+fi
 for n in $(seq 1 ${BOOTS:-2}); do
     PRE=$PRE1
     [ $n = 1 ] || PRE=true
+    [ $n = 2 ] && PRE=$PRE2
     RUN="cd $TREE && HYDRA_ISO=/tmp/${TAG}boot/kernel.iso timeout 2400 python3 tools/hydra_run.py --accel kvm --smp ${SMP:-2} --mem ${MEM:-6G} --shared-host --disk $RUNOV --log /tmp/${TAG}boot/vm-$n.log --no-cancel --wait 2000 --until 'Powering off|CPU EXCEPTION|KERNEL PANIC'"
-    C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S curl -sf http://10.0.2.2:$PORT/install-services.sh -o /tmp/install-services.sh;echo hydra|sudo -S bash -c \"$PRE\" 2>&1|tail -3;echo hydra|sudo -S bash /tmp/g.sh bootdocker http://10.0.2.2:$PORT 2>&1|grep --line-buffered BOOTDOCKER;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
+    C="linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/vm-guest.sh -o /tmp/g.sh;echo hydra|sudo -S curl -sf http://10.0.2.2:$PORT/install-services.sh -o /tmp/install-services.sh;echo hydra|sudo -S bash -c \"$PRE\" 2>&1|tail -12;echo hydra|sudo -S bash /tmp/g.sh bootdocker http://10.0.2.2:$PORT 2>&1|grep --line-buffered BOOTDOCKER;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'"
     STEPS=('~150' '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4' "$C")
     ARGS=""
     for a in "${STEPS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
@@ -47,4 +60,7 @@ for n in $(seq 1 ${BOOTS:-2}); do
     cp $D/vm-$n.log "$OUT/bootdocker-$n.log" 2>/dev/null
     tr -d '\000\r' <"$OUT/bootdocker-$n.log" | grep -a 'BOOTDOCKER' | grep -av 'grep --line-buffered' | sed 's/.*BOOTDOCKER/BOOTDOCKER/' | tee "$OUT/bootdocker-$n.txt"
     grep -aE 'CPU EXCEPTION|KERNEL PANIC' "$OUT/bootdocker-$n.log" | head -3
+    # (review 1: the exit status says whether every boot passed)
+    grep -q '^BOOTDOCKER PASS' "$OUT/bootdocker-$n.txt" || { echo "VM-BOOTDOCKER: boot $n did not pass"; bad=1; }
 done
+[ "${bad:-0}" = 0 ] && echo "VM-BOOTDOCKER PASS" || { echo "VM-BOOTDOCKER FAIL"; exit 1; }

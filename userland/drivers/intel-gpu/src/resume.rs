@@ -142,8 +142,8 @@ pub struct Snapshot {
     pub no_ddi_e: bool,
 }
 
-/// SFUSE_STRAP: the CRT (DDI E) is fused off.
-pub const SFUSE_CRT_DISABLED: u32 = 1 << 7;
+/// SFUSE_STRAP: the CRT (DDI E) is fused off (bit 6; bit 7 is the whole display).
+pub const SFUSE_CRT_DISABLED: u32 = 1 << 6;
 
 /// w28-f: whether DDI E (the CRT/FDI port) exists: not on Haswell ULT/ULX (device ids
 /// 0x0Axx, e.g. the NUC's HD 5000 0x0A26) and not with the CRT fused off. `pci_id` 0 =

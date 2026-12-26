@@ -62,10 +62,12 @@ struct Klog {
     /// Where `SYSLOG_ACTION_READ` continues, and where a clear left off.
     read_at: u64,
     cleared_at: u64,
-    line_start: bool,
+    /// In the middle of a line (w28-f review 1: false at the start, so the whole static is
+    /// zero and stays out of the kernel image's data).
+    mid_line: bool,
 }
 
-static KLOG: Mutex<Klog> = Mutex::new(Klog { buf: [0; KLOG_SIZE], written: 0, read_at: 0, cleared_at: 0, line_start: true });
+static KLOG: Mutex<Klog> = Mutex::new(Klog { buf: [0; KLOG_SIZE], written: 0, read_at: 0, cleared_at: 0, mid_line: false });
 static CONSOLE_LEVEL: AtomicU32 = AtomicU32::new(7);
 
 impl Klog {
@@ -78,7 +80,19 @@ impl Klog {
         self.written.saturating_sub(KLOG_SIZE as u64)
     }
     fn copy(&self, from: u64, to: u64) -> Vec<u8> {
-        (from.max(self.oldest())..to).map(|i| self.buf[(i % KLOG_SIZE as u64) as usize]).collect()
+        // (w28-f review 1: at most two slices, not byte by byte: the lock is held shorter,
+        // and klog's try_lock drops fewer lines while dmesg reads)
+        let from = from.max(self.oldest());
+        if from >= to {
+            return Vec::new();
+        }
+        let a = (from % KLOG_SIZE as u64) as usize;
+        let n = (to - from) as usize;
+        let mut v = Vec::with_capacity(n);
+        let first = n.min(KLOG_SIZE - a);
+        v.extend_from_slice(&self.buf[a..a + first]);
+        v.extend_from_slice(&self.buf[..n - first]);
+        v
     }
 }
 
@@ -87,7 +101,7 @@ struct KlogWriter<'a>(&'a mut Klog);
 impl fmt::Write for KlogWriter<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         for &b in s.as_bytes() {
-            if self.0.line_start {
+            if !self.0.mid_line {
                 // <6>[seconds.micros] (KERN_INFO)
                 let t = crate::arch::pit::ticks();
                 let hz = crate::arch::pit::frequency_hz().max(1);
@@ -100,11 +114,11 @@ impl fmt::Write for KlogWriter<'_> {
                 for &p in &prefix[..n] {
                     self.0.push(p);
                 }
-                self.0.line_start = false;
+                self.0.mid_line = true;
             }
             self.0.push(b);
             if b == b'\n' {
-                self.0.line_start = true;
+                self.0.mid_line = false;
             }
         }
         Ok(())

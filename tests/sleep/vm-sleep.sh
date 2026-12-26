@@ -30,18 +30,22 @@
 #           shell's checks; then hydra-sleep-test (tools/remote/root/usr/local/sbin) end to
 #           end from the Linux side: `hydra-sleep-test 6 --check 10` must PASS
 #   w28net  (w28-f) the network across a sleep: (a) a sleep with Linux programs asking
-#           net-server all the time (ip link, ping) and the disk driver's suspend 4 s late
-#           (slowsuspend=ahci_driver:4000, so the network drivers stay suspended a while):
-#           no service call to a suspended driver may hold the system (no hand-off expiry,
-#           no "hand-off call ... took N ms" of a second or more, no driver waiting for the
-#           wake inside a hand-off, the disk's suspend under 6 s); (b)
-#           `suspend rxdead=net_driver`: after the wake the e1000 receives nothing (its
-#           filter shut, the NUC's dead receive path): its watchdog must see it within
-#           ~20 s of traffic, re-init the adapter, and ping works again. NIC=e1000e: the
-#           82574 model (default e1000, the 82540).
-#   w28kill (w28-f) `killwait hold 40` (tests/linux/killwait_test.c: 16 parents waiting
+#           net-server all the time (ip link, /proc/net/dev for 25 s, through the sleep; ping)
+#           and the disk driver's suspend 4 s late (slowsuspend=ahci_driver:4000, so the
+#           network drivers stay suspended a while): no service call to a suspended driver
+#           may hold the system (no hand-off expiry, no "hand-off call ... took N ms" of a
+#           second or more, no driver waiting for the wake inside a hand-off), and the test
+#           must have happened (a 4-6 s disk suspend, the Linux loop ran 15 s or more);
+#           (b) `suspend rxdead=net_driver` on an idle machine (no checks, no Linux traffic
+#           after the wake): the e1000 receives nothing (its filter shut, the NUC's dead
+#           receive path); net-server's wake probe (ARP for the gateway each second) gives
+#           the watchdog its frames out: it must see it, re-init the adapter, and the path
+#           comes back; then the usual checks. NIC=e1000e: the 82574 model (default e1000,
+#           the 82540).
+#   w28kill (w28-f) `killwait hold 70` (tests/linux/killwait_test.c: 20 parents waiting
 #           for blocked children) across two sleeps: every child is killed after the
-#           wakes; every parent must see it ("KILLWAIT PASS").
+#           wakes (none over before them); every parent must see it at once ("KILLWAIT
+#           PASS"); and the drivers' lines are in dmesg.
 #   net     (w27-a) the display check's safety net, through hydra-sleep-test: `--fail once`
 #           (the first check fails: one re-init, then OK: PASS), then `--fail always` (still
 #           failing after the re-init: the machine must restart: a second boot)
@@ -182,7 +186,7 @@ shell_cycle() { # $1 cycle, $2 suspend words
     W "cycle $1: host: to S3 $to_sleep ms, wake (sent at $t_w) to the RESUMED line $((t_b - t_w)) ms; $line"
     sleep 2
     [ "${CLOCKCHECK:-1}" = 1 ] && W "  after: $(clock_line)"
-    shell_checks $1
+    [ "${NOCHECKS:-0}" = 1 ] || shell_checks $1 # (w28-f: NOCHECKS=1: no traffic after the wake)
 }
 
 for mode in "$@"; do
@@ -353,42 +357,52 @@ for mode in "$@"; do
     w28net)
         shell_boot w28net "--nic ${NIC:-e1000}" || continue
         # (a) the stall
-        step "linux chroot /ubuntu /usr/bin/bash -c '(for i in \$(seq 400); do ip -o link >/dev/null 2>&1; cat /proc/net/dev >/dev/null; done &) ; (timeout 8 ping -q -i 0.2 10.0.2.2 >/dev/null 2>&1 &)'" "~2" >/dev/null
+        # (review 1: the Linux programs run for 25 s, through the sleep; the loop's file says so)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'rm -f /tmp/w28loop; (e=\$((\$(date +%s)+25)); while [ \$(date +%s) -lt \$e ]; do ip -o link >/dev/null 2>&1; cat /proc/net/dev >/dev/null; date +%s >>/tmp/w28loop; done &) ; (timeout 8 ping -q -i 0.2 10.0.2.2 >/dev/null 2>&1 &)'" "~2" >/dev/null
         m=$(size)
         CLOCKCHECK=0 shell_cycle 1 "slowsuspend=ahci_driver:4000"
+        sleep 15
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo W28LOOP=\$(( \$(tail -1 /tmp/w28loop) - \$(head -1 /tmp/w28loop) ))s,\$(wc -l </tmp/w28loop)'" >/dev/null
         since $m | grep -a 'suspend [a-z_]*: \|hand-off call to\|inside a hand-off\|no reply (cpu\|\[handoff\] expired\|answered EAGAIN' | sed 's/.*\(\[sleep\]\|\[service\]\|\[handoff\]\|\[wifi\]\|\[usbnet\]\|\[bt\]\)/\1/' | head -24 | tee -a $SUMMARY
+        loop=$(since $m | grep -a 'W28LOOP=[0-9]' | grep -av echo | tail -1 | sed 's/.*W28LOOP=//')
+        W "  the Linux loop ran ${loop:-?} (seconds, rounds)"
         if since $m | grep -aqE '\[handoff\] expired|inside a hand-off|took [0-9]{4,} ms|no reply \(.*Handoff\)' || since $m | grep -aqE 'suspend ahci_driver: Suspended \(([6-9][0-9]{3}|[0-9]{5,}) ms'; then
             W "w28net stall: FAIL (a call to the suspended network driver held the system)"
+        elif ! since $m | grep -aqE 'suspend ahci_driver: Suspended \((4[0-9]{3}|5[0-9]{3}) ms' || [ "${loop%%s*}" -lt 15 ] 2>/dev/null || [ -z "$loop" ]; then
+            W "w28net stall: FAIL (the test did not happen: no 4 s disk suspend, or the Linux programs did not run through the sleep)"
         else
             W "w28net stall: PASS (no call to a suspended driver held the system)"
         fi
-        # (b) the dead receive path
+        # (b) the dead receive path on an idle machine (review 1): nothing from Linux after the
+        # wake; net-server's wake probe (ARP for the gateway) gives the watchdog its frames
         m=$(size)
-        CLOCKCHECK=0 shell_cycle 2 "rxdead=net_driver"
-        step "linux chroot /ubuntu /usr/bin/bash -c 'ping -c 80 -i 0.5 10.0.2.2 | tail -3'" >/dev/null
-        wait_log 'packets transmitted.* time ' 120 $m
+        NOCHECKS=1 CLOCKCHECK=0 shell_cycle 2 "rxdead=net_driver"
+        wait_log 'receive path back after' 150 $m
         since $m | grep -a 'e1000-driver\]' | grep -av counters | sed 's/.*\[e1000/[e1000/' | head -12 | tee -a $SUMMARY
-        since $m | grep -a 'packets transmitted.* time ' | tail -1 | sed 's/^/W26P   /' | tee -a $SUMMARY
-        if since $m | grep -aq 'test (rxdead): the receive filter is shut' && since $m | grep -aq 'RECEIVE PATH DEAD' && since $m | grep -aq 'receive path back after 1 re-init' \
-            && since $m | grep -a 'packets transmitted.* time ' | grep -aqv ' 0 received'; then
-            W "w28net rxdead: the watchdog saw it and the re-init brought the network back"
+        if since $m | grep -aq 'test (rxdead): the receive filter is shut' && since $m | grep -aq 'RECEIVE PATH DEAD' && since $m | grep -aq 'receive path back after 1 re-init'; then
+            W "w28net rxdead (idle): the watchdog saw it and the re-init brought the network back"
         else
-            W "w28net rxdead: FAIL"
+            W "w28net rxdead (idle): FAIL"
         fi
         shell_checks 3 && W "w28net: everything works after it"
         ;;
     w28kill)
         shell_boot w28kill "" || continue
         step "cp /bin/killwait.elf /ubuntu/tmp/killwait.elf" >/dev/null
-        step "linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat killwait.elf>killwait;chmod 755 killwait;(setsid ./killwait hold ${HOLD:-40} </dev/null >/tmp/kwh.out 2>&1 &);sleep 2;head -1 /tmp/kwh.out'" "~3" >/dev/null
+        step "linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp;cat killwait.elf>killwait;chmod 755 killwait;(setsid ./killwait hold ${HOLD:-70} </dev/null >/tmp/kwh.out 2>&1 &);sleep 2;head -1 /tmp/kwh.out'" "~3" >/dev/null
         m=$(size)
-        CLOCKCHECK=0 shell_cycle 1 ""
-        CLOCKCHECK=0 shell_cycle 2 ""
-        sleep ${HOLD:-40}
+        NOCHECKS=1 CLOCKCHECK=0 shell_cycle 1 ""
+        NOCHECKS=1 CLOCKCHECK=0 shell_cycle 2 ""
+        # (review 1: every child must still be alive after the second wake: killed after it)
+        m2=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo KWEARLY=\$(grep -c -e \": ok\" -e \"FAIL (\" /tmp/kwh.out)'" >/dev/null
+        early=$(since $m2 | grep -a 'KWEARLY=[0-9]' | grep -av echo | tail -1 | sed 's/.*KWEARLY=//')
+        W "  cases over before the second wake was done: ${early:-?}"
+        sleep ${HOLD:-70}
         step "linux chroot /ubuntu /usr/bin/bash -c 'for i in \$(seq 60); do grep -q \"KILLWAIT [PF]\" /tmp/kwh.out && break; sleep 1; done; grep -a -e FAIL -e KILLWAIT /tmp/kwh.out'" "~3" >/dev/null
         wait_log 'KILLWAIT (PASS|FAIL)' 120 $m
         since $m | grep -a 'KILLWAIT\|FAIL (' | grep -av 'grep -a' | sed 's/^/W26P   /' | tee -a $SUMMARY
-        if since $m | grep -av 'grep' | grep -aq 'KILLWAIT PASS'; then
+        if since $m | grep -av 'grep' | grep -aq 'KILLWAIT PASS' && [ "$early" = 0 ]; then
             W "w28kill: every parent saw its child killed after the sleeps: PASS"
         else
             W "w28kill: FAIL"

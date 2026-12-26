@@ -112,23 +112,36 @@ fn the_receive_unit_off_is_dead_at_once() {
 }
 
 #[test]
-fn the_backoff_caps_at_its_last_value() {
+fn the_backoff_grows_then_the_watch_gives_up() {
     let mut now = 1000;
     let mut w = RxWatch::new(now);
     let mut times = Vec::new();
-    for _ in 0..(3 * 3600) {
+    let mut phy = Vec::new();
+    let mut gave_up = 0;
+    for _ in 0..(6 * 3600) {
         now += S;
         w.sent(2);
-        if let Action::Reinit { .. } = w.check(now, true, true, 0) {
-            times.push(now);
+        match w.check(now, true, true, 0) {
+            Action::Reinit { attempt, phy_cycle, .. } => {
+                times.push(now);
+                phy.push((attempt, phy_cycle));
+                w.restart(now, 0);
+            }
+            Action::GaveUp(n) => {
+                assert_eq!(n, MAX_ATTEMPTS);
+                gave_up += 1;
+            }
+            _ => {}
         }
     }
     let gaps: Vec<u64> = times.windows(2).map(|t| (t[1] - t[0]) / S).collect();
-    assert!(gaps.len() >= 4, "{:?}", gaps);
-    assert_eq!(gaps[0], 30);
-    assert_eq!(gaps[1], 120);
-    assert_eq!(gaps[2], 600);
-    assert!(gaps[3..].iter().all(|g| *g == 1800), "{:?}", gaps);
+    assert_eq!(gaps, vec![30, 120, 600, 1800, 1800], "{:?}", gaps);
+    assert_eq!(gave_up, 1, "logged once");
+    // the PHY power cycle only on tries 2 and 3
+    assert_eq!(phy, vec![(1, false), (2, true), (3, true), (4, false), (5, false), (6, false)]);
+    // a frame ends it: Back with the tries, capped
+    now += S;
+    assert_eq!(w.check(now, true, true, 9), Action::Back(MAX_ATTEMPTS));
 }
 
 #[test]

@@ -21,7 +21,8 @@
 //            though its child stopped.
 //   sudo     (root only, needs sudo) the reported command as the first user with uid 1000+
 //            (else `nobody`; skipped without either):
-//            `timeout -s KILL 10 sudo -u USER bash -ic 'echo ok' </dev/null`.
+//            `timeout -s KILL 10 sudo -u USER bash --norc -ic 'echo ok' </dev/null` (no
+//            .bashrc: a user's auto-tmux or exec zsh would fail it falsely).
 // Each case runs under a 30 s watchdog; a case that does not finish prints the states of the
 // processes it left (/proc/PID/stat, SigPnd/SigBlk/ShdPnd/SigIgn) and FAIL.
 // Last line: "PTYJOB PASS" or "PTYJOB FAIL n".
@@ -380,7 +381,7 @@ static int pick_sudo_user(void) {
 }
 static int sudo_bash(void) {
     char cmd[256];
-    snprintf(cmd, sizeof cmd, "timeout -s KILL 10 sudo -u %s bash -ic 'echo ok-from-bash' </dev/null 2>&1; echo rc=$?", sudo_user);
+    snprintf(cmd, sizeof cmd, "timeout -s KILL 10 sudo -u %s bash --norc -ic 'echo ok-from-bash' </dev/null 2>&1; echo rc=$?", sudo_user);
     printf("   (as user %s)\n", sudo_user);
     FILE *p = popen(cmd, "r");
     if (!p) return 2;

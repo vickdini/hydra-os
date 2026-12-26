@@ -1525,7 +1525,7 @@ Shared-file changes (small):
 - e1000-driver: answers requests during suspending without waiting (RECEIVE empty, GET_MAC,
   others EAGAIN), receive-path watchdog `rxwatch.rs` (re-init, PHY power cycle on PCH, back-
   off 30 s/2 min/10 min/30 min), `rx_state()` register dump, `rxdead` test hook.
-- intel-gpu: no DDI E on Haswell ULT/ULX (pci id 0x0Axx) or with SFUSE_STRAP bit 7: port E's
+- intel-gpu: no DDI E on Haswell ULT/ULX (pci id 0x0Axx) or with SFUSE_STRAP bit 6 (CRT fused off): port E's
   buffer translation is not written on wake (`resume::ddi_e_present`, `Snapshot::no_ddi_e`).
 - `tools/services/install-services.sh` docker: hydra-docker-start uses its own containerd
   socket `/run/hydra-docker/containerd.sock`, stops any other containerd (logged in
@@ -1538,3 +1538,23 @@ Shared-file changes (small):
   first uid 1000+ user (else `nobody`, else skipped; rebuilt `ptyjob.elf`),
   `tests/containers/bootdocker.sh` + `vm-bootdocker.sh`, `tests/sleep/vm-sleep.sh` modes
   `w28net` and `w28kill`, host crate `tests/host-w28-f`, a test in `tests/host-w27-a`.
+- Review round 1:
+  - `userland/drivers/hydra-rt/src/lib.rs`: `Server::serve_after` + `SERVE_AFTER` label (a
+    call of the handler after each reply, for work that must not delay the caller);
+    e1000-driver uses it: the watchdog's re-init runs after the reply. Re-inits: tries 2-3
+    with the PHY power cycle (under the PHY semaphore, logged done/blocked), gaps 30 s,
+    2 min, 10 min, 30 min, 30 min, then it gives up until a frame comes in.
+  - `userland/drivers/net-server/src/main.rs` (+ `iface.rs` `mac()`): the wake probe: for
+    2 min after each wake an ARP request for the default gateway once a second on the wired
+    card, until it receives a frame (an idle machine sends nothing the watchdog could
+    judge).
+  - `src/compat/linux/admin.rs`: the klog's line-start flag is `mid_line` (false at boot,
+    correct for an all-zero static); `Klog::copy` copies in two slices.
+  - intel-gpu: SFUSE_STRAP bit 6 (not 7) for the CRT fuse.
+  - hydra-docker-start: flock on `/run/hydra-docker/start.lock`; refuses (rc 1, nothing
+    touched) while a dockerd or its containerd runs; stops only Docker's containerds (others
+    are logged and left alone); `/run/runc` no longer removed; links
+    `/run/containerd/containerd.sock` to its socket when free.
+  - Tests: killwait fails a wakeup seen >1.5 s late and has SIG_DFL variants (rebuilt
+    `killwait.elf`); bootdocker.sh dumps diagnostics on FAIL; vm-bootdocker.sh exits 1 on a
+    FAIL boot and takes `PRE_FILE=`; vm-sleep `w28net` (b) is idle now.

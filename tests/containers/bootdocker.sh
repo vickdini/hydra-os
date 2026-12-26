@@ -50,8 +50,25 @@ echo "$out" | grep -q busybox-ok || fail="$fail busybox"
 grep -aE 'failed to remove mount temp dir|level=error' /var/log/hydra-docker/*.log 2>/dev/null | tail -3 | cut -c1-300 | sed 's/^/BOOTDOCKER   /'
 journalctl -u docker.service --no-pager 2>/dev/null | grep -a 'failed to remove mount temp dir' | tail -2 | cut -c1-300 | sed 's/^/BOOTDOCKER   journal: /'
 if [ -n "$fail" ]; then
+    # (review 1: what shows why, before anything is restarted)
+    d() { sed 's/^/BOOTDOCKER   /' | cut -c1-300; }
+    echo "units:" | d
+    for f in /etc/systemd/system/docker.service.d/*.conf /etc/systemd/system/containerd.service.d/*.conf; do
+        [ -f "$f" ] && { echo "$f:"; grep -v '^#' "$f"; } | d
+    done
+    ls -l /etc/systemd/system/containerd.service 2>&1 | d
+    echo "start.log:" | d
+    tail -20 /var/log/hydra-docker/start.log 2>/dev/null | d
+    # a container that lives a while, for the mounts
+    cid=$(timeout 60 docker run -d busybox sleep 120 2>&1 | tail -1)
+    echo "a container: $cid" | d
+    for p in $(pgrep -x dockerd) $(pgrep -x containerd) $(pgrep containerd-shim); do
+        echo "process $p $(cat /proc/$p/comm 2>/dev/null): mount namespace $(readlink /proc/$p/ns/mnt), parent $(awk '{print $4}' /proc/$p/stat 2>/dev/null): $(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)" | d
+        grep -aE 'rootfs|native|overlay' /proc/$p/mountinfo 2>/dev/null | tail -4 | sed 's/^/    /' | d
+    done
+    timeout 20 docker rm -f "$cid" >/dev/null 2>&1
     # (the system manager's view: why docker.service or containerd.service changed state)
-    grep -aE 'docker|containerd' /var/log/hydra-systemd/manager.log 2>/dev/null | tail -8 | cut -c1-250 | sed 's/^/BOOTDOCKER   manager: /'
-    tail -5 /var/log/hydra-docker/dockerd.log 2>/dev/null | cut -c1-250 | sed 's/^/BOOTDOCKER   dockerd: /'
+    grep -aE 'docker|containerd' /var/log/hydra-systemd/manager.log 2>/dev/null | tail -8 | sed 's/^/manager: /' | d
+    journalctl -u docker.service --no-pager 2>/dev/null | tail -6 | sed 's/^/journal: /' | d
 fi
 if [ -z "$fail" ]; then echo "BOOTDOCKER PASS"; else echo "BOOTDOCKER FAIL:$fail"; fi

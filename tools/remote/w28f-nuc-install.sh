@@ -1,13 +1,14 @@
 #!/bin/bash
 # w28-f (docs/nuc-fixes-w28.md): the pool-side changes of wave 28 group F on an installed
 # Hydra (the NUC). Run as root in Hydra's Ubuntu root from a copy of the tree's tools/ and
-# tests/containers/bootdocker.sh:
+# tests/containers/bootdocker.sh in a private directory of the lab user (not /tmp):
 #
-#   scp -r tools tests/containers/bootdocker.sh USER@HOST:/tmp/w28f/ &&
-#       ssh USER@HOST sudo bash /tmp/w28f/tools/remote/w28f-nuc-install.sh
+#   ssh USER@HOST 'rm -rf ~/w28f && mkdir -m 700 ~/w28f' &&
+#       scp -r tools tests/containers/bootdocker.sh USER@HOST:w28f/ &&
+#       ssh USER@HOST 'sudo bash ~/w28f/tools/remote/w28f-nuc-install.sh'
 #
 # 1. Docker (if installed): hydra-docker-start with its own containerd socket, stopping any
-#    other containerd; containerd.service's drop-in (an "active" no-op) written again
+#    other containerd of Docker's; containerd.service's drop-in (an "active" no-op) written again
 #    (re-runs install-services.sh docker). The old state is printed first (was the drop-in
 #    there?).
 # 2. /usr/local/sbin/hydra-bootdocker: the boot-time Docker check (tests/containers/bootdocker.sh).
@@ -26,6 +27,11 @@ if [ -e /usr/local/sbin/hydra-docker-start ]; then
     bash "$T/services/install-services.sh" docker || { echo "W28F-INSTALL-FAIL: install-services.sh docker"; exit 1; }
     systemctl daemon-reload 2>/dev/null
     echo "after: containerd.service: $(ls -l /etc/systemd/system/containerd.service 2>&1 | cut -c1-120)"
+    # (review 1: a running docker.service keeps the old start; it is not restarted here, the
+    # containers in it would go)
+    if [ "$(systemctl is-active docker.service 2>/dev/null)" = active ]; then
+        echo "NOTE: docker.service still runs the old hydra-docker-start: the new one takes effect at the next boot (or: systemctl restart docker)"
+    fi
 else
     echo "no hydra-docker-start (Docker not installed): skipped"
 fi

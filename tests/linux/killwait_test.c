@@ -12,14 +12,17 @@
 //                     terminal), ctty (read of its controlling terminal, a pty, in the
 //                     foreground group: as mmd under ssh), sleep (nanosleep), wait (its own
 //                     wait4 for a grandchild that sleeps), futex (pthread-less FUTEX_WAIT).
-//   Parent waits in:  wait4 (waitpid(pid)), any (waitpid(-1, WUNTRACED), as bash), sigsuspend
-//                     (a SIGCHLD handler, waitpid(WNOHANG) after sigsuspend), ppoll (a
-//                     SIGCHLD handler writing a self-pipe, ppoll on it: as sudo).
+//   Parent waits in:  wait4 (waitpid(pid)), any (waitpid(-1, WUNTRACED), as bash), the two
+//                     with SIGCHLD at SIG_DFL (wait4-dfl, any-dfl: no signal ends the wait,
+//                     only the exit's wakeup), sigsuspend (a SIGCHLD handler,
+//                     waitpid(WNOHANG) after sigsuspend), ppoll (a SIGCHLD handler writing a
+//                     self-pipe, ppoll on it: as sudo). Seen more than 1.5 s after the kill
+//                     counts as a FAIL (a wait its own timeout ended: a lost wakeup).
 // Then the reported chain with real programs (when /bin/bash is there): bash -c 'CHILD;
 // echo after' where CHILD reads its terminal; CHILD killed -> bash goes on (prints "after")
 // and exits; then the same with bash killed while it waits -> its parent sees it.
 //   killwait [ROUNDS]     all cases ROUNDS times (default 1)
-//   killwait hold SEC     pipe/sock/ctty/sleep x the four waits at once, killed SEC s later
+//   killwait hold SEC     pipe/sock/ctty/sleep x five waits at once, killed SEC s later
 //                         (a suspend to RAM in between: tests/sleep/vm-sleep.sh w28kill)
 // Last line: "KILLWAIT PASS" or "KILLWAIT FAIL n".
 // Build: gcc -O1 -w -o killwait killwait_test.c -lutil
@@ -119,26 +122,32 @@ static void killer(pid_t pid, int ms) {
 /* Waits for `pid` the way `wait_how` says, at most `limit` s. 1: seen killed. */
 static int parent_wait(pid_t pid, const char *wait_how, double limit, int *status) {
     double end = now() + limit;
-    if (!strcmp(wait_how, "wait4") || !strcmp(wait_how, "any")) {
-        /* blocking, ended by an alarm */
+    if (!strncmp(wait_how, "wait4", 5) || !strncmp(wait_how, "any", 3)) {
+        /* blocking, ended by an alarm; "-dfl": SIGCHLD at SIG_DFL meanwhile (review 1: with a
+           handler the signal itself ends the wait, which would hide a lost wakeup) */
+        int dfl = strstr(wait_how, "-dfl") != NULL;
+        struct sigaction old_sa, dfl_sa;
+        memset(&dfl_sa, 0, sizeof dfl_sa);
+        dfl_sa.sa_handler = SIG_DFL;
+        if (dfl) sigaction(SIGCHLD, &dfl_sa, &old_sa);
         alarm((unsigned)limit + 1);
+        int ret = 0;
         for (;;) {
-            pid_t r = !strcmp(wait_how, "wait4") ? waitpid(pid, status, 0) : waitpid(-1, status, WUNTRACED);
+            pid_t r = !strncmp(wait_how, "wait4", 5) ? waitpid(pid, status, 0) : waitpid(-1, status, WUNTRACED);
             if (r == pid) {
-                alarm(0);
-                return 1;
+                ret = 1;
+                break;
             }
-            if (r < 0 && errno == EINTR && now() >= end) {
-                alarm(0);
-                return 0;
-            }
+            if (r < 0 && errno == EINTR && now() >= end) break;
             if (r < 0 && errno != EINTR) {
-                alarm(0);
                 printf("  waitpid: %s\n", strerror(errno));
-                return 0;
+                break;
             }
             /* another child (the killer) */
         }
+        alarm(0);
+        if (dfl) sigaction(SIGCHLD, &old_sa, NULL);
+        return ret;
     }
     if (!strcmp(wait_how, "sigsuspend")) {
         sigset_t blocked, old;
@@ -211,7 +220,13 @@ static void one_at(const char *how, const char *wait_how, int kill_ms, double li
     int status = 0;
     int ok = parent_wait(c, wait_how, limit, &status);
     double dt = now() - t0;
-    if (ok && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) {
+    /* (review 1: seen late is a lost wakeup too: an alarm or a timeout ended the wait and
+       the reap came after; the kill is due kill_ms after the 100 ms start) */
+    double due = 0.1 + kill_ms / 1000.0, late = dt - due;
+    if (ok && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && late > 1.5) {
+        printf("  %-6s %-10s: FAIL (seen %.2f s after the kill: the wakeup was lost, the wait ended by its own timeout)\n", how, wait_how, late);
+        fails++;
+    } else if (ok && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) {
         printf("  %-6s %-10s: ok (%.2f s)\n", how, wait_how, dt);
     } else {
         char st[512];
@@ -236,7 +251,7 @@ static void one(const char *how, const char *wait_how) { one_at(how, wait_how, 3
    between: the NUC's parent had waited across sleeps); each case in its own process */
 static int hold(int sec) {
     const char *hows[] = {"pipe", "sock", "ctty", "sleep"};
-    const char *waits[] = {"wait4", "any", "sigsuspend", "ppoll"};
+    const char *waits[] = {"wait4", "any", "wait4-dfl", "sigsuspend", "ppoll"};
     int n = 0, bad = 0;
     for (unsigned i = 0; i < sizeof hows / sizeof *hows; i++)
         for (unsigned j = 0; j < sizeof waits / sizeof *waits; j++) {
@@ -253,6 +268,7 @@ static int hold(int sec) {
             if (p > 0) n++;
         }
     printf("KILLWAIT HOLDING %d case(s), killed in %d s\n", n, sec);
+    fflush(stdout);
     for (int k = 0; k < n; k++) {
         int st = 0;
         pid_t r;
