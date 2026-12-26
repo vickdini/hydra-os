@@ -49,6 +49,10 @@ pub mod mem {
     }
 }
 pub mod obj {
+    /// *stub* (w28-v) the kind of the server object at a descriptor: none.
+    pub fn current_kind(_fd: u64) -> Option<u32> {
+        None
+    }
     pub struct ServerObject;
     impl ServerObject {
         pub fn kind(&self) -> u32 {
