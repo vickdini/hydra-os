@@ -41,6 +41,11 @@ macro_rules! kprintln {
 }
 
 pub mod arch {
+    /// *stub* (w28-f) the keyboard's task-dump request (the supervisor's dump before a
+    /// restart): nobody writes the dump on the host, the supervisor waits 200 ms for it.
+    pub mod keyboard {
+        pub static TASK_DUMP_REQUESTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    }
     /// *stub* (wave15 GM) the CSPRNG: a fixed pattern on the host.
     pub mod random {
         pub fn fill(buf: &mut [u8]) {
