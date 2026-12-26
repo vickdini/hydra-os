@@ -230,6 +230,16 @@ installed libspa-0.2-bluetooth || want="$want libspa-0.2-bluetooth"
 fw_there() { [ -e $FW/rtl8821c_fw.bin ] || [ -e $FW/rtl8821c_fw.bin.zst ]; }
 fw_there || installed linux-firmware-realtek || want="$want linux-firmware-realtek"
 want=${want# }
+# hydra-update refresh (w28-u): never installs packages. Without bluez or bluez-obexd
+# Bluetooth was removed here (nothing to refresh); an optional one missing: go on without it
+if [ -n "$want" ] && [ "${HYDRA_NO_APT:-}" = 1 ]; then
+    if ! installed bluez || ! installed bluez-obexd; then
+        echo "HYDRA-BLUETOOTH SKIPPED (packages not installed: $want; a refresh installs none)"
+        exit 0
+    fi
+    say "not installed, and a refresh installs none: $want"
+    want=""
+fi
 if [ -n "$want" ]; then
     say "updating the package lists"
     apt-get update -qq >"$T/update.log" 2>&1 || {

@@ -1,0 +1,77 @@
+#!/usr/bin/python3
+"""Hydra's update notifier (w28-u, docs/updater.md): runs in the desktop session (autostart)
+and shows a notification for each new thing hydra-update recorded: updates available (the
+daily check), a staged kernel waiting for a restart, a kernel that became the default, one
+that did not start. Each message once (~/.cache/hydra-update-notifier.json).
+
+    hydra-update-notifier [--once] [--print]
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HU = os.environ.get("HYDRA_UPDATE_BIN", "/usr/sbin/hydra-update")
+spec = importlib.util.spec_from_loader("hydra_update", importlib.machinery.SourceFileLoader("hydra_update", HU))
+hu = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hu)
+SEEN = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "hydra-update-notifier.json")
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def show(title, text):
+    for cmd in (["notify-send", "-a", "Hydra", "-i", "system-software-update", title, text],
+                ["kdialog", "--title", title, "--passivepopup", text, "30"]):
+        if shutil.which(cmd[0]):
+            if subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                return True
+    if shutil.which("gdbus"):
+        r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications",
+                            "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify",
+                            "Hydra", "0", "system-software-update", title, text, "[]", "{}", "30000"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return r.returncode == 0
+    return False
+
+
+def once(printing=False):
+    seen = load(SEEN)
+    msgs = hu.notices(load(hu.STATE), load(hu.AVAILABLE), seen)
+    for key, title, text in msgs:
+        if printing:
+            print("%s: %s: %s" % (key, title, text))
+        if printing or show(title, text):
+            seen[key] = int(time.time())
+    if msgs:
+        os.makedirs(os.path.dirname(SEEN), exist_ok=True)
+        with open(SEEN + ".new", "w") as f:
+            json.dump(dict(sorted(seen.items(), key=lambda kv: kv[1])[-200:]), f)
+        os.replace(SEEN + ".new", SEEN)
+
+
+def main():
+    if "--once" in sys.argv or "--print" in sys.argv:
+        once("--print" in sys.argv)
+        return
+    time.sleep(60)
+    while True:
+        try:
+            once()
+        except Exception as e:  # (never end the loop over one bad file)
+            print("hydra-update-notifier: %s" % e, file=sys.stderr)
+        time.sleep(600)
+
+
+if __name__ == "__main__":
+    main()

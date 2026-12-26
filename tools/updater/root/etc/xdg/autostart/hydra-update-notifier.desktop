@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Hydra update notifier
+Comment=Tells when Hydra updates are available, when a restart is needed and how a new kernel's start went
+Exec=/usr/lib/hydra/update/hydra-update-notifier
+NoDisplay=true
+X-KDE-autostart-phase=2
+OnlyShowIn=KDE;

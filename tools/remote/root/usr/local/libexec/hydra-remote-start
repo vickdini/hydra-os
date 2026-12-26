@@ -33,6 +33,8 @@ trial_watch() {
             why=""
             if sshd_running && sshd_listening; then why="sshd"; fi
             if [ -z "$why" ] && pgrep "^sddm-greeter" >/dev/null 2>&1; then why="login screen"; fi
+            # w28-u: or the desktop (SDDM's autologin starts no greeter)
+            if [ -z "$why" ] && pgrep -x plasmashell >/dev/null 2>&1; then why="desktop"; fi
             if [ -n "$why" ]; then
                 echo "$why" > /run/hydra/trial-ok
                 say "trial boot up ($why)"
@@ -77,6 +79,14 @@ start_sshd() {
     say "sshd started (rc $?)"
 }
 
+# w28-u: the updater's boot step (a staged kernel's promotion or the record of its fallback;
+# the daily look for updates), detached: it waits for this trial boot's sign of life
+updater() {
+    [ -x /usr/sbin/hydra-update ] || return 0
+    (setsid /usr/sbin/hydra-update boot </dev/null >/dev/null 2>&1 &)
+}
+
 start_sshd
 trial_watch
+updater
 exit 0

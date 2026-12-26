@@ -433,6 +433,10 @@ mod hw {
             let _ = crate::fs::ZfsClient::remove_file(&alloc::format!("{}/trial-booted", run));
             let img = IMAGE.lock().clone();
             let _ = crate::fs::ZfsClient::write_file_by_path_batch(&alloc::format!("{}/boot-image", run), alloc::format!("{}\n", img).as_bytes());
+            // w28-u: this kernel's stamp and the boot-file directory it used (hydra-update)
+            let (dir, stamp) = crate::fs::client::BOOT_BIN_DIR.lock().clone().unwrap_or((alloc::string::String::from(r"\bin"), None));
+            let (id, ver) = stamp.unwrap_or((alloc::string::String::from("none"), alloc::string::String::from("none")));
+            let _ = crate::fs::ZfsClient::write_file_by_path_batch(&alloc::format!("{}/kernel-stamp", run), alloc::format!("id={}\nversion={}\nbootbin={}\n", id, ver, dir).as_bytes());
         } else {
             crate::kprintln!("[trial] {} is not a root-only directory: no status files written there, and a trial cannot be seen as up", run);
         }
@@ -517,6 +521,9 @@ mod hw {
         crate::fs::ZfsClient::resolve(0, path.as_bytes(), false).and_then(crate::fs::ZfsClient::getattr).is_ok_and(|a| a.uid == 0)
     }
 
+    /// w28-u: built as the updater test's broken kernel (`HYDRA_TEST_BROKEN_KERNEL=1 cargo build`).
+    const BROKEN_TEST_KERNEL: bool = option_env!("HYDRA_TEST_BROKEN_KERNEL").is_some();
+
     /// The feeder task (see the module's text). It never waits for the file server (a
     /// stalled pool must not cost a healthy machine its reset grace): the file work is
     /// [`io_task`]'s.
@@ -529,6 +536,11 @@ mod hw {
         loop {
             crate::task::sleep_ms(FEED_PERIOD_MS);
             let now = crate::arch::pit::uptime_ms();
+            // w28-u: the updater's VM test kernel, broken on purpose (built with
+            // HYDRA_TEST_BROKEN_KERNEL set; never in a normal build): a panic 20 s into any boot
+            if BROKEN_TEST_KERNEL && now >= 20_000 {
+                panic!("HYDRA_TEST_BROKEN_KERNEL: this test kernel is broken on purpose (tools/updater/test/vm-test.sh)");
+            }
             // Test words (trial boots only)
             if tests_due {
                 if let Some(s) = c.test_panic_s.filter(|&s| now >= s * 1000) {

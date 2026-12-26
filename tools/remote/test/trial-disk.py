@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A QEMU test disk for trial boots (wave 16, group 16-R), laid out like an installed system.
 
-    trial-disk.py POOL DISK KERNEL.efi BINDIR [ESP_MIB]
+    trial-disk.py POOL DISK KERNEL.efi BINDIR [ESP_MIB] [--all-bin]
 
 Makes DISK, a new qcow2 file (no backing file), with the layout tools/build-image/hydra-install
 gives a disk: a GPT with partition 1, an EFI partition of ESP_MIB (512, as installed: 4 KiB
@@ -38,8 +38,12 @@ def run(*a):
 
 
 def main():
-    pool, disk, kernel, bindir = sys.argv[1:5]
-    esp_mib = int(sys.argv[5]) if len(sys.argv) > 5 else 512
+    # w28-u: --all-bin: every file of BINDIR (FILES.TXT and the .so files too), as an installed
+    # system's \\bin has them
+    args = [a for a in sys.argv[1:] if a != "--all-bin"]
+    all_bin = len(args) != len(sys.argv) - 1
+    pool, disk, kernel, bindir = args[0:4]
+    esp_mib = int(args[4]) if len(args) > 4 else 512
     work = os.path.dirname(os.path.abspath(disk))
     import json
     out = subprocess.run(["qemu-img", "info", "--output=json", pool], check=True, capture_output=True, text=True).stdout
@@ -65,7 +69,8 @@ def main():
         subprocess.run(["mmd", "-i", esp, d], check=True, env=env)
     subprocess.run(["mcopy", "-i", esp, kernel, "::/EFI/BOOT/BOOTX64.EFI"], check=True, env=env)
     subprocess.run(["mcopy", "-i", esp, kernel, "::/EFI/hydra/hydra.efi"], check=True, env=env)
-    files = [os.path.join(bindir, f) for f in sorted(os.listdir(bindir)) if f.endswith(".elf")]
+    files = [os.path.join(bindir, f) for f in sorted(os.listdir(bindir))
+             if (f.endswith(".elf") or (all_bin and os.path.isfile(os.path.join(bindir, f))))]
     if files:
         subprocess.run(["mcopy", "-i", esp] + files + ["::/bin/"], check=True, env=env)
     fill = os.path.join(work, "trial-logfill.txt")

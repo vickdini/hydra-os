@@ -124,6 +124,12 @@ fi
 need=""
 for p in $want; do installed "$p" || need="$need $p"; done
 need=${need# }
+# hydra-update refresh (w28-u): never installs packages (missing ones: the service was
+# removed here; nothing to refresh, nothing recorded)
+if [ -n "$need" ] && [ "${HYDRA_NO_APT:-}" = 1 ]; then
+    echo "HYDRA-SERVICES SKIPPED (packages not installed: $need; a refresh installs none)"
+    exit 0
+fi
 T=$(mktemp -d /tmp/hydra-services.XXXXXX) || fail "no temporary directory"
 trap 'rm -rf "$T"' EXIT
 # 2b. the record, before apt runs (packages this script installs; those there before are not
