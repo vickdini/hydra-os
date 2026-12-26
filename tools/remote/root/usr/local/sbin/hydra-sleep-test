@@ -83,7 +83,9 @@ esp_write() {
     cat "$LOG.part" >> "$LOG"; rm -f "$LOG.part"
     [ -n "$IMG" ] || return 0
     tail -c 262144 "$LOG" | sed 's/$/\r/' > "$STATE/sleeptst.txt"
-    mmd -i "$IMG" ::/logs >/dev/null 2>&1
+    # (NUC 2026-12-26: mmd on a folder that exists asks what to do and, with no terminal,
+    # never returns: only made when missing, and told to skip a clash)
+    mdir -i "$IMG" ::/logs >/dev/null 2>&1 || mmd -D s -i "$IMG" ::/logs </dev/null >/dev/null 2>&1
     mcopy -o -i "$IMG" "$STATE/sleeptst.txt" ::/logs/sleeptst.txt >/dev/null 2>&1 && sync || echo "(the EFI partition's \\logs\\sleeptst.txt could not be written)"
 }
 klog() { dmesg 2>/dev/null | tr -d '\r'; }
