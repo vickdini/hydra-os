@@ -12,6 +12,8 @@
 # REPO/hydra-archive-keyring.asc. Clients: hydra-update setup URL KEYFILE [FINGERPRINT]
 # (the key must reach them by a trusted way, not from the repository itself).
 # Needs apt-ftparchive (apt-utils) and gpg. The private key never enters REPO.
+# Environment: HYDRA_REPO_TEST_KEY=1 (the passphrase-less test key: no pinentry),
+# VALID_DAYS=N (a Valid-Until N days ahead).
 set -euo pipefail
 [ $# -ge 3 ] || { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 REPO=$1; GH=$2; KEY=$3; shift 3
@@ -36,14 +38,25 @@ gzip -9 -n -c $P/Packages.new > $P/Packages.gz.new
 xz -9 -c $P/Packages.new > $P/Packages.xz.new
 for f in Packages Packages.gz Packages.xz; do mv $P/$f.new $P/$f; done
 printf 'Archive: hydra\nComponent: main\nOrigin: Hydra\nLabel: Hydra\nArchitecture: amd64\n' > $P/Release
+# Valid-Until (review 1 P13): with VALID_DAYS=N clients refuse an index older than N days (a
+# frozen mirror); the repository must then be signed again within N days. Off by default
+# (an open decision, docs/updater.md)
+VU=()
+if [ -n "${VALID_DAYS:-}" ]; then
+    [[ $VALID_DAYS =~ ^[0-9]+$ ]] || die "VALID_DAYS must be a number of days"
+    VU=(-o APT::FTPArchive::Release::ValidTime=$((VALID_DAYS * 86400)))
+fi
 apt-ftparchive -o APT::FTPArchive::Release::Origin=Hydra -o APT::FTPArchive::Release::Label=Hydra \
     -o APT::FTPArchive::Release::Suite=hydra -o APT::FTPArchive::Release::Codename=hydra \
     -o APT::FTPArchive::Release::Architectures="amd64 all" -o APT::FTPArchive::Release::Components=main \
     -o APT::FTPArchive::Release::Description="Hydra OS's own packages" \
-    -o APT::FTPArchive::MD5=false -o APT::FTPArchive::SHA1=false \
+    -o APT::FTPArchive::MD5=false -o APT::FTPArchive::SHA1=false "${VU[@]}" \
     release dists/hydra > dists/hydra/Release.new
 mv dists/hydra/Release.new dists/hydra/Release
-G=(gpg --homedir "$GH" --batch --yes --pinentry-mode loopback --passphrase '' --digest-algo SHA512 --local-user "$KEY")
+# A real key's passphrase is asked by gpg-agent's pinentry; only the TEST key (no passphrase,
+# make-test-key.sh) signs without one (HYDRA_REPO_TEST_KEY=1; review 1 P12)
+G=(gpg --homedir "$GH" --yes --digest-algo SHA512 --local-user "$KEY")
+[ "${HYDRA_REPO_TEST_KEY:-}" = 1 ] && G+=(--batch --pinentry-mode loopback --passphrase '')
 "${G[@]}" --clearsign -o dists/hydra/InRelease.new dists/hydra/Release
 "${G[@]}" --armor --detach-sign -o dists/hydra/Release.gpg.new dists/hydra/Release
 mv dists/hydra/InRelease.new dists/hydra/InRelease; mv dists/hydra/Release.gpg.new dists/hydra/Release.gpg

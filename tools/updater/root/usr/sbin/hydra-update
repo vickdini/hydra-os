@@ -51,6 +51,8 @@ KDIR = P + "/usr/lib/hydra/kernel"
 REFRESH_D = P + "/usr/lib/hydra/update/refresh.d"
 SOURCES = P + "/etc/apt/sources.list.d/hydra.sources"
 KEYRING = P + "/etc/apt/keyrings/hydra-archive.asc"
+PINS = P + "/etc/apt/preferences.d/hydra-rollback"
+GPG = os.environ.get("HYDRA_UPDATE_GPG", "gpg")  # tests: another gpg (or none)
 HYDRA_TRIAL = os.environ.get("HYDRA_TRIAL", "/usr/local/sbin/hydra-trial")
 TEST_ESP = os.environ.get("HYDRA_UPDATE_TEST_ESP")  # tests: a FAT image file as the EFI partition
 ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -125,8 +127,10 @@ def boot_action(state, facts):
         if facts.get("running_id") == p.get("id"):
             return "wait-promote", "trial boot of kernel %s" % v
         return "none", "a trial boot of another kernel (%s; hydra-trial by hand): left alone" % facts.get("running_id")
-    if facts.get("running_id") == p.get("id"):
+    if facts.get("running_id") == p.get("id") and facts.get("default_id") == p.get("id"):
         return "adopted", "kernel %s runs as the default kernel" % v
+    # (the staged kernel's stamp in /run without it being \EFI\hydra\hydra.efi: a stale stamp
+    # of its trial boot, read by the kernel that the firmware started after it; review 1 B3)
     entry = facts.get("trial_entry")
     if not entry:
         return "canceled", "the trial entry of kernel %s is gone (cancelled)" % v
@@ -164,10 +168,12 @@ def gc_plan(dirs, keep_ids):
 def space_needed(bin_sizes, efi_size, kbin_complete):
     """Bytes the EFI partition needs for a kernel and its boot files (FAT clusters of up to
     32 KiB each, rounded up, plus 2 MiB room); the boot files count only when their
-    directory is not complete already."""
+    directory is not complete already. The kernel counts three times: trial.efi, and the
+    promotion's .NEW copies of hydra.efi and BOOTX64.EFI (written before the old ones go;
+    review 1 B5)."""
     def clus(n):
         return (n + 32767) // 32768 * 32768
-    need = clus(efi_size) + (2 << 20)
+    need = 3 * clus(efi_size) + (2 << 20)
     if not kbin_complete:
         need += sum(clus(s) for s in bin_sizes) + 32768
     return need
@@ -209,6 +215,36 @@ def add_failed(state, entry):
     del f[:-KEEP_FAILED]
 
 
+def same_pending(a, b):
+    """True when both name the same staged kernel (ID and file) or both nothing."""
+    if not a or not b:
+        return not a and not b
+    return a.get("id") == b.get("id") and a.get("sha256") == b.get("sha256")
+
+
+PIN_HEAD = "# hydra-update rollback: versions rolled back from are never installed again (review 1 P3).\n" \
+           "# Newer versions are. Remove this file (or a block) to allow one again.\n"
+
+
+def rollback_pins(text, rejected):
+    """/etc/apt/preferences.d/hydra-rollback with the (package, version) pairs of rejected
+    added (Pin-Priority -1: APT never picks that version; any other one it may)."""
+    have = set()
+    for blk in re.split(r"\n\s*\n", text or ""):
+        m1 = re.search(r"^Package: (\S+)$", blk, re.M)
+        m2 = re.search(r"^Pin: version (\S+)$", blk, re.M)
+        if m1 and m2:
+            have.add((m1.group(1), m2.group(1)))
+    out = (text or "").rstrip("\n")
+    if not out:
+        out = PIN_HEAD.rstrip("\n")
+    for p, v in sorted(rejected):
+        if (p, v) not in have:
+            out += "\n\nPackage: %s\nPin: version %s\nPin-Priority: -1" % (p, v)
+            have.add((p, v))
+    return out + "\n"
+
+
 def notices(state, available, seen):
     """The notifier's messages not shown yet: [(KEY, TITLE, TEXT)] (KEY: shown once)."""
     out = []
@@ -223,6 +259,12 @@ def notices(state, available, seen):
             out.append((key, "Hydra updated", "Hydra kernel %s is now the default kernel." % e["what"].split(" ", 2)[1]))
         elif e.get("what", "").startswith("failed "):
             out.append((key, "Hydra kernel update did not start", e["what"][len("failed "):]))
+        elif e.get("what", "").startswith("stage-failed "):
+            out.append((key, "Hydra kernel update could not be prepared",
+                        e["what"][len("stage-failed "):] + " The current kernel stays. Details: /var/log/hydra-update.log."))
+        elif e.get("what", "").startswith("refresh-failed "):
+            out.append((key, "Hydra update: a feature's files were not refreshed",
+                        e["what"][len("refresh-failed "):] + " It is tried again after the next APT run (or: sudo hydra-update refresh)."))
     if available and available.get("count", 0) > 0:
         n = available["count"]
         h = len(available.get("hydra", []))
@@ -253,9 +295,39 @@ def log(msg, echo=True):
         pass
 
 
+LAST_ERROR = [""]
+
+
 def die(msg, code=1):
+    LAST_ERROR[0] = msg
     log("ERROR: " + msg)
     sys.exit(code)
+
+
+_LOCK = {"depth": 0, "f": None}
+
+
+class locked:
+    """The one lock around every change of the state file or the EFI partition (kernel-stage,
+    kernel-unstage, gc, the boot step's promotion/failure, apt-post; review 1 B2). Held only
+    while changing, never through the boot step's waits; re-entered in the same process."""
+
+    def __enter__(self):
+        if _LOCK["depth"] == 0:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            f = open(STATE_DIR + "/esp.lock", "w")
+            if fcntl:
+                fcntl.flock(f, fcntl.LOCK_EX)
+            _LOCK["f"] = f
+        _LOCK["depth"] += 1
+        return self
+
+    def __exit__(self, *a):
+        _LOCK["depth"] -= 1
+        if _LOCK["depth"] == 0:
+            _LOCK["f"].close()
+            _LOCK["f"] = None
+        return False
 
 
 def need_root():
@@ -394,13 +466,20 @@ class Esp:
 
     def stamp_of(self, path):
         """(ID, VERSION) of a kernel file on the partition, None (unstamped), or False
-        (not there)."""
+        (not there). EspError when it is there but cannot be read (review 1 B6: a read
+        error must not look like "not there")."""
         with tempfile.TemporaryDirectory() as t:
             f = os.path.join(t, "k.efi")
             if not self.get(path, f):
+                if self.has(path):
+                    raise EspError("%s is there but could not be read" % path)
                 return False
             with open(f, "rb") as fh:
                 return read_stamp(fh.read())
+
+
+class EspError(Exception):
+    pass
 
 
 def find_esp():
@@ -438,24 +517,37 @@ def find_esp():
     return e
 
 
+KERNEL_FILES = (("default", "::/EFI/hydra/hydra.efi"), ("previous", "::/EFI/hydra/previous.efi"),
+                ("fallback", "::/EFI/BOOT/BOOTX64.EFI"), ("trial", "::/EFI/hydra/trial.efi"))
+
+
 def kernel_ids_on_esp(esp):
-    """Stamp IDs of the kernels the firmware can start: the default, the previous one and
-    the firmware's fallback path."""
+    """Stamps of the kernel files on the partition: the default, the previous one, the
+    firmware's fallback path, the trial, and an interrupted promotion's NAME.OLD / NAME.NEW
+    twins (hydra-trial puts a .OLD back when NAME is missing; review 1 B6). EspError when
+    one of them cannot be read."""
     ids = {}
-    for name, path in (("default", "::/EFI/hydra/hydra.efi"), ("previous", "::/EFI/hydra/previous.efi"),
-                       ("fallback", "::/EFI/BOOT/BOOTX64.EFI")):
+    for name, path in KERNEL_FILES:
         s = esp.stamp_of(path)
         if s:
             ids[name] = s
+        d, base = path.rsplit("/", 1)
+        for ext in ("OLD", "NEW"):
+            twin = "%s/%s.%s" % (d, base.rsplit(".", 1)[0], ext)
+            s = esp.stamp_of(twin)
+            if s:
+                ids[name + "." + ext.lower()] = s
     return ids
 
 
 def running_stamp():
     """The running kernel's stamp (ID, VERSION), or None. /run outlives a restart (it is in
-    the pool), and kernels from before w28-u do not write kernel-stamp: a file older than
-    this boot's boot-image (which every kernel since wave 16 writes) is an earlier boot's."""
+    the pool), and kernels from before w28-u do not write kernel-stamp: a kernel-stamp older
+    than this boot's boot-image (which every kernel since wave 16 writes, just before
+    kernel-stamp: src/arch/trial.rs after_pool) is an earlier boot's. (Not 30 s: a trial that
+    panics at once is followed by the old kernel's boot within that; review 1 B3.)"""
     try:
-        if os.path.getmtime(RUN + "/kernel-stamp") < os.path.getmtime(RUN + "/boot-image") - 30:
+        if os.path.getmtime(RUN + "/kernel-stamp") < os.path.getmtime(RUN + "/boot-image") - 2:
             return None
     except OSError:
         return None
@@ -464,11 +556,22 @@ def running_stamp():
     return (i, k.get("version")) if i and i != "none" else None
 
 
-def gc(esp, extra_keep=()):
-    ids = [s[0] for s in kernel_ids_on_esp(esp).values()] + list(extra_keep)
+def gc(esp, state, extra_keep=()):
+    """Removes the \\hydra\\kbin directories of no kernel: kept are those of every kernel
+    file on the partition (trial.efi and .OLD/.NEW twins too), the running kernel, the
+    staged one (state's pending; review 1 B1) and extra_keep. Nothing is removed when a
+    kernel file cannot be read. Call it holding locked()."""
+    try:
+        ids = [s[0] for s in kernel_ids_on_esp(esp).values()] + list(extra_keep)
+    except EspError as e:
+        log("boot-file directories: none removed (%s)" % e)
+        return []
     rs = running_stamp()
     if rs:
         ids.append(rs[0])
+    p = (state or {}).get("pending")
+    if p:
+        ids.append(p.get("id"))
     dirs = esp.ls("::/hydra/kbin") or []
     gone = []
     for d in gc_plan(dirs, ids):
@@ -578,6 +681,24 @@ def reboot_required(on, what="hydra-kernel"):
 # ---------------------------------------------------------------------------------------
 # Commands
 
+def drop_trial_file(esp, kid):
+    """After hydra-trial cancel: \\EFI\\hydra\\trial.efi goes when it is kernel kid (gc keeps
+    the boot files of every kernel file on the partition, a cancelled trial's too)."""
+    try:
+        s = esp.stamp_of("::/EFI/hydra/trial.efi")
+    except EspError:
+        return
+    if s and s[0] == kid:
+        esp.delete("::/EFI/hydra/trial.efi")
+
+
+def trial_will_run():
+    """The "Hydra trial" entry is there and BootNext points at it (hydra-trial install's
+    work, undone by hydra-trial cancel or used by a restart; review 1 B4)."""
+    f = trial_facts()
+    return bool(f["trial_entry"]) and f["boot_next"] == f["trial_entry"]
+
+
 def cmd_kernel_stage(kdir):
     need_root()
     efi = os.path.join(kdir, "hydra.efi")
@@ -587,11 +708,20 @@ def cmd_kernel_stage(kdir):
     if not st:
         die("%s has no stamp: not a packaged kernel" % efi)
     kid, ver = st
+    sha = hashlib.sha256(data).hexdigest()
     esp = find_esp()
     if not esp:
         log("kernel %s (%s) installed in %s; not staged: Hydra was not started from an installed disk "
             "(an install stick, a chroot, a live session). Nothing on any EFI partition changed." % (ver, kid, kdir))
         return 0
+    try:
+        with locked():
+            return stage_locked(esp, efi, bindir, data, kid, ver, sha)
+    except EspError as e:
+        die("the EFI partition could not be read (%s). Nothing staged." % e)
+
+
+def stage_locked(esp, efi, bindir, data, kid, ver, sha):
     state = load_state()
     ids = kernel_ids_on_esp(esp)
     if ids.get("default", (None,))[0] == kid:
@@ -599,31 +729,54 @@ def cmd_kernel_stage(kdir):
         p = state.get("pending")
         if p:
             run([HYDRA_TRIAL, "cancel"])
+            drop_trial_file(esp, p.get("id"))
         state["pending"] = None
         state["active"] = {"id": kid, "version": ver, "since": now()}
+        state.pop("stage_error", None)
         save_state(state)
         log("kernel %s is the default kernel already: nothing to try" % ver)
         return 0
     p = state.get("pending")
-    if p and p.get("id") == kid and p.get("sha256") == hashlib.sha256(data).hexdigest():
+    if p and p.get("id") == kid and p.get("sha256") == sha:
         with tempfile.TemporaryDirectory() as t:
             if esp.get("::/EFI/hydra/trial.efi", os.path.join(t, "k")) and open(os.path.join(t, "k"), "rb").read() == data:
                 write_kbin(esp, kid, bindir)
-                log("kernel %s is staged already: it is tried at the next restart" % ver)
-                print("HYDRA-UPDATE KERNEL STAGED %s" % ver)
-                return 0
-    gc(esp, [kid])
+                if trial_will_run():
+                    log("kernel %s is staged already: it is tried at the next restart" % ver)
+                    print("HYDRA-UPDATE KERNEL STAGED %s" % ver)
+                    return 0
+                log("kernel %s: trial.efi is there but no trial is set for the next restart: set again" % ver)
+    # The staged kernel before this one keeps its boot files (gc keeps pending's and trial.efi's)
+    # until this one is staged in its place (review 1 B1)
+    gc(esp, state, [kid])
     sizes = [os.path.getsize(os.path.join(bindir, f)) for f in os.listdir(bindir)]
     complete = esp.has("::/hydra/kbin/%s/FILES.TXT" % kid)
     need = space_needed(sizes, len(data), complete)
-    free = esp.free()
-    old_trial = 0
-    with tempfile.TemporaryDirectory() as t:
-        if esp.get("::/EFI/hydra/trial.efi", os.path.join(t, "o")):
-            old_trial = os.path.getsize(os.path.join(t, "o"))
+
+    def room():
+        free = esp.free()
+        old_trial = 0
+        with tempfile.TemporaryDirectory() as t:
+            if esp.get("::/EFI/hydra/trial.efi", os.path.join(t, "o")):
+                old_trial = os.path.getsize(os.path.join(t, "o"))
+        return free, old_trial
+
+    free, old_trial = room()
+    if free is not None and free + old_trial < need and p and p.get("id") != kid:
+        # Room only without the kernel staged before: that one is cancelled first (its trial
+        # entry, BootNext, trial.efi, then its boot files), never left staged without them
+        run([HYDRA_TRIAL, "cancel"])
+        drop_trial_file(esp, p.get("id"))
+        state["pending"] = None
+        add_event(state, "canceled %s (replaced by %s; no room for both)" % (p.get("version"), ver), now())
+        save_state(state)
+        reboot_required(False)
+        log("kernel %s: the trial of kernel %s was cancelled to make room" % (ver, p.get("version")))
+        gc(esp, state, [kid])
+        free, old_trial = room()
     if free is not None and free + old_trial < need:
-        die("the EFI partition has %d MiB free; kernel %s and its boot files need %d MiB. Nothing staged."
-            % (free >> 20, ver, need >> 20))
+        die("the EFI partition has %d MiB free; kernel %s and its boot files need %d MiB (with room for its "
+            "promotion). Nothing staged." % (free >> 20, ver, need >> 20))
     write_kbin(esp, kid, bindir)
     conf = load_conf()
     wait = conf.get("TRIAL_WAIT", "600")
@@ -632,7 +785,8 @@ def cmd_kernel_stage(kdir):
     r = run([HYDRA_TRIAL, "install", "--wait", wait, efi])
     if "HYDRA-TRIAL INSTALLED" not in r.stdout:
         die("hydra-trial install failed: %s" % (r.stderr or r.stdout).strip()[-400:])
-    state["pending"] = {"id": kid, "version": ver, "sha256": hashlib.sha256(data).hexdigest(), "staged": now()}
+    state["pending"] = {"id": kid, "version": ver, "sha256": sha, "staged": now()}
+    state.pop("stage_error", None)
     add_event(state, "staged %s" % ver, now())
     save_state(state)
     reboot_required(True)
@@ -642,16 +796,40 @@ def cmd_kernel_stage(kdir):
     return 0
 
 
+def stage_failed(kdir):
+    """kernel-stage failed (hydra-kernel's postinst goes on: the package is installed): the
+    failure goes into the state for status and the notifier (review 1 P5)."""
+    ver = "?"
+    try:
+        s = read_stamp(open(os.path.join(kdir, "hydra.efi"), "rb").read())
+        if s:
+            ver = s[1]
+    except OSError:
+        pass
+    try:
+        with locked():
+            state = load_state()
+            state["stage_error"] = {"version": ver, "when": now(), "why": LAST_ERROR[0]}
+            add_event(state, "stage-failed kernel %s was not staged: %s" % (ver, LAST_ERROR[0]), now())
+            save_state(state)
+    except OSError:
+        pass
+
+
 def cmd_kernel_unstage():
     need_root()
-    state = load_state()
-    p = state.get("pending")
-    if p:
-        run([HYDRA_TRIAL, "cancel"])
-        log("kernel %s: its pending trial was cancelled (hydra-kernel removed)" % p.get("version"))
-        state["pending"] = None
-        save_state(state)
-        reboot_required(False)
+    with locked():
+        state = load_state()
+        p = state.get("pending")
+        if p:
+            run([HYDRA_TRIAL, "cancel"])
+            esp = find_esp()
+            if esp:
+                drop_trial_file(esp, p.get("id"))
+            log("kernel %s: its pending trial was cancelled (hydra-kernel removed)" % p.get("version"))
+            state["pending"] = None
+            save_state(state)
+            reboot_required(False)
     return 0
 
 
@@ -670,6 +848,17 @@ def boot_mark():
     return str(int(time.time() - float(open("/proc/uptime").read().split()[0])) // 10)
 
 
+def default_id():
+    esp = find_esp()
+    if not esp:
+        return None
+    try:
+        s = esp.stamp_of("::/EFI/hydra/hydra.efi")
+    except EspError:
+        return None
+    return s[0] if s else None
+
+
 def cmd_boot():
     need_root()
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -686,65 +875,51 @@ def cmd_boot():
     except OSError:
         pass
     facts = trial_facts()
-    state = load_state()
-    action, text = boot_action(state, facts)
-    if action != "none" or state.get("pending"):
-        log("boot: %s (%s)" % (text, action), echo=False)
+    with locked():
+        facts["default_id"] = default_id()
+        state = load_state()
+        action, text = boot_action(state, facts)
+        if action != "none" or state.get("pending"):
+            log("boot: %s (%s)" % (text, action), echo=False)
+        mine = dict(state.get("pending") or {})
+        if action == "wait-promote":
+            state["pending"]["tried"] = now()
+            save_state(state)
+        elif action == "adopted":
+            p = state["pending"]
+            state["previous"] = state.get("active")
+            state["active"] = {"id": p["id"], "version": p["version"], "since": now()}
+            state["pending"] = None
+            add_event(state, "promoted %s (by hand)" % p["version"], now())
+            save_state(state)
+            reboot_required(False)
+        elif action == "canceled":
+            state["pending"] = None
+            add_event(state, "canceled %s" % text, now())
+            save_state(state)
+            reboot_required(False)
+            esp = find_esp()
+            if esp:
+                drop_trial_file(esp, mine.get("id"))
+                gc(esp, state)
+        elif action == "failed":
+            p = state["pending"]
+            run([HYDRA_TRIAL, "cancel"])
+            add_failed(state, {"id": p["id"], "version": p["version"], "when": now(), "why": text})
+            add_event(state, "failed " + text, now())
+            state["pending"] = None
+            save_state(state)
+            reboot_required(False)
+            log("boot: " + text, echo=False)
+            tl = run([HYDRA_TRIAL, "log", "30"])
+            for line in tl.stdout.splitlines()[-30:]:
+                log("boot:   | " + line, echo=False)
+            esp = find_esp()
+            if esp:
+                drop_trial_file(esp, p["id"])
+                gc(esp, state)
     if action == "wait-promote":
-        state["pending"]["tried"] = now()
-        save_state(state)
-        limit = time.time() + facts["trial_wait"] + 120
-        while time.time() < limit:
-            if os.path.exists(RUN + "/trial-ok") and read_kv(RUN + "/watchdog").get("up") == "1":
-                break
-            time.sleep(5)
-        else:
-            log("boot: the trial of kernel %s did not come up in %d s: the kernel restarts into the previous one"
-                % (state["pending"].get("version"), facts["trial_wait"]), echo=False)
-            return 0
-        # Up is not enough: it must stay healthy for a while (a kernel that reaches sshd and
-        # panics a minute later must not become the default)
-        state["pending"]["up_at"] = now()
-        save_state(state)
-        settle = settle_seconds(load_conf())
-        log("boot: the trial of kernel %s is up; promoted after %d s more of health" % (state["pending"].get("version"), settle), echo=False)
-        end = time.time() + settle
-        while time.time() < end:
-            w = read_kv(RUN + "/watchdog")
-            if w.get("feeding", "yes") != "yes" or w.get("up") != "1":
-                log("boot: the trial of kernel %s became unwell before its promotion (watchdog: feeding=%s): not promoted"
-                    % (state["pending"].get("version"), w.get("feeding")), echo=False)
-                return 0
-            time.sleep(5)
-        promote(state)
-    elif action == "adopted":
-        p = state["pending"]
-        state["previous"] = state.get("active")
-        state["active"] = {"id": p["id"], "version": p["version"], "since": now()}
-        state["pending"] = None
-        add_event(state, "promoted %s (by hand)" % p["version"], now())
-        save_state(state)
-        reboot_required(False)
-    elif action == "canceled":
-        state["pending"] = None
-        add_event(state, "canceled %s" % text, now())
-        save_state(state)
-        reboot_required(False)
-    elif action == "failed":
-        p = state["pending"]
-        run([HYDRA_TRIAL, "cancel"])
-        add_failed(state, {"id": p["id"], "version": p["version"], "when": now(), "why": text})
-        add_event(state, "failed " + text, now())
-        state["pending"] = None
-        save_state(state)
-        reboot_required(False)
-        log("boot: " + text, echo=False)
-        tl = run([HYDRA_TRIAL, "log", "30"])
-        for line in tl.stdout.splitlines()[-30:]:
-            log("boot:   | " + line, echo=False)
-        esp = find_esp()
-        if esp:
-            gc(esp)
+        trial_wait_and_promote(mine, facts)
     with open(done, "w") as f:
         f.write(mark + "\n")
     # The daily check (and the opt-in automatic updates), in this process from now on
@@ -754,7 +929,60 @@ def cmd_boot():
     return 0
 
 
+def pending_still(mine, what):
+    """Under locked(): the state, when its staged kernel is still mine; else None (logged:
+    an APT run staged another kernel meanwhile, or it was cancelled; review 1 B2)."""
+    state = load_state()
+    if same_pending(state.get("pending"), mine):
+        return state
+    p = state.get("pending")
+    log("boot: kernel %s is no longer the staged kernel (now: %s): %s" % (
+        mine.get("version"), ("%s (%s)" % (p.get("version"), p.get("id"))) if p else "none", what), echo=False)
+    return None
+
+
+def trial_wait_and_promote(mine, facts):
+    """The trial boot of the staged kernel mine: wait until it is up, then PROMOTE_SETTLE more
+    seconds of health, then promote, unless another kernel was staged meanwhile. The waits
+    hold no lock (APT may run); every change re-reads the state under locked(). Monotonic
+    time: a clock step must not end the waits (review 1 B7)."""
+    v = mine.get("version")
+    limit = time.monotonic() + facts["trial_wait"] + 120
+    while time.monotonic() < limit:
+        if os.path.exists(RUN + "/trial-ok") and read_kv(RUN + "/watchdog").get("up") == "1":
+            break
+        time.sleep(5)
+    else:
+        log("boot: the trial of kernel %s did not come up in %d s: the kernel restarts into the previous one"
+            % (v, facts["trial_wait"]), echo=False)
+        return
+    # Up is not enough: it must stay healthy for a while (a kernel that reaches sshd and
+    # panics a minute later must not become the default)
+    with locked():
+        state = pending_still(mine, "not promoted")
+        if state is None:
+            return
+        state["pending"]["up_at"] = now()
+        save_state(state)
+    settle = settle_seconds(load_conf())
+    log("boot: the trial of kernel %s is up; promoted after %d s more of health" % (v, settle), echo=False)
+    end = time.monotonic() + settle
+    while time.monotonic() < end:
+        w = read_kv(RUN + "/watchdog")
+        if w.get("feeding", "yes") != "yes" or w.get("up") != "1":
+            log("boot: the trial of kernel %s became unwell before its promotion (watchdog: feeding=%s): not promoted"
+                % (v, w.get("feeding")), echo=False)
+            return
+        time.sleep(5)
+    with locked():
+        state = pending_still(mine, "not promoted (the new one is tried at the next restart)")
+        if state is None:
+            return
+        promote(state)
+
+
 def promote(state):
+    """Under locked()."""
     p = state["pending"]
     r = run([HYDRA_TRIAL, "promote"])
     out = (r.stdout + r.stderr).strip()
@@ -772,7 +1000,7 @@ def promote(state):
     log("boot: kernel %s came up and is now the default kernel (the previous one: \\EFI\\hydra\\previous.efi)" % p["version"], echo=False)
     esp = find_esp()
     if esp:
-        gc(esp)
+        gc(esp, state)
     return True
 
 
@@ -805,9 +1033,11 @@ def installed_versions():
 def cmd_apt_post():
     if os.geteuid() != 0 and not P:
         return 0
-    state = load_state()
-    if record_versions(state, installed_versions(), now()):
-        save_state(state)
+    v = installed_versions()
+    with locked():
+        state = load_state()
+        if record_versions(state, v, now()):
+            save_state(state)
     if os.path.exists(STATE_DIR + "/refresh-pending"):
         # After APT lets go of its lock (the refresh may run apt-get itself)
         subprocess.Popen([sys.argv[0], "refresh", "--after-apt"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -815,7 +1045,11 @@ def cmd_apt_post():
     return 0
 
 
-def cmd_refresh(after_apt=False):
+def cmd_refresh(after_apt=False, only_pending=False):
+    """The refresh.d steps. after_apt: first wait until APT lets go of its lock;
+    only_pending: only when one is still pending once the lock is ours (APT's hook started
+    one already: not twice; review 1 P10). A failed step keeps it pending (the next APT run
+    tries again) and is an event for status and the notifier (review 1 P5)."""
     need_root()
     if after_apt:
         limit = time.time() + 3600
@@ -826,11 +1060,16 @@ def cmd_refresh(after_apt=False):
             time.sleep(3)
     lk = open(STATE_DIR + "/refresh.lock", "w")
     fcntl.flock(lk, fcntl.LOCK_EX)
+    pend = STATE_DIR + "/refresh-pending"
+    if (after_apt or only_pending) and not os.path.exists(pend):
+        log("refresh: done already (by APT's hook)", echo=not after_apt)
+        return 0
     try:
-        os.remove(STATE_DIR + "/refresh-pending")
+        os.remove(pend)
     except OSError:
         pass
     bad = 0
+    failed = []
     names = sorted(n for n in os.listdir(REFRESH_D) if n.endswith(".sh")) if os.path.isdir(REFRESH_D) else []
     for n in names:
         r = run(["/bin/bash", os.path.join(REFRESH_D, n)])
@@ -838,9 +1077,16 @@ def cmd_refresh(after_apt=False):
         log("refresh: %s: rc %d: %s" % (n, r.returncode, last), echo=not after_apt)
         if r.returncode != 0:
             bad += 1
+            failed.append(n)
             for line in (r.stdout + r.stderr).strip().splitlines()[-8:]:
                 log("refresh:   | " + line, echo=not after_apt)
     log("refresh: %d step(s), %d failed" % (len(names), bad), echo=not after_apt)
+    if bad:
+        open(pend, "w").close()
+        with locked():
+            state = load_state()
+            add_event(state, "refresh-failed %s failed (/var/log/hydra-update.log)." % ", ".join(failed), now())
+            save_state(state)
     print("HYDRA-UPDATE REFRESH %s" % ("OK" if bad == 0 else "FAILED"))
     return 1 if bad else 0
 
@@ -888,14 +1134,16 @@ def cmd_upgrade(yes=False, auto=False):
     rc, out = apt_get(["update", "-q"], quiet=auto)
     if rc != 0:
         log("upgrade: apt-get update failed (rc %d)" % rc, echo=not auto)
-    args = ["full-upgrade"] + APT_OPTS + (["-y"] if (yes or auto) else [])
+    # (automatic: upgrade --with-new-pkgs, which never removes a package; by hand:
+    # full-upgrade, which asks first; review 1 P11)
+    args = (["upgrade", "--with-new-pkgs"] if auto else ["full-upgrade"]) + APT_OPTS + (["-y"] if (yes or auto) else [])
     rc, out = apt_get(args, quiet=auto)
-    log("upgrade: apt-get full-upgrade: rc %d" % rc, echo=not auto)
+    log("upgrade: apt-get %s: rc %d" % (args[0], rc), echo=not auto)
     if auto and rc != 0:
         for line in out.strip().splitlines()[-10:]:
             log("upgrade:   | " + line, echo=False)
     if os.path.exists(STATE_DIR + "/refresh-pending"):
-        cmd_refresh(after_apt=True)
+        cmd_refresh(after_apt=True, only_pending=True)
     cmd_check(quiet=True)
     st = load_state()
     if st.get("pending"):
@@ -920,9 +1168,50 @@ def cmd_rollback(yes=False):
         + ["%s-" % p for p in remove]
     rc, _ = apt_get(args)
     log("rollback: apt-get %s: rc %d" % (" ".join(args), rc))
-    if rc == 0 and os.path.exists(STATE_DIR + "/refresh-pending"):
-        cmd_refresh(after_apt=True)
+    if rc == 0:
+        # The versions rolled back from are never installed again (an upgrade, automatic or
+        # by hand, would bring them straight back; review 1 P3); newer ones are
+        rejected = sorted((p, cur[p]) for p, _v in install if p in cur)
+        if rejected:
+            try:
+                old = open(PINS).read()
+            except OSError:
+                old = ""
+            os.makedirs(os.path.dirname(PINS), exist_ok=True)
+            with open(PINS + ".new", "w") as f:
+                f.write(rollback_pins(old, rejected))
+            os.chmod(PINS + ".new", 0o644)
+            os.replace(PINS + ".new", PINS)
+            log("rollback: %s will not be installed again (%s); newer versions will"
+                % (", ".join("%s %s" % pv for pv in rejected), PINS[len(P):]))
+        if os.path.exists(STATE_DIR + "/refresh-pending"):
+            cmd_refresh(after_apt=True, only_pending=True)
     return rc
+
+
+def key_primaries(key):
+    """The primary keys' fingerprints in an armoured key's bytes ([] when none), or None and
+    gpg's error when gpg cannot read it."""
+    with tempfile.TemporaryDirectory() as t:
+        os.chmod(t, 0o700)
+        kf = os.path.join(t, "key.asc")
+        with open(kf, "wb") as f:
+            f.write(key)
+        r = run([GPG, "--homedir", t, "--batch", "--with-colons", "--show-keys", kf])
+        if r.returncode != 0:
+            return None, ("rc %d: %s" % (r.returncode, (r.stderr or r.stdout).strip()[-200:]))
+        prim = []
+        want = False
+        for l in r.stdout.splitlines():
+            f = l.split(":")
+            if f[0] in ("pub", "sec"):
+                want = True
+            elif f[0] == "fpr" and want:
+                prim.append(f[9].upper())
+                want = False
+            elif f[0] in ("sub", "ssb"):
+                want = False
+        return prim, ""
 
 
 def cmd_setup(url, keyfile, fpr=None):
@@ -934,14 +1223,26 @@ def cmd_setup(url, keyfile, fpr=None):
         die("%s is not an ASCII-armoured public key" % keyfile)
     if b"PRIVATE KEY" in key:
         die("%s holds a private key: give the public key only" % keyfile)
+    # gpg reads a private copy of exactly the bytes that are installed (not keyfile again)
+    prim, err = key_primaries(key)
     if fpr:
-        with tempfile.TemporaryDirectory() as t:
-            r = run(["gpg", "--homedir", t, "--batch", "--with-colons", "--show-keys", keyfile])
-            fprs = [l.split(":")[9] for l in r.stdout.splitlines() if l.startswith("fpr:")]
-            if r.returncode != 0:
-                log("setup: gpg could not read the key (rc %d): the fingerprint is not checked" % r.returncode)
-            elif fpr.replace(" ", "").upper() not in [f.upper() for f in fprs]:
-                die("the key's fingerprint is %s, not %s" % (",".join(fprs), fpr))
+        # Fail closed (review 1 P1): gpg must read it, and it must be exactly one key, FPR
+        want = fpr.replace(" ", "").upper()
+        if not re.fullmatch(r"[0-9A-F]{40}", want):
+            die("the fingerprint must be 40 hex digits")
+        if prim is None:
+            die("gpg could not read the key, so its fingerprint cannot be checked (%s). Nothing changed." % err)
+        if len(prim) != 1:
+            die("%s holds %d keys (%s): give exactly the archive key. Nothing changed." % (keyfile, len(prim), ", ".join(prim) or "none"))
+        if prim[0] != want:
+            die("the key's fingerprint is %s, not %s. Nothing changed." % (prim[0], want))
+    else:
+        if prim is None:
+            log("setup: WARNING: no fingerprint given and gpg could not read the key (%s): it is NOT checked" % err)
+        else:
+            log("setup: WARNING: no fingerprint given: check this key's against a trusted copy: %s" % ", ".join(prim))
+            if len(prim) != 1:
+                die("%s holds %d keys: give exactly the archive key" % (keyfile, len(prim)))
     os.makedirs(os.path.dirname(KEYRING), mode=0o755, exist_ok=True)
     with open(KEYRING + ".new", "wb") as f:
         f.write(key)
@@ -972,6 +1273,9 @@ def cmd_status():
         print("default kernel (packaged): %s (%s) since %s" % (a["version"], a["id"], a["since"]))
     p = state.get("pending")
     print("staged kernel: %s" % ("%s (%s), staged %s: tried at the next restart" % (p["version"], p["id"], p["staged"]) if p else "none"))
+    se = state.get("stage_error")
+    if se:
+        print("NOT STAGED: kernel %s, %s: %s" % (se.get("version"), se.get("when"), se.get("why")))
     for f in state.get("failed", [])[-3:]:
         print("failed: %s %s: %s" % (f["when"], f["version"], f["why"]))
     try:
@@ -1036,13 +1340,23 @@ def main(argv):
         esp = find_esp()
         if not esp:
             die("not started from an installed disk")
-        p = load_state().get("pending")
-        gc(esp, [p["id"]] if p else [])
+        with locked():
+            gc(esp, load_state())
         return 0
     if c == "refresh":
         return cmd_refresh(after_apt="--after-apt" in a)
     if c == "kernel-stage" and len(a) == 1:
-        return cmd_kernel_stage(a[0])
+        try:
+            return cmd_kernel_stage(a[0])
+        except SystemExit as e:
+            if e.code:
+                stage_failed(a[0])
+            raise
+        except Exception as e:
+            LAST_ERROR[0] = "%s: %s" % (type(e).__name__, e)
+            log("ERROR: kernel-stage: " + LAST_ERROR[0])
+            stage_failed(a[0])
+            return 1
     if c == "kernel-unstage":
         return cmd_kernel_unstage()
     if c == "boot":

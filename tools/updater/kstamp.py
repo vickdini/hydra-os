@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """The Hydra kernel's stamp (w28-u, docs/updater.md).
 
-    kstamp.py stamp IN.efi OUT.efi VERSION    writes OUT.efi stamped; prints "ID VERSION"
+    kstamp.py stamp IN.efi OUT.efi VERSION [BINDIR]
+                                              writes OUT.efi stamped; prints "ID VERSION"
     kstamp.py read FILE.efi                   prints "ID VERSION", or "none" (exit 1)
 
 The kernel holds one 80-byte block `HYDRA-KSTAMP-01:` + 64 NULs (src/fs/bootlist.rs,
 KSTAMP). Stamping writes "ID VERSION" into the 64 bytes: ID is the first 8 hex digits
-(upper case) of SHA-256 over the unstamped file, a NUL and VERSION. A stamped kernel
+(upper case) of SHA-256 over the unstamped file, a NUL, VERSION, and (with BINDIR, as
+build-packages.sh does) a NUL and the digest of BINDIR's files (bin_digest: every name and
+its SHA-256): the same kernel and version with other boot files gets another ID, so a
+repackaging never rewrites a kernel's live \\hydra\\kbin\\ID in place (review 1 B9). A stamped kernel
 imports its boot files from \\hydra\\kbin\\ID on the EFI partition (when that directory has
 a FILES.TXT), so each kernel brings its own \\bin. hydra-update has its own copy of the
 reading half (it runs in Hydra's Ubuntu root without this file).
@@ -57,14 +61,27 @@ def read(data):
     return parse(data[o:o + PAYLOAD])
 
 
-def stamp(data, version):
+def bin_digest(bindir):
+    """The boot files' digest: "NAME SHA256" lines of every regular file (names sorted
+    without case, as FAT compares them)."""
+    import os
+    lines = []
+    for n in sorted(os.listdir(bindir), key=lambda x: (x.upper(), x)):
+        f = os.path.join(bindir, n)
+        if os.path.isfile(f):
+            with open(f, "rb") as fh:
+                lines.append("%s %s\n" % (n.upper(), hashlib.sha256(fh.read()).hexdigest()))
+    return hashlib.sha256("".join(lines).encode()).digest()
+
+
+def stamp(data, version, bindigest=b""):
     """The stamped file's bytes and its ID."""
     if not VERSION_RE.match(version):
         raise ValueError("bad version %r (1-48 of A-Za-z0-9.+~:-)" % version)
     o = find(data)
     if data[o:o + PAYLOAD].strip(b"\0"):
         raise ValueError("the kernel is stamped already (%r)" % (parse(data[o:o + PAYLOAD]),))
-    kid = hashlib.sha256(data + b"\0" + version.encode()).hexdigest()[:8].upper()
+    kid = hashlib.sha256(data + b"\0" + version.encode() + ((b"\0" + bindigest) if bindigest else b"")).hexdigest()[:8].upper()
     p = ("%s %s" % (kid, version)).encode().ljust(PAYLOAD, b"\0")
     out = data[:o] + p + data[o + PAYLOAD:]
     assert len(out) == len(data) and read(out) == (kid, version)
@@ -72,9 +89,9 @@ def stamp(data, version):
 
 
 def main(argv):
-    if len(argv) == 5 and argv[1] == "stamp":
+    if len(argv) in (5, 6) and argv[1] == "stamp":
         data = open(argv[2], "rb").read()
-        out, kid = stamp(data, argv[4])
+        out, kid = stamp(data, argv[4], bin_digest(argv[5]) if len(argv) == 6 else b"")
         with open(argv[3], "wb") as f:
             f.write(out)
         print(kid, argv[4])

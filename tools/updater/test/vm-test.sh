@@ -1,7 +1,9 @@
 #!/bin/bash
 # The updater end to end in QEMU (w28-u; docs/updater.md), as root in WSL after a build
 # (cargo + make build) and the broken test kernel (scratch/w28u/broken.efi:
-# HYDRA_TEST_BROKEN_KERNEL=1 cargo build ...):
+# HYDRA_TEST_BROKEN_KERNEL=1 CARGO_TARGET_DIR=target-broken cargo build ..., in its own target
+# directory so that the tree's kernel stays the good one; build-packages.sh refuses it
+# without HYDRA_PACKAGE_BROKEN_TEST_KERNEL=1):
 #
 #   bash tools/updater/test/vm-test.sh [--keep] [--migrate]
 #
@@ -18,7 +20,8 @@
 #  6. restart: N+1 promoted; previous.efi is N
 #  7. N+2 (0.28.3: all four packages, its kernel broken on purpose: it panics 20 s into the boot) published and
 #     upgraded; restart: the trial panics, the firmware starts N+1, the failure is recorded
-#  8. hydra-update rollback: the Hydra packages back to N+1 (pool files, the kernel package)
+#  8. hydra-update rollback: the Hydra packages back to N+1 (pool files, the kernel package);
+#     N+2 pinned out, so an upgrade proposes none of it
 #  9. a normal restart: N+1 runs; power off
 # Results: W28U-STEP lines in scratch/w28u/vm-result.txt (and the serial log vm.log there).
 # Ends with W28U-VM OK or W28U-VM FAIL. --keep keeps the run's overlay. --migrate instead:
@@ -51,14 +54,15 @@ mountpoint -q $R/proc || mount -t proc proc $R/proc
 for m in sys dev dev/pts; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
 mkdir -p $R/mnt/e; mountpoint -q $R/mnt/e || mount --bind /mnt/e $R/mnt/e
 [ -f "$TREE/dist/x86_64/bootx64.efi" ] && [ -d "$TREE/esp/bin" ] || die "build first (dist/x86_64/bootx64.efi, esp/bin)"
-[ -f "$OUT/broken.efi" ] || die "no $OUT/broken.efi (HYDRA_TEST_BROKEN_KERNEL=1 cargo build --release --target x86_64-unknown-uefi, then copy hydra.efi there)"
+export HYDRA_REPO_TEST_KEY=1  # make-repo.sh: the test key has no passphrase
+[ -f "$OUT/broken.efi" ] || die "no $OUT/broken.efi (HYDRA_TEST_BROKEN_KERNEL=1 CARGO_TARGET_DIR=target-broken cargo build --release --target x86_64-unknown-uefi, then copy its hydra.efi there)"
 
 # 0. Packages N, N+1, N+2 (broken kernel), the TEST key, the repository (N only), the SSH key
 B=$TREE/tools/updater
 rm -rf "$W/debs1" "$W/debs2" "$W/debs3" "$W/serve"
 bash $B/build-packages.sh --version 0.28.1 --out "$W/debs1" | tail -1 || die "packages N"
 bash $B/build-packages.sh --version 0.28.2 --out "$W/debs2" | tail -1 || die "packages N+1"
-bash $B/build-packages.sh --version 0.28.3 --kernel "$OUT/broken.efi" --only hydra-kernel,hydra-tools,hydra-desktop-config,hydra-system --out "$W/debs3" | tail -1 || die "packages N+2"
+HYDRA_PACKAGE_BROKEN_TEST_KERNEL=1 bash $B/build-packages.sh --version 0.28.3 --kernel "$OUT/broken.efi" --only hydra-kernel,hydra-tools,hydra-desktop-config,hydra-system --out "$W/debs3" | tail -1 || die "packages N+2"
 FPR=$(bash $B/make-test-key.sh | tail -1); [ ${#FPR} = 40 ] || die "test key"
 mkdir -p "$W/serve"; REPO=$W/serve/repo
 bash $B/make-repo.sh "$REPO" /root/hydra-update-testkey "$FPR" "$W"/debs1/*.deb | tail -1 || die "repo N"
@@ -201,6 +205,12 @@ cat "$OUT/rollback.txt" >> "$RES"
 grep -qx "0.28.2" "$OUT/rollback.txt" && grep -q "hydra-kernel	0.28.2" "$OUT/rollback.txt" && grep -q "hydra-tools	0.28.2" "$OUT/rollback.txt" && grep -q "hydra-system	0.28.2" "$OUT/rollback.txt" \
     && step rollback PASS "packages back to N+1 (pool files 0.28.2)" || step rollback FAIL
 [ "$(state 's["pending"]')" = None ] && step rollback-no-trial PASS "kernel N+1 is the default already: nothing staged" || step rollback-no-trial FAIL
+# review 1 P3: the versions rolled back from are pinned out: an upgrade (by hand or AUTO)
+# does not bring them back
+s "cat /etc/apt/preferences.d/hydra-rollback; sudo apt-get -s -o Debug::NoLocking=1 full-upgrade 2>&1 | grep '^Inst hydra-' ; echo sim-done" > "$OUT/pins.txt" 2>&1
+cat "$OUT/pins.txt" >> "$RES"
+grep -q "Pin: version 0.28.3" "$OUT/pins.txt" && grep -q "^sim-done" "$OUT/pins.txt" && ! grep -q "^Inst hydra-" "$OUT/pins.txt" \
+    && step rollback-pinned PASS "0.28.3 pinned out: an upgrade proposes no Hydra package" || step rollback-pinned FAIL
 
 # 9. A last normal restart
 restart normal-N1

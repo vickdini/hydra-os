@@ -80,14 +80,20 @@ pack() { # NAME ARCH DEPENDS DESCRIPTION [RECOMMENDS]
 if want hydra-kernel; then
     [ -f "$KERNEL" ] || die "no kernel $KERNEL (build it first)"
     [ -d "$BIN" ] || die "no boot files $BIN"
+    # The test kernel that panics on purpose (HYDRA_TEST_BROKEN_KERNEL, vm-test.sh) is never
+    # packaged by accident (review 1 B8)
+    if grep -aq "HYDRA_TEST_BROKEN_KERNEL: this test kernel is broken on purpose" "$KERNEL" && [ "${HYDRA_PACKAGE_BROKEN_TEST_KERNEL:-}" != 1 ]; then
+        die "$KERNEL is the broken test kernel (built with HYDRA_TEST_BROKEN_KERNEL): rebuild it (make build) first"
+    fi
     d=$W/hydra-kernel/usr/lib/hydra/kernel
     mkdir -p "$d/bin"
-    S=$(python3 "$HERE/kstamp.py" stamp "$KERNEL" "$d/hydra.efi" "$VERSION") || die "stamping $KERNEL"
-    echo "$S" > "$d/STAMP"; chmod 644 "$d/hydra.efi" "$d/STAMP"
     # The boot files: what make build puts into the image's \bin (regular files), FILES.TXT anew
     find "$BIN" -maxdepth 1 -type f ! -iname 'FILES.TXT' ! -iname 'FILES.TXT.new' -exec cp -p {} "$d/bin/" \;
     python3 "$TREE/tools/bootfiles/files_txt.py" "$d/bin" >/dev/null || die "FILES.TXT"
     chmod 644 "$d"/bin/*
+    # The ID covers the boot files too (review 1 B9)
+    S=$(python3 "$HERE/kstamp.py" stamp "$KERNEL" "$d/hydra.efi" "$VERSION" "$d/bin") || die "stamping $KERNEL"
+    echo "$S" > "$d/STAMP"; chmod 644 "$d/hydra.efi" "$d/STAMP"
     mkdir -p "$W/hydra-kernel/DEBIAN"
     cat > "$W/hydra-kernel/DEBIAN/postinst" <<'EOS'
 #!/bin/sh
@@ -108,7 +114,7 @@ if [ "$1" = remove ] && [ -x /usr/sbin/hydra-update ]; then /usr/sbin/hydra-upda
 exit 0
 EOS
     echo "kernel: $S, $(ls "$d/bin" | wc -l) boot files"
-    pack hydra-kernel amd64 "hydra-tools" "Hydra kernel and its boot files (tried once before it becomes the default)"
+    pack hydra-kernel amd64 "hydra-tools (>= $VERSION)" "Hydra kernel and its boot files (tried once before it becomes the default)"
 fi
 
 if want hydra-tools; then
@@ -142,7 +148,7 @@ if [ "$1" = configure ]; then
 fi
 exit 0
 EOS
-    pack hydra-tools all "python3, mtools, efibootmgr, fdisk, util-linux, procps" \
+    pack hydra-tools all "python3, mtools, efibootmgr, fdisk, util-linux, procps, gpg" \
         "Hydra's updater (hydra-update), trial-boot and remote-access commands" "openssh-server, rsync"
 fi
 
@@ -159,6 +165,17 @@ if [ "$1" = configure ]; then
     T=/usr/share/hydra/tools
     bash $T/kde-donate/install-no-donate.sh | tail -1 || echo "hydra-desktop-config: install-no-donate.sh failed"
     (cd $T/automount && bash ./install-automount.sh) | tail -1 || echo "hydra-desktop-config: install-automount.sh failed"
+fi
+exit 0
+EOS
+    # Removed: the settings go again (each script keeps an administrator's own; review 1 P14)
+    cat > "$r/DEBIAN/prerm" <<'EOS'
+#!/bin/sh
+set -e
+T=/usr/share/hydra/tools
+if [ "$1" = remove ]; then
+    [ -f $T/kde-donate/install-no-donate.sh ] && { bash $T/kde-donate/install-no-donate.sh --remove | tail -1 || true; }
+    [ -f $T/automount/install-automount.sh ] && { (cd $T/automount && bash ./install-automount.sh --remove) | tail -1 || true; }
 fi
 exit 0
 EOS

@@ -1521,3 +1521,8 @@ Wave 28 group 28-U: the Hydra updater (`docs/updater.md`). Shared-file changes, 
 - New: `tools/updater/` (build-packages.sh, make-repo.sh, make-test-key.sh, kstamp.py,
   version.sh, nuc-migrate.sh, root/ = hydra-tools' own files, test/).
 - The manual NUC tools are unchanged; an unstamped `bootx64.efi` still uses `\bin`.
+- Review 1: `tools/bluetooth/install-bluetooth.sh` and `tools/services/install-services.sh`
+  take `HYDRA_NO_APT=1` (hydra-update's refresh: with packages missing they end with
+  `HYDRA-BLUETOOTH SKIPPED` / `HYDRA-SERVICES SKIPPED` and install nothing). The broken test
+  kernel is best built with `CARGO_TARGET_DIR=target-broken` (build-packages.sh refuses it
+  without `HYDRA_PACKAGE_BROKEN_TEST_KERNEL=1`).

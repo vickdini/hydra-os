@@ -17,7 +17,7 @@
 #
 # Steps (each prints its result; the last line is NUC-MIGRATE OK or NUC-MIGRATE FAIL):
 #   1. checks: an installed system (EFI partition found), its free space (a kernel and its
-#      boot files need about 55 MiB; the old trial.efi's room counts), hydra-trial there
+#      boot files need about 82 MiB, room for the promotion included; the old trial.efi's room counts), hydra-trial there
 #   2. hydra-tools from TOOLS_DEB (apt-get install ./FILE: its dependencies are there already)
 #   3. hydra-update setup REPO_URL KEYFILE FINGERPRINT (the key into /etc/apt/keyrings, a
 #      signed-by sources entry)
@@ -26,7 +26,7 @@
 #   5. hydra-update status
 # Then, when ready: nuc-run.sh HOST "sync; sudo reboot -f" (or Restart in KDE) and, after it,
 # nuc-run.sh HOST sudo hydra-update status: "default kernel (packaged): V".
-set -u
+set -u -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 RUNOPTS=(); CHECK=0; LREPO=""
 while getopts "p:k:K:nr:" o; do case $o in p|k|K) RUNOPTS+=("-$o" "$OPTARG") ;; n) CHECK=1 ;; r) LREPO=$OPTARG ;; *) exit 2 ;; esac; done
@@ -49,7 +49,7 @@ I=/dev/$d@@$s
 mdir -b -i $I ::/EFI/hydra/hydra.efi >/dev/null || { echo "no \\EFI\\hydra\\hydra.efi: not an installed Hydra"; exit 1; }
 free=$(mdir -i $I ::/ | sed -n 's/^ *\([0-9 ]*\) bytes free.*/\1/p' | tr -d ' ')
 echo "EFI partition $I: $((free / 1048576)) MiB free; \\bin: $(mdir -b -i $I ::/bin | wc -l) files; kbin: $(mdir -b -i $I ::/hydra/kbin 2>/dev/null | wc -l)"
-[ "$free" -gt $((60 << 20)) ] || { echo "LESS THAN 60 MiB FREE: make room first (old \\logs? a stale trial.efi: hydra-trial cancel)"; exit 1; }
+[ "$free" -gt $((90 << 20)) ] || { echo "LESS THAN 90 MiB FREE: make room first (old \\logs? a stale trial.efi: hydra-trial cancel)"; exit 1; }
 command -v hydra-trial >/dev/null || { echo "no hydra-trial (install-remote.sh)"; exit 1; }
 echo "running: $(cat /run/hydra/boot-image) $(cat /run/hydra/kernel-stamp 2>/dev/null | tr '\n' ' ')"
 dpkg-query -W 'hydra-*' 2>/dev/null || echo "no Hydra packages yet"
@@ -60,22 +60,38 @@ EOS
 if [ -n "$LREPO" ]; then
     echo "== 1b. the repository tree onto the machine (/var/lib/hydra-repo)"
     [ -f "$LREPO/dists/hydra/InRelease" ] || fail "$LREPO is not a repository tree (no dists/hydra/InRelease)"
-    tar -C "$LREPO" -cf - dists pool | run "sudo rm -rf /var/lib/hydra-repo.new && sudo mkdir -p /var/lib/hydra-repo.new && sudo tar -C /var/lib/hydra-repo.new -xf - && sudo rm -rf /var/lib/hydra-repo && sudo mv /var/lib/hydra-repo.new /var/lib/hydra-repo && sudo chmod -R a+rX /var/lib/hydra-repo && ls /var/lib/hydra-repo/pool/main | wc -l" || fail "copy the repository"
+    tar -C "$LREPO" -cf - dists pool | run "sudo rm -rf /var/lib/hydra-repo.new && sudo mkdir -p /var/lib/hydra-repo.new && sudo tar --no-same-owner -C /var/lib/hydra-repo.new -xf - && sudo chown -R root:root /var/lib/hydra-repo.new && sudo chmod -R go-w /var/lib/hydra-repo.new && sudo rm -rf /var/lib/hydra-repo && sudo mv /var/lib/hydra-repo.new /var/lib/hydra-repo && sudo chmod -R a+rX /var/lib/hydra-repo && ls /var/lib/hydra-repo/pool/main | wc -l" || fail "copy the repository"
     URL=file:/var/lib/hydra-repo/
 fi
 
+# Files for root go into a fresh private directory (mktemp -d, 0700): no other user can put
+# or swap a file there (review 1 P4); every step's exit code is its command's, not tail's (P7)
+D=$(run 'mktemp -d /tmp/hydra-migrate.XXXXXXXX') || fail "mktemp on the machine"
+D=$(echo "$D" | tr -d '\r' | tail -1)
+[[ $D =~ ^/tmp/hydra-migrate\.[A-Za-z0-9]{8}$ ]] || fail "mktemp gave '$D'"
+cleanup() { run "rm -rf '$D'" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
 echo "== 2. hydra-tools"
 N=$(basename "$DEB")
-run "umask 077; cat > /tmp/$N" < "$DEB" || fail "copy $N"
-run "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confold /tmp/$N 2>&1 | tail -4; rm -f /tmp/$N; test -x /usr/sbin/hydra-update" || fail "hydra-tools not installed"
+run "cat > '$D/$N'" < "$DEB" || fail "copy $N"
+run "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q -o Dpkg::Options::=--force-confold '$D/$N' > '$D/apt2.log' 2>&1; rc=\$?; tail -4 '$D/apt2.log'; [ \$rc = 0 ] && test -x /usr/sbin/hydra-update" || fail "hydra-tools not installed"
 
 echo "== 3. the repository"
-run "cat > /tmp/hydra-archive.asc" < "$KEYF" || fail "copy the key"
-run "sudo hydra-update setup '$URL' /tmp/hydra-archive.asc $FPR; rm -f /tmp/hydra-archive.asc" | tee /dev/stderr | grep -q "HYDRA-UPDATE SETUP OK" || fail "setup"
+run "cat > '$D/hydra-archive.asc'" < "$KEYF" || fail "copy the key"
+S=$(run "sudo hydra-update setup '$URL' '$D/hydra-archive.asc' $FPR" 2>&1); echo "$S"
+grep -q "HYDRA-UPDATE SETUP OK" <<< "$S" || fail "setup"
 
 echo "== 4. hydra-system (the kernel is staged as a trial)"
-run "sudo apt-get update -q 2>&1 | tail -3; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold hydra-system 2>&1 | tail -15" \
-    | tee /dev/stderr | grep -q "HYDRA-UPDATE KERNEL STAGED" || fail "the kernel was not staged (sudo tail /var/log/hydra-update.log)"
+O=$(mktemp); trap 'cleanup; rm -f "$O"' EXIT
+run "sudo apt-get update -q > '$D/upd.log' 2>&1; rc=\$?; tail -3 '$D/upd.log'; [ \$rc = 0 ] || exit \$rc; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold hydra-system > '$D/apt4.log' 2>&1; rc=\$?; tail -15 '$D/apt4.log'; exit \$rc" \
+    | tee "$O" >&2 || fail "apt-get update / install hydra-system"
+if ! grep -q "HYDRA-UPDATE KERNEL STAGED" "$O"; then
+    # A second run (the same version installed already): staged or the default from before (P6)
+    run "v=\$(dpkg-query -W -f '\${Version}' hydra-kernel); sudo hydra-update status | grep -F -e \"staged kernel: \$v (\" -e \"default kernel (packaged): \$v (\"" \
+        || fail "the kernel was not staged (sudo tail /var/log/hydra-update.log)"
+    echo "(hydra-kernel was installed already: staged or the default from an earlier run)"
+fi
 
 echo "== 5. status"
 run "sudo hydra-update status; sudo hydra-trial status | tail -4"

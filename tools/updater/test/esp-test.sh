@@ -11,7 +11,11 @@
 # the next version's staging removes no kbin directory a kernel on the partition uses and
 # removes the others; a fallback (BootNext used, the old kernel runs) is recorded as failed
 # and the trial cancelled; not enough space refuses before anything is written; a stick
-# (\hydra\live) or no EFI partition stages nothing. Ends with ESP-TEST OK.
+# (\hydra\live) or no EFI partition stages nothing. Review 1: a staged kernel 2 keeps its
+# boot files when kernel 3's staging stops half way (B1); an APT run that stages another
+# kernel during the boot step's settle time stops the promotion (B2); a trial whose stamp
+# the old kernel's boot sees is a failure, not an adoption (B3); setup's fingerprint check
+# fails closed (P1). Ends with ESP-TEST OK.
 set -u
 DEBS=$1
 T=$(mktemp -d /tmp/w28u-esp.XXXXXX); trap 'rm -rf "$T"' EXIT
@@ -23,6 +27,8 @@ V1=$(ls "$DEBS"/hydra-kernel_*_amd64.deb | sort -V | head -1); V2=$(ls "$DEBS"/h
 TOOLS=$(ls "$DEBS"/hydra-tools_*_all.deb | sort -V | tail -1)
 R=$T/root; mkdir -p "$R/run/hydra" "$R/k1" "$R/k2"
 dpkg-deb -x "$TOOLS" "$R"
+# (ESP_TEST_HU=FILE: another hydra-update, e.g. an older one, to see a check fail)
+[ -n "${ESP_TEST_HU:-}" ] && cp "$ESP_TEST_HU" "$R/usr/sbin/hydra-update"
 dpkg-deb -x "$V1" "$R/k1"; dpkg-deb -x "$V2" "$R/k2"
 K1=$R/k1/usr/lib/hydra/kernel; K2=$R/k2/usr/lib/hydra/kernel
 read -r ID1 VER1 < "$K1/STAMP"; read -r ID2 VER2 < "$K2/STAMP"
@@ -48,7 +54,8 @@ cat > "$T/hydra-trial" <<EOF
 #!/bin/bash
 echo "\$*" >> "$T/trial.calls"
 case \$1 in
-  install) k=\${@: -1}; mcopy -o -i "$I" "\$k" ::/EFI/hydra/trial.efi && echo "HYDRA-TRIAL INSTALLED" ;;
+  install) [ -n "\${FAIL_INSTALL:-}" ] && { echo "hydra-trial: install failed (FAIL_INSTALL, test)"; exit 1; }
+           k=\${@: -1}; mcopy -o -i "$I" "\$k" ::/EFI/hydra/trial.efi && echo "HYDRA-TRIAL INSTALLED" ;;
   promote) mcopy -n -i "$I" ::/EFI/hydra/hydra.efi "$T/g" && mcopy -o -i "$I" "$T/g" ::/EFI/hydra/previous.efi \
            && mcopy -n -i "$I" ::/EFI/hydra/trial.efi "$T/t" && mcopy -o -i "$I" "$T/t" ::/EFI/hydra/hydra.efi \
            && mcopy -o -i "$I" "$T/t" ::/EFI/BOOT/BOOTX64.EFI && echo "HYDRA-TRIAL PROMOTED" ;;
@@ -57,6 +64,8 @@ case \$1 in
 esac
 EOF
 chmod +x "$T/hydra-trial"
+# (the trial entry 0004 with BootNext on it, unless a step says otherwise)
+export HYDRA_UPDATE_TEST_EFIBOOT="0004 0004"
 export HYDRA_UPDATE_ROOT=$R HYDRA_UPDATE_TEST_ESP=$I HYDRA_TRIAL=$T/hydra-trial HYDRA_UPDATE_NO_DAILY=1 HYDRA_UPDATE_TEST_SETTLE=6
 HU="python3 $R/usr/sbin/hydra-update"
 st() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$R/var/lib/hydra-update/state.json" "$1"; }
@@ -138,4 +147,76 @@ $HU kernel-stage "$K2" > "$T/s3" 2>&1 && fail "staged without space"
 grep -q "MiB free" "$T/s3" || fail "no space message: $(cat "$T/s3")"
 mdir -b -i "$I" ::/hydra/kbin/$ID2 >/dev/null 2>&1 && fail "kbin written without space"
 ok "not enough space: refused before writing ($(tail -1 "$T/s3"))"
+mdel -i "$I" ::/fill.bin
+
+# Kernel 3: kernel 1's code, another version, the same boot files
+K3=$R/k3/usr/lib/hydra/kernel; mkdir -p "$K3/bin"; cp "$K2"/bin/* "$K3/bin/"
+python3 "$R/usr/share/hydra/tools/updater/kstamp.py" stamp "$T/old.efi" "$K3/hydra.efi" 0.29.0 "$K3/bin" > "$K3/STAMP" || fail "kernel 3"
+read -r ID3 VER3 < "$K3/STAMP"; echo "kernel 3: $ID3 $VER3"
+calls() { grep -c "^$1" "$T/trial.calls"; }
+
+# 6. B1: kernel 2 staged, then kernel 3's staging stops after the clean-up (hydra-trial
+# install fails): kernel 2 stays staged with all of its boot files
+boot_as 0 "$ID1" 0
+$HU kernel-stage "$K2" | tail -1 | grep -q "STAGED $VER2" || fail "kernel 2 not staged again"
+FAIL_INSTALL=1 $HU kernel-stage "$K3" > "$T/s4" 2>&1 && fail "kernel 3 staged although hydra-trial install failed"
+[ "$(st 's["pending"]["id"]')" = "$ID2" ] || fail "B1: the pending kernel changed: $(st 's["pending"]')"
+kbin_ok "$ID2" "$K2" || fail "B1: kernel 2's boot files went while it is still staged"
+mcopy -n -i "$I" ::/EFI/hydra/trial.efi "$T/tr" && cmp -s "$T/tr" "$K2/hydra.efi" || fail "B1: trial.efi is not kernel 2"
+$HU status | grep -q "NOT STAGED: kernel $VER3" || fail "P5: the failed staging is not in the status"
+grep -q "stage-failed kernel $VER3" "$R/var/lib/hydra-update/state.json" || fail "P5: no stage-failed event"
+ok "B1: kernel 3's staging stopped half way: kernel 2 still staged, its trial.efi and boot files whole; the failure in the status (P5)"
+$HU kernel-stage "$K3" | tail -1 | grep -q "STAGED $VER3" || fail "kernel 3 not staged"
+[ "$(st 's["pending"]["id"]')" = "$ID3" ] && kbin_ok "$ID3" "$K3" || fail "kernel 3's staging"
+$HU status | grep -q "NOT STAGED" && fail "the stage error stayed after a good staging"
+ok "kernel 3 staged after that"
+
+# 7. B2: the trial boot of kernel 3 is up; during its settle time an APT run stages kernel 2:
+# no promotion, kernel 2 stays staged with its boot files
+boot_as 1 "$ID3" 1
+np=$(calls promote)
+HYDRA_UPDATE_TEST_SETTLE=12 $HU boot & BP=$!
+sleep 5
+$HU kernel-stage "$K2" > "$T/s5" 2>&1; tail -1 "$T/s5" | grep -q "STAGED $VER2" || fail "B2: kernel 2 not staged during the settle time: $(cat "$T/s5")"
+wait $BP
+[ "$(calls promote)" = "$np" ] || fail "B2: kernel 3 was promoted although kernel 2 was staged meanwhile"
+grep -q "kernel $VER3 is no longer the staged kernel (now: $VER2 ($ID2)): not promoted" "$R/var/log/hydra-update.log" || fail "B2: no 'no longer the staged kernel' line"
+[ "$(st 's["pending"]["id"]')" = "$ID2" ] && [ "$(st 's["active"]["id"]')" = "$ID1" ] || fail "B2: state after: $(st 's["pending"], s["active"]')"
+kbin_ok "$ID2" "$K2" && kbin_ok "$ID1" "$K1" || fail "B2: boot files after"
+ok "B2: an APT run in the settle time: no promotion, kernel 2 staged, its boot files whole"
+
+# 8. B3: kernel 2's trial panics at once; the old kernel (hydra.efi = kernel 1) starts within
+# seconds and sees the trial's kernel-stamp (stale: written 20 s before this boot-image):
+# failed, not adopted; the same with a stamp as new as the boot-image
+boot_as 0 "$ID2" 0
+touch -d "@$(( $(date +%s) - 20 ))" "$R/run/hydra/kernel-stamp"
+HYDRA_UPDATE_TEST_EFIBOOT="0004 -" $HU boot
+[ "$(st 's["pending"]')" = None ] && [ "$(st 's["failed"][-1]["id"]')" = "$ID2" ] && [ "$(st 's["active"]["id"]')" = "$ID1" ] \
+    || fail "B3: the stale stamp: $(st 's["pending"], s["active"], s["failed"][-1]')"
+$HU kernel-stage "$K2" | tail -1 | grep -q "STAGED $VER2" || fail "kernel 2 not staged (B3 2)"
+boot_as 0 "$ID2" 0
+HYDRA_UPDATE_TEST_EFIBOOT="0004 -" $HU boot
+[ "$(st 's["pending"]')" = None ] && [ "$(st 's["active"]["id"]')" = "$ID1" ] || fail "B3: adopted a kernel that is not hydra.efi"
+ok "B3: the trial's stamp seen by the old kernel's boot: recorded as failed, never adopted"
+
+# 9. P1: setup's fingerprint check fails closed
+G=$T/gnupg; mkdir -m 700 "$G"
+for u in a b; do gpg --homedir "$G" --batch --passphrase '' --quick-gen-key "W28U esp-test $u <$u@test.invalid>" ed25519 sign never 2>/dev/null; done
+FA=$(gpg --homedir "$G" --with-colons --list-keys a@test.invalid | awk -F: '/^fpr/ {print $10; exit}')
+FB=$(gpg --homedir "$G" --with-colons --list-keys b@test.invalid | awk -F: '/^fpr/ {print $10; exit}')
+gpg --homedir "$G" --armor --export a@test.invalid > "$T/a.asc"; gpg --homedir "$G" --armor --export a@test.invalid b@test.invalid > "$T/ab.asc"
+gpgconf --homedir "$G" --kill gpg-agent 2>/dev/null || true
+KR=$R/etc/apt/keyrings/hydra-archive.asc
+rm -f "$KR" "$R/etc/apt/sources.list.d/hydra.sources"
+$HU setup http://repo.invalid/ "$T/a.asc" "$FB" > "$T/k1" 2>&1 && fail "P1: a key with another fingerprint was taken"
+grep -q "not $FB" "$T/k1" || fail "P1: no fingerprint message: $(cat "$T/k1")"
+$HU setup http://repo.invalid/ "$T/ab.asc" "$FA" > "$T/k2" 2>&1 && fail "P1: a file with two keys was taken"
+grep -q "holds 2 keys" "$T/k2" || fail "P1: no two-keys message: $(cat "$T/k2")"
+HYDRA_UPDATE_GPG=/nonexistent/gpg $HU setup http://repo.invalid/ "$T/a.asc" "$FA" > "$T/k3" 2>&1 && fail "P1: taken without gpg"
+grep -q "gpg could not read the key" "$T/k3" || fail "P1: no gpg message: $(cat "$T/k3")"
+$HU setup http://repo.invalid/ "$T/a.asc" "0000$FA" > /dev/null 2>&1 && fail "P1: a 44-digit fingerprint was taken"
+[ -e "$KR" ] || [ -e "$R/etc/apt/sources.list.d/hydra.sources" ] && fail "P1: a refused setup wrote the keyring or the source"
+$HU setup http://repo.invalid/ "$T/a.asc" "$FA" | grep -q "HYDRA-UPDATE SETUP OK" || fail "P1: the right key was refused"
+cmp -s "$KR" "$T/a.asc" && grep -q "^Signed-By: /etc/apt/keyrings/hydra-archive.asc" "$R/etc/apt/sources.list.d/hydra.sources" || fail "P1: keyring/source after setup"
+ok "P1: another fingerprint, two keys, no gpg, a bad fingerprint: refused, nothing written; the right key: set up"
 echo "ESP-TEST OK"

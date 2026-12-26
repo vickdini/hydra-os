@@ -27,6 +27,11 @@ def load(name, path):
 hu = load("hydra_update", os.path.join(UPD, "root", "usr", "sbin", "hydra-update"))
 ks = load("kstamp", os.path.join(UPD, "kstamp.py"))
 
+def put(path, data):
+    with open(path, "wb" if isinstance(data, bytes) else "w") as f:
+        f.write(data)
+
+
 KERNEL = b"MZ" + b"\0" * 1000 + ks.HEAD + b"\0" * 64 + b"tail" * 100
 
 
@@ -41,6 +46,24 @@ class Stamp(unittest.TestCase):
         o = KERNEL.index(ks.HEAD) + len(ks.HEAD)
         self.assertEqual(out[:o], KERNEL[:o])
         self.assertEqual(out[o + 64:], KERNEL[o + 64:])
+
+    def test_id_depends_on_the_boot_files(self):
+        # review 1 B9: same kernel and version, other boot files: another ID
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            put(os.path.join(t, "a.elf"), b"1")
+            put(os.path.join(t, "FILES.TXT"), b"a.elf\n")
+            d1 = ks.bin_digest(t)
+            self.assertEqual(d1, ks.bin_digest(t))
+            put(os.path.join(t, "a.elf"), b"2")
+            d2 = ks.bin_digest(t)
+        self.assertNotEqual(d1, d2)
+        a = ks.stamp(KERNEL, "0.28.1", d1)[1]
+        b = ks.stamp(KERNEL, "0.28.1", d2)[1]
+        self.assertNotEqual(a, b)
+        self.assertNotEqual(a, ks.stamp(KERNEL, "0.28.1")[1])
+        out, kid = ks.stamp(KERNEL, "0.28.1", d1)
+        self.assertEqual(hu.read_stamp(out), (kid, "0.28.1"))
 
     def test_id_depends_on_kernel_and_version(self):
         a = ks.stamp(KERNEL, "0.28.1")[1]
@@ -115,7 +138,65 @@ class BootAction(unittest.TestCase):
         self.assertEqual(self.act({"trial_boot": False, "running_id": "00000000", "trial_entry": None, "boot_next": None}), "canceled")
 
     def test_promoted_by_hand(self):
-        self.assertEqual(self.act({"trial_boot": False, "running_id": "11111111", "trial_entry": None}), "adopted")
+        self.assertEqual(self.act({"trial_boot": False, "running_id": "11111111", "default_id": "11111111", "trial_entry": None}), "adopted")
+
+    def test_stale_trial_stamp_is_no_adoption(self):
+        # review 1 B3: the trial panicked at once; the old kernel's boot sees the trial's
+        # kernel-stamp, but hydra.efi is still the old kernel: a failure, not an adoption
+        f = {"trial_boot": False, "running_id": "11111111", "default_id": None, "trial_entry": "0003", "boot_next": None}
+        self.assertEqual(self.act(f), "failed")
+        self.assertEqual(self.act(dict(f, default_id="00000000")), "failed")
+        self.assertEqual(self.act(dict(f, boot_next="0003")), "waiting")
+
+
+class RunningStamp(unittest.TestCase):
+    """review 1 B3: a kernel-stamp more than 2 s older than this boot's boot-image is an
+    earlier boot's (a trial that panicked at once, then the old kernel within 30 s)."""
+
+    def setUp(self):
+        import tempfile
+        self.t = tempfile.TemporaryDirectory()
+        self.old = hu.RUN
+        hu.RUN = self.t.name
+        put(os.path.join(self.t.name, "kernel-stamp"), "id=11111111\nversion=0.28.2\nbootbin=x\n")
+        put(os.path.join(self.t.name, "boot-image"), "x\n")
+
+    def tearDown(self):
+        hu.RUN = self.old
+        self.t.cleanup()
+
+    def at(self, stamp, image):
+        os.utime(os.path.join(self.t.name, "kernel-stamp"), (stamp, stamp))
+        os.utime(os.path.join(self.t.name, "boot-image"), (image, image))
+        return hu.running_stamp()
+
+    def test_threshold(self):
+        self.assertEqual(self.at(1000, 1000), ("11111111", "0.28.2"))
+        self.assertEqual(self.at(1000, 1001), ("11111111", "0.28.2"))
+        self.assertIsNone(self.at(1000, 1005))
+        self.assertIsNone(self.at(1000, 1025))  # the 30 s of before would have taken it
+
+
+class Pending(unittest.TestCase):
+    def test_same_pending(self):
+        a = {"id": "11111111", "sha256": "aa", "version": "1"}
+        self.assertTrue(hu.same_pending(a, dict(a, tried="t")))
+        self.assertFalse(hu.same_pending(a, dict(a, id="22222222")))
+        self.assertFalse(hu.same_pending(a, dict(a, sha256="bb")))
+        self.assertFalse(hu.same_pending(a, None))
+        self.assertTrue(hu.same_pending(None, None))
+
+
+class Pins(unittest.TestCase):
+    def test_rollback_pins(self):
+        t = hu.rollback_pins("", [("hydra-kernel", "0.28.3"), ("hydra-tools", "0.28.3")])
+        self.assertTrue(t.startswith("# hydra-update rollback"))
+        self.assertIn("Package: hydra-kernel\nPin: version 0.28.3\nPin-Priority: -1", t)
+        self.assertEqual(t.count("Pin-Priority: -1"), 2)
+        t2 = hu.rollback_pins(t, [("hydra-kernel", "0.28.3"), ("hydra-kernel", "0.28.4")])
+        self.assertEqual(t2.count("Pin-Priority: -1"), 3)
+        self.assertEqual(t2.count("# hydra-update rollback"), 1)
+        self.assertEqual(hu.rollback_pins(t2, [("hydra-kernel", "0.28.4")]), t2)
 
 
 class Gc(unittest.TestCase):
@@ -127,9 +208,10 @@ class Gc(unittest.TestCase):
 
 class Space(unittest.TestCase):
     def test_clusters_and_room(self):
-        self.assertEqual(hu.space_needed([1], 1, True), 32768 + (2 << 20))
-        self.assertEqual(hu.space_needed([1, 32768, 32769], 1, False), 32768 + (2 << 20) + 32768 * 4 + 32768)
-        self.assertGreater(hu.space_needed([1 << 20] * 260, 14 << 20, False), 274 << 20)
+        # the kernel three times: trial.efi, previous.efi and a .NEW at the promotion (B5)
+        self.assertEqual(hu.space_needed([1], 1, True), 3 * 32768 + (2 << 20))
+        self.assertEqual(hu.space_needed([1, 32768, 32769], 1, False), 3 * 32768 + (2 << 20) + 32768 * 4 + 32768)
+        self.assertGreater(hu.space_needed([1 << 20] * 260, 14 << 20, False), (260 + 42) << 20)
 
 
 class History(unittest.TestCase):
@@ -191,6 +273,13 @@ class Notices(unittest.TestCase):
         av2 = dict(av, packages=av["packages"] + [{"name": "c"}], count=4)
         self.assertEqual([t for _, t, _ in hu.notices(st, av2, seen)], ["Updates available"])
         self.assertEqual(hu.notices({}, {"count": 0}, {}), [])
+
+    def test_stage_and_refresh_failures_are_shown(self):
+        # review 1 P5
+        st = {"events": [{"when": "t1", "what": "stage-failed kernel 0.28.4 was not staged: no room"},
+                         {"when": "t2", "what": "refresh-failed 30-docker.sh failed (/var/log/hydra-update.log)."}]}
+        titles = [t for _, t, _ in hu.notices(st, None, {})]
+        self.assertEqual(titles, ["Hydra kernel update could not be prepared", "Hydra update: a feature's files were not refreshed"])
 
 
 if __name__ == "__main__":
