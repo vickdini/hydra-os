@@ -129,6 +129,14 @@ bootdocker.sh`, which prints each containerd's parent, unit and mount namespace.
 - containerd.service is masked (`/etc/systemd/system/containerd.service -> /dev/null`). The
   drop-in stays in case someone unmasks it. Hydra's manager skips a masked unit that another
   unit pulls in.
+- VM, the same broken state with the fix (drop-in and mask removed after installing it):
+  at the next boot hydra-docker-start found containerd.service's containerd and stopped it
+  (`start.log: another containerd 197 (parent 192 hydra-systemd-u, mount namespace
+  mnt:[4026531841], 0::/system.slice/containerd.service ): stopped`). Its own containerd was
+  `up after 1 s (socket ready)` on `/run/hydra-docker/containerd.sock`, and Docker worked: 3/3
+  hello-world, busybox. The manager restarts the stopped containerd (`activating`, harmless:
+  it waits for the database lock and nobody uses its socket). bootdocker.sh still says FAIL
+  then (`containerd-count=2 containerd-outside`) because the mask is what keeps it away.
 - Test: `tests/containers/bootdocker.sh` (boot-time check, also for the NUC) and
   `vm-bootdocker.sh` (two real boots, `PRE=` for a command in the first one). Last line
   `BOOTDOCKER PASS` or `BOOTDOCKER FAIL: why`.

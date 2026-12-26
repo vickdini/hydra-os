@@ -199,6 +199,8 @@ pub mod linux {
         pub fn flush() {
             rec!("linux::admin::flush");
         }
+        /// *stub* (w28-f: SYS_WRITE of a service also logs here)
+        pub fn klog(_args: core::fmt::Arguments) {}
     }
     /// *stub* User memory copies: with no address space, user pointers are host pointers.
     pub mod vfs {

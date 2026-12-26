@@ -39,14 +39,14 @@ fn syslog_reads_clears_and_sizes_the_ring() {
     fake::CAPS.set(Some(CAP_SYSLOG));
     // Clear everything earlier tests logged, then log two lines
     assert_eq!(syslog(5, &mut buf), 0);
-    let mut drain = vec![0u8; 70_000];
+    let mut drain = vec![0u8; 270_000];
     if syslog(9, &mut drain) > 0 {
         let _ = syslog(2, &mut drain);
     }
     fake::TICKS.set(2_500); // 2.5 s
     admin::klog(format_args!("first line\nsecond "));
     admin::klog(format_args!("line\n"));
-    assert_eq!(syslog(10, &mut buf), 65536);
+    assert_eq!(syslog(10, &mut buf), 262144); // (w28-f: 256 KiB)
     assert_eq!(syslog(9, &mut buf), 29 + 30, "unread bytes, prefixes included");
     // Read all (does not consume)
     let n = syslog(3, &mut buf) as usize;
@@ -83,7 +83,7 @@ fn syslog_reads_clears_and_sizes_the_ring() {
     assert_eq!(syslog(11, &mut buf), -22);
     // CAP_SYS_ADMIN works too
     fake::CAPS.set(Some(CAP_SYS_ADMIN));
-    assert_eq!(syslog(10, &mut buf), 65536);
+    assert_eq!(syslog(10, &mut buf), 262144); // (w28-f: 256 KiB)
     // A bad user buffer
     admin::klog(format_args!("x\n"));
     assert_eq!(admin::dispatch(103, [3, 0, 0, 0, 0, 0]), -22);
@@ -121,7 +121,7 @@ fn the_ring_wraps_and_kmsg_reports_lost_records() {
     assert_eq!(k.read(&mut buf[..5]), -22);
     // Overwrite the whole ring: the reader lost records (EPIPE once), then goes on
     let line = "x".repeat(1000);
-    for _ in 0..80 {
+    for _ in 0..300 { // (w28-f: the ring is 256 KiB)
         admin::klog(format_args!("{line}\n"));
     }
     assert_eq!(k.read(&mut buf), -32);
