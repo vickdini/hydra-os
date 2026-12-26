@@ -184,27 +184,138 @@ if [ "${HYDRA_DOCKER_INNER:-}" != 1 ]; then
     HYDRA_DOCKER_INNER=1 exec unshare -m --propagation private /bin/sh "$0" "$@"
 fi
 unset HYDRA_DOCKER_INNER
-sock=/run/containerd/containerd.sock
+# (w28-f: the socket is this start's own, not /run/containerd/containerd.sock, so a containerd
+# started some other way (containerd.service without Hydra's drop-in, by hand) in another
+# mount namespace cannot take dockerd's connection over)
+sock=/run/hydra-docker/containerd.sock
 pidf=/run/hydra-docker/containerd.pid
+log=/var/log/hydra-docker/start.log
 mkdir -p /run/hydra-docker /var/log/hydra-docker
-# (a containerd of an earlier start lives in that start's mount namespace: it goes first)
-# (only if that number is still a containerd: it may have been given to another program)
+me=$(readlink /proc/self/ns/mnt)
+say() { echo "$(date '+%F %T') $*" >>$log; }
+say "start: mount namespace $me, dockerd args: $*"
+# (w28-f review 1: one start at a time (the lock is not passed on to the daemons), and none
+# at all while Docker runs: on the NUC (2026-12-26) a start by hand next to the boot's
+# dockerd replaced its containerd by one in a new mount namespace; the running dockerd then
+# reached that one and every container's rootfs was empty: "exec: /hello: no such file")
+exec 9>/run/hydra-docker/start.lock
+if ! flock -w 60 9; then
+    say "start refused: another start holds /run/hydra-docker/start.lock"
+    echo "hydra-docker-start: another start is running" >&2
+    exit 1
+fi
+comm() { cat /proc/$1/comm 2>/dev/null; }
+# (review 2: processes of another PID namespace (a container's: Docker in Docker, a kind
+# node) are not this machine's daemons: never counted, never stopped)
+myns=$(readlink /proc/self/ns/pid)
+here() { for q in "$@"; do [ "$(readlink /proc/$q/ns/pid 2>/dev/null)" = "$myns" ] && echo "$q"; done; }
+running() {
+    dp=$(cat /run/docker.pid 2>/dev/null)
+    if [ -n "$dp" ] && [ "$(comm "$dp")" = dockerd ]; then
+        echo "dockerd $dp (/run/docker.pid)"
+        return 0
+    fi
+    for d in $(here $(pgrep -x -u 0 dockerd)); do
+        echo "dockerd $d"
+        return 0
+    done
+    # (a containerd of this script whose start or dockerd is still there: a start between
+    # this script's exec and dockerd's pid file)
+    old=$(cat $pidf 2>/dev/null)
+    if [ -n "$old" ] && [ "$(comm "$old")" = containerd ]; then
+        pp=$(awk '{print $4}' /proc/$old/stat 2>/dev/null)
+        case "$(comm "$pp")" in dockerd | sh | hydra-docker-s*)
+            echo "containerd $old (with its $(comm "$pp") $pp)"
+            return 0
+            ;;
+        esac
+    fi
+    return 1
+}
+if who=$(running); then
+    say "start refused: Docker runs already ($who): nothing touched"
+    echo "hydra-docker-start: Docker runs already ($who): stop docker.service first" >&2
+    exit 1
+fi
+# (a containerd of an earlier start whose dockerd is gone: it goes first)
 old=$(cat $pidf 2>/dev/null)
-if [ -n "$old" ] && [ "$(cat /proc/$old/comm 2>/dev/null)" = containerd ]; then
-    kill "$old"
+stop() {
+    kill "$1" 2>/dev/null
     i=0
-    while kill -0 "$old" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
-    kill -9 "$old" 2>/dev/null
+    while kill -0 "$1" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+    kill -9 "$1" 2>/dev/null
+}
+if [ -n "$old" ] && [ "$(comm "$old")" = containerd ]; then
+    say "containerd $old of an earlier start: stopped"
+    stop "$old"
+fi
+# (w28-f: Docker's other containerd, containerd.service's (outside this namespace it cannot
+# mount anything, and it holds the database lock of the same root), goes too; review 1: only
+# that one: a containerd with its own address, root or configuration (k3s, a user's, kind)
+# is left alone)
+for p in $(pgrep -x containerd); do
+    if [ -z "$(here $p)" ]; then
+        say "another containerd $p: in another PID namespace (a container's), left alone"
+        continue
+    fi
+    pp=$(awk '{print $4}' /proc/$p/stat 2>/dev/null)
+    cg=$(tr '\n' ' ' </proc/$p/cgroup 2>/dev/null)
+    args=$(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)
+    what="containerd $p (parent $pp $(comm "$pp"), mount namespace $(readlink /proc/$p/ns/mnt), $cg, $args)"
+    case "$cg $args" in
+    *containerd.service* | *docker.service* | */run/hydra-docker/*) mine=1 ;;
+    *" --address"* | *" -a "* | *" --root"* | *" --config"* | *" -c "* | *" --state"*) mine=0 ;;
+    *) mine=1 ;;
+    esac
+    if [ $mine = 1 ]; then
+        say "another $what: stopped"
+        stop "$p"
+    else
+        say "another $what: not Docker's, left alone"
+    fi
+done
+# (w28-f: /run outlives a reboot on Hydra (it is the pool's directory, not a tmpfs): the
+# runtime state of the last boot's daemons and containers (task and shim directories,
+# sandboxes, docker.pid) is still there and names processes that are gone. With no dockerd
+# and no shim running, it is stale: it goes. docker.sock stays: it is docker.socket's
+# listening socket. Review 1: /run/runc is not Docker's (rootful podman's runc): it stays.
+# Review 2: /run/containerd stays while a containerd (one left alone above) lives: its
+# socket and state may be there.)
+if [ -z "$(here $(pgrep -x dockerd))" ] && [ -z "$(here $(pgrep containerd-shim))" ]; then
+    stale=""
+    keep=""
+    for p in $(here $(pgrep -x containerd)); do kill -0 "$p" 2>/dev/null && keep=1; done
+    for d in /run/containerd /run/docker /run/docker.pid; do
+        [ "$d" = /run/containerd ] && [ -n "$keep" ] && continue
+        [ -e $d ] && stale="$stale $d"
+    done
+    if [ -n "$stale" ]; then
+        say "stale runtime state of an earlier boot removed:$stale"
+        rm -rf $stale
+    fi
 fi
 rm -f $sock
 # (w27-f: neither daemon reads the caller's stdin: started from an ssh heredoc it swallowed the
 # rest of the script)
-env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES containerd </dev/null >/var/log/hydra-docker/containerd.log 2>&1 &
+env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES containerd --address $sock </dev/null >/var/log/hydra-docker/containerd.log 2>&1 9>&- &
 echo $! >$pidf
 i=0
 while [ ! -S $sock ] && [ $i -lt 120 ]; do sleep 0.25; i=$((i + 1)); done
-[ $# -gt 0 ] || set -- --containerd=$sock
-exec dockerd "$@" </dev/null
+say "containerd $(cat $pidf) up after $((i / 4)) s ($([ -S $sock ] && echo socket ready || echo NO SOCKET))"
+# (review 1: ctr and nerdctl look at the usual address: a link to this one when it is free)
+if [ ! -e /run/containerd/containerd.sock ] && [ ! -L /run/containerd/containerd.sock ]; then
+    mkdir -p /run/containerd && ln -s $sock /run/containerd/containerd.sock
+fi
+# (the socket given in the unit is replaced by this start's own)
+n=$#
+while [ $n -gt 0 ]; do
+    a=$1
+    shift
+    case $a in --containerd=*) ;; *) set -- "$@" "$a" ;; esac
+    n=$((n - 1))
+done
+set -- "$@" --containerd=$sock
+exec dockerd "$@" </dev/null 9>&-
 HYDRA_DOCKER_START
     chmod 755 /usr/local/sbin/hydra-docker-start
     [ -f /etc/docker/daemon.json ] ||
@@ -213,7 +324,7 @@ HYDRA_DOCKER_START
 # Hydra (w26-k): containerd and dockerd in one private mount namespace
 [Service]
 ExecStart=
-ExecStart=/usr/local/sbin/hydra-docker-start -H fd:// --containerd=/run/containerd/containerd.sock
+ExecStart=/usr/local/sbin/hydra-docker-start -H fd://
 EOT
     # (containerd.service would start a containerd in the first mount namespace, whose mounts
     # are refused: docker.service starts the one dockerd uses)
@@ -227,6 +338,10 @@ ExecStartPre=
 ExecStart=
 ExecStart=/bin/true
 EOT
+    # (w28-f: not masked: docker.service then stopped at once after its start (VM,
+    # docs/nuc-fixes-w28.md 2); the drop-in keeps containerd.service an "active" no-op.
+    # A mask left by a w28-f test build goes)
+    [ "$(readlink /etc/systemd/system/containerd.service 2>/dev/null)" = /dev/null ] && rm -f /etc/systemd/system/containerd.service
     say "docker: hydra-docker-start, unit drop-ins and /etc/docker/daemon.json written"
 }
 case " $want " in *" docker.io "*) docker_setup || fail "docker setup" ;; esac

@@ -761,6 +761,15 @@ fn dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::FpuState) {
                 0
             } else {
                 let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+                // w28-f: a Hydra service's or driver's output lines go into the kernel log
+                // too (`dmesg` on the Linux side, as Linux drivers' lines do): the NUC's
+                // hydra-sleep-test found no `[intel-gpu]` line there (they reached only the
+                // console and the boot log)
+                if fd <= 2 && crate::task::current_service().is_some() {
+                    if let Ok(text) = core::str::from_utf8(slice) {
+                        crate::compat::linux::admin::klog(format_args!("{}", text));
+                    }
+                }
                 crate::task::with_current_fds_mut(|fds| {
                     if let Some(desc) = fds.get_mut(fd) {
                         match desc.write(slice) {

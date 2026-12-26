@@ -1623,6 +1623,24 @@ pub fn supervisor_tick() {
         };
         if hung {
             crate::kprintln!("[supervisor] service on endpoint {:#x} (process {}) stopped answering", endpoint, id.0);
+            // w28-f (review 1): the tasks' states before the restart (the first 3 times per
+            // boot; the timer tick writes the dump, as for the keyboard's request, only when no
+            // heap lock is held), so a service hung in a call without a deadline of its own
+            // shows where it waits
+            static HUNG_DUMPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if HUNG_DUMPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 3 {
+                crate::kprintln!("[supervisor] the tasks before the restart of endpoint {:#x}:", endpoint);
+                crate::arch::keyboard::TASK_DUMP_REQUESTED.store(true, core::sync::atomic::Ordering::Relaxed);
+                for _ in 0..20 {
+                    if !crate::arch::keyboard::TASK_DUMP_REQUESTED.load(core::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    crate::task::sleep_ms(10);
+                }
+                // (not written in time: dropped, so no dump comes later at random)
+                crate::arch::keyboard::TASK_DUMP_REQUESTED.store(false, core::sync::atomic::Ordering::Relaxed);
+                crate::task::sleep_ms(10);
+            }
             let restarted = SUPERVISOR.lock().reincarnate(idx);
             if let Ok(id) = restarted {
                 await_registration(endpoint, id);

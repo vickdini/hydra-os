@@ -648,6 +648,9 @@ pub struct SleepOptions {
     /// did not come back: every time (the restart path's test) or the first time only (the
     /// re-init path's).
     pub display_fail: DisplayFail,
+    /// w28-f (`rxdead=NAME`): network driver NAME leaves its receive path dead after the
+    /// wake (the e1000 driver shuts its receive filter: its watchdog's test).
+    pub rx_dead: Option<alloc::string::String>,
     /// Words not understood.
     pub unknown: u32,
 }
@@ -661,6 +664,8 @@ impl SleepOptions {
                 o.fail = Some(alloc::string::String::from_utf8_lossy(&w[5..]).into_owned());
             } else if starts_with_nocase(w, b"flushfail=") && w.len() > 10 {
                 o.flush_fail = Some(alloc::string::String::from_utf8_lossy(&w[10..]).into_owned());
+            } else if starts_with_nocase(w, b"rxdead=") && w.len() > 7 {
+                o.rx_dead = Some(alloc::string::String::from_utf8_lossy(&w[7..]).into_owned()); // w28-f
             } else if w.eq_ignore_ascii_case(b"unlocked") {
                 o.unlocked = true;
             } else if starts_with_nocase(w, b"slowsuspend=") && w.len() > 12 {
@@ -700,12 +705,15 @@ impl SleepOptions {
 }
 
 /// The test code a driver's `MSG_POWER_SUSPEND` carries (`args[0]`): 0 suspend, 1 refuse
-/// (`fail=`), 2 the cache flush fails (`flushfail=`: the disk drivers answer the error).
+/// (`fail=`), 2 the cache flush fails (`flushfail=`: the disk drivers answer the error),
+/// 3 the receive path is left dead after the wake (`rxdead=`, w28-f: the e1000 driver).
 pub fn suspend_test_code(o: &SleepOptions, name: &str) -> u64 {
     if o.fail.as_deref() == Some(name) {
         1
     } else if o.flush_fail.as_deref() == Some(name) {
         2
+    } else if o.rx_dead.as_deref() == Some(name) {
+        3
     } else {
         0
     }

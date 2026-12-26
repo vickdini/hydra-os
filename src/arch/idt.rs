@@ -1307,7 +1307,9 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
                 crate::task::TICK_DEFERRED.store(1, Ordering::Relaxed);
             }
             kernel_watchdog(ctx, at_preempt_point);
-            if crate::arch::keyboard::TASK_DUMP_REQUESTED.load(Ordering::Relaxed) && crate::task::is_active() {
+            // (w28-f: only when no heap lock is held: the dump allocates, and a lock held by
+            // the code this tick interrupted would never come free; tried again next tick)
+            if crate::arch::keyboard::TASK_DUMP_REQUESTED.load(Ordering::Relaxed) && crate::task::is_active() && crate::memory::heap::unlocked_now() {
                 if let Some(sched) = crate::task::SCHEDULER.try_lock() {
                     crate::arch::keyboard::TASK_DUMP_REQUESTED.store(false, Ordering::Relaxed);
                     sched.dump_tasks();

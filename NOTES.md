@@ -1629,3 +1629,72 @@ usbfs for every USB device, isochronous transfers, USB audio as ALSA card 1
   (`card1_thread`, `WAITERS1`): the main thread makes no USB call; DISCONNECTED kept until
   close (`Engine::drain_result`); `present()` checks vendor/product and our claim;
   `esp/bin/usbfs.elf` adds `reapblock`. host-w28-s 37 tests, host-w8-s pcm 23.
+## w28-f
+
+Wave 28 group 28-F: the NUC's session of 2026-12-26 (f8bd66a6): the wired network dead after
+an S3 wake, Docker broken after a boot, a parent never woken after its child's SIGKILL, and
+small items. Root causes and evidence: `docs/nuc-fixes-w28.md`.
+
+Shared-file changes (small):
+- `src/ipc/protocol.rs`: MSG_POWER_SUSPEND doc only (args[0] 3 = the `rxdead=` test; the
+  network drivers answer requests at once while the machine is suspending). No new numbers.
+- `src/arch/sleep.rs`: POWER_OP_WAIT logs (8 times at most) a task that waits for the wake
+  inside a hand-off call (`[sleep] task N (endpoint E) waits for the wake inside a hand-off
+  call ...`).
+- `src/arch/acpi_s5.rs`: suspend word `rxdead=NAME` (`SleepOptions::rx_dead`, test code 3).
+- `src/arch/syscall.rs`: SYS_WRITE of a service (driver/server) to fd 0-2 also goes to the
+  kernel log ring (`admin::klog`), so `dmesg` shows `[intel-gpu]`, `[e1000-driver]`, ...
+  lines (item 5). `src/compat/linux/admin.rs`: KLOG_SIZE 64 KiB -> 256 KiB.
+- `userland/drivers/hydra-rt/src/sys.rs`: `power_wait_serving(endpoint, reply_label, name)`:
+  a suspended driver's wait for the wake that answers requests (EAGAIN) instead of sleeping
+  on them; used by wifi-rtw88, bt-hci and usbnet-driver after their suspend reply.
+- `userland/drivers/net-server/src/nic.rs` (28-V also edits net-server): no link polls and
+  no refresh calls to drivers while the machine is suspending (`suspending()`).
+- e1000-driver: answers requests during suspending without waiting (RECEIVE empty, GET_MAC,
+  others EAGAIN), receive-path watchdog `rxwatch.rs` (re-init, PHY power cycle on PCH, back-
+  off 30 s/2 min/10 min/30 min), `rx_state()` register dump, `rxdead` test hook.
+- intel-gpu: no DDI E on Haswell ULT/ULX (pci id 0x0Axx) or with SFUSE_STRAP bit 6 (CRT fused off): port E's
+  buffer translation is not written on wake (`resume::ddi_e_present`, `Snapshot::no_ddi_e`).
+- `tools/services/install-services.sh` docker: hydra-docker-start uses its own containerd
+  socket `/run/hydra-docker/containerd.sock`, stops any other containerd (logged in
+  `/var/log/hydra-docker/start.log`), the unit's `--containerd=` is replaced;
+  containerd.service keeps its drop-in (a mask made the manager stop docker.service in the
+  VM). Re-run `install-services.sh docker` on the NUC (`tools/remote/w28f-nuc-install.sh`).
+- Tests: `tests/linux/killwait_test.c` (new test ELF `killwait.elf`, build on Ubuntu 20.04:
+  `gcc -O1 -w -o killwait.elf killwait_test.c -lutil`; copy into esp/bin at merge;
+  `scratch/run_suite.py` gets `killwait`), `tests/linux/ptyjob_test.c` sudo case picks the
+  first uid 1000+ user (else `nobody`, else skipped; rebuilt `ptyjob.elf`),
+  `tests/containers/bootdocker.sh` + `vm-bootdocker.sh`, `tests/sleep/vm-sleep.sh` modes
+  `w28net` and `w28kill`, host crate `tests/host-w28-f`, a test in `tests/host-w27-a`.
+- Review round 1:
+  - `userland/drivers/hydra-rt/src/lib.rs`: `Server::serve_after` + `SERVE_AFTER` label (a
+    call of the handler after each reply, for work that must not delay the caller);
+    e1000-driver uses it: the watchdog's re-init runs after the reply. Re-inits: tries 2-3
+    with the PHY power cycle (under the PHY semaphore, logged done/blocked), gaps 30 s,
+    2 min, 10 min, 30 min, 30 min, then it gives up until a frame comes in.
+  - `userland/drivers/net-server/src/main.rs` (+ `iface.rs` `mac()`): the wake probe: for
+    2 min after each wake an ARP request for the default gateway once a second on the wired
+    card, until it receives a frame (an idle machine sends nothing the watchdog could
+    judge).
+  - `src/task/supervisor.rs`: before restarting a service that stopped answering, the task
+    dump (first 3 times per boot, via `keyboard::TASK_DUMP_REQUESTED`).
+  - `src/compat/linux/admin.rs`: the klog's line-start flag is `mid_line` (false at boot,
+    correct for an all-zero static); `Klog::copy` copies in two slices.
+  - intel-gpu: SFUSE_STRAP bit 6 (not 7) for the CRT fuse.
+  - hydra-docker-start: flock on `/run/hydra-docker/start.lock`; refuses (rc 1, nothing
+    touched) while a dockerd or its containerd runs; stops only Docker's containerds (others
+    are logged and left alone); `/run/runc` no longer removed; links
+    `/run/containerd/containerd.sock` to its socket when free.
+  - Tests: killwait fails a wakeup seen >1.5 s late and has SIG_DFL variants (rebuilt
+    `killwait.elf`); bootdocker.sh dumps diagnostics on FAIL; vm-bootdocker.sh exits 1 on a
+    FAIL boot and takes `PRE_FILE=`; vm-sleep `w28net` (b) is idle now.
+- Review round 2:
+  - `src/memory/heap.rs`: `heap::unlocked_now()` (no size-class or linked-list heap lock
+    held); `src/arch/idt.rs`: the timer tick's task dump (keyboard or supervisor request)
+    runs only then (it allocates; a lock held by the interrupted code never comes free).
+  - net-server wake probe: 1/s for 2 min, then every 4 s up to 90 min (until a frame).
+  - e1000: the watchdog's register dump is logged after the reply too.
+  - hydra-docker-start: processes in other PID namespaces are skipped; `/run/containerd`
+    is kept while a containerd lives.
+  - killwait: wait4-dfl/any-dfl in normal runs and in `hold` (24 cases); rebuilt
+    `killwait.elf`.

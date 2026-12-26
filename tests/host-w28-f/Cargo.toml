@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w28_f"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 28-F's host unit tests: the e1000 driver's receive-path watchdog (rxwatch.rs) and the rxdead= test word of the sleep path (arch/acpi_s5.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

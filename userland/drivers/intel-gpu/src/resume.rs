@@ -136,6 +136,23 @@ pub struct Snapshot {
     /// Read from the firmware's running picture (false: a driver started after S3, or
     /// without the firmware's pipeline; the defaults are used for the buffers).
     pub from_firmware: bool,
+    /// w28-f: the GPU has no DDI E (Haswell ULT/ULX, or the CRT fused off): port E's
+    /// buffer translation is not written (it does not keep values there: a false
+    /// "READ BACK WRONG" on every wake before).
+    pub no_ddi_e: bool,
+}
+
+/// SFUSE_STRAP: the CRT (DDI E) is fused off (bit 6; bit 7 is the whole display).
+pub const SFUSE_CRT_DISABLED: u32 = 1 << 6;
+
+/// w28-f: whether DDI E (the CRT/FDI port) exists: not on Haswell ULT/ULX (device ids
+/// 0x0Axx, e.g. the NUC's HD 5000 0x0A26) and not with the CRT fused off. `pci_id` 0 =
+/// unknown (then only the fuse decides).
+pub fn ddi_e_present(pci_id: u16, sfuse_strap: u32) -> bool {
+    if pci_id & 0xFF00 == 0x0A00 {
+        return false;
+    }
+    sfuse_strap & SFUSE_CRT_DISABLED == 0
 }
 
 /// Reads the firmware's set-up (`from_firmware`: the firmware's picture is on the screen).
@@ -150,7 +167,7 @@ pub fn snapshot(hw: &mut dyn Hw, from_firmware: bool) -> Snapshot {
             t
         })
         .collect();
-    Snapshot { keep, buf_trans, lcpll: hw.mmio_r32(LCPLL_CTL), from_firmware }
+    Snapshot { keep, buf_trans, lcpll: hw.mmio_r32(LCPLL_CTL), from_firmware, no_ddi_e: false }
 }
 
 /// Which step of the bring-up failed.
@@ -333,6 +350,10 @@ pub fn buf_trans(hw: &mut dyn Hw, snap: &Snapshot, port: usize, log: &mut Vec<St
     let mut what = Vec::new();
     let mut ok = true;
     for p in 1..5usize {
+        if p == 4 && snap.no_ddi_e && port != 4 {
+            what.push(String::from("E absent (no DDI E on this GPU: not written)"));
+            continue;
+        }
         let saved = snap.buf_trans.get(p).copied().filter(|t| snap.from_firmware && t.iter().any(|v| *v != 0));
         let table = saved.unwrap_or(DEFAULT_BUF_TRANS);
         let mut wrote = 0;

@@ -347,6 +347,45 @@ pub fn power_wait() {
     unsafe { syscall3(crate::protocol::SYS_POWER, crate::protocol::POWER_OP_WAIT, 0, 0) };
 }
 
+/// w28-f: for a driver that answered its suspend with 0 and does no work until the machine
+/// is back (the USB function drivers, which the kernel starts afresh after the wake):
+/// waits while the phase is suspending, answering every request on `endpoint` at once
+/// meanwhile instead of leaving it unread: `MSG_NET_*` requests (net-server's) get
+/// `MSG_NET_REPLY [-EAGAIN]`, the others `reply_label [-EAGAIN]`, sleep messages their usual
+/// answer, the supervisor's ping its pong. (Before, such a driver sat in [`power_wait`] and
+/// each caller waited out its deadline: net-server's status poll of `wlan0` on the NUC,
+/// 2026-12-26, while linux-server waited on net-server inside a hand-off.)
+pub fn power_wait_serving(endpoint: u32, reply_label: u32, name: &str) {
+    let mut answered = 0u64;
+    let start = uptime_ticks();
+    loop {
+        let (phase, _) = power_state();
+        if phase != crate::protocol::POWER_PHASE_SUSPENDING || uptime_ticks() > start + 12_000 {
+            break;
+        }
+        match svc_recv_notify(endpoint, 5) {
+            Ok((0, _)) => {}
+            Ok((id, m)) => {
+                let label = m.label as u32;
+                let r = if let Some(r) = power_reply(&m, name) {
+                    r
+                } else if label == crate::protocol::MSG_SUPERVISOR_PING {
+                    Message::new(crate::protocol::MSG_SUPERVISOR_PONG as u64, [m.args[0], 1, 0, 0])
+                } else {
+                    answered += 1;
+                    let l = if (crate::protocol::MSG_NET_TRANSMIT..crate::protocol::MSG_NET_REPLY).contains(&label) { crate::protocol::MSG_NET_REPLY } else { reply_label };
+                    Message::new(l as u64, [(-11i64) as u64, 0, 0, 0])
+                };
+                let _ = svc_reply(endpoint, id, &r);
+            }
+            Err(_) => sleep_ms(5),
+        }
+    }
+    if answered != 0 {
+        crate::println!("[{}] {} request(s) answered EAGAIN while the machine slept", name, answered);
+    }
+}
+
 /// Whether `m` is a sleep message (`MSG_POWER_SUSPEND` or `MSG_POWER_RESUME`).
 pub fn is_power(m: &Message) -> bool {
     matches!(m.label as u32, crate::protocol::MSG_POWER_SUSPEND | crate::protocol::MSG_POWER_RESUME)

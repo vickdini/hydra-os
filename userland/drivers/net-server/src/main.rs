@@ -125,6 +125,60 @@ struct PendingLookup {
     lookup: Lookup,
 }
 
+/// w28-f: after each wake from S3, ask the default gateway for its address (ARP), once a
+/// second for [`WAKE_PROBE_FAST_TICKS`], then every [`WAKE_PROBE_SLOW_EVERY`] ticks up to
+/// [`WAKE_PROBE_TICKS`], until the wired card has received a frame. An idle machine sends
+/// little after a wake, so the e1000's receive-path watchdog (rxwatch.rs: frames out, none
+/// in) would never see a receive path that died (the NUC, 2026-12-26): these requests are
+/// the frames out, and the gateway's answer, when the path works, ends the probe at once.
+/// The slow rate (15 a minute) stays above the watchdog's 12 a minute, so its later tries
+/// (up to its give-up after about 73 min) happen on an idle machine too (review 2). Without
+/// a lease (no address or gateway) nothing is sent: DHCP's own attempts (4 every 30 s) are
+/// then the only frames out, too few for the watchdog's rule.
+const WAKE_PROBE_TICKS: u64 = 90 * 60 * 100;
+/// The fast part of the probe, one request a second.
+const WAKE_PROBE_FAST_TICKS: u64 = 120 * 100;
+/// The slow part's interval (4 s).
+const WAKE_PROBE_SLOW_EVERY: u64 = 400;
+
+fn wake_probe(st: &mut State, now: u64) {
+    let (phase, sleeps) = sys::power_state();
+    if sleeps != st.seen_sleeps && phase == POWER_PHASE_RUNNING {
+        st.seen_sleeps = sleeps;
+        st.probe_until = now + WAKE_PROBE_TICKS;
+        st.next_probe = now;
+        st.probe_rx = nic::RECV_FRAMES[ETH0].load(core::sync::atomic::Ordering::Acquire);
+    }
+    if now >= st.probe_until || now < st.next_probe {
+        return;
+    }
+    st.next_probe = now + if now + WAKE_PROBE_TICKS < st.probe_until + WAKE_PROBE_FAST_TICKS { 100 } else { WAKE_PROBE_SLOW_EVERY };
+    if nic::RECV_FRAMES[ETH0].load(core::sync::atomic::Ordering::Acquire) != st.probe_rx {
+        st.probe_until = 0; // frames come in: the path works
+        return;
+    }
+    if !nic::is_present(ETH0) || !nic::is_link_up(ETH0) {
+        return;
+    }
+    let (mac, ip, gw) = {
+        let i = GLOBAL_INTERFACE.lock();
+        (i.mac(), i.ip(), i.gateway())
+    };
+    if ip == [0; 4] || gw == [0; 4] {
+        return;
+    }
+    use crate::net::arp::ArpPacket;
+    use crate::net::ethernet::{EtherType, EthernetFrame};
+    let mut arp = [0u8; 28];
+    let mut eth = [0u8; 64];
+    if ArpPacket::new_request(mac, ip, gw).serialize(&mut arp).is_ok() {
+        if let Ok(n) = EthernetFrame::serialize(EthernetFrame::BROADCAST_MAC, mac, EtherType::Arp, &arp, &mut eth) {
+            let _ = nic::send_frame(ETH0, &eth[..n]);
+            nic::flush(ETH0);
+        }
+    }
+}
+
 /// The loop's state.
 struct State {
     /// The service window (data area, then the status area).
@@ -149,6 +203,12 @@ struct State {
     next_timer: u64,
     /// Next link check.
     next_link: u64,
+    /// w28-f: the wake probe (see [`wake_probe`]): the sleep count seen, probing until this
+    /// tick, the next probe, the wired card's received frames when it began.
+    seen_sleeps: u64,
+    probe_until: u64,
+    next_probe: u64,
+    probe_rx: u64,
     /// Carrier link seen at the last check (`eth0`).
     link: bool,
     /// Next poll of the card without an interrupt.
@@ -1521,6 +1581,7 @@ fn background(st: &mut State, poll_nic: [bool; CARDS]) {
             }
         }
     }
+    wake_probe(st, now); // w28-f
     if now >= st.next_link && nic::is_present(ETH0) {
         st.next_link = now + IDLE_TICKS;
         // wave17 GF: a carrier change is a link change (IFF_RUNNING, rtnetlink RTM_NEWLINK)
@@ -1716,6 +1777,10 @@ fn main(args: &[&str]) {
         next_tx: sys::uptime_ticks() as u16,
         next_timer: 0,
         next_link: 0,
+        seen_sleeps: sys::power_state().1,
+        probe_until: 0,
+        next_probe: 0,
+        probe_rx: 0,
         link: false,
         next_poll: 0,
         seq_rung: 0,

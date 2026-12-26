@@ -38,6 +38,8 @@ const EOPNOTSUPP: i64 = -95;
 
 /// The sleep's phase (`POWER_PHASE_*`), for drivers ([`sys_power`]).
 static PHASE: AtomicU64 = AtomicU64::new(POWER_PHASE_RUNNING);
+/// w28-f: drivers found waiting for the wake inside a hand-off (logged at most 8 times).
+static HANDOFF_WAITS: AtomicU64 = AtomicU64::new(0);
 /// Sleeps completed since boot.
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 /// A sleep is in progress (one at a time).
@@ -69,6 +71,23 @@ pub fn unsupported() -> Option<&'static str> {
 /// `POWER_OP_WAIT`, after waiting while the phase is `POWER_PHASE_SUSPENDING`.
 pub fn sys_power(op: u64) -> i64 {
     if op == crate::ipc::protocol::POWER_OP_WAIT {
+        // w28-f: a driver that waits here while it serves a hand-off call holds every other
+        // task (the sleep task too) until the call's deadline (the NUC, 2026-12-26: e1000
+        // asked for its status by net-server inside linux-server's hand-off: to sleep in 11 s)
+        if PHASE.load(Ordering::SeqCst) == POWER_PHASE_SUSPENDING {
+            let (me, serving) = x86_64::instructions::interrupts::without_interrupts(|| {
+                let s = crate::task::SCHEDULER.lock();
+                let me = s.current_task_id().0;
+                (me, s.in_handoff(me))
+            });
+            if serving && HANDOFF_WAITS.fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::kprintln!(
+                    "[sleep] task {} (endpoint {:#x}) waits for the wake inside a hand-off call: every other task waits until the call's deadline",
+                    me,
+                    crate::task::current_service().unwrap_or(0)
+                );
+            }
+        }
         let end = super::pit::now_ns() + 120_000_000_000;
         while PHASE.load(Ordering::SeqCst) == POWER_PHASE_SUSPENDING && super::pit::now_ns() < end {
             crate::task::sleep_ms(5);

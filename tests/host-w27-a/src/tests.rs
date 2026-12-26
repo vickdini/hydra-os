@@ -747,3 +747,25 @@ fn a_flapped_then_unplugged_monitor_is_no_monitor() {
     w.edge(t + 10 * S, true);
     assert_eq!(w.poll(t + 11 * S + 1), Action::ModeSet);
 }
+
+// w28-f: no DDI E on Haswell ULT (the NUC's HD 5000, 0x0A26): port E's table is not written
+// and no "READ BACK WRONG" is logged for it
+#[test]
+fn port_e_is_left_alone_without_a_ddi_e() {
+    assert!(!resume::ddi_e_present(0x0A26, 0x6));
+    assert!(!resume::ddi_e_present(0x0A16, 0));
+    assert!(!resume::ddi_e_present(0x0412, resume::SFUSE_CRT_DISABLED));
+    assert!(resume::ddi_e_present(0x0412, 0x6));
+    assert!(resume::ddi_e_present(0, 0));
+    let mut m = M(Model::new());
+    m.0.regs.insert(LCPLL_CTL, resume::LCPLL_PLL_LOCK);
+    let mut snap = resume::snapshot(&mut m, false);
+    snap.no_ddi_e = true;
+    let mut log = Vec::new();
+    assert!(resume::buf_trans(&mut m, &snap, 2, &mut log));
+    assert!(log[0].contains("E absent"), "{}", log[0]);
+    assert!(!log[0].contains("READ BACK WRONG"), "{}", log[0]);
+    assert!(log[0].contains("D defaults (20 written)"), "{}", log[0]);
+    let e = resume::ddi_buf_trans(4);
+    assert_eq!(m.0.writes.iter().filter(|w| (e..e + 0x50).contains(&w.0)).count(), 0);
+}

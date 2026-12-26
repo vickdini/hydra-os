@@ -1065,7 +1065,10 @@ pub const MSG_WIFI_COUNTRY: u32 = 0xB208;
 /// Kernel -> hardware driver: stop the device for a sleep: no DMA in flight, its rings and
 /// interrupts off (a disk's write cache flushed first). Answer [`MSG_POWER_REPLY`] `[0]`, or
 /// `[-errno]` to refuse (the sleep is given up). `args[0]`: 1 = the test switch (`fail=NAME`):
-/// refuse without touching the device. A request that comes while the driver is suspended
+/// refuse without touching the device; 2 = the cache flush fails (`flushfail=`); 3 = w28-f
+/// `rxdead=`: a network driver leaves its receive path dead after the wake (its watchdog's
+/// test). w28-f: a network driver answers other requests that come while the machine is
+/// still suspending at once, without its device (no link, no frames, `EAGAIN` to send). A request that comes while the driver is suspended
 /// waits for the hardware ([`SYS_POWER`] [`POWER_OP_WAIT`]) and brings the device up first.
 pub const MSG_POWER_SUSPEND: u32 = 0x6A01;
 /// Kernel -> hardware driver, after the wake (the PCI configuration is back; the device may

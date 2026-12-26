@@ -215,7 +215,7 @@ pub enum Change {
 /// adapter). An adapter replaced between two checks (the generation moved) goes, and comes
 /// again at the next check (wanted at once: [`recheck_wanted`]).
 pub fn refresh(c: usize) -> Change {
-    if !attached(c) {
+    if !attached(c) || suspending() {
         return Change::Nothing;
     }
     let was = is_present(c);
@@ -261,6 +261,14 @@ pub fn refresh(c: usize) -> Change {
     }
 }
 
+/// w28-f: whether the machine is going to sleep (or asleep): the drivers are suspended and
+/// are not asked for their cards' state then (on the NUC, 2026-12-26, each such poll made
+/// inside a hand-off call held every task for its deadline: to sleep in 11 s). The state
+/// known before the sleep stays.
+fn suspending() -> bool {
+    sys::power_state().0 == hydra_rt::protocol::POWER_PHASE_SUSPENDING
+}
+
 /// Whether any card is up.
 pub fn any_present() -> bool {
     (0..CARDS).any(is_present)
@@ -290,6 +298,9 @@ pub fn is_link_up(c: usize) -> bool {
 /// wave17 GF: card `c`'s carrier as its driver answers (`None`: no answer, the carrier
 /// seen before stays, as [`refresh`] does: one lost poll is no link flap).
 pub fn link_status(c: usize) -> Option<bool> {
+    if suspending() {
+        return None; // w28-f
+    }
     let up = if is_present(c) { request(c, MSG_NET_GET_STATUS, [0; 4]).ok()?.args[1] != 0 } else { false };
     LINK[c].store(up, Ordering::Release);
     Some(up)

@@ -1119,6 +1119,12 @@ fn main(args: &[&str]) {
     // after a failed resume reads what S3 left: no buffer translations, the defaults then)
     let mut snap = resume::snapshot(&mut hw, true);
     snap.from_firmware = snap.buf_trans.get(live.port).map_or(false, |t| t.iter().any(|v| *v != 0));
+    // w28-f: no DDI E on Haswell ULT (the NUC): its buffer translation is left alone
+    let early_id = arg(args, "pciid").and_then(|v| v.split(':').next().and_then(num)).unwrap_or(0) as u16;
+    snap.no_ddi_e = !resume::ddi_e_present(early_id, hw.mmio_r32(regs::SFUSE_STRAP));
+    if snap.no_ddi_e {
+        println!("[intel-gpu] no DDI E on this GPU (device {:#06x}): port E's buffer translation is not restored on wake", early_id);
+    }
     println!("[intel-gpu] firmware set-up saved for the resume: {} registers, buffer translations of port {} {}", resume::KEEP.len(), (b'A' + live.port as u8) as char, if snap.from_firmware { "kept" } else { "all 0 (the PRM defaults will be used)" });
     // A picture of our predecessor's on the screen: its graphics range stays out of use
     // until display-server's next picture replaces it (no flash of the console between)

@@ -90,6 +90,11 @@ impl Interface {
         self.gateway
     }
 
+    /// w28-f: the card's MAC address (for the wake probe).
+    pub fn mac(&self) -> [u8; 6] {
+        self.mac
+    }
+
     /// Returns the 4-byte IPv4 address of the configured DNS server.
     ///
     /// # Returns
