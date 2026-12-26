@@ -269,7 +269,7 @@ cmd_tor_on() {
         say "ERROR: Tor did not finish connecting in 120 s (the kill switch keeps blocking; \"hydra-vpn off\" ends Tor mode)"
         exit 1
     fi
-    if ! hydra-tor-ctl circuit 90; then
+    if ! hydra-tor-ctl circuit 90 "$cc"; then
         [ "$cc" != any ] && tor_country_error "$cc"
         exit 1
     fi
@@ -288,7 +288,7 @@ cmd_tor_country() {
     setstate country "$([ "$cc" = any ] || echo "$cc")"
     apply_policy
     COUNTRY=$cc; save_settings
-    if ! hydra-tor-ctl circuit 90; then
+    if ! hydra-tor-ctl circuit 90 "$cc"; then
         [ "$cc" != any ] && tor_country_error "$cc"
         exit 1
     fi

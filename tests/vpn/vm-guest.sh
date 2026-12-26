@@ -16,6 +16,17 @@ t() { # t "what" command...: PASS when the command succeeds
 }
 note() { echo "W28V $P note $*"; }
 show() { "$@" 2>&1 | sed "s/^/W28V   \$ /" | head -${N:-12}; }
+# GET http://HOST/ through the system resolver (curl refuses .onion names, RFC 7686; Firefox
+# with hydra-vpn's prefs and other programs do not): the status line, then the body
+onion_get() { python3 - "$1" "$2" <<'PY'
+import http.client, sys
+c = http.client.HTTPConnection(sys.argv[1], 80, timeout=float(sys.argv[2]))
+c.request("GET", "/", headers={"Host": sys.argv[1]})
+r = c.getresponse()
+print(r.status); print(r.read(4096).decode("utf-8", "replace"))
+PY
+}
+export -f onion_get
 fetch() { for f in "$@"; do curl -fsS -m 30 "$U/$f" -o "$W/$f" || { bad "fetch $f"; return 1; }; done; }
 # EPERM from a UDP send to ADDR (the kill switch), "sent" when it went
 udp_send() { python3 - "$1" <<'PY'
@@ -163,7 +174,7 @@ phase_tor() {
     t "a TCP connect to 198.51.100.9:1234 reaches the TransPort with SO_ORIGINAL_DST 198.51.100.9:1234" bash -c "curl -sS -m 10 http://198.51.100.9:1234/x | grep -q 'ORIG 198.51.100.9:1234'"
     t "getpeername shows the original destination" bash -c "python3 -c \"import socket;s=socket.create_connection(('198.51.100.9',4321),timeout=5);print(s.getpeername())\" | grep -q \"198.51.100.9', 4321\""
     t "DNS goes to the DNSPort (stub answers 100.64.0.7 for x.onion)" bash -c "getent hosts abcdefghijklmnop.onion | grep -q 100.64.0.7"
-    t "a TCP connect to the virtual address (an .onion) is redirected too" bash -c "curl -sS -m 10 http://abcdefghijklmnop.onion/ | grep -q 'ORIG 100.64.0.7:80'"
+    t "a TCP connect to the virtual address (an .onion) is redirected too" bash -c "onion_get abcdefghijklmnop.onion 10 | grep -q 'ORIG 100.64.0.7:80'"
     t "UDP to 8.8.8.8:53 (a DNS leak) is refused (EPERM)" bash -c "[ \"\$(udp_send 8.8.8.8)\" = EPERM ]"
     t "Tor's own user may reach the card (no redirect, no EPERM)" bash -c "su -s /bin/bash debian-tor -c \"python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.sendto(b\\\"x\\\",(\\\"8.8.8.8\\\",53));print(\\\"sent\\\")'\" | grep -q sent"
     t "the LAN is not redirected (allow-lan)" curl -fsS -m 10 -o /dev/null $U/torstub.py
@@ -183,7 +194,7 @@ phase_tor() {
     t "check.torproject.org: IsTor true" bash -c "curl -fsS -m 60 https://check.torproject.org/api/ip | grep -q '\"IsTor\":true'"
     t "DNS through Tor (example.com resolves)" bash -c "getent hosts example.com"
     t "UDP to 8.8.8.8:53 is refused (EPERM)" bash -c "[ \"\$(udp_send 8.8.8.8)\" = EPERM ]"
-    t "an .onion site (the Tor Project's) answers" bash -c "curl -sS -m 120 -o /dev/null -w '%{http_code}' http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion/ | grep -qE '^(200|301|302)'"
+    t "an .onion site (the Tor Project's) answers" bash -c "onion_get 2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion 120 | head -1 | grep -qE '^(200|301|302)'"
     N=40 show hydra-vpn tor exits
     t "tor country de" timeout 300 hydra-vpn tor country de
     N=10 show cat $W/last.out

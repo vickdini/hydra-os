@@ -58,6 +58,12 @@ peer_down() {
     ip link del w28vwg 2>/dev/null
     for n in w28vpeer w28vovpn; do ip netns pids $n 2>/dev/null | xargs -r kill 2>/dev/null; ip netns del $n 2>/dev/null; done
 }
+# the peers' web files (a 2 MB random file and its sum for the guest)
+peer_www() {
+    [ -s $D/www/big.sha ] && [ -s $D/peer/www/big.bin ] && return 0
+    mkdir -p $D/peer/www; echo "w28v-peer-ok" > $D/peer/www/ok; head -c 2000000 /dev/urandom > $D/peer/www/big.bin
+    sha256sum < $D/peer/www/big.bin | cut -d' ' -f1 > $D/www/big.sha
+}
 wg_peer_up() {
     host_tools || { echo "W28V-HOST no wg tool"; return 1; }
     WG="$CR $TOOLS/x/usr/bin/wg"
@@ -74,8 +80,7 @@ wg_peer_up() {
     ip -n w28vpeer link set lo up
     ip -n w28vpeer link set w28vwg mtu 1420 up
     ip -n w28vpeer route add default dev w28vwg
-    mkdir -p $D/peer/www; echo "w28v-peer-ok" > $D/peer/www/ok; head -c 2000000 /dev/urandom > $D/peer/www/big.bin
-    sha256sum < $D/peer/www/big.bin | cut -d' ' -f1 > $D/www/big.sha
+    peer_www
     ip netns exec w28vpeer chroot $R python3 -m http.server 8088 --bind 0.0.0.0 --directory /tmp/$TAG/peer/www >$D/peer/http.log 2>&1 &
     echo $! >> $D/peer/pids
     ip netns exec w28vpeer chroot $R python3 /tmp/$TAG/www/dnsstub.py 10.66.0.1 vpn.test=203.0.113.80 >$D/peer/dns.log 2>&1 &
@@ -96,6 +101,7 @@ EOC
     echo "W28V-HOST wg peer up on udp $WGPORT"
 }
 ovpn_server_up() {
+    peer_www
     host_tools && [ -x $R$TOOLS/x/usr/sbin/openvpn ] || { echo "W28V-HOST no openvpn"; return 1; }
     P=$D/peer/pki; mkdir -p $P
     ( cd $P && O="chroot $R openssl"

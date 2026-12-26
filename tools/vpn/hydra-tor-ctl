@@ -4,7 +4,8 @@ port, cookie authentication) and reads its consensus.
 
     hydra-tor-ctl bootstrap SECONDS     waits for 100 %; prints the progress; exit 1 on timeout
     hydra-tor-ctl newnym                new circuits (after a country change)
-    hydra-tor-ctl circuit SECONDS       waits until a circuit for normal sites is built
+    hydra-tor-ctl circuit SECONDS [CC]  waits until a circuit for normal sites is built
+                                        (with CC: one whose exit relay is in that country)
                                         (exit 1: none could be, e.g. no usable exit there)
     hydra-tor-ctl country IP            the country code Tor's GeoIP gives IP ("??": none)
     hydra-tor-ctl exits                 exit relays per country in the consensus, most first
@@ -82,16 +83,31 @@ def bootstrap(secs):
     return 1
 
 
-def circuit(secs):
+def exit_country(c, line):
+    """The country of a circuit-status line's last hop ("" if unknown)."""
+    try:
+        hop = line.split(" ")[2].split(",")[-1]
+        fp = hop.split("~")[0].lstrip("$")
+        r = c.get("ns/id/" + fp)
+        ip = r.strip().split("\n")[0].split(" ")[6]
+        cc = c.get("ip-to-country/" + ip)
+        return (cc.lower() if cc and cc != "??" else country(ip))
+    except (OSError, IndexError):
+        return ""
+
+
+def circuit(secs, cc=None):
     t0 = time.time()
     while time.time() - t0 < secs:
         try:
             c = Ctl()
             if c.get("status/circuit-established") == "1":
-                # a built general-purpose circuit (one that ends at an exit)
+                # a built general-purpose circuit (one that ends at an exit); with a country,
+                # one whose exit is there (circuits made before a country change are not)
                 circs = c.get("circuit-status")
-                if any(" BUILT " in l and "PURPOSE=GENERAL" in l for l in circs.splitlines()):
-                    return 0
+                for l in circs.splitlines():
+                    if " BUILT " in l and "PURPOSE=GENERAL" in l and (cc is None or exit_country(c, l) == cc):
+                        return 0
         except OSError:
             pass
         time.sleep(1)
@@ -154,7 +170,7 @@ def main():
     if a[0] == "bootstrap":
         return bootstrap(float(a[1]) if len(a) > 1 else 120)
     if a[0] == "circuit":
-        return circuit(float(a[1]) if len(a) > 1 else 60)
+        return circuit(float(a[1]) if len(a) > 1 else 60, a[2].lower() if len(a) > 2 and a[2] != "any" else None)
     if a[0] == "newnym":
         Ctl().cmd("SIGNAL NEWNYM")
         return 0
