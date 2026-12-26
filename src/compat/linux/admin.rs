@@ -52,7 +52,8 @@ fn approved(nr: u64) -> bool {
 // The kernel log
 // ----------------------------------------------------------------------
 
-const KLOG_SIZE: usize = 64 * 1024;
+/// (w28-f: 256 KiB, was 64: the services' and drivers' lines are in it too)
+const KLOG_SIZE: usize = 256 * 1024;
 
 struct Klog {
     buf: [u8; KLOG_SIZE],

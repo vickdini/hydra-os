@@ -41,8 +41,11 @@ use hydra_rt::protocol::{
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 use hydra_rt::protocol::{MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND}; // w26-p
+use hydra_rt::protocol::POWER_PHASE_SUSPENDING; // w28-f
 
 hydra_rt::entry!(main);
+
+mod rxwatch; // w28-f
 
 const REG_CTRL: usize = 0x0000;
 const REG_STATUS: usize = 0x0008;
@@ -157,6 +160,7 @@ const STATS: &[(usize, &str)] = &[
 
 const EIO: i64 = -5;
 const EINVAL: i64 = -22;
+const EAGAIN: i64 = -11; // w28-f
 
 /// A legacy transmit or receive descriptor (16 bytes; the fields differ by direction).
 #[repr(C)]
@@ -224,6 +228,11 @@ struct Nic {
     /// Inside a frame that spans descriptors (without EOP): its pieces are dropped.
     in_long: bool,
     // wave11 GH end
+    /// w28-f: the receive-path watchdog ([`rxwatch`]).
+    watch: rxwatch::RxWatch,
+    /// w28-f: the sleep test word `rxdead=net_driver` (suspend test code 3): after the next
+    /// wake the receive filter is left shut, as the NUC's dead receive path looked.
+    rxdead_test: bool,
 }
 
 const RX_DESC_OFF: usize = 0;
@@ -610,12 +619,14 @@ impl Nic {
         self.write(REG_TDT, self.tx_cur as u32);
         for _ in 0..100_000 {
             if unsafe { self.tx_desc(cur).read_volatile().status } & 1 != 0 {
+                self.watch.sent(1); // w28-f
                 return Ok(());
             }
             core::hint::spin_loop();
         }
         for _ in 0..100 {
             if unsafe { self.tx_desc(cur).read_volatile().status } & 1 != 0 {
+                self.watch.sent(1); // w28-f
                 return Ok(());
             }
             sys::sleep_ms(2);
@@ -676,6 +687,7 @@ impl Nic {
             self.write(REG_ICR, icr);
         }
         let (mut count, mut at) = (0, 0);
+        let mut seen = 0u64; // w28-f: frames the hardware stored, good or bad
         loop {
             let d = self.rx_desc(self.rx_cur);
             let mut desc = unsafe { d.read_volatile() };
@@ -683,6 +695,7 @@ impl Nic {
                 break;
             }
             let len = desc.length as usize;
+            seen += 1;
             // wave11 GH: frames with errors, and frames over more than one descriptor (longer
             // than a buffer), are dropped and counted instead of handed on
             let eop = desc.status & RXD_EOP != 0;
@@ -706,6 +719,11 @@ impl Nic {
         }
         if let Some(irq) = self.irq {
             let _ = sys::irq_ack(irq);
+        }
+        // w28-f: frames came in: the receive path works
+        let fixed = self.watch.received(seen, sys::uptime_ticks());
+        if fixed != 0 {
+            println!("[e1000-driver] receive path back after {} re-init(s): {} frame(s) received", fixed, seen);
         }
         self.link_check();
         self.log_stats(false);
@@ -811,9 +829,7 @@ impl Nic {
             return;
         }
         self.stats_at = t;
-        for (i, (reg, _)) in STATS.iter().enumerate() {
-            self.stats[i] += self.read(*reg) as u64;
-        }
+        self.sample_stats();
         let mut line = alloc::string::String::from("[e1000-driver] counters:");
         for (i, (_, name)) in STATS.iter().enumerate() {
             line.push_str(&alloc::format!(" {} {}", name, self.stats[i]));
@@ -822,6 +838,96 @@ impl Nic {
         println!("{}", line);
     }
     // wave11 GH end
+
+    // w28-f begin: the receive-path watchdog and the counters across resets
+    /// Adds the adapter's statistics counters (clear on read, and cleared by a reset or
+    /// S3) to the totals.
+    fn sample_stats(&mut self) {
+        for (i, (reg, _)) in STATS.iter().enumerate() {
+            self.stats[i] += self.read(*reg) as u64;
+        }
+    }
+
+    /// The registers that tell why frames do not come in, for the log.
+    fn rx_state(&mut self) -> alloc::string::String {
+        let before = self.stats;
+        self.sample_stats();
+        let d = |i: usize| self.stats[i] - before[i];
+        let mut s = alloc::format!(
+            "RCTL {:#x} CTRL {:#x} STATUS {:#x} CTRL_EXT {:#x} RDBA {:#x}:{:#x} RDLEN {} RDH {} RDT {} next {} RAH0 {:#x} IMS {:#x}; since the last count: rx {} missed {} no-buf {} crc-err {} rx-err {}",
+            self.read(REG_RCTL), self.read(REG_CTRL), self.read(REG_STATUS), self.read(REG_CTRL_EXT),
+            self.read(REG_RDBAH), self.read(REG_RDBAL), self.read(REG_RDLEN), self.read(REG_RDH), self.read(REG_RDT), self.rx_cur,
+            self.read(REG_RAH0), self.read(REG_IMS), d(0), d(4), d(5), d(2), d(3)
+        );
+        if self.model != Model::I82540 {
+            let bmsr = self.mdic(1, None).unwrap_or(0xFFFF);
+            let bmcr = self.mdic(PHY_BMCR, None).unwrap_or(0xFFFF);
+            s.push_str(&alloc::format!("; PHY BMCR {:#x} BMSR {:#x}", bmcr, bmsr));
+        }
+        if self.model == Model::Pch {
+            let k1 = if self.acquire_swflag() {
+                let v = self.kmrn(KMRN_K1_CONFIG, None);
+                self.release_swflag();
+                alloc::format!("{:#x}", v)
+            } else {
+                alloc::string::String::from("?")
+            };
+            s.push_str(&alloc::format!(", FEXTNVM6 {:#x} FWSM {:#x} K1 config {}", self.read(REG_FEXTNVM6), self.read(REG_FWSM), k1));
+        }
+        s
+    }
+
+    /// The adapter set up again from scratch (the counters kept), as after a wake; with
+    /// `phy_cycle` the PCH PHY is power-cycled first (LANPHYPC).
+    fn reinit(&mut self, phy_cycle: bool) {
+        self.sample_stats();
+        if phy_cycle && self.model == Model::Pch && self.read(REG_FWSM) & FWSM_RSPCIPHY != 0 {
+            self.toggle_lanphypc();
+        }
+        self.tx_cur = 0;
+        self.rx_cur = 0;
+        self.in_long = false;
+        self.link_bits = u32::MAX;
+        self.init();
+        if self.irq.is_some() {
+            self.write(REG_RDTR, 0);
+            self.read(REG_ICR);
+            self.write(REG_IMS, INT_CAUSES);
+        }
+        self.watch.restart(sys::uptime_ticks(), self.read(REG_RDH));
+    }
+
+    /// The watchdog's check (status requests and transmits): a dead receive path is
+    /// logged with its registers and the adapter re-initialised.
+    fn rx_check(&mut self) {
+        let rctl = self.read(REG_RCTL);
+        let act = self.watch.check(sys::uptime_ticks(), self.link_up(), rctl & RCTL_EN != 0, self.read(REG_RDH));
+        if let rxwatch::Action::Back(n) = act {
+            println!("[e1000-driver] receive path back after {} re-init(s)", n);
+        }
+        if let rxwatch::Action::Reinit { attempt, phy_cycle, silent_ticks, tx, rx_off } = act {
+            println!(
+                "[e1000-driver] RECEIVE PATH DEAD: {} ({} frame(s) sent, none received in {} s, link up): {}",
+                if rx_off { "the receive unit is off" } else { "nothing comes in" },
+                tx,
+                silent_ticks / rxwatch::HZ,
+                self.rx_state()
+            );
+            println!("[e1000-driver] re-initialising the adapter (try {}{})", attempt, if phy_cycle && self.model == Model::Pch { ", PHY power cycle" } else { "" });
+            self.reinit(phy_cycle);
+            println!("[e1000-driver] re-init {} done: link {}", attempt, if self.link_up() { "up" } else { "down" });
+        }
+    }
+
+    /// The `rxdead=` sleep test: the receive filter shut (no unicast match, no promiscuous,
+    /// multicast or broadcast frames), with the receive unit still on, so nothing comes in
+    /// while the link is up and frames go out.
+    fn shut_receive_filter(&self) {
+        self.write(REG_RAH0, self.read(REG_RAH0) & !(1 << 31));
+        self.write(REG_RCTL, self.read(REG_RCTL) & !(RCTL_UPE | RCTL_MPE | RCTL_BAM));
+        println!("[e1000-driver] test (rxdead): the receive filter is shut after this wake");
+    }
+    // w28-f end
 }
 
 /// Constructs a network service reply message.
@@ -882,8 +988,9 @@ fn main(args: &[&str]) {
     // Test only (QEMU opt/hydra/iommu=test): accept MSG_NET_DMA_TEST
     let dma_test = arg(args, "dma_test") == Some(1);
     let dev_id = arg(args, "dev").unwrap_or(0) as u16;
-    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false };
+    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false, watch: rxwatch::RxWatch::new(0), rxdead_test: false };
     nic.init();
+    nic.watch = rxwatch::RxWatch::new(sys::uptime_ticks()); // w28-f
     if let Some(irq) = arg(args, "irq") {
         nic.enable_interrupts(irq as u8);
     }
@@ -918,10 +1025,12 @@ fn main(args: &[&str]) {
             if len == 0 || len > BUF.min(WINDOW_SIZE) {
                 return reply([EINVAL as u64, 0, 0, 0]);
             }
-            match nic.transmit(&srv.window()[..len]) {
+            let r = match nic.transmit(&srv.window()[..len]) {
                 Ok(()) => reply([0, len as u64, 0, 0]),
                 Err(_) => reply([EIO as u64, 0, 0, 0]),
-            }
+            };
+            nic.rx_check(); // w28-f
+            r
         }
         MSG_NET_TRANSMIT_BATCH => {
             // Frames as MSG_NET_RECEIVE returns them: a 16-bit length, then the frame
@@ -942,6 +1051,7 @@ fn main(args: &[&str]) {
                 at += 2 + len;
                 sent += 1;
             }
+            nic.rx_check(); // w28-f
             reply([0, sent, 0, 0])
         }
         MSG_NET_RECEIVE => {
@@ -955,6 +1065,7 @@ fn main(args: &[&str]) {
         MSG_NET_GET_STATUS => {
             nic.link_check(); // wave11 GH
             nic.log_stats(false);
+            nic.rx_check(); // w28-f
             let d = unsafe { nic.rx_desc(nic.rx_cur).read_volatile() };
             reply([0, nic.link_up() as u64, nic.read(REG_RDH) as u64 | (nic.read(REG_RDT) as u64) << 16, nic.rx_cur as u64 | (d.status as u64) << 16 | (d.length as u64) << 32 | (d.css_or_errors as u64) << 48])
         }
@@ -974,8 +1085,12 @@ fn main(args: &[&str]) {
 /// `MSG_POWER_SUSPEND`: interrupts masked, receive and transmit off (no DMA).
 /// `MSG_POWER_RESUME`: the adapter reset and set up again as at the start, its interrupt
 /// causes on again (the line stays registered; MSI comes back with the PCI configuration).
-/// Another request while suspended waits for the hardware and resumes first. None: not a
-/// sleep message.
+/// Another request while suspended resumes first once the machine is back (the phase is
+/// past suspending); w28-f: while it is still going to sleep (or asleep) the request is
+/// answered at once without the adapter ([`asleep_reply`]). It used to wait for the wake
+/// (`power_wait`): a status request net-server made inside a hand-off call then held every
+/// other task for the call's 5 s, twice, on the NUC (to sleep in 11 s). None: not a sleep
+/// message.
 fn power_msg(asleep: &mut bool, nic: &mut Nic, msg: &Message) -> Option<Message> {
     let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
     match msg.label as u32 {
@@ -985,6 +1100,7 @@ fn power_msg(asleep: &mut bool, nic: &mut Nic, msg: &Message) -> Option<Message>
                 return Some(preply(-16));
             }
             if !*asleep {
+                nic.sample_stats(); // w28-f: the counters, before S3 clears them
                 nic.write(REG_IMC, 0xFFFF_FFFF);
                 nic.write(REG_RCTL, 0);
                 nic.write(REG_TCTL, 0);
@@ -993,6 +1109,7 @@ fn power_msg(asleep: &mut bool, nic: &mut Nic, msg: &Message) -> Option<Message>
                 nic.read(REG_ICR);
                 *asleep = true;
             }
+            nic.rxdead_test = msg.args[0] == 3; // w28-f: the `rxdead=` test
             Some(preply(0))
         }
         MSG_POWER_RESUME => {
@@ -1004,7 +1121,9 @@ fn power_msg(asleep: &mut bool, nic: &mut Nic, msg: &Message) -> Option<Message>
         }
         _ => {
             if *asleep {
-                sys::power_wait();
+                if sys::power_state().0 == POWER_PHASE_SUSPENDING {
+                    return Some(asleep_reply(nic, msg));
+                }
                 wake(nic);
                 *asleep = false;
             }
@@ -1013,8 +1132,23 @@ fn power_msg(asleep: &mut bool, nic: &mut Nic, msg: &Message) -> Option<Message>
     }
 }
 
+/// w28-f: the answer to request `msg` while the adapter is suspended and the machine not
+/// back yet: no frames, its MAC; the status and sending are refused (`EAGAIN`: net-server
+/// keeps the link state it knew, so a sleep is no carrier change).
+fn asleep_reply(nic: &Nic, msg: &Message) -> Message {
+    match msg.label as u32 {
+        MSG_NET_RECEIVE => reply([0, 0, 0, 0]),
+        MSG_NET_GET_MAC => {
+            let m = nic.mac;
+            reply([0, u32::from_le_bytes([m[0], m[1], m[2], m[3]]) as u64, u16::from_le_bytes([m[4], m[5]]) as u64, 0])
+        }
+        _ => reply([EAGAIN as u64, 0, 0, 0]),
+    }
+}
+
 /// Sets the adapter up again after a sleep.
 fn wake(nic: &mut Nic) {
+    nic.sample_stats(); // w28-f (a sleep without S3 keeps them)
     nic.tx_cur = 0;
     nic.rx_cur = 0;
     nic.link_bits = u32::MAX;
@@ -1025,5 +1159,10 @@ fn wake(nic: &mut Nic) {
         nic.write(REG_IMS, INT_CAUSES);
     }
     println!("[e1000-driver] resumed: link {}", if nic.link_up() { "up" } else { "down" });
+    // w28-f: the watchdog's clock starts again; the `rxdead=` test shuts the filter now
+    if core::mem::take(&mut nic.rxdead_test) {
+        nic.shut_receive_filter();
+    }
+    nic.watch.restart(sys::uptime_ticks(), nic.read(REG_RDH));
 }
 // w26-p end

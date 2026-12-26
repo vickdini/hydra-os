@@ -19,8 +19,9 @@
 //   stopkill a stopped child is killed by SIGKILL and its parent's waitpid sees it.
 //   timeout  `timeout -s KILL 3 sh -c 'kill -STOP $$'`: timeout ends after 3 s (rc 137) even
 //            though its child stopped.
-//   sudo     (root only, needs sudo and a user `hydra`) the reported command:
-//            `timeout -s KILL 10 sudo -u hydra bash -ic 'echo ok' </dev/null`.
+//   sudo     (root only, needs sudo) the reported command as the first user with uid 1000+
+//            (else `nobody`; skipped without either):
+//            `timeout -s KILL 10 sudo -u USER bash -ic 'echo ok' </dev/null`.
 // Each case runs under a 30 s watchdog; a case that does not finish prints the states of the
 // processes it left (/proc/PID/stat, SigPnd/SigBlk/ShdPnd/SigIgn) and FAIL.
 // Last line: "PTYJOB PASS" or "PTYJOB FAIL n".
@@ -40,6 +41,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <pwd.h>
 
 static int fails;
 
@@ -358,8 +360,29 @@ static int pidns_case(void) {
 }
 
 /* ---- the reported command ---- */
+/* (w28-f: the user is an existing unprivileged one: the first with a uid of 1000 or more,
+ * else `nobody`; the NUC has no `hydra`) */
+static char sudo_user[64];
+static int pick_sudo_user(void) {
+    struct passwd *pw;
+    char nobody[64] = "";
+    setpwent();
+    while ((pw = getpwent())) {
+        if (pw->pw_uid >= 1000 && pw->pw_uid < 65534 && strlen(pw->pw_name) < sizeof sudo_user) {
+            strcpy(sudo_user, pw->pw_name);
+            break;
+        }
+        if (!strcmp(pw->pw_name, "nobody")) strcpy(nobody, "nobody");
+    }
+    endpwent();
+    if (!sudo_user[0]) strcpy(sudo_user, nobody);
+    return sudo_user[0] != 0;
+}
 static int sudo_bash(void) {
-    FILE *p = popen("timeout -s KILL 10 sudo -u hydra bash -ic 'echo ok-from-bash' </dev/null 2>&1; echo rc=$?", "r");
+    char cmd[256];
+    snprintf(cmd, sizeof cmd, "timeout -s KILL 10 sudo -u %s bash -ic 'echo ok-from-bash' </dev/null 2>&1; echo rc=$?", sudo_user);
+    printf("   (as user %s)\n", sudo_user);
+    FILE *p = popen(cmd, "r");
     if (!p) return 2;
     char b[512];
     int ok = 0, rc = -1;
@@ -387,8 +410,12 @@ int main(int argc, char **argv) {
     CASE("timeout-plain", timeout_plain, 30);
     CASE("timeout-stopped", timeout_stopped, 30);
     CASE("timeout-term-stopped", timeout_term_stopped, 30);
-    if (geteuid() == 0 && access("/usr/bin/sudo", X_OK) == 0 && (!only || !strcmp(only, "sudo")))
-        run_case("sudo", sudo_bash, 40);
+    if (geteuid() == 0 && access("/usr/bin/sudo", X_OK) == 0 && (!only || !strcmp(only, "sudo"))) {
+        if (pick_sudo_user())
+            run_case("sudo", sudo_bash, 40);
+        else
+            printf("-- sudo: skipped (no unprivileged user: no uid 1000+ and no `nobody`)\n");
+    }
     if (geteuid() == 0 && (!only || !strcmp(only, "pidns")))
         run_case("pidns", pidns_case, 30);
     if (fails)

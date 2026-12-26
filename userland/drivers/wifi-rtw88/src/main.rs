@@ -1536,7 +1536,8 @@ fn main(args: &[&str]) {
                 // w26-p: no USB transfers while the machine sleeps
                 let _ = sys::svc_reply(ENDPOINT_WIFI, id, &r);
                 if r.args[0] == 0 && m.label as u32 == hydra_rt::protocol::MSG_POWER_SUSPEND {
-                    sys::power_wait();
+                    // w28-f: requests meanwhile are answered (EAGAIN), not left to time out
+                    sys::power_wait_serving(ENDPOINT_WIFI, hydra_rt::protocol::MSG_WIFI_REPLY, "wifi");
                 }
             }
             Ok((id, m)) => {

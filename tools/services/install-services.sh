@@ -178,9 +178,16 @@ if [ "${HYDRA_DOCKER_INNER:-}" != 1 ]; then
     HYDRA_DOCKER_INNER=1 exec unshare -m --propagation private /bin/sh "$0" "$@"
 fi
 unset HYDRA_DOCKER_INNER
-sock=/run/containerd/containerd.sock
+# (w28-f: the socket is this start's own, not /run/containerd/containerd.sock: a containerd
+# started some other way (containerd.service without Hydra's drop-in, by hand) in another
+# mount namespace took over that socket on the NUC and dockerd's containers then ran from
+# mounts their runc could not see: "exec: /hello: no such file or directory")
+sock=/run/hydra-docker/containerd.sock
 pidf=/run/hydra-docker/containerd.pid
+log=/var/log/hydra-docker/start.log
 mkdir -p /run/hydra-docker /var/log/hydra-docker
+me=$(readlink /proc/self/ns/mnt)
+echo "$(date '+%F %T') start: mount namespace $me, dockerd args: $*" >>$log
 # (a containerd of an earlier start lives in that start's mount namespace: it goes first)
 # (only if that number is still a containerd: it may have been given to another program)
 old=$(cat $pidf 2>/dev/null)
@@ -190,14 +197,33 @@ if [ -n "$old" ] && [ "$(cat /proc/$old/comm 2>/dev/null)" = containerd ]; then
     while kill -0 "$old" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
     kill -9 "$old" 2>/dev/null
 fi
+# (w28-f: any other containerd on this root holds its database lock; on Hydra one outside
+# this namespace cannot mount anything: it goes too, and the log says who started it)
+for p in $(pgrep -x containerd); do
+    pp=$(awk '{print $4}' /proc/$p/stat 2>/dev/null)
+    echo "$(date '+%F %T') another containerd $p (parent $pp $(cat /proc/$pp/comm 2>/dev/null), mount namespace $(readlink /proc/$p/ns/mnt), $(tr '\n' ' ' </proc/$p/cgroup 2>/dev/null)): stopped" >>$log
+    kill "$p" 2>/dev/null
+    i=0
+    while kill -0 "$p" 2>/dev/null && [ $i -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+    kill -9 "$p" 2>/dev/null
+done
 rm -f $sock
 # (w27-f: neither daemon reads the caller's stdin: started from an ssh heredoc it swallowed the
 # rest of the script)
-env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES containerd </dev/null >/var/log/hydra-docker/containerd.log 2>&1 &
+env -u NOTIFY_SOCKET -u LISTEN_FDS -u LISTEN_PID -u LISTEN_FDNAMES containerd --address $sock </dev/null >/var/log/hydra-docker/containerd.log 2>&1 &
 echo $! >$pidf
 i=0
 while [ ! -S $sock ] && [ $i -lt 120 ]; do sleep 0.25; i=$((i + 1)); done
-[ $# -gt 0 ] || set -- --containerd=$sock
+echo "$(date '+%F %T') containerd $(cat $pidf) up after $((i / 4)) s ($([ -S $sock ] && echo socket ready || echo NO SOCKET))" >>$log
+# (the socket given in the unit is replaced by this start's own)
+n=$#
+while [ $n -gt 0 ]; do
+    a=$1
+    shift
+    case $a in --containerd=*) ;; *) set -- "$@" "$a" ;; esac
+    n=$((n - 1))
+done
+set -- "$@" --containerd=$sock
 exec dockerd "$@" </dev/null
 HYDRA_DOCKER_START
     chmod 755 /usr/local/sbin/hydra-docker-start
@@ -207,7 +233,7 @@ HYDRA_DOCKER_START
 # Hydra (w26-k): containerd and dockerd in one private mount namespace
 [Service]
 ExecStart=
-ExecStart=/usr/local/sbin/hydra-docker-start -H fd:// --containerd=/run/containerd/containerd.sock
+ExecStart=/usr/local/sbin/hydra-docker-start -H fd://
 EOT
     # (containerd.service would start a containerd in the first mount namespace, whose mounts
     # are refused: docker.service starts the one dockerd uses)
@@ -221,6 +247,9 @@ ExecStartPre=
 ExecStart=
 ExecStart=/bin/true
 EOT
+    # (w28-f: and masked: a containerd from containerd.service outside dockerd's namespace
+    # broke Docker after a boot (docs/nuc-fixes-w28.md 2); the drop-in stays for an unmask)
+    ln -sfn /dev/null /etc/systemd/system/containerd.service
     say "docker: hydra-docker-start, unit drop-ins and /etc/docker/daemon.json written"
 }
 case " $want " in *" docker.io "*) docker_setup || fail "docker setup" ;; esac

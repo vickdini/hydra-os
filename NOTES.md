@@ -1500,3 +1500,40 @@ obexd, docker-start stdin; docs/nuc-fixes-w27.md). Shared files changed:
   test hooks `failqrep`, `lateq=N` (supervisor.rs passes them); `tests/zfs/writev_vm.sh`
   modes plain/failq/failqrep/lateq/all. usb-driver endpoints keep their real packet size
   (was raised to 8). wifi-rtw88/usbnet stop draining at half their receive queue.
+
+## w28-f
+
+Wave 28 group 28-F: the NUC's session of 2026-12-26 (f8bd66a6): the wired network dead after
+an S3 wake, Docker broken after a boot, a parent never woken after its child's SIGKILL, and
+small items. Root causes and evidence: `docs/nuc-fixes-w28.md`.
+
+Shared-file changes (small):
+- `src/ipc/protocol.rs`: MSG_POWER_SUSPEND doc only (args[0] 3 = the `rxdead=` test; the
+  network drivers answer requests at once while the machine is suspending). No new numbers.
+- `src/arch/sleep.rs`: POWER_OP_WAIT logs (8 times at most) a task that waits for the wake
+  inside a hand-off call (`[sleep] task N (endpoint E) waits for the wake inside a hand-off
+  call ...`).
+- `src/arch/acpi_s5.rs`: suspend word `rxdead=NAME` (`SleepOptions::rx_dead`, test code 3).
+- `src/arch/syscall.rs`: SYS_WRITE of a service (driver/server) to fd 0-2 also goes to the
+  kernel log ring (`admin::klog`), so `dmesg` shows `[intel-gpu]`, `[e1000-driver]`, ...
+  lines (item 5). `src/compat/linux/admin.rs`: KLOG_SIZE 64 KiB -> 256 KiB.
+- `userland/drivers/hydra-rt/src/sys.rs`: `power_wait_serving(endpoint, reply_label, name)`:
+  a suspended driver's wait for the wake that answers requests (EAGAIN) instead of sleeping
+  on them; used by wifi-rtw88, bt-hci and usbnet-driver after their suspend reply.
+- `userland/drivers/net-server/src/nic.rs` (28-V also edits net-server): no link polls and
+  no refresh calls to drivers while the machine is suspending (`suspending()`).
+- e1000-driver: answers requests during suspending without waiting (RECEIVE empty, GET_MAC,
+  others EAGAIN), receive-path watchdog `rxwatch.rs` (re-init, PHY power cycle on PCH, back-
+  off 30 s/2 min/10 min/30 min), `rx_state()` register dump, `rxdead` test hook.
+- intel-gpu: no DDI E on Haswell ULT/ULX (pci id 0x0Axx) or with SFUSE_STRAP bit 7: port E's
+  buffer translation is not written on wake (`resume::ddi_e_present`, `Snapshot::no_ddi_e`).
+- `tools/services/install-services.sh` docker: hydra-docker-start uses its own containerd
+  socket `/run/hydra-docker/containerd.sock`, stops any other containerd (logged in
+  `/var/log/hydra-docker/start.log`), the unit's `--containerd=` is replaced;
+  containerd.service is masked (drop-in kept). Re-run `install-services.sh docker` on the NUC.
+- Tests: `tests/linux/killwait_test.c` (new test ELF `killwait.elf`, build on Ubuntu 20.04:
+  `gcc -O1 -w -o killwait.elf killwait_test.c -lutil`; copy into esp/bin at merge;
+  `scratch/run_suite.py` gets `killwait`), `tests/linux/ptyjob_test.c` sudo case picks the
+  first uid 1000+ user (else `nobody`, else skipped; rebuilt `ptyjob.elf`),
+  `tests/containers/bootdocker.sh` + `vm-bootdocker.sh`, `tests/sleep/vm-sleep.sh` modes
+  `w28net` and `w28kill`, host crate `tests/host-w28-f`, a test in `tests/host-w27-a`.
