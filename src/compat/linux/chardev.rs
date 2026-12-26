@@ -273,6 +273,10 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         return Some(crate::lx::dev_open_to(crate::ipc::protocol::LXS_VFS, rdev, flags));
     }
     // wave9 G6b-2 end
+    // w28-v: /dev/net/tun is lx-net's
+    if major == 10 && minor == 200 {
+        return Some(crate::lx::dev_open_to(crate::ipc::protocol::LXS_NET, rdev, flags));
+    }
     // wave15 GD begin: /dev/bus/usb/BBB/DDD (read-only descriptors)
     if major == 189 {
         // w26-d: a printer's node is usbfs (usblp.rs)

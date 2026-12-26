@@ -25,7 +25,9 @@ SYSUSER := esp/bin/hydra-systemd-user.elf
 UDEVCTL := esp/bin/hydra-udev-control.elf
 # w23-n: the NetworkManager stand-in (plasma-nm, nmcli; docs/wifi-plan.md 13)
 NMSTANDIN := esp/bin/hydra-nm.elf
-userland: $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL) $(NMSTANDIN)
+# w28-v: the VPN modes' egress policy tool (docs/vpn.md)
+VPNCTL := esp/bin/hydra-vpnctl.elf
+userland: $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL) $(NMSTANDIN) $(VPNCTL)
 
 $(LOGIND): userland/hydra-logind/hydra-logind.c
 	mkdir -p esp/bin
@@ -40,6 +42,11 @@ $(SYSUSER): userland/hydra-logind/hydra-systemd-user.c userland/hydra-logind/sdu
 $(NMSTANDIN): userland/hydra-nm/hydra-nm.c userland/hydra-nm/nmcore.h
 	mkdir -p esp/bin
 	gcc -O2 -Wall -Wno-format-truncation -o $@ $< -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
+	strip $@
+
+$(VPNCTL): userland/hydra-vpn/hydra-vpnctl.c
+	mkdir -p esp/bin
+	gcc -O2 -Wall -o $@ $<
 	strip $@
 
 $(SOCKACT): userland/hydra-logind/hydra-socket-activate.c
@@ -60,7 +67,7 @@ $(UDEVCTL): userland/hydra-udev/hydra-udev-control.c
 $(EFI_BIN):
 	@echo "EFI binary must be pre-built via Windows cargo"
 
-build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL) $(NMSTANDIN)
+build: $(EFI_BIN) $(LOGIND) $(SOCKACT) $(ACCHECK) $(SYSUSER) $(UDEVCTL) $(NMSTANDIN) $(VPNCTL)
 	mkdir -p $(DIST_DIR)
 	@if [ ! -f $(STORAGE_IMG) ]; then \
 		echo "Creating persistent 32MB ATA storage image..."; \

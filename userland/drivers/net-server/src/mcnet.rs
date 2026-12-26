@@ -246,6 +246,10 @@ pub fn send_udp4(ns: u32, oif: u32, src: [u8; 4], dst: [u8; 4], sport: u16, dpor
     if ifindex != 1 && card.is_none() && ns == 0 {
         return Err(ENETUNREACH);
     }
+    // (w28-v review 1, K7: the kill switch's LAN rule for groups and broadcasts by a card)
+    if card.is_some() && !crate::netns::card_ok(stack::send_mark(), dst, Some((17, dport))) {
+        return Err(-1); // EPERM
+    }
     // (review 1: a multicast TTL of 0 reaches local members only, as on Linux)
     if let Some(c) = card.filter(|_| ttl != 0 || bcast) {
         let mut udp = Vec::with_capacity(8 + data.len());
@@ -298,6 +302,10 @@ pub fn send_udp6(ns: u32, oif: u32, dst: [u8; 16], sport: u16, dport: u16, data:
     let Some(c) = nic::card_of_index(ifindex).filter(|&c| nic::is_present(c)) else {
         return Err(if exists(0, ifindex) { ENETUNREACH } else { ENODEV });
     };
+    // (w28-v review 1, K7: link-local and multicast IPv6 count as the LAN for the kill switch)
+    if !crate::netns::lan_ok(stack::send_mark(), dport) {
+        return Err(-1); // EPERM
+    }
     let src = link_local(c);
     let multicast = dst[0] == 0xff;
     let udp = ip6::udp6(&src, &dst, sport, dport, data);

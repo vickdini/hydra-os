@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Network Privacy (VPN / Tor)
+GenericName=VPN and Tor switch
+Comment=Off, a private VPN (WireGuard, OpenVPN) or Tor for all connections; exit country; kill switch
+Exec=/usr/local/bin/hydra-vpn-switch
+Icon=network-vpn
+Terminal=false
+Categories=Network;Settings;
+Keywords=vpn;wireguard;openvpn;tor;onion;privacy;kill switch;

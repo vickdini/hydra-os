@@ -1,0 +1,28 @@
+#!/bin/bash
+# wg-quick-fw: the firewall and sysctl commands wg-quick runs, on Hydra (installed as
+# /usr/local/lib/hydra-vpn/fw/{nft,iptables-restore,ip6tables-restore,sysctl}; hydra-vpn puts
+# that folder first in wg-quick's PATH only, never the system's).
+#
+# wg-quick's full tunnel adds, besides its ip rules, (1) a raw-table rule dropping packets for
+# the tunnel's address that arrive by another interface and (2) connmark rules so the replies
+# of wireguard-go's marked UDP packets carry the mark back. On Hydra (2) is not needed: the
+# mark is the socket's (SO_MARK) and net-server routes by it in both directions. (1) is
+# anti-spoofing that Hydra's netfilter cannot express yet (fib saddr type / addrtype); left
+# out (docs/vpn.md). A failure of either would end wg-quick (set -e), so they are taken here.
+case "${0##*/}" in
+nft)
+    # "nft list tables" (wg-quick down looks for its table): none
+    case " $* " in *" list "*) exit 0 ;; esac
+    cat >/dev/null; exit 0 ;;
+iptables-restore|ip6tables-restore)
+    cat >/dev/null; exit 0 ;;
+sysctl)
+    # net.ipv4.conf.all.src_valid_mark: read as 1 (Hydra routes replies by the socket's mark)
+    case " $* " in
+    *src_valid_mark=*) exit 0 ;;
+    *src_valid_mark*) echo 1; exit 0 ;;
+    esac
+    exec /usr/sbin/sysctl "$@" ;;
+*)
+    echo "wg-quick-fw: called as ${0##*/}" >&2; exit 1 ;;
+esac

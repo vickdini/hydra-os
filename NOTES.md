@@ -1526,3 +1526,46 @@ Wave 28 group 28-U: the Hydra updater (`docs/updater.md`). Shared-file changes, 
   `HYDRA-BLUETOOTH SKIPPED` / `HYDRA-SERVICES SKIPPED` and install nothing). The broken test
   kernel is best built with `CARGO_TARGET_DIR=target-broken` (build-packages.sh refuses it
   without `HYDRA_PACKAGE_BROKEN_TEST_KERNEL=1`).
+## w28-v
+
+28-V: /dev/net/tun, policy routing, WireGuard (wireguard-go), OpenVPN, Tor mode, kill switch
+(`docs/vpn.md`).
+- Shared files: `src/ipc/protocol.rs` (block "w28-v begin/end": MSG_NETS_TUN_* 0x90A0..0x90A5,
+  MSG_NETS_RULE 0x90A6, MSG_NETS_EGRESS 0x90A7, NETS_LINK_TUN/TAP, LX_OBJ_KIND_TUN 78; doc of the
+  mark in MSG_NETS_ROUTE_GET `args[0]` bits 32..64, MSG_NETS_SOCK_ROUTE `args[3]`,
+  MSG_NETS_TCP_CONNECT `args[1]` bits 48..64 + `args[2]` bits 16..32);
+  `src/compat/linux/chardev.rs` (10:200 to lx-net), `src/compat/linux/devices.rs` (`tun_node`:
+  /dev/net/tun + sysfs misc/tun), `src/compat/linux/mod.rs` (syscall 16: SIOCGIFHWADDR on a tun
+  fd goes to lx-net), `src/compat/linux/rtnetlink.rs` (an isolated namespace's own links from
+  `iflist_in`; tun ARPHRD_NONE), `src/lx/obj.rs` (`current_kind`), `src/lx/mod.rs`
+  (`dev_open_to` passes the opener's net namespace), `Makefile` (`VPNCTL` =
+  esp/bin/hydra-vpnctl.elf in `userland`/`build`), `.gitattributes` (`tools/vpn/*` LF),
+  `tests/host-w23-r` (numbered tables now parse; 253/255 refused).
+- net-server: new `tun.rs`, `policy.rs`, `egress.rs`; vnet.rs (tun/tap links, route tables),
+  netns.rs, stack.rs (marks, route MSS, INBOUND_MARK on accepted TCP), main.rs. lx-net: new
+  `tun.rs`, `rtrule.rs`; inet.rs (SO_MARK, Tor redirect, SO_ORIGINAL_DST, SIOCSIFMTU/
+  SIOCSIFFLAGS), rtnl.rs (RTM_*RULE, tun links), rtroute.rs (tables, RTA_MARK), netc.rs,
+  netsvc.rs, socket.rs.
+- New host crate `tests/host-w28-v`. New ELFs for esp/bin at merge: `tun_test.elf`
+  (tests/linux/tun_test.c, `gcc -O1 -w -pthread`, stripped) and `hydra-vpnctl.elf` (make).
+  `scratch/run_suite.py` (not in git) gets the `tun_test` line (in the report).
+- Install-side: `tools/vpn/install-vpn.sh` (packages wireguard-tools wireguard-go openvpn tor
+  tor-geoipdb; tools to /usr/local; polkit rule), `tools/vpn/nuc-install-vpn.sh HOST`.
+- Review 1: `src/lx/mod.rs` `call_obj_node` (an `ioctl` on a network service's object carries
+  the caller's net namespace and its capabilities over it, `LX_OBJ_FLAGS_NSCAPS`: TUNSETIFF in
+  `unshare -Urn`). lx-net: new `gso.rs` (split_gso with header-length checks), netc.rs (the
+  egress record kept and set again after a net-server restart), tun.rs, inet.rs (UDP connect
+  under the kill switch). net-server: egress.rs (no LAN DNS, `lan_ok`), tun.rs (`martian`,
+  `clamp_mss`), netns.rs (martians dropped from tuns, RULES reaped), mcnet.rs (multicast under
+  the policy), fwd.rs (proto/port of forwarded packets, MSS clamp). Install-side: new
+  `tools/vpn/hydra-vpn-import`, `hydra-vpn-resolve` (mark 0x48595253), the unit
+  `hydra-vpn-boot.service` (recorded after the unit baseline), a narrower polkit rule
+  (passwordless only for a fixed command list; imports need an administrator),
+  `/var/lib/hydra-vpn` (700).
+- Review 2: the `call_obj_node` change is limited to `LX_OBJ_KIND_TUN` objects; lx-net bt.rs
+  checks its capabilities over the first namespace (`cap_over(cx, .., 0)`); netc.rs
+  `egress_adopt` (at start) and the policy before the journal; net-server egress.rs
+  (`RESOLVE_MARK` DNS only, `lan_ok(mark, port)`), tun.rs (odd-offset MSS), netns.rs (own
+  source addresses dropped from tuns). Install-side: `tools/vpn/hydra-vpn-notify` +
+  `/etc/xdg/autostart/hydra-vpn-notify.desktop`; `/run/hydra-vpn.lock`, `/run/hydra-vpn.gen`.
+  New test file `tests/vpn/import_fuzz.py`.

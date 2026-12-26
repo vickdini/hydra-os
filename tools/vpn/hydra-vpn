@@ -1,0 +1,679 @@
+#!/bin/bash
+# hydra-vpn (w28-v; docs/vpn.md): Hydra's network privacy modes, one at a time:
+#   Off          the card as usual
+#   Private VPN  WireGuard (wg-quick + wireguard-go over /dev/net/tun) or OpenVPN, from the
+#                user's own configuration file
+#   Tor          every TCP connection of the system through Tor (transparent proxy), DNS
+#                through Tor, UDP and IPv6 blocked (not leaked), .onion sites in Firefox; the
+#                exit country can be chosen
+# with a kill switch (nothing leaves by the card but the tunnel's own packets, or Tor's;
+# the LAN stays reachable unless --block-lan, but not its DNS servers) and a status check
+# (address and country seen from the internet).
+#
+#   hydra-vpn status [--check]           the mode; --check: the public address and country
+#   hydra-vpn wg import FILE             a wg-quick .conf, checked and kept in /etc/wireguard
+#   hydra-vpn openvpn import FILE        an .ovpn/.conf, checked, its files put inline, kept
+#                                        in /etc/openvpn/client
+#   hydra-vpn openvpn credentials NAME   the user name and password (two lines on stdin) of
+#                                        a kept OpenVPN configuration that asks for them
+#   hydra-vpn wg up NAME|FILE            WireGuard (a FILE, a path with a "/", is imported)
+#   hydra-vpn openvpn up NAME|FILE       OpenVPN (likewise)
+#   hydra-vpn down                       the VPN down (the kill switch, if on, keeps
+#                                        blocking until "off")
+#   hydra-vpn tor on [--country CC|any]  Tor mode (always with the kill switch)
+#   hydra-vpn tor country CC|any         another exit country (normal sites; not .onion)
+#   hydra-vpn tor exits                  exit relays per country (how many to choose from)
+#   hydra-vpn tor off                    Tor mode off
+#   hydra-vpn killswitch on|off [--block-lan|--allow-lan]
+#   hydra-vpn off                        everything off (the kill switch stays armed if on)
+#   hydra-vpn list                       the configurations kept
+#   hydra-vpn boot                       at boot (hydra-vpn-boot.service): the last choice again
+#
+# Security (review 1): only the tunnel's own settings are taken from a configuration file
+# (hydra-vpn-import: no PreUp/PostUp, no OpenVPN scripts, plugins, files or logs), and a
+# file to import is read with the rights of the user who asked (pkexec's/sudo's), so the
+# desktop user may switch kept VPNs without a password while imports need an administrator.
+#
+# Fail closed (review 1): every policy change is checked; a VPN or Tor that does not come up
+# leaves the kill switch blocking (Tor: always), never the old policy or nothing. Names are
+# resolved before anything is blocked, through the network's own DNS server with
+# hydra-vpn's resolver mark (only root sets marks; the kill switch lets that mark out).
+#
+# One at a time (review 2, W2): every command that changes something holds
+# /run/hydra-vpn.lock and first counts up /run/hydra-vpn.gen; the boot unit's retries hold
+# the lock per attempt and stop as soon as the count moved (the user chose something else).
+#
+# Settings that stay: /etc/hydra/vpn.conf (KILLSWITCH, ALLOW_LAN, COUNTRY, LAST). The state
+# of a running mode: /run/hydra-vpn (made new at boot). Log lines start with "hydra-vpn:".
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN=/run/hydra-vpn
+SETTINGS=/etc/hydra/vpn.conf
+TORDIR=/etc/hydra/tor
+TORRC=$TORDIR/torrc
+TORRUN=$RUN/tor
+FFPREF=/usr/lib/firefox/defaults/pref/hydra-tor.js
+LIB=/usr/local/lib/hydra-vpn
+WGFW=$LIB/fw   # wg-quick-fw: wg-quick's firewall/sysctl commands
+IMPORT=$LIB/hydra-vpn-import
+RESOLVE=$LIB/hydra-vpn-resolve
+WGDIR=/etc/wireguard
+OVDIR=/etc/openvpn/client
+TRANS_PORT=9040
+DNS_PORT=53
+SOCKS_PORT=9050
+CONTROL_PORT=9051
+# hydra-vpn's own resolver's socket mark ("HYRS"; hydra-vpn-resolve)
+RESOLVE_MARK=0x48595253
+VPNCTL=${HYDRA_VPNCTL:-hydra-vpnctl}
+
+LOCK=/run/hydra-vpn.lock
+GENF=/run/hydra-vpn.gen
+
+say() { echo "hydra-vpn: $*"; }
+die() { echo "hydra-vpn: $*" >&2; exit "${FAIL_RC:-1}"; }
+
+if [ "$(id -u)" != 0 ]; then
+    case "${1:-}" in
+        status|list|"") ;;
+        *) exec sudo -- "$0" "$@" ;;
+    esac
+fi
+
+load_settings() {
+    KILLSWITCH=1
+    ALLOW_LAN=1
+    COUNTRY=any
+    LAST=
+    [ -r "$SETTINGS" ] && . "$SETTINGS"
+}
+load_settings
+gen() { cat "$GENF" 2>/dev/null || echo 0; }
+# (the settings again once the lock is held: another command may have changed them)
+# (daemons started under the lock are started with fd 9 closed: wireguard-go, openvpn and
+# tor would hold the lock for their whole life)
+take_lock() {
+    exec 9>"$LOCK"
+    flock -w 900 9 || die "another hydra-vpn command is still running"
+    load_settings
+}
+# A user's command: the boot unit's retries stop (W2), then the lock
+user_command() {
+    local g; g=$(gen)
+    echo $(( g + 1 )) > "$GENF"
+    take_lock
+    rm -f "$RUN/boot-failed"
+}
+# A boot attempt that the user overtook
+superseded() { [ -n "${HYDRA_VPN_BOOTGEN:-}" ] && [ "$(gen)" != "$HYDRA_VPN_BOOTGEN" ]; }
+save_settings() {
+    mkdir -p "${SETTINGS%/*}"
+    printf 'KILLSWITCH=%s\nALLOW_LAN=%s\nCOUNTRY=%s\nLAST=%q\n' "$KILLSWITCH" "$ALLOW_LAN" "$COUNTRY" "$LAST" > "$SETTINGS.new" && mv "$SETTINGS.new" "$SETTINGS"
+}
+state() { cat "$RUN/$1" 2>/dev/null; }
+setstate() { mkdir -p "$RUN"; printf '%s\n' "$2" > "$RUN/$1"; }
+valid_name() { [[ $1 =~ ^[a-zA-Z0-9_=+.-]{1,15}$ ]]; }
+
+# ---- the egress policy (hydra-vpnctl); every call checked ----
+lan_flag() { [ "$ALLOW_LAN" = 1 ] && echo --allow-lan || echo --no-allow-lan; }
+allow_args() { local a; for a in "$@"; do printf -- '--allow\n%s\n' "$a"; done; }
+
+# The kill switch blocking, but for the given destinations (IP/32:udp|tcp:PORT): a tunnel
+# that is about to come up, or none.
+pol_blocked() {
+    local args=(); mapfile -t args < <(allow_args "$@")
+    $VPNCTL set --mode vpn --killswitch "$(lan_flag)" --mark $RESOLVE_MARK "${args[@]}"
+}
+
+pol_tor() {
+    local cc=$1
+    $VPNCTL set --mode tor --killswitch "$(lan_flag)" --mark $RESOLVE_MARK --tor-uid "$(id -u debian-tor)" --trans-port $TRANS_PORT --dns-port $DNS_PORT ${cc:+--country "$cc"}
+}
+
+# The policy for the running mode; non-zero if it could not be set.
+apply_policy() {
+    local mode ks=(); mode=$(state mode)
+    [ "$KILLSWITCH" = 1 ] && ks=(--killswitch)
+    case "$mode" in
+        wg)
+            local ifc mark args=() ep marks=(--mark $RESOLVE_MARK)
+            ifc=$(state iface)
+            mark=$(wg show "$ifc" fwmark 2>/dev/null)
+            [ -n "$mark" ] && [ "$mark" != off ] && marks+=(--mark "$mark")
+            while read -r _ ep; do
+                [[ $ep =~ ^([0-9.]+):([0-9]+)$ ]] && args+=("${BASH_REMATCH[1]}/32:udp:${BASH_REMATCH[2]}")
+            done < <(wg show "$ifc" endpoints 2>/dev/null)
+            local a=(); mapfile -t a < <(allow_args "${args[@]:0:16}")
+            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" "${marks[@]}" "${a[@]}" --ifname "$ifc" ;;
+        openvpn)
+            local r a=(); mapfile -t a < <(allow_args $(state remotes))
+            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" --mark $RESOLVE_MARK "${a[@]}" --ifname "$(state iface)" ;;
+        tor)
+            # (review 1, tools 5: Tor mode always blocks what Tor cannot carry: UDP (QUIC,
+            # WebRTC, fixed DNS servers) would leave with the real address)
+            pol_tor "$(state country)" ;;
+        blocked)
+            pol_blocked ;;
+        *)
+            $VPNCTL off ;;
+    esac
+}
+
+# A switch that did not work: the kill switch blocks (with $1 = force, or when it is on),
+# else everything is off. Then exits with the message.
+fail_closed() {
+    local force=$1; shift
+    if [ "$force" = force ] || [ "$KILLSWITCH" = 1 ]; then
+        setstate mode blocked
+        if pol_blocked; then
+            say "the kill switch blocks the network card until another choice works or \"hydra-vpn off\""
+        else
+            say "ERROR: the kill switch could not be set either (hydra-vpnctl); the network may be open"
+        fi
+    else
+        rm -f "$RUN/mode"
+        $VPNCTL off >/dev/null 2>&1 || say "ERROR: the policy could not be cleared (hydra-vpnctl)"
+    fi
+    die "$*"
+}
+
+# Before a new VPN or Tor: the old one goes; with the kill switch on, only the new one's
+# servers ($@) may be reached meanwhile; without, nothing of the old policy stays (no Tor
+# redirect to a Tor that is stopped).
+switch_prepare() {
+    if [ "$KILLSWITCH" = 1 ]; then
+        pol_blocked "$@" || die "the kill switch could not be set (nothing was changed)"
+        stop_tunnel
+        setstate mode blocked
+    else
+        $VPNCTL off || die "the policy could not be cleared (nothing was changed)"
+        stop_tunnel
+    fi
+}
+
+stop_tunnel() {
+    case "$(state mode)" in
+        wg)
+            local ifc rt; ifc=$(state iface); rt=$RUN/wg/$ifc.conf
+            [ -e "$rt" ] || rt=$ifc
+            PATH="$WGFW:$PATH" wg-quick down "$rt" 2>&1 | sed 's/^/hydra-vpn: wg-quick: /' ;;
+        openvpn)
+            local p; p=$(state openvpn.pid)
+            [ -n "$p" ] && kill "$p" 2>/dev/null
+            for _ in $(seq 1 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+            resolvconf -d "openvpn.$(state iface)" -f 2>/dev/null ;;
+        tor)
+            tor_stop ;;
+    esac
+    # (review 2, W5: a Tor left running by a failed change goes too, whatever the mode says)
+    [ -s "$TORRUN/tor.pid" ] && tor_stop
+    resolvconf -d hydra-vpn.fallback -f 2>/dev/null
+    rm -f "$RUN"/mode "$RUN"/iface "$RUN"/remotes "$RUN"/openvpn.pid "$RUN"/country
+    rm -rf "$RUN/wg" "$RUN/ovpn"
+}
+
+# With the kill switch on and a VPN that gave no DNS server, the LAN's resolver is blocked
+# (review 1, K4/tools 11): public resolvers through the tunnel instead.
+dns_fallback() {
+    [ "$KILLSWITCH" = 1 ] || return 0
+    local f=("$RUN"/resolv/*)
+    [ -e "${f[0]}" ] && return 0
+    printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' | resolvconf -a hydra-vpn.fallback -x
+    say "the VPN gave no DNS server: 1.1.1.1 and 9.9.9.9 are asked through the tunnel"
+}
+
+# ---- configurations ----
+invoker() { echo "${PKEXEC_UID:-${SUDO_UID:-0}}"; }
+
+# Imports FILE ($2) of kind $1 (wg|openvpn): read as the asking user, checked, kept. Prints
+# the kept name.
+cmd_import() {
+    local kind=$1 f=${2:-} dir name u tmp
+    [ -n "$f" ] || die "usage: hydra-vpn $kind import FILE"
+    [ "$kind" = wg ] && dir=$WGDIR || dir=$OVDIR
+    name=$(basename -- "$f"); name=${name%.*}
+    valid_name "$name" || die "the configuration's name \"$name\" must be 1-15 letters, digits or _=+.- (it names the interface; rename the file)"
+    mkdir -p "$dir"; chmod 700 "$dir"
+    tmp=$(mktemp "$dir/.import.XXXXXX") || die "cannot write in $dir"
+    u=$(invoker)
+    # (the user's own rights for their file and the files it names; root checks the result)
+    if [ "$u" != 0 ]; then
+        setpriv --reuid="$u" --regid="$(id -g "$u")" --init-groups -- "$IMPORT" inline "$kind" "$f" > "$tmp.raw"
+    else
+        "$IMPORT" inline "$kind" "$f" > "$tmp.raw"
+    fi || { rm -f "$tmp" "$tmp.raw"; die "cannot read $f"; }
+    if ! "$IMPORT" check "$kind" < "$tmp.raw" > "$tmp" 2> "$tmp.err"; then
+        sed 's/^hydra-vpn-import: /hydra-vpn: /' "$tmp.err" >&2
+        rm -f "$tmp" "$tmp.raw" "$tmp.err"
+        die "$f was not imported"
+    fi
+    sed 's/^hydra-vpn-import: /hydra-vpn: /' "$tmp.err" >&2
+    rm -f "$tmp.raw" "$tmp.err"
+    # (review 2, W3: a file imported again may be another provider's: its old user name and
+    # password are not sent to it)
+    rm -f "$dir/$name.auth"
+    chmod 600 "$tmp"; mv -f "$tmp" "$dir/$name.conf"
+    echo "hydra-vpn: imported $name" >&2
+    [ "$kind" = openvpn ] && needs_credentials "$name" && [ ! -e "$OVDIR/$name.auth" ] &&
+        echo "hydra-vpn: $name asks for a user name and password: hydra-vpn openvpn credentials $name" >&2
+    echo "$name"
+}
+
+# A NAME, or a FILE (with a "/") to import first: prints the kept name.
+kept_name() {
+    local kind=$1 a=${2:-} dir
+    [ -n "$a" ] || die "usage: hydra-vpn $kind up NAME|FILE"
+    [ "$kind" = wg ] && dir=$WGDIR || dir=$OVDIR
+    if [[ $a == */* ]]; then cmd_import "$kind" "$a"; return; fi
+    valid_name "$a" && [ -f "$dir/$a.conf" ] || die "no configuration \"$a\" (one of: $(cmd_list | tr '\n' ' ')), or give a file's path"
+    echo "$a"
+}
+
+needs_credentials() { grep -qE '^[[:space:]]*auth-user-pass[[:space:]]*$' "$OVDIR/$1.conf"; }
+
+cmd_credentials() {
+    local name=${1:-} user pass
+    valid_name "$name" && [ -f "$OVDIR/$name.conf" ] || die "no OpenVPN configuration \"$name\""
+    IFS= read -r user || die "usage: printf 'USER\\nPASSWORD\\n' | hydra-vpn openvpn credentials NAME"
+    IFS= read -r pass || die "usage: printf 'USER\\nPASSWORD\\n' | hydra-vpn openvpn credentials NAME"
+    [ -n "$user" ] || die "the user name is empty"
+    ( umask 077; printf '%s\n%s\n' "$user" "$pass" > "$OVDIR/$name.auth.new" ) && mv -f "$OVDIR/$name.auth.new" "$OVDIR/$name.auth"
+    say "credentials kept for $name ($OVDIR/$name.auth, root only)"
+}
+
+resolve_one() { "$RESOLVE" "$1" 2>/dev/null; }
+
+# ---- WireGuard ----
+cmd_wg_up() {
+    command -v wg-quick >/dev/null && command -v wireguard-go >/dev/null || die "WireGuard is not installed (tools/vpn/install-vpn.sh)"
+    local name conf rt allows=() line host port ip
+    name=$(kept_name wg "${1:-}") || exit 1
+    conf=$WGDIR/$name.conf
+    "$IMPORT" check wg < "$conf" >/dev/null || die "$conf is not one hydra-vpn takes (import it again)"
+    # the endpoints resolved now (the kill switch may block DNS from here on), into a copy
+    # with addresses (wg-quick runs that one: /run/hydra-vpn/wg/NAME.conf)
+    mkdir -p "$RUN"
+    local new; new=$(mktemp "$RUN/.wg.XXXXXX") || die "cannot write in $RUN"
+    while IFS= read -r line; do
+        if [[ $line =~ ^[[:space:]]*[Ee]ndpoint[[:space:]]*=[[:space:]]*([^[:space:]]+)[[:space:]]*$ ]]; then
+            local ep=${BASH_REMATCH[1]}
+            [[ $ep == \[* ]] && { rm -f "$new"; die "IPv6 endpoints are not supported on Hydra ($ep)"; }
+            host=${ep%:*}; port=${ep##*:}
+            ip=$(resolve_one "$host" | head -1)
+            [ -n "$ip" ] || { rm -f "$new"; die "the endpoint $host could not be resolved"; }
+            allows+=("$ip/32:udp:$port")
+            line="Endpoint = $ip:$port"
+        fi
+        printf '%s\n' "$line" >> "$new"
+    done < "$conf"
+    [ ${#allows[@]} -le 16 ] || { rm -f "$new"; die "more than 16 endpoints"; }
+    switch_prepare "${allows[@]}"
+    mkdir -p "$RUN/wg"; chmod 700 "$RUN/wg"
+    rt=$RUN/wg/$name.conf
+    mv -f "$new" "$rt"
+    say "WireGuard $name: up"
+    PATH="$WGFW:$PATH" WG_QUICK_USERSPACE_IMPLEMENTATION=wireguard-go wg-quick up "$rt" 9>&- 2>&1 | sed 's/^/hydra-vpn: wg-quick: /'
+    LAST="wg $name"; save_settings
+    if ! wg show "$name" >/dev/null 2>&1; then
+        rm -rf "$RUN/wg"
+        fail_closed - "WireGuard $name did not come up (see above)"
+    fi
+    setstate mode wg; setstate iface "$name"
+    dns_fallback
+    if ! apply_policy; then
+        stop_tunnel
+        fail_closed force "the kill switch could not be set for WireGuard $name; the tunnel was taken down"
+    fi
+    say "WireGuard $name is up$([ "$KILLSWITCH" = 1 ] && echo ", kill switch on")"
+}
+
+# ---- OpenVPN ----
+cmd_openvpn_up() {
+    command -v openvpn >/dev/null || die "OpenVPN is not installed (tools/vpn/install-vpn.sh)"
+    local name conf rt log proto dport remotes=() rlines=() host port rp ip auth=
+    name=$(kept_name openvpn "${1:-}") || exit 1
+    conf=$OVDIR/$name.conf
+    "$IMPORT" check openvpn < "$conf" >/dev/null || die "$conf is not one hydra-vpn takes (import it again)"
+    if needs_credentials "$name"; then
+        [ -s "$OVDIR/$name.auth" ] || { echo "hydra-vpn: $name asks for a user name and password: hydra-vpn openvpn credentials $name" >&2; exit 4; }
+        auth=$OVDIR/$name.auth
+    fi
+    # the servers resolved now (the kill switch may block DNS from here on), at most 16
+    proto=$(awk '$1=="proto"{print $2}' "$conf" | tail -1); proto=${proto:-udp}
+    dport=$(awk '$1=="port"||$1=="rport"{print $2}' "$conf" | tail -1); dport=${dport:-1194}
+    while read -r host port rp; do
+        rp=${rp:-$proto}; port=${port:-$dport}
+        local p=${rp%-client}; p=${p%4}; p=${p%6}
+        for ip in $(resolve_one "$host"); do
+            [ ${#remotes[@]} -lt 16 ] || break
+            remotes+=("$ip/32:$p:$port"); rlines+=("remote $ip $port $rp")
+        done
+    done < <(awk '$1=="remote"{print $2, $3, $4}' "$conf")
+    [ ${#remotes[@]} -gt 0 ] || die "no \"remote\" of $name could be resolved"
+    switch_prepare "${remotes[@]}"
+    mkdir -p "$RUN/ovpn"; chmod 700 "$RUN/ovpn"
+    rt=$RUN/ovpn/$name.conf
+    ( umask 077
+      printf '%s\n' "${rlines[@]}"
+      awk -v auth="$auth" '$1=="remote"||$1=="remote-random-hostname"{next} auth!="" && $1=="auth-user-pass" && NF==1 {print "auth-user-pass " auth; next} {print}' "$conf" ) > "$rt"
+    log=$RUN/openvpn.log
+    : > "$log"
+    LAST="openvpn $name"; save_settings
+    say "OpenVPN $name: up"
+    if ! openvpn --config "$rt" --daemon "hydra-vpn-$name" --writepid "$RUN/openvpn.pid" --log "$log" \
+        --disable-dco --dns-updown disable --script-security 2 --up $LIB/openvpn-dns --down $LIB/openvpn-dns --down-pre 9>&-; then
+        fail_closed - "openvpn did not start (log: $log)"
+    fi
+    local ok=0
+    for _ in $(seq 1 60); do
+        grep -q "Initialization Sequence Completed" "$log" && { ok=1; break; }
+        grep -qE "AUTH_FAILED|Exiting due to fatal error|SIGTERM" "$log" && break
+        superseded && { say "boot: another choice was made meanwhile"; break; }
+        sleep 1
+    done
+    setstate openvpn.pid "$(cat "$RUN/openvpn.pid" 2>/dev/null)"
+    if [ $ok != 1 ]; then
+        tail -5 "$log" | sed 's/^/hydra-vpn: openvpn: /'
+        kill "$(state openvpn.pid)" 2>/dev/null
+        if grep -q AUTH_FAILED "$log"; then
+            # (review 2, W3: the wrong ones are forgotten; the next "up" asks again, exit 4)
+            rm -f "$OVDIR/$name.auth"
+            say "the server refused the user name or password; enter them again (hydra-vpn openvpn credentials $name)"
+            FAIL_RC=4
+        fi
+        fail_closed - "OpenVPN $name did not connect (log: $log)"
+    fi
+    setstate mode openvpn
+    setstate iface "$(grep -oE 'TUN/TAP device [^ ]+ opened' "$log" | tail -1 | awk '{print $3}')"
+    setstate remotes "${remotes[*]}"
+    dns_fallback
+    if ! apply_policy; then
+        stop_tunnel
+        fail_closed force "the kill switch could not be set for OpenVPN $name; the tunnel was taken down"
+    fi
+    say "OpenVPN $name is up on $(state iface)$([ "$KILLSWITCH" = 1 ] && echo ", kill switch on")"
+}
+
+# ---- Tor ----
+tor_conf() { # $1: country code or "any"
+    mkdir -p "$TORDIR" "$TORRUN"
+    chown debian-tor:debian-tor "$TORRUN"; chmod 750 "$TORRUN"
+    {
+        echo "# Written by hydra-vpn (Tor mode, docs/vpn.md); rewritten at every change"
+        echo "User debian-tor"
+        echo "DataDirectory /var/lib/tor"
+        echo "PidFile $TORRUN/tor.pid"
+        echo "RunAsDaemon 1"
+        echo "Log notice file /var/log/tor/hydra-tor.log"
+        echo "SocksPort 127.0.0.1:$SOCKS_PORT"
+        echo "TransPort 127.0.0.1:$TRANS_PORT"
+        echo "DNSPort 127.0.0.1:$DNS_PORT"
+        echo "AutomapHostsOnResolve 1"
+        echo "AutomapHostsSuffixes .onion"
+        echo "VirtualAddrNetworkIPv4 100.64.0.0/10"
+        echo "ControlPort 127.0.0.1:$CONTROL_PORT"
+        echo "CookieAuthentication 1"
+        echo "CookieAuthFile $TORRUN/control.authcookie"
+        echo "ClientUseIPv6 0"
+        if [ "$1" != any ]; then
+            echo "ExitNodes {$1}"
+            echo "StrictNodes 1"
+        fi
+    } > "$TORRC"
+}
+
+tor_stop() {
+    local p; p=$(cat "$TORRUN/tor.pid" 2>/dev/null)
+    [ -n "$p" ] && kill "$p" 2>/dev/null && for _ in $(seq 1 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+    rm -f "$TORRUN/tor.pid"
+    resolvconf -d hydra-tor -f 2>/dev/null
+    rm -f "$FFPREF"
+}
+
+valid_cc() { [[ $1 == any || $1 =~ ^[a-z]{2}$ ]]; }
+
+tor_check_exit() { # prints "IP CC" of the exit seen by check.torproject.org, or fails
+    local j ip
+    j=$(curl -s -m 40 https://check.torproject.org/api/ip) || return 1
+    [[ $j == *'"IsTor":true'* ]] || return 1
+    ip=$(sed -n 's/.*"IP":"\([0-9.]*\)".*/\1/p' <<<"$j")
+    echo "$ip $(hydra-tor-ctl country "$ip" 2>/dev/null)"
+}
+
+tor_country_error() {
+    local cc=$1 n
+    n=$(hydra-tor-ctl exits 2>/dev/null | awk -v c="$cc" '$1==c{print $2}')
+    say "ERROR: Tor could not build a circuit through an exit relay in \"$cc\" (${n:-no} exit relays there in the current consensus)."
+    say "  Few relays in a country make circuits slow or fail. Choose another country, or \"any\"; until then nothing leaves by the network card."
+}
+
+cmd_tor_on() {
+    local cc=$COUNTRY
+    while [ $# -gt 0 ]; do
+        case "$1" in --country) cc=${2:-any}; shift ;; esac; shift
+    done
+    cc=${cc,,}; valid_cc "$cc" || die "country must be a two-letter code (de, nl, us, ...) or \"any\""
+    command -v tor >/dev/null || die "Tor is not installed (tools/vpn/install-vpn.sh)"
+    [ -e /usr/share/tor/geoip ] || [ "$cc" = any ] || die "Tor's GeoIP data is missing (apt install tor-geoipdb): a country cannot be chosen"
+    local c; c=$([ "$cc" = any ] || echo "$cc")
+    # the policy first: Tor's own connections (its user) may leave, nothing else; TCP of
+    # everyone else goes to Tor's TransPort (lx-net)
+    pol_tor "$c" || die "the egress policy could not be set (nothing was changed)"
+    stop_tunnel
+    setstate mode tor; setstate country "$c"
+    COUNTRY=$cc; LAST=tor; save_settings
+    tor_conf "$cc"
+    say "Tor: starting (exit country: $cc)"
+    tor -f "$TORRC" --verify-config >/dev/null 2>&1 || { tor -f "$TORRC" --verify-config 2>&1 | tail -3 | sed 's/^/hydra-vpn: tor: /'; fail_closed force "the Tor configuration is not valid"; }
+    tor -f "$TORRC" >/dev/null 2>&1 9>&- || fail_closed force "tor did not start (/var/log/tor/hydra-tor.log)"
+    # DNS through Tor
+    echo "nameserver 127.0.0.1" | resolvconf -a hydra-tor -x
+    # Firefox: .onion names resolve (through Tor's DNSPort), no DNS over HTTPS around Tor
+    if [ -d "${FFPREF%/*}" ]; then
+        printf '// hydra-vpn Tor mode (removed when it ends)\npref("network.dns.blockDotOnion", false);\npref("network.trr.mode", 5);\n' > "$FFPREF"
+    fi
+    if ! hydra-tor-ctl bootstrap 120 | sed 's/^/hydra-vpn: tor: /'; then
+        say "ERROR: Tor did not finish connecting in 120 s (nothing leaves by the network card meanwhile; \"hydra-vpn off\" ends Tor mode)"
+        exit 1
+    fi
+    if ! hydra-tor-ctl circuit 90 "$cc"; then
+        [ "$cc" != any ] && tor_country_error "$cc"
+        exit 1
+    fi
+    say "Tor mode is on (exit country: $cc). Normal sites see a Tor exit; .onion sites work in Firefox."
+}
+
+cmd_tor_country() {
+    local cc=${1:-}; cc=${cc,,}
+    valid_cc "$cc" || die "usage: hydra-vpn tor country CC|any"
+    [ "$(state mode)" = tor ] || { COUNTRY=$cc; save_settings; say "saved: exit country $cc for the next Tor start"; return 0; }
+    tor_conf "$cc"
+    kill -HUP "$(cat "$TORRUN/tor.pid")" 2>/dev/null || die "tor is not running"
+    sleep 1
+    hydra-tor-ctl newnym >/dev/null 2>&1
+    setstate country "$([ "$cc" = any ] || echo "$cc")"
+    # (review 2, W5: Tor and its DNS and Firefox settings go with a policy that failed)
+    apply_policy || { tor_stop; fail_closed force "the egress policy could not be set"; }
+    COUNTRY=$cc; save_settings
+    if ! hydra-tor-ctl circuit 90 "$cc"; then
+        [ "$cc" != any ] && tor_country_error "$cc"
+        exit 1
+    fi
+    local e seen i
+    for i in 1 2 3 4; do
+        if ! e=$(tor_check_exit); then
+            say "the new exit could not be checked yet"
+            break
+        fi
+        seen=${e##* }
+        say "exit now $e"
+        # (review 1, tools 7: the country asked for, not only "a circuit"; a stream can still
+        # take a circuit made before the change, and Tor delays a NEWNYM sent within 10 s of
+        # the last one: new circuits and another look, up to 4 times)
+        [ "$cc" = any ] || [ "$seen" = "$cc" ] && break
+        if [ $i = 4 ]; then
+            say "ERROR: check.torproject.org sees an exit in \"$seen\", not \"$cc\"; try again in a moment, or another country"
+            exit 1
+        fi
+        say "  (an older circuit; new circuits, looking again)"
+        sleep 10
+        hydra-tor-ctl newnym >/dev/null 2>&1
+        sleep 2
+    done
+    say "exit country: $cc (normal sites only: .onion services are reached inside Tor, without an exit)"
+}
+
+# ---- status ----
+cmd_status() {
+    local mode pol pmode pks
+    mode=$(state mode); mode=${mode:-off}
+    echo "mode: $mode"
+    case "$mode" in
+        wg|openvpn) echo "interface: $(state iface)" ;;
+        tor) echo "exit country: $(state country | sed 's/^$/any/')" ;;
+        blocked) echo "no VPN or Tor is connected; the kill switch blocks the network card" ;;
+    esac
+    [ -s "$RUN/boot-failed" ] && echo "at boot: $(head -1 "$RUN/boot-failed") did not connect ($(sed -n 2p "$RUN/boot-failed"))"
+    if pol=$($VPNCTL show 2>/dev/null); then
+        pmode=$(sed -n 's/^mode=//p' <<<"$pol"); pks=$(sed -n 's/^killswitch=//p' <<<"$pol")
+        # (review 1, tools 12: what the policy does, not only the setting)
+        if [ "${pmode:-off}" != off ] && [ "$pks" = 1 ]; then
+            echo "kill switch: on$([ "$ALLOW_LAN" = 1 ] && echo " (LAN allowed, not its DNS)")"
+        elif [ "$KILLSWITCH" = 1 ]; then
+            echo "kill switch: armed (on as soon as a VPN or Tor is chosen)"
+        else
+            echo "kill switch: off"
+        fi
+        if [ "$mode" != off ] && [ "${pmode:-off}" = off ]; then
+            echo "WARNING: the policy is off while the mode is $mode (run \"hydra-vpn off\" or choose again)"
+        fi
+        sed 's/^/policy: /' <<<"$pol"
+    else
+        echo "kill switch: unknown (the policy cannot be read: not Hydra, or hydra-vpnctl missing)"
+    fi
+    if [ "${1:-}" = --check ]; then
+        local j ip cc
+        j=$(curl -s -m 40 https://check.torproject.org/api/ip)
+        ip=$(sed -n 's/.*"IP":"\([0-9.]*\)".*/\1/p' <<<"$j")
+        if [ -z "$ip" ]; then
+            echo "public address: unknown (no answer from check.torproject.org)"
+        else
+            cc=$(hydra-tor-ctl country "$ip" 2>/dev/null)
+            echo "public address: $ip  country: ${cc:-??}  through Tor: $([[ $j == *'"IsTor":true'* ]] && echo yes || echo no)"
+        fi
+    fi
+}
+
+cmd_list() {
+    ls $WGDIR/*.conf 2>/dev/null | sed 's#.*/##; s#\.conf$# (WireGuard)#'
+    ls $OVDIR/*.conf 2>/dev/null | sed 's#.*/##; s#\.conf$# (OpenVPN)#'
+}
+
+# ---- boot (hydra-vpn-boot.service) ----
+# The state of the last boot is stale: a VPN's DNS or Tor's Firefox settings left behind go;
+# then the last choice comes back. With the kill switch on (Tor: always) nothing leaves by
+# the card until it is connected; a choice that cannot connect keeps blocking (the switch
+# shows it). "Off" stays off.
+cmd_boot() {
+    take_lock
+    rm -rf "$RUN"; mkdir -p "$RUN"
+    rm -f "$FFPREF"
+    resolvconf -u
+    export HYDRA_VPN_BOOTGEN HYDRA_VPN_GENFILE=$GENF
+    HYDRA_VPN_BOOTGEN=$(gen)
+    say "boot: last choice: ${LAST:-off}, kill switch $([ "$KILLSWITCH" = 1 ] && echo on || echo off)"
+    case "$LAST" in
+        "") $VPNCTL off >/dev/null 2>&1; boot_done; return 0 ;;
+    esac
+    if [ "$KILLSWITCH" = 1 ] || [ "$LAST" = tor ] || [ "$LAST" = blocked ]; then
+        setstate mode blocked
+        pol_blocked || say "ERROR: boot: the kill switch could not be set"
+    fi
+    [ "$LAST" = blocked ] && { say "boot: blocked (no VPN was connected)"; boot_done; return 0; }
+    local i last=$LAST tries=${HYDRA_VPN_BOOT_TRIES:-6}
+    for i in $(seq 1 "$tries"); do
+        [ $i = 1 ] || take_lock
+        # (review 2, W2: the user's choice meanwhile wins: no attempt of the old one after it)
+        if superseded || [ "$LAST" != "$last" ]; then
+            say "boot: another choice was made meanwhile; no more attempts"
+            boot_done; return 0
+        fi
+        case "$LAST" in
+            "wg "*) ( cmd_wg_up "${LAST#wg }" ) && { boot_done; return 0; } ;;
+            "openvpn "*) ( cmd_openvpn_up "${LAST#openvpn }" ) && { boot_done; return 0; } ;;
+            tor) ( cmd_tor_on ) && { boot_done; return 0; } ;;
+        esac
+        flock -u 9
+        superseded && continue
+        [ "$i" = "$tries" ] && break
+        say "boot: attempt $i did not connect; again in 20 s"
+        for _ in $(seq 1 20); do superseded && break; sleep 1; done
+    done
+    superseded && { say "boot: another choice was made meanwhile; no more attempts"; boot_done; return 0; }
+    local why
+    why=$([ "$(state mode)" = blocked ] && echo "the kill switch blocks until another choice" || echo "the network is used directly")
+    say "boot: ${last} did not connect; $why"
+    # (review 2, W7: the switch and a notification in the desktop session show it)
+    printf '%s\n%s\n' "$last" "$why" > "$RUN/boot-failed"
+    boot_done
+    return 1
+}
+boot_done() { : > "$RUN/boot-done"; }
+
+case "${1:-status} ${2:-}" in
+    "wg "*|"openvpn "*|"ovpn "*|"down "*|"tor on"|"tor country"|"tor off"|"killswitch "*|"off "*) user_command ;;
+esac
+case "${1:-status} ${2:-}" in
+    "status "*) shift; cmd_status "$@" ;;
+    "list "*) cmd_list ;;
+    "wg import") shift 2; cmd_import wg "$@" >/dev/null ;;
+    "openvpn import"|"ovpn import") shift 2; cmd_import openvpn "$@" >/dev/null ;;
+    "openvpn credentials"|"ovpn credentials") shift 2; cmd_credentials "$@" ;;
+    "wg up") shift 2; cmd_wg_up "$@" ;;
+    "openvpn up"|"ovpn up") shift 2; cmd_openvpn_up "$@" ;;
+    "down "*)
+        # (review 1, tools 13: a VPN's; Tor mode has "tor off")
+        case "$(state mode)" in
+            wg|openvpn|blocked) ;;
+            tor) die "Tor mode is on: \"hydra-vpn tor off\" or \"hydra-vpn off\"" ;;
+            *) say "no VPN is on"; exit 0 ;;
+        esac
+        stop_tunnel
+        if [ "$KILLSWITCH" = 1 ]; then
+            setstate mode blocked; LAST=blocked; save_settings
+            pol_blocked || fail_closed force "the kill switch could not be set"
+            say "down; the kill switch blocks the card until \"hydra-vpn off\""
+        else
+            LAST=; save_settings
+            apply_policy || die "the policy could not be cleared"
+            say "down"
+        fi ;;
+    "tor on") shift 2; cmd_tor_on "$@" ;;
+    "tor country") shift 2; cmd_tor_country "$@" ;;
+    "tor exits") hydra-tor-ctl exits ;;
+    "tor off")
+        [ "$(state mode)" = tor ] || [ "$LAST" = tor ] || { say "Tor mode is not on"; exit 0; }
+        stop_tunnel; LAST=; save_settings
+        apply_policy || die "the policy could not be cleared"
+        say "Tor mode is off" ;;
+    "killswitch on"|"killswitch off")
+        KILLSWITCH=$([ "$2" = on ] && echo 1 || echo 0)
+        case "${3:-}" in --block-lan) ALLOW_LAN=0 ;; --allow-lan) ALLOW_LAN=1 ;; esac
+        save_settings
+        [ "$(state mode)" = blocked ] && [ "$KILLSWITCH" = 0 ] && { rm -f "$RUN/mode"; LAST=; save_settings; }
+        apply_policy || fail_closed force "the kill switch could not be set"
+        # (review 2, W4: a VPN without DNS servers keeps names working once the LAN's DNS
+        # is blocked)
+        case "$(state mode)" in wg|openvpn) dns_fallback ;; esac
+        case "$(state mode)" in
+            ""|off) say "kill switch $([ "$KILLSWITCH" = 1 ] && echo "armed (on as soon as a VPN or Tor is chosen)" || echo off)" ;;
+            tor) say "kill switch $2 (Tor mode keeps it on while it runs)" ;;
+            *) say "kill switch $2" ;;
+        esac ;;
+    "off "*)
+        stop_tunnel; rm -f "$RUN/mode"; LAST=; save_settings
+        $VPNCTL off || die "the policy could not be cleared (hydra-vpnctl)"
+        say "off" ;;
+    "boot "*) cmd_boot ;;
+    *) sed -n '2,/^set -u/p' "$0" | sed 's/^# \{0,1\}//; /^set -u/d'; exit 1 ;;
+esac

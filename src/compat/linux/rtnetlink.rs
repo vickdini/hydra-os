@@ -185,8 +185,10 @@ pub fn proc_net_text(file: &str) -> Option<String> {
 /// address: `0.0.0.0` then).
 fn interfaces() -> Vec<(i32, String, u16, [u8; 6], [u8; 4], [u8; 4], i32, u16)> {
     let lo = (1, String::from("lo"), 0x1 | 0x8 | 0x40, [0u8; 6], [127, 0, 0, 1], [255, 0, 0, 0], 65536, 772);
-    if !super::ns::net_isolated() {
-        let all = crate::net::client::iflist();
+    // (w28-v: another network namespace's own interfaces too: a tun made there)
+    let isolated = super::ns::net_isolated();
+    {
+        let all = if isolated { crate::net::client::iflist_in(super::ns::net_id() as u32) } else { crate::net::client::iflist() };
         if !all.is_empty() {
             return all
                 .into_iter()
@@ -194,13 +196,18 @@ fn interfaces() -> Vec<(i32, String, u16, [u8; 6], [u8; 4], [u8; 4], i32, u16)> 
                     let (ip, p) = i.addr.unwrap_or(([0; 4], 0));
                     let mask = if p == 0 { 0 } else { u32::MAX << (32 - p.min(32) as u32) };
                     let lo = i.kind == crate::ipc::protocol::NETS_LINK_LO;
-                    // (IFF_LOWER_UP is not in the 16 bits of ifr_flags)
-                    (i.index as i32, i.name, i.flags as u16, i.mac, ip, mask.to_be_bytes(), i.mtu as i32, if lo { 772 } else { 1 })
+                    // (IFF_LOWER_UP is not in the 16 bits of ifr_flags; w28-v: a tun has no
+                    // link layer, ARPHRD_NONE)
+                    let hw = if lo { 772 } else if i.kind == crate::ipc::protocol::NETS_LINK_TUN { 65534 } else { 1 };
+                    (i.index as i32, i.name, i.flags as u16, i.mac, ip, mask.to_be_bytes(), i.mtu as i32, hw)
                 })
                 .collect();
         }
     }
     let mut out = alloc::vec![lo];
+    if isolated {
+        return out;
+    }
     if let Some((mac, ip, mask, _)) = ethernet() {
         out.push((2, String::from("eth0"), 0x1 | 0x2 | 0x40 | 0x1000, mac, ip, mask, 1500, 1));
     }

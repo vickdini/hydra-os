@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Network privacy notice
+Comment=Tells when the last VPN or Tor choice did not connect at start (hydra-vpn)
+Exec=/usr/local/bin/hydra-vpn-notify
+Icon=network-vpn
+Terminal=false
+NoDisplay=true
+X-KDE-autostart-phase=2

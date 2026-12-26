@@ -44,6 +44,19 @@ pub const KIND_VETH: u32 = 3;
 /// links with it as their master (`ip link set veth0 master br0`). IP-level as the links: a
 /// packet routed to the bridge leaves by the port whose peer has the destination address.
 pub const KIND_BRIDGE: u32 = 4;
+/// w28-v: a tun interface (`/dev/net/tun`, IP packets) and a tap interface (Ethernet
+/// frames): one link, no peer; its packets go to the program holding it (`tun.rs`).
+pub const KIND_TUN: u32 = 5;
+/// See [`KIND_TUN`].
+pub const KIND_TAP: u32 = 6;
+/// w28-v: the main routing table (`RT_TABLE_MAIN`): the links' subnets and the routes
+/// added without a table.
+pub const TABLE_MAIN: u32 = 254;
+
+/// w28-v: whether kind `k` is a tun or tap interface.
+pub fn is_tun(k: u32) -> bool {
+    k == KIND_TUN || k == KIND_TAP
+}
 
 /// One end of a link.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +98,8 @@ pub struct Route {
     pub gw: [u8; 4],
     /// The link it leaves by.
     pub link: u32,
+    /// w28-v: its routing table ([`TABLE_MAIN`] unless `ip route ... table N`).
+    pub table: u32,
 }
 
 /// The links and the added routes of every namespace.
@@ -222,6 +237,74 @@ impl Net {
         self.links.insert(ia, Link { index: ia, name, ns, peer: 0, kind: KIND_BRIDGE, up: false, mac, addrs: Vec::new(), mtu: 1500, master: 0, rx: (0, 0), tx: (0, 0) });
         Ok((ia, 0))
     }
+
+    // w28-v begin: tun and tap interfaces
+    /// A tun (`tap` false) or tap interface in namespace `ns` named `name` (empty: `tunN` /
+    /// `tapN`; a name with `%d`: that pattern's first free number) at index `at` (0: the
+    /// next). Like a bridge it takes two indexes (the journal's compaction counts on it).
+    pub fn add_tun_at(&mut self, ns: u32, name: &str, tap: bool, at: u32) -> Result<(u32, String), i64> {
+        if at != 0 && (at < FIRST_INDEX || self.links.contains_key(&at) || self.links.contains_key(&(at + 1))) {
+            return Err(EEXIST);
+        }
+        if self.links.len() + 1 > MAX_LINKS {
+            return Err(-105);
+        }
+        if ns != 0 && self.links.values().filter(|l| l.ns == ns).count() + 1 > MAX_LINKS_PER_NS {
+            return Err(-105);
+        }
+        let pattern = if name.is_empty() { if tap { "tap%d" } else { "tun%d" } } else { name };
+        let name = match pattern.find("%d") {
+            Some(at) if pattern[at + 2..].find('%').is_none() && pattern[..at].find('%').is_none() => {
+                let mut n = 0;
+                loop {
+                    let cand = alloc::format!("{}{}{}", &pattern[..at], n, &pattern[at + 2..]);
+                    if !self.name_taken(ns, &cand) {
+                        break cand;
+                    }
+                    n += 1;
+                    if n > 4096 {
+                        return Err(-23); // ENFILE
+                    }
+                }
+            }
+            Some(_) => return Err(EINVAL),
+            None if pattern.contains('%') => return Err(EINVAL),
+            None => String::from(pattern),
+        };
+        if name.len() >= IFNAMSIZ || name.contains('/') || name == "." || name == ".." || name.bytes().any(|b| b <= b' ') {
+            return Err(EINVAL);
+        }
+        if self.name_taken(ns, &name) {
+            return Err(EEXIST);
+        }
+        let ia = if at != 0 { at } else { self.next_index };
+        self.next_index = self.next_index.max(ia + 2);
+        // (a tap's MAC is random-looking but stable per index, locally administered)
+        let mac = [0x02, 0x54, 0x55, (ia >> 16) as u8, (ia >> 8) as u8, ia as u8];
+        let kind = if tap { KIND_TAP } else { KIND_TUN };
+        self.links.insert(ia, Link { index: ia, name: name.clone(), ns, peer: 0, kind, up: false, mac, addrs: Vec::new(), mtu: 1500, master: 0, rx: (0, 0), tx: (0, 0) });
+        Ok((ia, name))
+    }
+
+    /// Counts a packet of `bytes` that came in by tun/tap link `index` (written by its
+    /// program).
+    pub fn count_in(&mut self, index: u32, bytes: usize) {
+        if let Some(l) = self.links.get_mut(&index) {
+            l.rx.0 += bytes as u64;
+            l.rx.1 += 1;
+        }
+    }
+
+    /// Sets a tap's MAC address (`SIOCSIFHWADDR`, `ip link set address`).
+    pub fn set_mac(&mut self, ns: u32, index: u32, mac: [u8; 6]) -> Result<(), i64> {
+        let l = self.mine(ns, index)?;
+        if l.kind != KIND_TAP || mac[0] & 1 != 0 || mac == [0; 6] {
+            return Err(EINVAL);
+        }
+        l.mac = mac;
+        Ok(())
+    }
+    // w28-v end
 
     /// Makes link `index` a port of bridge `master` (0: of none); both in namespace `ns`.
     pub fn set_master(&mut self, ns: u32, index: u32, master: u32) -> Result<(), i64> {
@@ -388,6 +471,13 @@ impl Net {
     /// Adds (or removes) route `dst/prefix` via `gw` in namespace `ns`. The gateway must be
     /// reachable on one of the namespace's links (its subnet); `link` 0 picks that link.
     pub fn route(&mut self, ns: u32, dst: [u8; 4], prefix: u8, gw: [u8; 4], link: u32, add: bool) -> Result<(), i64> {
+        self.route_t(ns, dst, prefix, gw, link, add, TABLE_MAIN)
+    }
+
+    /// w28-v: [`Net::route`] in routing table `table` (0: the main one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_t(&mut self, ns: u32, dst: [u8; 4], prefix: u8, gw: [u8; 4], link: u32, add: bool, table: u32) -> Result<(), i64> {
+        let table = if table == 0 { TABLE_MAIN } else { table };
         if prefix > 32 {
             return Err(EINVAL);
         }
@@ -395,7 +485,7 @@ impl Net {
         if !add {
             let r = self.routes.entry(ns).or_default();
             let before = r.len();
-            r.retain(|x| !(x.dst == dst && x.prefix == prefix && (gw == [0; 4] || x.gw == gw)));
+            r.retain(|x| !(x.dst == dst && x.prefix == prefix && x.table == table && (gw == [0; 4] || x.gw == gw) && (link == 0 || x.link == link)));
             return if r.len() == before { Err(ESRCH) } else { Ok(()) };
         }
         let via = if link != 0 {
@@ -410,10 +500,10 @@ impl Net {
             }
         };
         let r = self.routes.entry(ns).or_default();
-        if r.iter().any(|x| x.dst == dst && x.prefix == prefix) {
+        if r.iter().any(|x| x.dst == dst && x.prefix == prefix && x.table == table) {
             return Err(EEXIST);
         }
-        r.push(Route { dst, prefix, gw, link: via });
+        r.push(Route { dst, prefix, gw, link: via, table });
         Ok(())
     }
 
@@ -432,14 +522,54 @@ impl Net {
     /// link's own subnet, else the longest matching added route. `None`: no link route (the
     /// first namespace then uses its card).
     pub fn out_link(&self, ns: u32, dst: [u8; 4]) -> Option<(u32, u32)> {
-        let via = self.direct(ns, dst).or_else(|| {
-            self.routes.get(&ns)?.iter().filter(|r| in_net(dst, r.dst, r.prefix)).max_by_key(|r| r.prefix).map(|r| r.link)
+        self.out_link_p(ns, dst).map(|(v, n, _)| (v, n))
+    }
+
+    /// w28-v: [`Net::out_link`] with the matching route's prefix length (to weigh it
+    /// against the cards' table's route: the longer prefix wins).
+    pub fn out_link_p(&self, ns: u32, dst: [u8; 4]) -> Option<(u32, u32, u8)> {
+        let direct = self.direct_p(ns, dst);
+        let (via, prefix) = direct.or_else(|| {
+            self.routes.get(&ns)?.iter().filter(|r| r.table == TABLE_MAIN && in_net(dst, r.dst, r.prefix)).max_by_key(|r| r.prefix).map(|r| (r.link, r.prefix))
         })?;
+        self.leave_by(ns, dst, via, direct.is_some()).map(|(v, n)| (v, n, prefix))
+    }
+
+    /// w28-v: the link a packet to `dst` leaves by in routing table `table` (not the main
+    /// one: its routes only, no subnets), with the route's prefix length.
+    pub fn out_link_table(&self, ns: u32, dst: [u8; 4], table: u32) -> Option<(u32, u32, u8)> {
+        let (via, prefix) = self.routes.get(&ns)?.iter().filter(|r| r.table == table && in_net(dst, r.dst, r.prefix)).max_by_key(|r| r.prefix).map(|r| (r.link, r.prefix))?;
+        self.leave_by(ns, dst, via, false).map(|(v, n)| (v, n, prefix))
+    }
+
+    /// Whether routing table `table` of namespace `ns` holds a route matching `dst`, even
+    /// through a link that is down (`Some(prefix)`).
+    pub fn table_match(&self, ns: u32, dst: [u8; 4], table: u32) -> Option<u8> {
+        self.routes.get(&ns)?.iter().filter(|r| r.table == table && in_net(dst, r.dst, r.prefix)).map(|r| r.prefix).max()
+    }
+
+    /// The up link of namespace `ns` whose subnet holds `ip`, and that subnet's prefix.
+    fn direct_p(&self, ns: u32, ip: [u8; 4]) -> Option<(u32, u8)> {
+        self.links
+            .values()
+            .filter(|l| l.ns == ns && l.up)
+            .flat_map(|l| l.addrs.iter().map(move |a| (l.index, a.0, a.1)))
+            .filter(|&(_, a, p)| in_net(ip, a, p))
+            .max_by_key(|&(_, _, p)| p)
+            .map(|(i, _, p)| (i, p))
+    }
+
+    /// Where a packet to `dst` routed to link `via` goes: `(via or a bridge's port, the
+    /// namespace that takes it)`; a tun/tap link is taken by its program in `ns` itself.
+    fn leave_by(&self, ns: u32, dst: [u8; 4], via: u32, direct: bool) -> Option<(u32, u32)> {
         let l = self.links.get(&via).filter(|l| l.up)?;
+        if is_tun(l.kind) {
+            return Some((via, l.ns));
+        }
         if l.kind == KIND_BRIDGE {
             // w26-k: the port towards the destination (a gateway's address for a route via one)
             let hop = self.routes.get(&ns).and_then(|rs| rs.iter().filter(|r| r.link == via && r.gw != [0; 4] && in_net(dst, r.dst, r.prefix)).max_by_key(|r| r.prefix).map(|r| r.gw));
-            return self.bridge_port(via, if self.direct(ns, dst) == Some(via) { dst } else { hop.unwrap_or(dst) });
+            return self.bridge_port(via, if direct { dst } else { hop.unwrap_or(dst) });
         }
         let peer = self.links.get(&l.peer).filter(|p| p.up)?;
         Some((via, peer.ns))
@@ -491,7 +621,8 @@ impl Net {
         // (w26-k: and its bridges, as Linux deletes a dying namespace's virtual devices)
         // (review 1: through `delete`: ports elsewhere lose the bridge, a peer elsewhere its
         // routes and its bridge's port)
-        let gone: Vec<u32> = self.links.values().filter(|l| l.ns == ns && (l.kind == KIND_BRIDGE || self.links.get(&l.peer).is_some_and(|p| p.ns == ns))).map(|l| l.index).collect();
+        // (w28-v: and its tun/tap interfaces, whose programs then read EBADFD)
+        let gone: Vec<u32> = self.links.values().filter(|l| l.ns == ns && (l.kind == KIND_BRIDGE || is_tun(l.kind) || self.links.get(&l.peer).is_some_and(|p| p.ns == ns))).map(|l| l.index).collect();
         for i in gone {
             let _ = self.delete(ns, i);
         }

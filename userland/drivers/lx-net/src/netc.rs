@@ -233,7 +233,28 @@ fn replay_if_due() {
         return; // (another thread did it meanwhile)
     }
     let mut j = JOURNAL.lock();
-    let done = j.replay(|e| match send_entry(e) {
+    // w28-v (review 1, K5): the egress policy (kill switch, Tor mode) comes back before
+    // anything else is served: a restarted net-server starts without one. Review 2 (V6):
+    // before the journal too (its links and routes would carry forwarded traffic first;
+    // the record names its interface for the status only)
+    let pol = {
+        let rec = EGRESS_REC.lock().clone();
+        match rec {
+            Some(r) => match egress_send(Some(&r)) {
+                Err(ENETDOWN) => false,
+                Err(e) => {
+                    hydra_rt::println!("[lx-net] net-server restarted: the egress policy was refused ({})", e);
+                    true
+                }
+                Ok(_) => {
+                    hydra_rt::println!("[lx-net] net-server restarted: the egress policy (kill switch) set again");
+                    true
+                }
+            },
+            None => true,
+        }
+    };
+    let done = pol && j.replay(|e| match send_entry(e) {
         Err(ENETDOWN) => Err(true),
         _ => Ok(()),
     });
@@ -572,19 +593,24 @@ pub struct RouteTo {
 /// The route to `dst` in namespace `ns` from a socket bound to device `oif` (0: none) and
 /// address `src` (0.0.0.0: none).
 pub fn route_get(ns: u32, dst: [u8; 4], oif: u32, src: [u8; 4]) -> Result<RouteTo, i64> {
+    route_get_m(ns, dst, oif, src, 0)
+}
+
+/// w28-v: [`route_get`] for packets with firewall mark `mark` (the routing rules).
+pub fn route_get_m(ns: u32, dst: [u8; 4], oif: u32, src: [u8; 4], mark: u32) -> Result<RouteTo, i64> {
     base().ok_or(ENETDOWN)?;
     replay_if_due();
     let reg = Region::take();
     reg.bytes()[..ROUTE_RECORD].fill(0);
-    let r = request(MSG_NETS_ROUTE_GET, [ns as u64, addr(dst) | (oif as u64) << 32, addr(src), reg.off() + 1])?;
+    let r = request(MSG_NETS_ROUTE_GET, [ns as u64 | (mark as u64) << 32, addr(dst) | (oif as u64) << 32, addr(src), reg.off() + 1])?;
     let rec = Rec::parse(&reg.bytes()[..ROUTE_RECORD]).filter(|x| x.table != 0);
     Ok(RouteTo { oif: r[1] as u32, kind: (r[1] >> 32) as u8, linkdown: (r[1] >> 40) & 1 != 0, src: ip_of(r[2]), gw: ip_of(r[3]), rec })
 }
 
 /// The routing hint of UDP or ICMP socket `h`: bound address `src`, bound device `oif`.
-pub fn sock_route(h: u32, src: [u8; 4], oif: u32) -> Result<(), i64> {
+pub fn sock_route(h: u32, src: [u8; 4], oif: u32, mark: u32) -> Result<(), i64> {
     let src = if is_v6(src) { [0; 4] } else { src };
-    on(h, MSG_NETS_SOCK_ROUTE, [0, addr(src), oif as u64, 0]).map(|_| ())
+    on(h, MSG_NETS_SOCK_ROUTE, [0, addr(src), oif as u64, mark as u64]).map(|_| ()) // (w28-v: the mark)
 }
 
 /// The ARP cache: `(address, MAC, interface index)`.
@@ -757,15 +783,18 @@ pub fn tcp_connect(ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u3
 
 /// wave13 GFX: [`tcp_connect`] in network namespace `ns` (net-server's stack of it).
 pub fn tcp_connect_in(ns: u32, ip: [u8; 4], port: u16, local_port: Option<u16>) -> Result<u32, i64> {
-    tcp_connect_from(ns, ip, port, local_port, [0; 4], 0)
+    tcp_connect_from(ns, ip, port, local_port, [0; 4], 0, 0)
 }
 
 /// w23-r: [`tcp_connect_in`] from bound address `src` (0.0.0.0: none) and/or bound device
 /// `oif` (an interface index, 0: none).
-pub fn tcp_connect_from(ns: u32, ip: [u8; 4], port: u16, local_port: Option<u16>, src: [u8; 4], oif: u32) -> Result<u32, i64> {
+/// w28-v: `mark`, the socket's `SO_MARK` (low half in `args[1]` bits 48.., high half in
+/// `args[2]` bits 16..32).
+pub fn tcp_connect_from(ns: u32, ip: [u8; 4], port: u16, local_port: Option<u16>, src: [u8; 4], oif: u32, mark: u32) -> Result<u32, i64> {
     replay_if_due(); // wave13 GFX
     let src = if is_v6(src) { [0; 4] } else { src };
-    request(MSG_NETS_TCP_CONNECT, [addr(ip), port as u64 | addr(src) << 16, local_port.unwrap_or(0) as u64 | (oif as u64) << 32, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
+    let (lo, hi) = (mark as u64 & 0xFFFF, (mark >> 16) as u64);
+    request(MSG_NETS_TCP_CONNECT, [addr(ip), port as u64 | addr(src) << 16 | lo << 48, local_port.unwrap_or(0) as u64 | hi << 16 | (oif as u64) << 32, tag() | (ns as u64) << 32]).map(|r| r[0] as u32)
 }
 
 /// The state of connection `h` (`NETS_TCP_*`; [`CLOSED`] if unknown).
@@ -1207,3 +1236,141 @@ pub fn ip_forward(ns: u32, on: Option<bool>) -> Result<bool, i64> {
     }
 }
 // w26-k end
+
+// w28-v begin: tun handles, routing rules, the egress policy (`MSG_NETS_TUN_*`,
+// `MSG_NETS_RULE`, `MSG_NETS_EGRESS`; not journaled: a restarted net-server has neither
+// the tun interfaces nor their programs' handles)
+/// A tun/tap interface for an open `/dev/net/tun` in namespace `ns`: `(handle, interface
+/// index, name, flags kept)`.
+pub fn tun_open(ns: u32, flags: u32, name: &str, admin: bool, uid: u32, gid: u32) -> Result<(u32, u32, alloc::string::String, u32), i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    let b = reg.bytes();
+    b[..16].fill(0);
+    let n = name.len().min(15);
+    b[..n].copy_from_slice(&name.as_bytes()[..n]);
+    let r = request(MSG_NETS_TUN_OPEN, [ns as u64 | (admin as u64) << 32, flags as u64 | (uid as u64) << 32, reg.off() | (gid as u64) << 32, tag()])?;
+    let out = &reg.bytes()[..16];
+    let end = out.iter().position(|&c| c == 0).unwrap_or(16);
+    Ok((r[0] as u32, r[1] as u32, alloc::string::String::from_utf8_lossy(&out[..end]).into_owned(), r[2] as u32))
+}
+
+/// Writes one packet (as the program wrote it) to tun handle `h`.
+pub fn tun_send(h: u32, data: &[u8]) -> Result<usize, i64> {
+    base().ok_or(ENETDOWN)?;
+    if data.len() > REGION {
+        return Err(EMSGSIZE);
+    }
+    let reg = Region::take();
+    reg.bytes()[..data.len()].copy_from_slice(data);
+    on(h, MSG_NETS_TUN_SEND, [0, reg.off(), data.len() as u64, 0]).map(|r| r[0] as usize)
+}
+
+/// Whether packets wait at tun handle `h` (its readiness word), and whether its interface
+/// is gone (`NETS_R_ERR`).
+pub fn tun_ready(h: u32) -> (bool, bool) {
+    match word(h) {
+        Some(w) => (bits(w) & NETS_R_IN != 0, bits(w) & NETS_R_ERR != 0),
+        None => (false, false),
+    }
+}
+
+/// The packets waiting at tun handle `h` (each as its reader gets it); empty when none.
+pub fn tun_recv(h: u32) -> Result<Vec<Vec<u8>>, i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    match on(h, MSG_NETS_TUN_RECV, [0, reg.off(), REGION as u64, 0]) {
+        Ok(r) => {
+            let (n, len) = (r[0] as usize, (r[1] as usize).min(REGION));
+            let b = &reg.bytes()[..len];
+            let mut out = Vec::with_capacity(n);
+            let mut at = 0;
+            while at + 2 <= b.len() && out.len() < n {
+                let l = u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+                if at + 2 + l > b.len() {
+                    break;
+                }
+                out.push(b[at + 2..at + 2 + l].to_vec());
+                at += 2 + l;
+            }
+            Ok(out)
+        }
+        Err(e) if e == -11 => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `MSG_NETS_TUN_SET` op `op` with `value` on handle `h`.
+pub fn tun_set(h: u32, op: u64, value: u64) -> Result<(), i64> {
+    on(h, MSG_NETS_TUN_SET, [0, op, value, 0]).map(|_| ())
+}
+
+/// Detaches tun handle `h`.
+pub fn tun_close(h: u32) {
+    let _ = on(h, MSG_NETS_TUN_CLOSE, [0; 4]);
+}
+
+/// Tun handle `h`'s interface: `(index, name, flags, owner, group, vnet header size,
+/// offloads)`.
+pub fn tun_info(h: u32) -> Result<(u32, alloc::string::String, u32, u32, u32, u32, u32), i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    let r = on(h, MSG_NETS_TUN_INFO, [0, reg.off(), 0, 0])?;
+    let out = &reg.bytes()[..16];
+    let end = out.iter().position(|&c| c == 0).unwrap_or(16);
+    Ok((r[0] as u32, alloc::string::String::from_utf8_lossy(&out[..end]).into_owned(), r[1] as u32, r[2] as u32, (r[2] >> 32) as u32, r[3] as u32, (r[3] >> 32) as u32))
+}
+
+/// Namespace `ns`'s routing rules, as 40-byte records.
+pub fn rules(ns: u32) -> Result<Vec<Vec<u8>>, i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    let n = request(MSG_NETS_RULE, [ns as u64, 0, reg.off(), REGION as u64])?[0] as usize;
+    let b = reg.bytes();
+    Ok((0..n.min(REGION / NETS_RULE_RECORD)).map(|i| b[i * NETS_RULE_RECORD..(i + 1) * NETS_RULE_RECORD].to_vec()).collect())
+}
+
+/// Adds (`add`) or deletes routing rule `rec` (40 bytes) of namespace `ns`.
+pub fn rule_change(ns: u32, rec: &[u8], add: bool) -> Result<(), i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    reg.bytes()[..NETS_RULE_RECORD].copy_from_slice(&rec[..NETS_RULE_RECORD]);
+    request(MSG_NETS_RULE, [ns as u64, if add { 1 } else { 2 }, reg.off(), NETS_RULE_RECORD as u64]).map(|_| ())
+}
+
+/// The egress policy record (`set`: replaced by `rec` first).
+pub fn egress(set: Option<&[u8]>) -> Result<Vec<u8>, i64> {
+    replay_if_due();
+    let r = egress_send(set)?;
+    if set.is_some() {
+        // (review 1, K5: kept for a restarted net-server, as the journal's changes)
+        *EGRESS_REC.lock() = Some(r.clone());
+    }
+    Ok(r)
+}
+
+/// The last egress policy net-server took (its record as net-server answered it).
+static EGRESS_REC: spin::Mutex<Option<Vec<u8>>> = spin::Mutex::new(None);
+
+/// Review 2 (V1): at lx-net's start, the policy net-server holds (set through the previous
+/// lx-net instance) is kept as if set here, so a later net-server restart gets it again.
+/// A policy that is off is not kept (nothing to bring back).
+pub fn egress_adopt() {
+    if let Ok(r) = egress_send(None) {
+        if r.len() >= 8 && u32::from_le_bytes([r[4], r[5], r[6], r[7]]) != 0 {
+            *EGRESS_REC.lock() = Some(r);
+            hydra_rt::println!("[lx-net] started: net-server's egress policy (kill switch) kept for its restarts");
+        }
+    }
+}
+
+fn egress_send(set: Option<&[u8]>) -> Result<Vec<u8>, i64> {
+    base().ok_or(ENETDOWN)?;
+    let reg = Region::take();
+    if let Some(r) = set {
+        reg.bytes()[..NETS_EGRESS_RECORD].copy_from_slice(&r[..NETS_EGRESS_RECORD]);
+    }
+    request(MSG_NETS_EGRESS, [0, set.is_some() as u64, reg.off(), NETS_EGRESS_RECORD as u64])?;
+    Ok(reg.bytes()[..NETS_EGRESS_RECORD].to_vec())
+}
+// w28-v end

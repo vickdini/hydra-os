@@ -152,6 +152,10 @@ struct TcpConn {
     /// wave11 GH: the largest segment we send: the peer's MSS option (536 without one,
     /// RFC 1122), lowered by ICMP "fragmentation needed" (path MTU).
     mss: usize,
+    /// w28-v: the socket's mark (its segments' routing rules, the kill switch) and the MSS
+    /// we advertise (the route's MTU less 40).
+    mark: u32,
+    adv_mss: usize,
 }
 
 // wave11 GH begin: TCP counters for the log (NUC run 15: https failed while ping worked)
@@ -292,7 +296,33 @@ static BIND_ORDER: AtomicU64 = AtomicU64::new(1);
 pub struct Hint {
     pub src: [u8; 4],
     pub oif: u32,
+    /// w28-v: the socket's `SO_MARK` (0: none), for the routing rules and the kill switch.
+    pub mark: u32,
 }
+
+// w28-v begin: the mark of the packet being sent (the stack is one thread: set around a
+// socket's send, read by `send_ip_result` and the hooks' output path)
+static SEND_MARK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The mark of the packet being sent now.
+pub fn send_mark() -> u32 {
+    SEND_MARK.load(Ordering::Relaxed)
+}
+
+/// Runs `f` (a send) with `mark` as the packet's mark.
+fn with_mark<R>(mark: u32, f: impl FnOnce() -> R) -> R {
+    let old = SEND_MARK.swap(mark, Ordering::Relaxed);
+    let r = f();
+    SEND_MARK.store(old, Ordering::Relaxed);
+    r
+}
+
+/// The MSS for a connection to `dst`: the route's MTU less 40 (a tun's 1420 gives 1380),
+/// at most [`MSS`].
+fn route_mss(dst: [u8; 4], mark: u32) -> usize {
+    crate::netns::route_mtu(dst, mark).saturating_sub(40).clamp(88, MSS)
+}
+// w28-v end
 
 /// Central transport table holding active TCP connections and UDP sockets.
 struct Stack {
@@ -496,8 +526,19 @@ fn send_ip_result(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, paylo
         return crate::fwd::output(src, dst, oif, proto, payload);
     }
     // wave13 GFX: a virtual link first; other namespaces have no card
-    if crate::netns::link_send(src, dst, proto, payload) || crate::netns::cur() != 0 {
+    // (w28-v: as the routing rules pick, the longer prefix of the links' and the cards'
+    // routes; a socket bound to a link leaves by it; the kill switch may refuse a card)
+    if crate::netns::link_send_bound(src, dst, oif, proto, payload) {
         return Ok(());
+    }
+    match crate::netns::pick(dst, src, send_mark(), crate::netns::l4_of(proto.as_u8(), payload)) {
+        crate::netns::Pick::Link(via, peer_ns) => {
+            crate::netns::link_out(via, peer_ns, src, dst, proto, payload, 64);
+            return Ok(());
+        }
+        crate::netns::Pick::Refuse(e) => return Err(e),
+        crate::netns::Pick::Card if crate::netns::cur() != 0 => return Ok(()),
+        crate::netns::Pick::Card => {}
     }
     // w23-r: through the routing table (`rtable.rs`): the bound device's routes, else the
     // source address's card's, else all
@@ -543,8 +584,18 @@ pub fn hop_unreachable(card: usize, hop: [u8; 4]) {
 /// the error a send gets (`ENETUNREACH`: no route out of the bound device; the table's
 /// `unreachable`/`prohibit`/`blackhole` answers).
 pub fn route_source(dst: [u8; 4], h: Hint) -> Result<[u8; 4], i64> {
-    if is_v6(dst) || dst[0] == 127 || is_local(dst) || crate::netns::cur() != 0 || crate::netns::has_link_route(dst) {
+    if is_v6(dst) || dst[0] == 127 || is_local(dst) {
         return Ok(if h.src != [0; 4] && !is_v6(h.src) && !is_v6(dst) { h.src } else { source_for(dst) });
+    }
+    // w28-v: the routing rules (the socket's mark) and the kill switch
+    if let Some(a) = crate::netns::bound_link_source(h.oif, dst) {
+        return Ok(if h.src != [0; 4] { h.src } else { a });
+    }
+    match crate::netns::pick(dst, h.src, h.mark, None) {
+        crate::netns::Pick::Link(via, _) => return Ok(if h.src != [0; 4] { h.src } else { crate::netns::link_addr(via, dst) }),
+        crate::netns::Pick::Refuse(e) => return Err(e),
+        crate::netns::Pick::Card if crate::netns::cur() != 0 => return Ok(if h.src != [0; 4] && !is_v6(h.src) { h.src } else { source_for(dst) }),
+        crate::netns::Pick::Card => {}
     }
     if h.oif == 1 {
         return Err(ENETUNREACH); // (bound to `lo`: only local destinations)
@@ -680,6 +731,7 @@ impl Stack {
         }
         crate::netns::mark_other_slots(&mut used); // wave13 GFX: one readiness table for all
         crate::packet::mark_slots(&mut used); // wave15 GE: and the packet taps
+        crate::netns::mark_tun_slots(&mut used); // w28-v: and the tun handles
         let slot = (1..NETS_SLOTS).find(|&i| !used[i]).unwrap_or(1);
         self.next_gen = (self.next_gen + 1) & 0xF_FFFF;
         if self.next_gen == 0 {
@@ -709,7 +761,9 @@ impl TcpConn {
         let mut buf = [0u8; 24 + MSS];
         let src = self.local_ip;
         // wave11 GH: our MSS in SYN and SYN-ACK (without it a peer sends at most 536 bytes)
-        let opts: &[u8] = if flags & TcpFlags::SYN != 0 { &[2, 4, (MSS >> 8) as u8, MSS as u8] } else { &[] };
+        let adv = self.adv_mss.clamp(88, MSS); // w28-v: the route's
+        let mss_opt = [2, 4, (adv >> 8) as u8, adv as u8];
+        let opts: &[u8] = if flags & TcpFlags::SYN != 0 { &mss_opt } else { &[] };
         if flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK == 0 {
             stat(ST_SYN);
         }
@@ -726,7 +780,7 @@ impl TcpConn {
             payload,
             &mut buf,
         ) {
-            send_ip(src, self.remote_ip, IpProtocol::Tcp, &buf[..n]);
+            with_mark(self.mark, || send_ip(src, self.remote_ip, IpProtocol::Tcp, &buf[..n])); // w28-v
         }
     }
 
@@ -788,7 +842,7 @@ impl TcpConn {
                 stat(ST_SYNACK);
                 stat(ST_EST);
                 if !is_local(self.remote_ip) {
-                    self.mss = peer_mss(seg.mss);
+                    self.mss = peer_mss(seg.mss).min(self.adv_mss.max(88)); // w28-v: and the route's MTU
                 }
                 self.rcv_nxt = seg.seq_num.wrapping_add(1);
                 self.snd_una = seg.ack_num;
@@ -1205,7 +1259,10 @@ pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: 
                         error: None,
                         listener: Some(lid),
                         reuse_addr,
-                        mss: if is_local(src) { MSS } else { peer_mss(seg.mss) },
+                        mss: if is_local(src) { MSS } else { peer_mss(seg.mss).min(route_mss(src, 0)) },
+                        // (w28-v: an accepted connection's replies pass the kill switch)
+                        mark: crate::egress::INBOUND_MARK,
+                        adv_mss: if is_local(src) { MSS } else { route_mss(src, crate::egress::INBOUND_MARK) },
                     };
                     c.send_segment(TcpFlags::SYN | TcpFlags::ACK, iss, &[]);
                     stack.tcp.insert(id, c);
@@ -1383,6 +1440,8 @@ pub fn tcp_connect_hint(ip: [u8; 4], port: u16, local_port: Option<u16>, hint: H
         listener: None,
         reuse_addr: local_port.is_some_and(|p| stack.binds.values().any(|b| b.port == p && b.reuse_addr)),
         mss: if is_local(ip) { MSS } else { 536 },
+        mark: hint.mark,
+        adv_mss: if is_local(ip) { MSS } else { with_mark(hint.mark, || route_mss(ip, hint.mark)) },
     };
     c.send_segment(TcpFlags::SYN, iss, &[]);
     stack.tcp.insert(id, c);
@@ -1856,11 +1915,11 @@ pub fn udp_send_ext(id: u32, ip: [u8; 4], port: u16, data: &[u8], x: SendExt) ->
     if !reachable(ip) {
         return Err(ENETUNREACH);
     }
-    let h = Hint { src: if x.src != [0; 4] { x.src } else { hint.src }, oif: if x.oif != 0 { x.oif } else { hint.oif } };
+    let h = Hint { src: if x.src != [0; 4] { x.src } else { hint.src }, oif: if x.oif != 0 { x.oif } else { hint.oif }, mark: hint.mark };
     let src = route_source(ip, h)?;
     let mut buf = alloc::vec![0u8; 8 + data.len()];
     let n = crate::net::udp::UdpPacket::serialize(lport, port, data, &mut buf).map_err(|_| -90i64)?;
-    send_ip_result(src, ip, h.oif, IpProtocol::Udp, &buf[..n])?;
+    with_mark(h.mark, || send_ip_result(src, ip, h.oif, IpProtocol::Udp, &buf[..n]))?; // w28-v: the mark
     Ok(data.len())
 }
 // w27-m end
@@ -1929,7 +1988,7 @@ pub fn icmp_send(id: u32, dst: [u8; 4], msg: &[u8]) -> Result<usize, i64> {
         m[2..4].copy_from_slice(&c.to_be_bytes());
     }
     let src = route_source(dst, hint)?; // w23-r
-    send_ip_on(src, dst, hint.oif, IpProtocol::Icmp, &m);
+    with_mark(hint.mark, || send_ip_on(src, dst, hint.oif, IpProtocol::Icmp, &m)); // w28-v: the mark
     Ok(msg.len())
 }
 
@@ -1999,7 +2058,7 @@ pub fn udp_send(id: u32, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, i
     let mut buf = alloc::vec![0u8; 8 + data.len()];
     let n = crate::net::udp::UdpPacket::serialize(lport, port, data, &mut buf).map_err(|_| -90i64)?; // EMSGSIZE
     // w26-d review 2: EHOSTUNREACH when the next hop did not answer ARP a moment ago
-    send_ip_result(src, ip, hint.oif, IpProtocol::Udp, &buf[..n])?;
+    with_mark(hint.mark, || send_ip_result(src, ip, hint.oif, IpProtocol::Udp, &buf[..n]))?; // w28-v: the mark
     Ok(data.len())
 }
 

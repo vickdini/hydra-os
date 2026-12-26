@@ -55,12 +55,15 @@ mod netlink;
 mod nfnl; // w26-k: NETLINK_NETFILTER, relayed to net-server
 mod rtnl; // wave13 GFX: routing netlink per network namespace
 mod rtroute; // w23-r: routes, neighbours, /proc/net texts
+mod rtrule; // w28-v: ip rule
 mod netsvc;
 mod packet; // wave15 GE: AF_PACKET
 mod pktfmt; // wave15 GE
 mod socket;
 mod sockkept;
 mod sockopt;
+mod gso;
+mod tun; // w28-v: /dev/net/tun, the VPN modes' egress policy
 
 use alloc::vec::Vec;
 
@@ -157,6 +160,7 @@ fn restore() {
     }
     // The kept handles belong to this net-server instance from now on
     sockkept::set_epoch(netc::epoch());
+    netc::egress_adopt(); // w28-v (review 2, V1)
 }
 
 /// The kernel's list of this service's live objects, rebuilt from their records and

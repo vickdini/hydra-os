@@ -98,6 +98,8 @@ pub fn reap() -> bool {
         if empty {
             DOOMED.lock().remove(&ns);
             NET.lock().ns_gone(ns);
+            TUNS.lock().sweep(&NET.lock()); // w28-v
+            RULES.lock().remove(&ns); // (w28-v review 1, K9: its ip rules go with it)
             drop_ns(ns);
             any = true;
         }
@@ -206,33 +208,26 @@ pub fn is_link_addr(ip: [u8; 4]) -> bool {
 
 /// Whether a packet to `ip` leaves the current namespace over a virtual link.
 pub fn has_link_route(ip: [u8; 4]) -> bool {
-    NET.lock().out_link(cur(), ip).is_some()
+    matches!(pick(ip, [0; 4], stack::send_mark(), None), Pick::Link(..)) // w28-v: as the rules pick
 }
 
 /// The source address for `dst` when it leaves by a virtual link.
 pub fn link_source(dst: [u8; 4]) -> Option<[u8; 4]> {
-    NET.lock().source_for(cur(), dst)
-}
-
-/// Sends a packet over the virtual link its destination is routed to: `false` when none
-/// is (namespace 0 then uses its card).
-pub fn link_send(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8]) -> bool {
-    let mut net = NET.lock();
-    let Some((via, peer_ns)) = net.out_link(cur(), dst) else { return false };
-    net.count(via, payload.len() + 20);
-    let peer = net.links.get(&via).map_or(0, |l| l.peer);
-    drop(net);
-    let mut q = INBOX.lock();
-    if q.len() < INBOX_MAX {
-        q.push_back((peer_ns, src, dst, proto, payload.to_vec(), peer, 64));
+    // w28-v: the link the routing rules pick (a tun in table 51820, wg-quick's)
+    match pick(dst, [0; 4], stack::send_mark(), None) {
+        Pick::Link(via, _) => Some(link_addr(via, dst)).filter(|a| *a != [0; 4]),
+        _ => None,
     }
-    true
 }
 
 /// w26-k: queues a packet sent out of link end `via` for its peer end `peer` in namespace
 /// `ns` (the forwarding path: the route was chosen already).
 #[allow(clippy::too_many_arguments)]
 pub fn link_push(ns: u32, via: u32, peer: u32, src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], ttl: u8) {
+    // w28-v: a tun/tap link's packets go to its program
+    if NET.lock().links.get(&via).is_some_and(|l| crate::vnet::is_tun(l.kind)) {
+        return link_out(via, ns, src, dst, proto, payload, ttl);
+    }
     NET.lock().count(via, payload.len() + 20);
     let mut q = INBOX.lock();
     if q.len() < INBOX_MAX {
@@ -251,3 +246,223 @@ pub fn deliver() -> bool {
     enter(0);
     !INBOX.lock().is_empty()
 }
+
+// w28-v begin: tun/tap interfaces, the routing rules, the egress policy
+use crate::egress::Egress;
+use crate::policy::{Found, Rules};
+use crate::tun::Tuns;
+
+/// The tun/tap interfaces and their handles.
+pub static TUNS: Mutex<Tuns> = Mutex::new(Tuns::new());
+/// Namespaces' routing rules (a namespace not listed has the default ones).
+pub static RULES: Mutex<BTreeMap<u32, Rules>> = Mutex::new(BTreeMap::new());
+/// The first namespace's egress policy (the kill switch, Tor mode).
+pub static EGRESS: Mutex<Option<Egress>> = Mutex::new(None);
+/// IPv4 identification of the packets handed to tun readers.
+static IP_ID: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
+
+/// Where a packet goes, as the routing rules choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// Out of virtual link `via`, taken in namespace `ns` (a tun's: its own).
+    Link(u32, u32),
+    /// The cards' table decides (namespace 0; elsewhere: nowhere).
+    Card,
+    /// Refused (`blackhole`/`unreachable`/`prohibit` rule, or the kill switch: `EPERM`).
+    Refuse(i64),
+}
+
+/// A packet's protocol and destination port (TCP, UDP), for the kill switch's allow list.
+pub fn l4_of(proto: u8, payload: &[u8]) -> Option<(u8, u16)> {
+    match proto {
+        6 | 17 if payload.len() >= 4 => Some((proto, u16::from_be_bytes([payload[2], payload[3]]))),
+        _ => Some((proto, 0)),
+    }
+}
+
+/// Whether the kill switch lets a packet with `mark` to `dst` leave by a card.
+pub fn card_ok(mark: u32, dst: [u8; 4], l4: Option<(u8, u16)>) -> bool {
+    card_ok_in(cur(), mark, dst, l4)
+}
+
+/// Whether the kill switch lets a LAN-only packet (IPv6 link-local or multicast) of the first
+/// namespace with `mark` leave by a card.
+pub fn lan_ok(mark: u32, port: u16) -> bool {
+    EGRESS.lock().as_ref().is_none_or(|e| e.lan_ok(mark, port))
+}
+
+fn card_ok_in(ns: u32, mark: u32, dst: [u8; 4], l4: Option<(u8, u16)>) -> bool {
+    if ns != 0 {
+        return true;
+    }
+    let (proto, port) = l4.unwrap_or((0, 0));
+    EGRESS.lock().as_ref().is_none_or(|e| e.card_ok(mark, dst, proto, port))
+}
+
+/// The routing rules' choice for a packet of the current namespace from `src` (0.0.0.0:
+/// not chosen yet) to `dst` with `mark`: the main table weighs the virtual links' routes
+/// against the cards' (the longer prefix wins; equal: the link's, as before), numbered
+/// tables hold links' routes. `l4`: the packet's protocol and port for the kill switch.
+pub fn pick(dst: [u8; 4], src: [u8; 4], mark: u32, l4: Option<(u8, u16)>) -> Pick {
+    pick_in(cur(), dst, src, mark, l4)
+}
+
+/// [`pick`] for namespace `ns` (not entered: `ip route get` makes no stack).
+pub fn pick_in(ns: u32, dst: [u8; 4], src: [u8; 4], mark: u32, l4: Option<(u8, u16)>) -> Pick {
+    // (the cards' answer first: no interface lock is taken under NET's)
+    let card = if ns == 0 { crate::iface::lookup_from(src, dst).ok().map(|h| h.route.prefix) } else { None };
+    let found = {
+        let net = NET.lock();
+        let main = |net: &Net| -> crate::policy::Answer<Pick> {
+            let v = net.out_link_p(ns, dst);
+            match (v, card) {
+                (Some((_, _, p)), Some(c)) if c > p => Some((c, Pick::Card)),
+                (Some((via, pns, p)), _) => Some((p, Pick::Link(via, pns))),
+                (None, Some(c)) => Some((c, Pick::Card)),
+                (None, None) => None,
+            }
+        };
+        let rules = RULES.lock();
+        match rules.get(&ns) {
+            None => main(&net).map_or(Found::Nothing, |(_, p)| Found::Route(p)),
+            Some(r) => r.lookup(mark, src, dst, |t| {
+                if t == crate::policy::TABLE_MAIN {
+                    main(&net)
+                } else {
+                    net.out_link_table(ns, dst, t).map(|(via, pns, p)| (p, Pick::Link(via, pns)))
+                }
+            }),
+        }
+    };
+    let p = match found {
+        Found::Route(p) => p,
+        Found::Refused(a) => Pick::Refuse(match a {
+            crate::policy::ACT_UNREACHABLE => -113,
+            crate::policy::ACT_PROHIBIT => -13,
+            _ => -22,
+        }),
+        Found::Nothing => Pick::Card,
+    };
+    if p == Pick::Card && ns == 0 && !card_ok_in(ns, mark, dst, l4) {
+        return Pick::Refuse(-1); // EPERM: the kill switch
+    }
+    p
+}
+
+/// A socket bound to virtual link `oif` (`SO_BINDTODEVICE wg0`): that link, if it is one of
+/// the current namespace's and up, with the namespace that takes its packets.
+pub fn bound_link(oif: u32) -> Option<(u32, u32)> {
+    if oif == 0 || crate::nic::card_of_index(oif).is_some() {
+        return None;
+    }
+    let ns = cur();
+    let net = NET.lock();
+    let l = net.links.get(&oif).filter(|l| l.ns == ns && l.up)?;
+    let pns = if crate::vnet::is_tun(l.kind) { ns } else { net.links.get(&l.peer).map_or(ns, |p| p.ns) };
+    Some((oif, pns))
+}
+
+/// The source address for `dst` of a socket bound to virtual link `oif`.
+pub fn bound_link_source(oif: u32, dst: [u8; 4]) -> Option<[u8; 4]> {
+    let (via, _) = bound_link(oif)?;
+    Some(link_addr(via, dst))
+}
+
+/// The address of link `via` for a packet to `dst` (its subnet's, else its first).
+pub fn link_addr(via: u32, dst: [u8; 4]) -> [u8; 4] {
+    let net = NET.lock();
+    net.links.get(&via).and_then(|l| l.addrs.iter().find(|a| crate::vnet::in_net(dst, a.0, a.1)).or(l.addrs.first()).map(|a| a.0)).unwrap_or([0; 4])
+}
+
+/// Sends a packet of a socket bound to a virtual link out of it: `false` when the socket is
+/// not bound to one.
+pub fn link_send_bound(src: [u8; 4], dst: [u8; 4], oif: u32, proto: IpProtocol, payload: &[u8]) -> bool {
+    match bound_link(oif) {
+        Some((via, pns)) => {
+            link_out(via, pns, src, dst, proto, payload, 64);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The MTU of the route to `dst` (a link's, else 1500).
+pub fn route_mtu(dst: [u8; 4], mark: u32) -> usize {
+    match pick(dst, [0; 4], mark, None) {
+        Pick::Link(via, _) => NET.lock().links.get(&via).map_or(1500, |l| l.mtu as usize),
+        _ => 1500,
+    }
+}
+
+/// Sends a packet out of virtual link `via` (chosen already): a tun/tap link's goes to its
+/// program, another link's to its peer's namespace `peer_ns`.
+#[allow(clippy::too_many_arguments)]
+pub fn link_out(via: u32, peer_ns: u32, src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: &[u8], ttl: u8) {
+    let mut net = NET.lock();
+    let Some(l) = net.links.get(&via) else { return };
+    if crate::vnet::is_tun(l.kind) {
+        let id = IP_ID.fetch_add(1, Ordering::Relaxed);
+        let pkt = crate::tun::ipv4_packet(src, dst, proto.as_u8(), ttl, id, payload);
+        TUNS.lock().push(&mut net, via, dst, pkt);
+        return;
+    }
+    let peer = l.peer;
+    net.count(via, payload.len() + 20);
+    drop(net);
+    let mut q = INBOX.lock();
+    if q.len() < INBOX_MAX {
+        q.push_back((peer_ns, src, dst, proto, payload.to_vec(), peer, ttl));
+    }
+}
+
+/// Marks the readiness slots of the tun handles.
+pub fn mark_tun_slots(used: &mut [bool]) {
+    for &h in TUNS.lock().handles.keys() {
+        used[stack::slot_of(h)] = true;
+    }
+}
+
+/// The tun handles' readiness words: writable; readable while packets wait; an error once
+/// their interface was deleted.
+pub fn tun_readiness() -> Vec<(u32, u64)> {
+    use hydra_rt::protocol::{NETS_R_ERR, NETS_R_IN, NETS_R_OUT};
+    let net = NET.lock();
+    let t = TUNS.lock();
+    t.handles
+        .iter()
+        .map(|(&h, &i)| {
+            let gone = !net.links.contains_key(&i);
+            let r = NETS_R_OUT | if t.readable(h) { NETS_R_IN } else { 0 } | if gone { NETS_R_ERR } else { 0 };
+            (h, h as u64 | r << 32)
+        })
+        .collect()
+}
+
+/// The program behind tun handle `h` wrote `data`: its IPv4 packets go into the link's
+/// namespace (the stack's answers are sent before this returns). `Ok(length)`.
+pub fn tun_write(h: u32, data: &[u8]) -> Result<usize, i64> {
+    let (ns, iif, pkts) = {
+        let mut net = NET.lock();
+        TUNS.lock().write(&mut net, h, data)?
+    };
+    for p in &pkts {
+        match crate::tun::parse_ipv4(p) {
+            Ok(ip) if crate::tun::martian(ip.src, ip.dst) => TUNS.lock().dropped_in(iif),
+            Ok(ip) => {
+                enter(ns);
+                // (review 2, V5: a source that is one of this namespace's own addresses is a
+                // martian too, as on Linux)
+                if stack::is_local(ip.src) {
+                    TUNS.lock().dropped_in(iif);
+                    continue;
+                }
+                NET.lock().count_in(iif, p.len());
+                stack::link_input(ip.src, ip.dst, IpProtocol::from_u8(ip.proto), ip.payload, iif, ip.ttl);
+            }
+            Err(_) => TUNS.lock().dropped_in(iif),
+        }
+    }
+    enter(0);
+    Ok(data.len())
+}
+// w28-v end

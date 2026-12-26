@@ -43,7 +43,14 @@ mod rtrec; // w23-r: a route record
 mod stack;
 // wave13 GFX: one stack per network namespace, virtual links
 mod netns;
+#[allow(dead_code)] // (w28-v: out_link and source_for are the host tests' now)
 mod vnet;
+#[allow(dead_code)] // (constants of the Linux interface kept whole)
+mod tun; // w28-v: tun and tap interfaces (/dev/net/tun)
+#[allow(dead_code)]
+mod policy; // w28-v: routing rules (ip rule)
+#[allow(dead_code)]
+mod egress; // w28-v: the kill switch, Tor mode
 mod nft; // w26-k: nf_tables, conntrack, NAT
 mod fwd; // w26-k: the hooks on the packet path, forwarding
 #[allow(dead_code)]
@@ -167,6 +174,7 @@ const H_LISTEN: u8 = 2;
 const H_UDP: u8 = 3;
 const H_ICMP: u8 = 4;
 const H_PKT: u8 = 5; // wave15 GE
+const H_TUN: u8 = 6; // w28-v
 
 /// Wave 5: who made each handle a client holds (`(client tag, kind)`), so that
 /// [`MSG_NETS_CLIENT_RESET`] can close a restarted client's leftovers. The kernel's
@@ -199,6 +207,7 @@ fn client_reset(tag: u64, keep: &[u32]) -> i64 {
             H_LISTEN => stack::tcp_unlisten(h),
             H_UDP => stack::udp_close(h),
             H_PKT => packet::close(h), // wave15 GE
+            H_TUN => tun_close(h), // w28-v
             _ => stack::icmp_close(h),
         }
         disown(h);
@@ -339,6 +348,14 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     let label = m.label as u32;
     let creates = matches!(label, MSG_NETS_TCP_CONNECT | MSG_NETS_TCP_BIND | MSG_NETS_UDP_OPEN | MSG_NETS_ICMP_OPEN);
     // wave15 GE: the packet taps are namespace 0's (the card's); no stack is entered for them
+    // w28-v: tun handles, the routing rules, the egress policy (no stack entered: a write
+    // enters the link's namespace itself)
+    if (MSG_NETS_TUN_OPEN..=MSG_NETS_EGRESS).contains(&label) {
+        netns::enter(0);
+        let r = tun_request(st, label, a);
+        ifseq::served(label, &IFACE_SEQ);
+        return Some(r);
+    }
     if (MSG_NETS_PKT_OPEN..=MSG_NETS_PKT_STATS).contains(&label) {
         netns::enter(0);
         return Some(packet_request(st, label, a));
@@ -368,7 +385,7 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
     // wave13 GFX end
     let r = match m.label as u32 {
         // (w23-r: a bound address in args[1] >> 16, a bound device in args[2] >> 32)
-        MSG_NETS_TCP_CONNECT => match stack::tcp_connect_hint(ip_of(a[0]), a[1] as u16, (a[2] as u16 != 0).then_some(a[2] as u16), stack::Hint { src: ip_of(a[1] >> 16), oif: (a[2] >> 32) as u32 }) {
+        MSG_NETS_TCP_CONNECT => match stack::tcp_connect_hint(ip_of(a[0]), a[1] as u16, (a[2] as u16 != 0).then_some(a[2] as u16), stack::Hint { src: ip_of(a[1] >> 16), oif: (a[2] >> 32) as u32, mark: (a[1] >> 48) as u32 | ((a[2] >> 16) as u32 & 0xFFFF) << 16 }) {
             Ok(c) => {
                 own(c, a[3], H_TCP);
                 result(c as i64)
@@ -557,7 +574,7 @@ fn handle(st: &mut State, id: u64, m: &Message) -> Option<Message> {
             None => result(EBADF),
         },
         // w23-r
-        MSG_NETS_SOCK_ROUTE => result(stack::set_hint(h, stack::Hint { src: ip_of(a[1]), oif: a[2] as u32 }).map_or_else(|e| e, |()| 0)),
+        MSG_NETS_SOCK_ROUTE => result(stack::set_hint(h, stack::Hint { src: ip_of(a[1]), oif: a[2] as u32, mark: a[3] as u32 }).map_or_else(|e| e, |()| 0)),
         MSG_NETS_ICMP_CLOSE => {
             stack::icmp_close(h);
             disown(h);
@@ -674,6 +691,161 @@ fn packet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
 }
 // wave15 GE end
 
+// w28-v begin: tun handles, routing rules, the egress policy
+/// Closes tun handle `h` (its interface goes unless persistent).
+fn tun_close(h: u32) {
+    let mut net = netns::NET.lock();
+    netns::TUNS.lock().close(&mut net, h);
+    drop(net);
+    iface_changed();
+}
+
+/// `MSG_NETS_TUN_*`, `MSG_NETS_RULE`, `MSG_NETS_EGRESS`.
+fn tun_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
+    let h = a[0] as u32;
+    match label {
+        MSG_NETS_TUN_OPEN => {
+            let ns = a[0] as u32;
+            let who = tun::Who { admin: (a[0] >> 32) & 1 != 0, uid: (a[1] >> 32) as u32, gid: (a[2] >> 32) as u32 };
+            let flags = a[1] as u32;
+            let off = a[2] & 0xFFFF_FFFF;
+            let Some(name) = name_at(st, off) else { return result(EINVAL) };
+            if !netns::admit(ns) {
+                return result(-105);
+            }
+            let t = stack::alloc_handle();
+            let r = {
+                let mut net = netns::NET.lock();
+                netns::TUNS.lock().open(&mut net, ns, t, flags, &name, who)
+            };
+            match r {
+                Ok((index, name)) => {
+                    if let Some(d) = st.data(off, 16) {
+                        d.fill(0);
+                        let n = name.len().min(15);
+                        d[..n].copy_from_slice(&name.as_bytes()[..n]);
+                    }
+                    own(t, a[3], H_TUN);
+                    iface_changed();
+                    let kept = flags & (tun::IFF_TUN | tun::IFF_TAP | tun::IFF_NO_PI | tun::IFF_VNET_HDR);
+                    reply([t as u64, index as u64, kept as u64, 0])
+                }
+                Err(e) => result(e),
+            }
+        }
+        MSG_NETS_TUN_SEND => match st.data(a[1], a[2]) {
+            Some(d) => {
+                let d = d.to_vec();
+                result(netns::tun_write(h, &d).map_or_else(|e| e, |n| n as i64))
+            }
+            None => result(EINVAL),
+        },
+        MSG_NETS_TUN_RECV => match st.data(a[1], a[2]) {
+            Some(out) => {
+                let net = netns::NET.lock();
+                let r = netns::TUNS.lock().recv(&net, h, out);
+                match r {
+                    Ok((n, b)) => reply([n as u64, b as u64, 0, 0]),
+                    Err(e) => result(e),
+                }
+            }
+            None => result(EINVAL),
+        },
+        MSG_NETS_TUN_SET => {
+            let r = {
+                let mut net = netns::NET.lock();
+                netns::TUNS.lock().set(&mut net, h, a[1], a[2])
+            };
+            if r.is_ok() && a[1] == NETS_TUN_CARRIER {
+                iface_changed();
+            }
+            result(r.map_or_else(|e| e, |()| 0))
+        }
+        MSG_NETS_TUN_CLOSE => {
+            tun_close(h);
+            disown(h);
+            result(0)
+        }
+        MSG_NETS_TUN_INFO => {
+            let net = netns::NET.lock();
+            let t = netns::TUNS.lock();
+            let i = match t.dev_of(&net, h) {
+                Ok(i) => i,
+                Err(e) => return result(e),
+            };
+            let d = &t.devs[&i];
+            if let (Some(out), Some(l)) = (st.data(a[1], 16), net.links.get(&i)) {
+                out.fill(0);
+                let n = l.name.len().min(15);
+                out[..n].copy_from_slice(&l.name.as_bytes()[..n]);
+            }
+            let flags = d.flags | if d.persist { tun::IFF_PERSIST } else { 0 };
+            reply([i as u64, flags as u64, d.owner as u64 | (d.group as u64) << 32, d.vnet_sz as u64 | (d.offloads as u64) << 32])
+        }
+        MSG_NETS_RULE => {
+            let ns = a[0] as u32;
+            match a[1] {
+                0 => {
+                    let rules = netns::RULES.lock().get(&ns).cloned().unwrap_or_default();
+                    let n = rules.list.len().min(a[3] as usize / NETS_RULE_RECORD);
+                    match st.data(a[2], (n * NETS_RULE_RECORD) as u64) {
+                        Some(d) => {
+                            for (i, r) in rules.list.iter().take(n).enumerate() {
+                                d[i * NETS_RULE_RECORD..(i + 1) * NETS_RULE_RECORD].copy_from_slice(&r.bytes());
+                            }
+                            result(rules.list.len() as i64)
+                        }
+                        None => result(EINVAL),
+                    }
+                }
+                op @ (1 | 2) => {
+                    let Some(r) = st.data(a[2], NETS_RULE_RECORD as u64).and_then(|d| policy::Rule::parse(d)) else { return result(EINVAL) };
+                    let mut all = netns::RULES.lock();
+                    let list = all.entry(ns).or_default();
+                    let res = if op == 1 { list.add(r) } else { list.del(&r).map(|_| ()) };
+                    if list.is_default() {
+                        all.remove(&ns);
+                    }
+                    drop(all);
+                    if res.is_ok() {
+                        iface_changed();
+                    }
+                    result(res.map_or_else(|e| e, |()| 0))
+                }
+                _ => result(EINVAL),
+            }
+        }
+        MSG_NETS_EGRESS => {
+            if a[1] == 1 {
+                let Some(d) = st.data(a[2], egress::RECORD as u64) else { return result(EINVAL) };
+                match egress::Egress::parse(d) {
+                    Ok(mut e) => {
+                        let mut cur = netns::EGRESS.lock();
+                        e.generation = cur.as_ref().map_or(0, |c| c.generation).wrapping_add(1);
+                        println!("[net-server] egress: mode {} kill switch {} ({} marks, {} allowed)", e.mode, e.on(), e.marks.len(), e.allow.len());
+                        *cur = Some(e);
+                        drop(cur);
+                        iface_changed();
+                        result(egress::RECORD as i64)
+                    }
+                    Err(e) => result(e),
+                }
+            } else {
+                let b = netns::EGRESS.lock().clone().unwrap_or_default().bytes();
+                match st.data(a[2], egress::RECORD as u64) {
+                    Some(d) => {
+                        d.copy_from_slice(&b);
+                        result(egress::RECORD as i64)
+                    }
+                    None => result(EINVAL),
+                }
+            }
+        }
+        _ => result(ENOSYS),
+    }
+}
+// w28-v end
+
 // wave13 GFX begin: VNET requests (links, addresses, routes of the namespaces)
 /// Linux `IFF_*` bits of an interface record.
 const IFF_UP: u32 = 0x1;
@@ -681,6 +853,8 @@ const IFF_BROADCAST: u32 = 0x2;
 const IFF_LOOPBACK: u32 = 0x8;
 const IFF_RUNNING: u32 = 0x40;
 const IFF_MULTICAST: u32 = 0x1000;
+const IFF_POINTOPOINT: u32 = 0x10; // w28-v
+const IFF_NOARP: u32 = 0x80; // w28-v
 
 /// One [`NETS_IF_RECORD`].
 #[allow(clippy::too_many_arguments)]
@@ -791,15 +965,20 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 recs.push(if_record(nic::INDEX[c], IFF_UP | IFF_BROADCAST | IFF_MULTICAST | up, 1500, 0, nic::NAMES[c], nic::mac_address(c), NETS_LINK_ETH, &addrs, (nic::BYTES_RX[c].load(Relaxed), nic::PACKETS_RX[c].load(Relaxed)), (nic::BYTES_TX[c].load(Relaxed), nic::PACKETS_TX[c].load(Relaxed)), 0));
             }
             let net = netns::NET.lock();
+            let tuns = netns::TUNS.lock(); // w28-v
             for l in net.in_ns(ns) {
                 // (w26-k: a bridge runs while it is up)
-                let peer_up = net.links.get(&l.peer).is_some_and(|p| p.up) || l.kind == vnet::KIND_BRIDGE;
-                let flags = if l.up { IFF_UP } else { 0 } | if l.up && peer_up { IFF_RUNNING } else { 0 } | IFF_BROADCAST | IFF_MULTICAST;
+                // (w28-v: a tun/tap while its program holds it with the carrier on; a tun is
+                // point-to-point without ARP, as Linux's)
+                let peer_up = net.links.get(&l.peer).is_some_and(|p| p.up) || l.kind == vnet::KIND_BRIDGE || (vnet::is_tun(l.kind) && tuns.running(l.index));
+                let shape = if l.kind == vnet::KIND_TUN { IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST } else { IFF_BROADCAST | IFF_MULTICAST };
+                let flags = if l.up { IFF_UP } else { 0 } | if l.up && peer_up { IFF_RUNNING } else { 0 } | shape;
                 let peer_ns = net.links.get(&l.peer).map_or(0, |p| p.ns);
                 let mut r = if_record(l.index, flags, l.mtu, l.peer, &l.name, l.mac, l.kind, &l.addrs, l.rx, l.tx, peer_ns);
                 r[116..120].copy_from_slice(&l.master.to_le_bytes()); // w26-k
                 recs.push(r);
             }
+            drop(tuns);
             drop(net);
             // w27-m: each link's transmit queue length (Linux's default 1000)
             for r in recs.iter_mut() {
@@ -903,7 +1082,12 @@ fn vnet_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
                 _ => EINVAL,
             }
         }
-        MSG_NETS_LINK_DEL => netns::NET.lock().delete(ns, a[1] as u32).map_or_else(|e| e, |()| 0),
+        MSG_NETS_LINK_DEL => {
+            let mut net = netns::NET.lock();
+            let r = net.delete(ns, a[1] as u32).map_or_else(|e| e, |()| 0);
+            netns::TUNS.lock().sweep(&net); // w28-v: a tun's handle reads EBADFD from now on
+            r
+        }
         MSG_NETS_ADDR => netns::NET.lock().address(ns, a[1] as u32, ip_of(a[2]), (a[2] >> 32) as u8, a[3] != 0).map_or_else(|e| e, |()| 0),
         // w23-r: an extended route (a record at a[2]) of the cards' table, or of the virtual links
         MSG_NETS_ROUTE if a[3] & 2 != 0 => match st.data(a[2], rtrec::ROUTE_RECORD as u64).and_then(|d| rtrec::Rec::parse(d)) {
@@ -956,11 +1140,15 @@ fn rec_of(r: &rtable::Route, linkdown: bool, derived: bool) -> rtrec::Rec {
 /// one out of a virtual link (or by a gateway behind one) to VNET's.
 fn card_route(ns: u32, r: rtrec::Rec, add: bool, back: Option<&mut [u8]>) -> i64 {
     let gw = r.gw;
-    let vnet = |add: bool| netns::NET.lock().route(ns, r.dst, r.prefix, gw, r.oif, add).map_or_else(|e| e, |()| 0);
+    let vnet = |add: bool| netns::NET.lock().route_t(ns, r.dst, r.prefix, gw, r.oif, add, r.table).map_or_else(|e| e, |()| 0);
     if ns != 0 {
         return vnet(add);
     }
     let card = card_of(r.oif);
+    // w28-v: another table than the main one holds virtual links' routes only
+    if r.table != 0 && r.table != rtrec::RT_TABLE_MAIN {
+        return if card.is_none() && r.oif != 1 { vnet(add) } else { -95 };
+    }
     if r.oif != 0 && card.is_none() {
         // a virtual link's index, `lo` (no routes of its own here), or nothing
         return if netns::NET.lock().links.contains_key(&r.oif) { vnet(add) } else if r.oif == 1 { -95 } else { ENODEV };
@@ -1052,18 +1240,20 @@ fn route_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
             }
             // the virtual links' subnets and added routes
             let net = netns::NET.lock();
+            let tuns = netns::TUNS.lock(); // w28-v
             for l in net.in_ns(ns) {
                 for (ip, p) in &l.addrs {
                     let dst = (vnet::ip_u32(*ip) & vnet::mask(*p)).to_be_bytes();
-                    let down = !l.up || !net.links.get(&l.peer).is_some_and(|x| x.up);
+                    let down = !l.up || !(net.links.get(&l.peer).is_some_and(|x| x.up) || (vnet::is_tun(l.kind) && tuns.running(l.index)) || l.kind == vnet::KIND_BRIDGE);
                     recs.push(rtrec::Rec { dst, src: *ip, oif: l.index, prefix: *p, proto: rtable::RTPROT_KERNEL, scope: rtable::RT_SCOPE_LINK, kind: rtable::RTN_UNICAST, nhflags: if down { rtrec::RTNH_F_LINKDOWN } else { 0 }, rflags: rtrec::R_DERIVED, table: rtrec::RT_TABLE_MAIN, ..Default::default() });
                 }
             }
             if let Some(rs) = net.routes.get(&ns) {
                 for r in rs {
-                    recs.push(rtrec::Rec { dst: r.dst, gw: r.gw, oif: r.link, prefix: r.prefix, proto: rtable::RTPROT_BOOT, scope: if r.gw == [0; 4] { rtable::RT_SCOPE_LINK } else { 0 }, kind: rtable::RTN_UNICAST, table: rtrec::RT_TABLE_MAIN, ..Default::default() });
+                    recs.push(rtrec::Rec { dst: r.dst, gw: r.gw, oif: r.link, prefix: r.prefix, proto: rtable::RTPROT_BOOT, scope: if r.gw == [0; 4] { rtable::RT_SCOPE_LINK } else { 0 }, kind: rtable::RTN_UNICAST, table: r.table, ..Default::default() });
                 }
             }
+            drop(tuns);
             drop(net);
             let n = recs.len().min(a[2] as usize);
             match st.data(a[1], (n * rtrec::ROUTE_RECORD) as u64) {
@@ -1093,11 +1283,14 @@ fn route_request(st: &mut State, label: u32, a: [u64; 4]) -> Message {
             // (review 2: the cards' addresses before NET's lock; net-server is one thread,
             // and no path takes NET under an interface lock either)
             let card_addr = ns == 0 && iface::is_card_addr(dst);
-            let (local, vlink, vsrc) = {
+            let local = {
                 let net = netns::NET.lock();
-                let local = dst[0] == 127 || net.is_addr(ns, dst) || card_addr;
-                (local, net.out_link(ns, dst).map(|(via, _)| via), net.source_for(ns, dst))
+                dst[0] == 127 || net.is_addr(ns, dst) || card_addr
             };
+            // w28-v: as the routing rules pick (the mark in a[0]'s high half), with the link's
+            // source
+            let vlink = if local { None } else { match netns::pick_in(ns, dst, src, (a[0] >> 32) as u32, None) { netns::Pick::Link(via, _) => Some(via), netns::Pick::Refuse(e) => return result(e), netns::Pick::Card => None } };
+            let vsrc = vlink.map(|via| netns::link_addr(via, dst));
             if local {
                 out(st, Some(rtrec::Rec { dst, src: dst, oif: 1, prefix: 32, proto: rtable::RTPROT_KERNEL, scope: rtable::RT_SCOPE_HOST, kind: 2, table: 255, ..Default::default() }));
                 return reply([0, 1 | 2 << 32, addr(if src != [0; 4] { src } else { dst }), 0]);
@@ -1188,6 +1381,7 @@ fn publish(st: &mut State) {
     }
     netns::enter(0);
     words.extend(packet::readiness()); // wave15 GE: the packet taps (namespace 0's)
+    words.extend(netns::tun_readiness()); // w28-v: the tun handles
     netns::take_touched(); // (the visits above are not changes)
     let idle = netns::idle_handles(&visited);
     // wave10 GN: the live slots marked with the round's number (no 4 KiB array made and

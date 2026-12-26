@@ -596,7 +596,8 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                 return r;
             }
         }
-        16 if (0x8910..=0x8933).contains(&arg1) || arg1 == 0x8942 => {
+        // (w28-v: SIOCGIFHWADDR on /dev/net/tun is the attached interface's: lx-net's)
+        16 if ((0x8910..=0x8933).contains(&arg1) || arg1 == 0x8942) && !(arg1 == 0x8927 && crate::lx::obj::current_kind(arg0) == Some(crate::ipc::protocol::LX_OBJ_KIND_TUN)) => {
             // Network interface queries (SIOCGIF*) on a socket
             if let Some(r) = rtnetlink::interface_ioctl(arg1, arg2) {
                 return r;

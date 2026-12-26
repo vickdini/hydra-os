@@ -224,7 +224,7 @@ pub fn socket(cx: &Cx) -> i64 {
         BTPROTO_HCI if ty != SOCK_RAW => return ESOCKTNOSUPPORT,
         BTPROTO_HCI => {}
         BTPROTO_L2CAP if matches!(ty, SOCK_SEQPACKET | SOCK_STREAM | SOCK_DGRAM) => {}
-        BTPROTO_L2CAP if ty == SOCK_RAW && !cx.has_cap(CAP_NET_RAW) => return EPERM,
+        BTPROTO_L2CAP if ty == SOCK_RAW && !crate::inet::cap_over(cx, CAP_NET_RAW, 0) => return EPERM,
         BTPROTO_L2CAP => return ESOCKTNOSUPPORT,
         BTPROTO_RFCOMM if ty == SOCK_STREAM => {}
         BTPROTO_RFCOMM => return ESOCKTNOSUPPORT,
@@ -234,7 +234,7 @@ pub fn socket(cx: &Cx) -> i64 {
     let mut nonce = 0u64;
     let mut ready = BT_POLL_OUT as u32;
     if proto != BTPROTO_HCI {
-        let flags = (cx.has_cap(CAP_NET_ADMIN) as u64) * BT_F_ADMIN | (cx.has_cap(CAP_NET_RAW) as u64) * BT_F_RAW;
+        let flags = (crate::inet::cap_over(cx, CAP_NET_ADMIN, 0) as u64) * BT_F_ADMIN | (crate::inet::cap_over(cx, CAP_NET_RAW, 0) as u64) * BT_F_RAW;
         let kind = if proto == BTPROTO_RFCOMM { BT_K_RFCOMM } else { BT_K_L2CAP };
         match req(MSG_BT_OPEN, [kind, ty as u64, flags, cx.c.tgid], &[], 0) {
             Ok((a, _)) => match errno(a[0]) {
@@ -463,8 +463,8 @@ impl Bt {
             if ch == CH_USER {
                 return EOPNOTSUPP;
             }
-            let flags = (cx.has_cap(CAP_NET_ADMIN) as u64) * BT_F_ADMIN | (cx.has_cap(CAP_NET_RAW) as u64) * BT_F_RAW;
-            if ch == CH_MONITOR && !cx.has_cap(CAP_NET_RAW) {
+            let flags = (crate::inet::cap_over(cx, CAP_NET_ADMIN, 0) as u64) * BT_F_ADMIN | (crate::inet::cap_over(cx, CAP_NET_RAW, 0) as u64) * BT_F_RAW;
+            if ch == CH_MONITOR && !crate::inet::cap_over(cx, CAP_NET_RAW, 0) {
                 return EPERM;
             }
             let (r, _) = match req(MSG_BT_OPEN, [BT_K_HCI, dev as u64 | (ch as u64) << 16, flags, cx.c.tgid], &[], 0) {
@@ -820,7 +820,7 @@ impl Bt {
                 };
                 let mut f = [0u8; 16];
                 f[..d.len()].copy_from_slice(&d);
-                if !cx.has_cap(CAP_NET_RAW) {
+                if !crate::inet::cap_over(cx, CAP_NET_RAW, 0) {
                     // 24-T review 1 (M1): Linux's hci_sec_filter (the service clamps too)
                     clamp_filter(&mut f);
                 }
@@ -979,7 +979,7 @@ impl Bt {
                 }
             }
             HCIDEVUP | HCIDEVDOWN | HCIDEVRESET => {
-                if !cx.has_cap(CAP_NET_ADMIN) {
+                if !crate::inet::cap_over(cx, CAP_NET_ADMIN, 0) {
                     return EPERM;
                 }
                 if cmd == HCIDEVRESET {

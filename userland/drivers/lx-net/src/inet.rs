@@ -136,8 +136,9 @@ struct RxMeta {
 struct RouteState {
     /// The interface index of its `SO_BINDTODEVICE` device (0: none, or not looked up yet).
     dev: u32,
-    /// The hint net-server holds for its UDP or ICMP handle: (bound address, device).
-    sent: Option<([u8; 4], u32)>,
+    /// The hint net-server holds for its UDP or ICMP handle: (bound address, device,
+    /// w28-v: mark).
+    sent: Option<([u8; 4], u32, u32)>,
     /// The source address the route of a connected UDP or ICMP socket chose (`getsockname`).
     conn_src: [u8; 4],
 }
@@ -180,12 +181,21 @@ fn out_dev(s: &mut Sock) -> Result<u32, i64> {
 /// device) when it changed since the last time.
 fn sync_hint(s: &mut Sock, h: u32) -> Result<(), i64> {
     let src = if s.bound_ip != [0; 4] && !stack::is_v6(s.bound_ip) { s.bound_ip } else { [0; 4] };
-    let want = (src, out_dev(s)?);
-    if want != s.route.sent.unwrap_or(([0; 4], 0)) && stack::sock_route(h, want.0, want.1).is_ok() {
+    let want = (src, out_dev(s)?, mark_of(s));
+    if want != s.route.sent.unwrap_or(([0; 4], 0, 0)) && stack::sock_route(h, want.0, want.1, want.2).is_ok() {
         s.route.sent = Some(want);
     }
     Ok(())
 }
+
+// w28-v begin
+/// The mark net-server routes the socket's packets with (`SO_MARK`, or Tor mode's mark for
+/// Tor's own sockets; see `crate::tun`).
+fn mark_of(s: &Sock) -> u32 {
+    let so = s.opts.value(1, 36).and_then(|b| b.get(..4)).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    crate::tun::mark_for(s.uid, so, s.ns)
+}
+// w28-v end
 
 /// The fields of a socket that its kept record holds, cheap to compare (the options by
 /// their change count).
@@ -1491,8 +1501,11 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
                         Ok(d) => d,
                         Err(e) => return Out::Done(e),
                     };
-                    match stack::route_get(s.ns, ip, dev, [0; 4]) {
+                    match stack::route_get_m(s.ns, ip, dev, [0; 4], mark_of(&s)) { // (w28-v: the mark)
                         Ok(r) => s.route.conn_src = r.src,
+                        // (w28-v review 1, K11: the kill switch refuses the sends, not the
+                        // connect, as Linux's nftables reject does)
+                        Err(-1) => {}
                         Err(e) if e != stack::ENETDOWN => return Out::Done(e),
                         Err(_) => {}
                     }
@@ -1539,16 +1552,28 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
         },
         None => {
             // (w23-r: from the bound address and device)
-            let (bound, ns, bip, dev) = {
+            let (bound, ns, bip, dev, mark, uid) = {
                 let mut s = sock.lock();
                 let dev = match out_dev(&mut s) {
                     Ok(d) => d,
                     Err(e) => return Out::Done(e),
                 };
-                (s.bound_port, s.ns, s.bound_ip, dev)
+                (s.bound_port, s.ns, s.bound_ip, dev, mark_of(&s), s.uid)
             };
-            match stack::tcp_connect_from(ns, ip, port, if bound != 0 { Some(bound) } else { None }, bip, dev) {
+            // w28-v: Tor mode sends the connection to Tor's TransPort (its original
+            // destination kept for Tor's SO_ORIGINAL_DST)
+            let tor = crate::tun::tor_target(ns, uid, ip, port);
+            let (cip, cport, cbip) = match tor {
+                Some((tip, tport)) => (tip, tport, if bip == [0; 4] || stack::is_v6(bip) { [0; 4] } else { bip }),
+                None => (ip, port, bip),
+            };
+            match stack::tcp_connect_from(ns, cip, cport, if bound != 0 { Some(bound) } else { None }, cbip, if tor.is_some() { 0 } else { dev }, mark) {
                 Ok(id) => {
+                    if tor.is_some() {
+                        if let Some((lport, ..)) = stack::tcp_info(id) {
+                            crate::tun::note_orig(lport, (ip, port));
+                        }
+                    }
                     sock.lock().tcp = Some(id);
                     track(id, slot);
                     if nonblock {
@@ -2247,7 +2272,7 @@ fn names(cx: &Cx, sock: &Arc<YLock<Sock>>, nr: u64) -> i64 {
         }
     } else {
         match (s.tcp.and_then(stack::tcp_info), s.peer) {
-            (Some((_, rip, rp, _)), _) => (rip, rp),
+            (Some((lp, rip, rp, _)), _) => crate::tun::peer_of(lp, rip, rp), // (w28-v: Tor mode)
             (None, Some(p)) => p,
             _ => return ENOTCONN,
         }
@@ -2336,7 +2361,14 @@ fn getsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
     }
     let v = {
         let s = sock.lock();
-        if s.raw && a[2] == 1 && ((!s.v6 && a[1] == 255) || (s.v6 && a[1] == 58)) {
+        // w28-v: SO_ORIGINAL_DST (SOL_IP 80) of a connection Tor mode redirected
+        if a[1] == 0 && a[2] == 80 && s.stream {
+            let Some((_, _, rport, _)) = s.tcp.and_then(stack::tcp_info) else { return ENOTCONN };
+            match crate::tun::orig_dst(rport) {
+                Ok(b) => b.to_vec(),
+                Err(e) => return e,
+            }
+        } else if s.raw && a[2] == 1 && ((!s.v6 && a[1] == 255) || (s.v6 && a[1] == 58)) {
             let n = if s.v6 { 32 } else { 4 };
             s.opts.value(a[1] as u32, 1).map_or(alloc::vec![0; n], |v| v.to_vec())
         } else if crate::fbsdsvc::is_fbsd(cx) && a[1] == crate::fbsd::FBSD_SOL_SOCKET && crate::fbsd::kept_option(a[2]) {
@@ -2434,6 +2466,39 @@ fn ioctl(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
                 return EINVAL;
             }
             match stack::link_set(ns, i.index, 6, q as u64) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        // w28-v: SIOCSIFMTU / SIOCSIFFLAGS (IFF_UP only), as `ip link set` does them by
+        // rtnetlink (wireguard-go sets its tun's MTU this way; the loopback and the cards stay
+        // as they are, as rtnetlink's)
+        0x8922 | 0x8914 if !crate::fbsdsvc::is_fbsd(cx) => {
+            let ns = sock.lock().ns;
+            let req = match cx.copy_in(arg, 40) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            let end = req[..16].iter().position(|&b| b == 0).unwrap_or(16);
+            let Ok(ifs) = stack::iflist_checked(ns) else { return -19 };
+            let Some(i) = ifs.iter().find(|i| i.name.as_bytes() == &req[..end]) else { return -19 };
+            if !cap_over(cx, 12, ns) {
+                return -1; // EPERM (CAP_NET_ADMIN)
+            }
+            if i.kind == NETS_LINK_LO || i.kind == NETS_LINK_ETH {
+                return 0;
+            }
+            let r = if cmd == 0x8922 {
+                let mtu = i32::from_le_bytes(req[16..20].try_into().unwrap());
+                if mtu <= 0 {
+                    return EINVAL;
+                }
+                if mtu as u32 == i.mtu { Ok(()) } else { stack::link_set(ns, i.index, 4, mtu as u64) }
+            } else {
+                let up = u16::from_le_bytes([req[16], req[17]]) & 1 != 0;
+                if up == (i.flags & 1 != 0) { Ok(()) } else { stack::link_set(ns, i.index, 1, up as u64) }
+            };
+            match r {
                 Ok(()) => 0,
                 Err(e) => e,
             }
