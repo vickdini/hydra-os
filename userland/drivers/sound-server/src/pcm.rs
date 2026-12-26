@@ -492,6 +492,10 @@ impl Engine {
         if s.moving() {
             return EBADFD;
         }
+        // (w28-s review round 2, R4: a device that went stays gone until the file closes)
+        if s.state == ST_DISCONNECTED {
+            return ENODEV;
+        }
         s.hw = None;
         s.programmed = false;
         s.state = ST_OPEN;
@@ -650,6 +654,9 @@ impl Engine {
         if s.state == ST_OPEN {
             return EBADFD;
         }
+        if s.state == ST_DISCONNECTED {
+            return ENODEV; // (w28-s review round 2, R4)
+        }
         let was = s.moving();
         s.state = ST_SETUP;
         if was {
@@ -664,6 +671,7 @@ impl Engine {
         let state = self.streams[dir].state;
         match state {
             ST_OPEN => return Some(EBADFD),
+            ST_DISCONNECTED => return Some(ENODEV), // (w28-s review round 2, R4)
             ST_SETUP | ST_XRUN => {
                 self.streams[dir].state = ST_SETUP;
                 return Some(0);
@@ -701,6 +709,16 @@ impl Engine {
     pub fn drained(&mut self, dir: usize, hw: &mut dyn Hw) -> bool {
         self.sync(dir, hw);
         self.streams[dir].state != ST_DRAINING
+    }
+
+    /// The result of a drain that is over: `ENODEV` when the device went meanwhile
+    /// (w28-s review round 2, R4).
+    pub fn drain_result(&self, dir: usize) -> i64 {
+        if self.streams[dir].state == ST_DISCONNECTED {
+            ENODEV
+        } else {
+            0
+        }
     }
 
     /// `REWIND` (`back`) or `FORWARD` by up to `frames`: how far it moved.

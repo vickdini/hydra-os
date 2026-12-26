@@ -1553,3 +1553,11 @@ usbfs for every USB device, isochronous transfers, USB audio as ALSA card 1
   as atomics, `ST_DISCONNECTED` (pcm.rs), card-1 waiters stepped outside WAITERS.
   `tests/host-w28-s` has 36 tests, `tests/host-w8-s` 2 more; `esp/bin/usbfs.elf` rebuilt
   (`unplug`, `wav ... RATE`, EMSGSIZE check).
+- Review round 2: kernel usbfs `wait_some` always sleeps or reaps (a blocking REAPURB spun
+  in the kernel and hung the VM), only usb-driver's absence is ENODEV, a failed list keeps
+  the list, claims given back at every last close, `UsbGen.dropped`, atomic budget; usb-
+  driver recovers every halted endpoint per reap; `uac::pick` shared by the kernel's
+  `audio_card` and sound-server; sound-server card 1 runs in its own thread
+  (`card1_thread`, `WAITERS1`): the main thread makes no USB call; DISCONNECTED kept until
+  close (`Engine::drain_result`); `present()` checks vendor/product and our claim;
+  `esp/bin/usbfs.elf` adds `reapblock`. host-w28-s 37 tests, host-w8-s pcm 23.

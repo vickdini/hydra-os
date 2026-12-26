@@ -237,6 +237,55 @@ enum Wait {
 }
 
 static WAITERS: YLock<Vec<(u64, Wait)>> = YLock::new(Vec::new());
+/// w28-s review round 2 (R2): card 1's waiting calls, stepped by card 1's own thread
+/// ([`card1_thread`]): its engine's lock may be held across usb-driver calls, which must
+/// not stall card 0's waiters or the main thread.
+static WAITERS1: YLock<Vec<(u64, Wait)>> = YLock::new(Vec::new());
+/// A USB device came or went since card 1's thread last looked.
+static C1_PLUG: AtomicBool = AtomicBool::new(false);
+
+/// The waiters' list of `w`'s card.
+fn waiters_of(w: &Wait) -> &'static YLock<Vec<(u64, Wait)>> {
+    match w {
+        Wait::Xfer { card: 1, .. } | Wait::Drain { card: 1, .. } => &WAITERS1,
+        _ => &WAITERS,
+    }
+}
+
+/// Card 1's thread: the device's queue, plug events, the engine's pointer and readiness,
+/// and card 1's waiting calls; every 1 ms while something plays or waits, else 10 ms.
+extern "C" fn card1_thread(_: u64) -> ! {
+    loop {
+        if C1_PLUG.swap(false, Ordering::AcqRel) {
+            usbaudio::plug();
+        }
+        usbaudio::pump();
+        let active = {
+            let mut e1 = ENGINE1.lock();
+            if usbaudio::take_disconnect() {
+                // (review round 1, A4: its streams end with ENODEV, POLLERR)
+                e1.disconnect();
+            }
+            e1.tick(&mut usbaudio::UsbHw);
+            update_ready(1, &e1);
+            e1.streams.iter().any(|s| s.active())
+        };
+        let waiting = run_waiters1();
+        sys::sleep_ms(if active || waiting { 1 } else { 10 });
+    }
+}
+
+fn start_card1_thread() {
+    const STACK: usize = 256 * 1024;
+    let Ok(stack) = sys::map_anon(STACK) else {
+        println!("[sound-server] card 1: no stack for its thread");
+        return;
+    };
+    // SAFETY: a fresh stack of its own, 16-byte aligned minus a return address
+    if let Err(e) = unsafe { sys::thread_create(card1_thread, stack + STACK as u64 - 8, 0) } {
+        println!("[sound-server] card 1: its thread not started: {}", e);
+    }
+}
 /// Something waits, or a stream runs: the main thread ticks every 10 ms.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -319,6 +368,7 @@ fn main(args: &[&str]) {
         let mut e1 = ENGINE1.lock();
         e1.dirs = 1;
     }
+    start_card1_thread();
     kept_init();
     adopt_objects();
     // The status page shows this instance's streams (closed unless adopted), not the last
@@ -344,11 +394,11 @@ fn main(args: &[&str]) {
             Event::Request(id, _) => svc.reply(id, &Message::new(MSG_LX_REPLY as u64, [ENOSYS as u64, 0, 0, 0])),
             // w28-s: usb-driver finished a transfer (card 1's stream)
             Event::Notify(bits) if bits & (NOTIFY_USB_XFER | NOTIFY_USB_PLUG) != 0 => {
-                // (review round 1, A4: a device plugged in or out may be card 1's)
+                // (review round 1, A4: a device plugged in or out may be card 1's; review
+                // round 2, R2: card 1's thread looks, the main thread makes no USB call)
                 if bits & NOTIFY_USB_PLUG != 0 {
-                    usbaudio::plug();
+                    C1_PLUG.store(true, Ordering::Release);
                 }
-                usbaudio::pump();
             }
             Event::Notify(_) | Event::Idle => {}
         }
@@ -637,17 +687,7 @@ fn tick() {
         check_driver(&mut e);
         before
     };
-    // w28-s: card 1 (its queue first, then the pointer)
-    usbaudio::pump();
-    {
-        let mut e1 = ENGINE1.lock();
-        if usbaudio::take_disconnect() {
-            // (review round 1, A4: its streams end with ENODEV, POLLERR)
-            e1.disconnect();
-        }
-        e1.tick(&mut usbaudio::UsbHw);
-    }
-    // (w28-s: the waiters lock their card's engine themselves)
+    // (w28-s: card 1 is ticked by its own thread, card1_thread)
     let waiting = run_waiters();
     // (after the waiters: a transfer they finished may have started a stream)
     let mut running = false;
@@ -663,11 +703,6 @@ fn tick() {
             }
         }
         update_ready(0, &e);
-    }
-    {
-        let e = ENGINE1.lock();
-        running |= e.streams.iter().any(|s| s.active());
-        update_ready(1, &e);
     }
     BUSY.store(running || waiting, Ordering::Release);
 }
@@ -696,25 +731,28 @@ fn check_driver(e: &mut Engine) {
 
 /// Serves the calls that wait; whether any still waits.
 fn run_waiters() -> bool {
-    // Card 0's under the lock throughout: a signal's `interrupted` must find a waiter that is
-    // being looked at (it waits for the lock), never miss it
+    // Under the lock throughout: a signal's `interrupted` must find a waiter that is being
+    // looked at (it waits for the lock), never miss it. (w28-s: card 0's only; card 1's are
+    // in WAITERS1, run_waiters1)
     let mut ws = WAITERS.lock();
     if ws.is_empty() {
         return false;
     }
     let list: Vec<(u64, Wait)> = core::mem::take(&mut *ws);
-    let mut card1 = Vec::new();
     for (id, w) in list {
-        if matches!(w, Wait::Xfer { card: 1, .. } | Wait::Drain { card: 1, .. }) {
-            card1.push((id, w));
-        } else if let Some(w) = step_wait(id, w) {
+        if let Some(w) = step_wait(id, w) {
             ws.push((id, w));
         }
     }
-    drop(ws);
-    // w28-s review round 1 (A8): card 1's out of the lock (its engine's may wait for the USB
-    // device), back as `park` puts them: a signal that came meanwhile was noted
-    for (id, w) in card1 {
+    !ws.is_empty()
+}
+
+/// w28-s: card 1's waiting calls (card 1's thread): stepped out of the list's lock (the
+/// engine's may wait for the USB device), back as `park` puts them: a signal that came
+/// meanwhile was noted (`interrupted` holds WAITERS1 while it looks and notes).
+fn run_waiters1() -> bool {
+    let list: Vec<(u64, Wait)> = core::mem::take(&mut *WAITERS1.lock());
+    for (id, w) in list {
         if let Some(w) = step_wait(id, w) {
             if !park(id, w) {
                 match w {
@@ -726,7 +764,7 @@ fn run_waiters() -> bool {
             }
         }
     }
-    !WAITERS.lock().is_empty()
+    !WAITERS1.lock().is_empty()
 }
 
 /// One waiting call: `None` when it was answered.
@@ -766,7 +804,7 @@ fn step_wait(id: u64, w: Wait) -> Option<Wait> {
                 if card == 0 {
                     keep_stream(e, dir);
                 }
-                let _ = sys::lx_complete(id, 0);
+                let _ = sys::lx_complete(id, e.drain_result(dir));
                 None
             } else if sys::uptime_ticks() >= deadline {
                 e.drop_stream(dir, hw);
@@ -797,12 +835,15 @@ static RECENT_INTR: spin::Mutex<VecDeque<u64>> = spin::Mutex::new(VecDeque::new(
 /// Makes call `id` wait as `w`, unless a signal came for it while it was being served
 /// (`false`: the caller answers it at once, as an interrupted call).
 fn park(id: u64, w: Wait) -> bool {
-    let mut ws = WAITERS.lock();
+    let list = waiters_of(&w);
+    let mut ws = list.lock();
     if intr::take(&mut RECENT_INTR.lock(), id) {
         return false;
     }
     ws.push((id, w));
-    BUSY.store(true, Ordering::Release);
+    if core::ptr::eq(list, &WAITERS) {
+        BUSY.store(true, Ordering::Release);
+    }
     true
 }
 
@@ -820,10 +861,17 @@ fn interrupted(id: u64) {
     let w = {
         let mut ws = WAITERS.lock();
         let i = ws.iter().position(|(x, _)| *x == id);
-        let w = i.map(|i| ws.remove(i).1);
+        let mut w = i.map(|i| ws.remove(i).1);
         if w.is_none() {
-            // The call may still be on its way to `park`: it must not wait unsignalled
-            intr::note(&mut RECENT_INTR.lock(), id);
+            // (w28-s: card 1's list too, held while noting: card 1's thread parks its
+            // waiters back through `park`)
+            let mut ws1 = WAITERS1.lock();
+            let i = ws1.iter().position(|(x, _)| *x == id);
+            w = i.map(|i| ws1.remove(i).1);
+            if w.is_none() {
+                // The call may still be on its way to `park`: it must not wait unsignalled
+                intr::note(&mut RECENT_INTR.lock(), id);
+            }
         }
         w
     };

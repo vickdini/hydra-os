@@ -299,4 +299,20 @@ pub fn card_id(product: &str) -> alloc::string::String {
     }
     s
 }
+
+/// Card 1 among `cands` (a device's handle and its playback stream): the lowest handle with
+/// a rate of [`RATES`] (review round 2, R1: the sound service gave up at the first device
+/// without one, the kernel took the next: B announced, A tried). `uac2_unread`: a UAC2
+/// stream whose rates were not asked counts (the kernel, which does not ask them; the sound
+/// service asks first and passes `false`).
+pub fn pick(cands: &[(u32, UacOut)], uac2_unread: bool) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, (h, o)) in cands.iter().enumerate() {
+        let usable = !o.rates.is_empty() || (uac2_unread && o.uac2);
+        if usable && *h != 0 && best.is_none_or(|b| *h < cands[b].0) {
+            best = Some(i);
+        }
+    }
+    best
+}
 // w28-s end

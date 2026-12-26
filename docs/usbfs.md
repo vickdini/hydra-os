@@ -67,6 +67,17 @@ since those lists may not be read yet at boot, by their interface class (8, 7:
   `poll`/`epoll` (`poll_events`, which may run under the poller's locks) stay hand-offs.
   Whether this was the freeze seen once in the first KDE run is not proven (it did not
   come back in later runs either way).
+- **Blocking calls** (review round 2, N1): a blocking `REAPURB` or a synchronous `BULK`
+  sleeps (2 ticks at most, the doorbell wakes it) or reaps a doorbell nobody reaped; before,
+  it looped without sleeping whenever a doorbell had rung since the last reap (always at
+  boot, and after any of the sound service's transfers), in the kernel, holding the
+  kernel lock: the VM hung ("kernel busy for 505 s" in `usbfs_test reapblock`). Only
+  usb-driver's absence makes a call `ENODEV` (a file's device then ends for good); other
+  call failures are `EIO`, and a failed list call keeps the list and is retried (it
+  announced every device removed). A file's claims are given back at its last close in
+  every case. usb-driver recovers every halted endpoint at a reap (it was one per reap: a
+  stalled bulk IN and OUT pair left one halted). `DROP_PRIVILEGES` with any mask, all ones
+  too, refuses `SETCONFIGURATION`/`RESET`; the URB budget is reserved atomically.
 - **Plug and unplug**: usb-driver rings the kernel's doorbell (`USBDEV_SIGNAL_PLUG`) at
   the end of the controller's events and now also after each pass of its port checks
   (`background`, whose port changes come after the events). The kernel tells the sound
@@ -157,8 +168,11 @@ ones the device lists (`Engine::rates`, `Params::rates`).
   engine offers the device's rates only (`usbaudio::rates_of` into `Engine::rates` at
   open: `aplay -D hw:1,0` of a 44.1 kHz file on a 48 kHz-only device gets 48 kHz with
   aplay's "rate is not accurate" warning, `plughw:1,0` resamples). Card 1 is the
-  lowest-handle device that has such a stream, the same choice as the kernel's
-  `audio_card` (which announces it). `START` queues up to `DEPTH` (6) transfers of
+  lowest-handle device that has such a stream with a usable rate (`uac::pick`, shared
+  with the kernel's `audio_card`, which announces it). One difference remains: the kernel
+  does not ask a UAC2 device its rates, so a UAC2 device whose rates cannot be read (its
+  AudioControl interface held by libusb, or no 44.1/48 kHz) is announced but skipped here
+  (opening card 1 then plays on the next device, or says `ENODEV`). `START` queues up to `DEPTH` (6) transfers of
   `XFER_MS` (4) ms each (4 packets at full speed, 32 at high speed);
   `usbaudio::pump` (on the kernel's `NOTIFY_USB_XFER` and every tick) reaps and refills,
   copying the frames from the ring when a transfer is queued, but never past what the
@@ -178,10 +192,17 @@ ones the device lists (`Engine::rates`, `Params::rates`).
   asked for its descriptor: `ENODEV` = gone) end the stream: its state becomes
   `DISCONNECTED`, writes return `ENODEV` (`aplay: write error: No such device`), poll says
   `POLLERR`, `PREPARE` is `ENODEV`; the kernel's "remove" uevent for card 1 follows.
-- The service's locks (review round 1): card 1's state lock yields while it waits; the
-  position, the program's fill level, the ring and the last device found are atomics or
-  their own small locks, so card 1's engine never waits for a usb-driver call, and card 1's
-  waiting calls are stepped outside the waiters' lock (card 0's never wait for card 1).
+- The service's threads and locks (review rounds 1-2): card 1 has its own thread
+  (`card1_thread`): it reaps and refills the device's queue, looks at plug events, ticks
+  card 1's engine and steps card 1's waiting calls (`WAITERS1`). The main thread and card 0's
+  waiters never take card 1's engine lock nor make a usb-driver call, so a slow USB device
+  (a 2 s control transfer during card 1's `PREPARE`) does not hold card 0 up. Card 1's own
+  calls may wait for usb-driver under card 1's engine lock (`PREPARE` claims and sets the
+  rate); its position, fill level and ring pointer are atomics, read without the state
+  lock. After the device goes, the stream stays `DISCONNECTED` until the file closes
+  (`DROP`, `DRAIN`, `HW_FREE` and `PREPARE` say `ENODEV`; a drain under way ends with
+  `ENODEV`); a usb-driver restart is seen too (the device's vendor/product and this
+  service's claim are checked, not only the handle).
 - No mixer controls on card 1 (PipeWire uses its software volume); no capture yet. An
   asynchronous endpoint's feedback endpoint is **not read**: the stream is sent at the
   nominal rate. The device's clock and the host's differ by 50-500 ppm, so its buffer
@@ -229,7 +250,8 @@ Until then a UVC camera is a plain usbfs device (libusb programs, e.g. `libuvc`,
 - VM (`scratch/w28s_vm.sh`, QEMU qemu-xhci + usb-kbd/tablet + `usb-mtp` + `usb-audio`):
   `usbfs_test list|busy|mtp|audio N|unplug WAV|wav FILE SECS RATE`
   (`tests/linux/usbfs_test.c`, `esp/bin/usbfs.elf`; `audio` also checks that a 3000-byte
-  packet is `EMSGSIZE`; `unplug` plays a WAV with `aplay -D hw:1,0` while the harness
+  packet is `EMSGSIZE`; `reapblock` wants a blocking `REAPURB` with nothing submitted and
+  a `BULK` IN without a timeout to sleep until a signal (`EINTR`); `unplug` plays a WAV with `aplay -D hw:1,0` while the harness
   removes the device, `@!device_del ua`, and wants aplay to end with an error and the node
   to go within 1 s of each other),
   `usbfs_libusb` (`tests/linux/usbfs_libusb.c`, `esp/bin/usbfs_libusb.elf`), `aplay -l`

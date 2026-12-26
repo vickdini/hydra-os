@@ -530,8 +530,35 @@ fn a_disconnected_stream_ends_with_enodev() {
     assert!(matches!(e.xfer_next(0, 100, 7, false, &mut hw), Xfer::Done(7)), "what was written counts");
     assert_ne!(e.poll_bits(0) & 0x8, 0, "POLLERR");
     assert_eq!(e.prepare(0, &mut hw), ENODEV);
+    // (review round 2, R4) it stays gone until the file closes: DROP, DRAIN and HW_FREE
+    // say ENODEV and leave it
+    assert_eq!(e.drop_stream(0, &mut hw), ENODEV);
+    assert_eq!(e.drain_begin(0, false, &mut hw), Some(ENODEV));
+    assert_eq!(e.hw_free(0), ENODEV);
+    assert_eq!(e.streams[0].state, ST_DISCONNECTED);
+    assert_eq!(e.prepare(0, &mut hw), ENODEV);
+    e.close(0, &mut hw);
+    assert_ne!(e.streams[0].state, ST_DISCONNECTED, "closed: a new open starts afresh");
     // a closed direction is not touched
     assert_eq!(e.streams[1].state, Engine::new().streams[1].state);
+}
+
+/// w28-s review round 2 (R4): a device unplugged while the stream drains.
+#[test]
+fn a_drain_ends_with_enodev_when_the_device_goes() {
+    let mut e = engine();
+    let mut hw = Fake::new();
+    setup(&mut e, 0, 512, 32, ACCESS_RW_INTERLEAVED);
+    assert_eq!(e.prepare(0, &mut hw), 0);
+    let mut sp = vec![0u8; 136];
+    put_u64(&mut sp, 72, 4096);
+    put_u64(&mut sp, 80, 512);
+    e.sync_ptr(0, &mut sp, &mut hw);
+    assert_eq!(e.start(0, &mut hw), 0);
+    assert_eq!(e.drain_begin(0, false, &mut hw), None, "draining");
+    e.disconnect();
+    assert!(e.drained(0, &mut hw));
+    assert_eq!(e.drain_result(0), ENODEV);
 }
 
 /// w28-s review round 1 (A2): card 1 offers the device's rates only.

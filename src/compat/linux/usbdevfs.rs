@@ -42,6 +42,7 @@ use crate::task::wait::{QueueRef, WaitQueue, WaitSet};
 
 use usbgen::{EBUSY, EFAULT, EINTR, EINVAL, EIO, ENODATA, ENODEV, ENOTTY, EPERM, ETIMEDOUT};
 const EACCES: i64 = -13;
+const ESRCH: i64 = -3;
 const ENOMEM: i64 = -12;
 
 // The ioctls (x86_64 numbers; `linux/usbdevice_fs.h`)
@@ -178,7 +179,9 @@ fn call(label: u32, args: [u64; 4], input: &[u8], out: impl Fn(&[u64; 4]) -> usi
         w[base..base + n].copy_from_slice(&input[..n]);
     }
     let msg = crate::ipc::Message::with_args(label, args);
-    let r = service::usbfs_caller(|| if queued { service::call_queued_uninterruptible(ENDPOINT_USB_DEV, msg, 400) } else { service::call(ENDPOINT_USB_DEV, msg, 400) }).map_err(|e| if e == ETIMEDOUT { EIO } else { ENODEV })?;
+    // (review round 2, N3: only usb-driver's absence is ENODEV, which ends a file's device
+    // for good; a busy request table or a timeout is EIO)
+    let r = service::usbfs_caller(|| if queued { service::call_queued_uninterruptible(ENDPOINT_USB_DEV, msg, 400) } else { service::call(ENDPOINT_USB_DEV, msg, 400) }).map_err(|e| if e == ENODEV || e == ESRCH { ENODEV } else { EIO })?;
     if r.label != MSG_USBDEV_REPLY {
         return Err(EIO);
     }
@@ -343,10 +346,14 @@ pub fn refresh() -> (Vec<GenDev>, Vec<GenDev>) {
     let r = call(MSG_USBDEV_LIST, [0, (USBDEV_REGION / USBDEV_RECORD) as u64, 0, 0], &[], |a| (a[0] as usize).min(USBDEV_REGION / USBDEV_RECORD) * USBDEV_RECORD);
     let old = DEVS.lock().clone();
     let Ok((a, recs)) = r else {
-        if !old.is_empty() {
+        // (review round 2, N3: a failed call is not every device gone: the list stays and
+        // is read again next time; only usb-driver's absence empties it)
+        if r.as_ref().err() == Some(&ENODEV) && !crate::ipc::service::is_online(ENDPOINT_USB_DEV) && !old.is_empty() {
             DEVS.lock().clear();
+            CLAIMS.lock().clear();
             return (Vec::new(), old);
         }
+        STALE_LIST.store(true, Ordering::Release);
         return (Vec::new(), Vec::new());
     };
     let skip = others();
@@ -650,11 +657,21 @@ fn wait_some() -> bool {
     if super::proc::signal_pending() {
         return false;
     }
+    // Review round 2 (N1): this waited only when no doorbell had rung since the last reap;
+    // a doorbell nobody here reaps (none at boot: the counters start apart; the sound
+    // service's transfers ring it too; URBs whose pieces were never sent reach no reap)
+    // made every caller loop without sleeping, in the kernel, holding the kernel lock:
+    // the machine hung. Now an unreaped doorbell is reaped here (the caller's next look
+    // finds what came), and otherwise the caller always sleeps (2 ticks at most, the
+    // doorbell wakes it).
+    if URB_EVENTS.load(Ordering::Acquire) != REAPED_AT.load(Ordering::Acquire) {
+        reap_driver();
+        return true;
+    }
     let mut ws = WaitSet::new();
     ws.add(QueueRef::Static(&WQ));
     ws.register();
-    let seen = URB_EVENTS.load(Ordering::Acquire);
-    if seen == REAPED_AT.load(Ordering::Acquire) {
+    if URB_EVENTS.load(Ordering::Acquire) == REAPED_AT.load(Ordering::Acquire) {
         ws.wait(Some(crate::arch::pit::ticks() + 2));
     }
     WQ.unregister();
@@ -751,7 +768,7 @@ impl GenFile {
                 let Ok(v) = read_u32(&mem, arg) else { return EFAULT };
                 let mut st = self.st.lock();
                 // (review 1, U10: after DROP_PRIVILEGES, as Linux: EACCES)
-                if st.allowed_mask != u32::MAX {
+                if st.dropped {
                     return EACCES;
                 }
                 self.check_gone(&mut st);
@@ -794,7 +811,9 @@ impl GenFile {
             }
             USBDEVFS_DROP_PRIVILEGES => {
                 let Ok(m) = read_u32(&mem, arg) else { return EFAULT };
-                self.st.lock().allowed_mask &= m;
+                let mut st = self.st.lock();
+                st.allowed_mask &= m;
+                st.dropped = true;
                 0
             }
             USBDEVFS_DISCSIGNAL => 0, // (accepted; no signal is sent on a disconnect)
@@ -806,7 +825,7 @@ impl GenFile {
                 if st.gone {
                     return ENODEV;
                 }
-                if st.allowed_mask != u32::MAX {
+                if st.dropped {
                     return EACCES; // (review 1, U10)
                 }
                 let claimed = st.claimed.clone();
@@ -1030,13 +1049,24 @@ impl Drop for GenFile {
                 i.remove(&t);
                 d.remove(&t);
             }
-            return;
+            drop((i, d));
+            // (review round 2, N3: a claim the tables still give this file, e.g. after a
+            // disconnect, is given back too, else the interface stays EBUSY for others)
+            if !CLAIMS.lock().iter().any(|c| c.2 == id) {
+                return;
+            }
         }
         crate::fs::fd::after_close(alloc::boxed::Box::new(move || {
             if !present(handle, gen) {
                 st.gone = true;
             }
             st.close(&KDev { handle, file: id });
+            let left: Vec<u8> = CLAIMS.lock().iter().filter(|c| c.0 == handle && c.2 == id).map(|c| c.1).collect();
+            if !st.gone {
+                for iface in left {
+                    let _ = usbgen::Dev::release(&KDev { handle, file: id }, iface);
+                }
+            }
             CLAIMS.lock().retain(|c| c.2 != id);
             INFLIGHT.lock().retain(|_, v| v.0 != id);
         }));
@@ -1282,19 +1312,20 @@ pub fn usb_generic_entries(controllers: &[String]) -> (Vec<Entry>, Vec<(u32, Vec
 /// (Review 1, A7: the lowest handle, the device plugged in first, as the sound service
 /// chooses: `usbaudio::find`.)
 pub fn audio_card(list: &[GenDev]) -> Option<(GenDev, usbgen::uac::UacOut)> {
-    let mut best: Option<(GenDev, usbgen::uac::UacOut)> = None;
+    // (review round 2, R1: the sound service's choice, `uac::pick`)
+    let mut cands: Vec<(GenDev, usbgen::uac::UacOut)> = Vec::new();
     for d in list {
         if d.internal || d.dev == 0 {
             continue;
         }
         let conf = d.confs.first().cloned().unwrap_or_default();
         if let Some(o) = usbgen::uac::find_playback(&conf) {
-            if (o.uac2 || !o.rates.is_empty()) && best.as_ref().is_none_or(|b| d.handle < b.0.handle) {
-                best = Some((d.clone(), o));
-            }
+            cands.push((d.clone(), o));
         }
     }
-    best
+    let keys: Vec<(u32, usbgen::uac::UacOut)> = cands.iter().map(|(d, o)| (d.handle, o.clone())).collect();
+    let i = usbgen::uac::pick(&keys, true)?;
+    Some(cands.swap_remove(i))
 }
 
 /// Card 1's sysfs path below `/sys` (under its AudioControl interface, as Linux).

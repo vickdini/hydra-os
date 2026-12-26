@@ -25,6 +25,8 @@ use hydra_rt::println;
 use crate::isoch::{self, XferReq};
 use crate::{Dma, Xhci, PAGE, RING_TRBS, TRB_IOC, TRB_ISP, TRB_NORMAL};
 
+/// Halted endpoints recovered per reap at most (w28-s review round 2).
+const RECOVER_PER_CALL: usize = 8;
 const ENOENT: i64 = -2;
 const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
@@ -481,8 +483,11 @@ impl Xhci {
 
     /// Halted endpoints with transfer slots: Reset Endpoint, the dequeue pointer past what
     /// was queued (the transfers still on the ring end with the error that halted it), and
-    /// the device's halt cleared after a stall. One per call (short deadlines).
+    /// the device's halt cleared after a stall. Up to [`RECOVER_PER_CALL`] per call (short
+    /// deadlines; review round 2: one per call left a second halted endpoint, a stalled
+    /// bulk IN and OUT pair, halted with nothing to trigger its recovery).
     pub(crate) fn recover_halted_xfer(&mut self) {
+        let mut left = RECOVER_PER_CALL;
         for di in 0..self.devices.len() {
             for ci in 0..self.devices[di].claims.len() {
                 for ei in 0..self.devices[di].claims[ci].eps.len() {
@@ -499,7 +504,10 @@ impl Xhci {
                     }
                     self.devices[di].claims[ci].eps[ei].halted = None;
                     self.xfer_end_all(di, ci, ei, isoch::errno_of(code));
-                    return;
+                    left -= 1;
+                    if left == 0 {
+                        return;
+                    }
                 }
             }
         }

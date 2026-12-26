@@ -138,9 +138,36 @@ impl State {
     }
 
     /// Whether usb-driver still has the device (`false` only when it says it has not).
+    /// Review round 2 (R3): the same device (vendor, product), and while claimed, still
+    /// claimed by this service: after a usb-driver restart a handle may name the device
+    /// again, or another one, with no claim.
     fn present(&self) -> bool {
-        let Some(h) = self.dev.as_ref().map(|d| d.handle) else { return false };
-        !matches!(self.call(MSG_USBDEV_DESCRIPTOR, [h as u64, 1 << 8, 0, 0]), Err(ENODEV))
+        let Some(d) = self.dev.as_ref() else { return false };
+        let h = d.handle;
+        match self.call(MSG_USBDEV_DESCRIPTOR, [h as u64, 1 << 8, 0, 0]) {
+            Err(ENODEV) => return false,
+            Ok(a) => {
+                let w = self.region();
+                let n = (a[0] as usize).min(w.len());
+                if n >= 12 && (u16::from_le_bytes([w[8], w[9]]) != d.vendor || u16::from_le_bytes([w[10], w[11]]) != d.product) {
+                    return false;
+                }
+            }
+            Err(_) => return true,
+        }
+        if self.claimed {
+            if let Ok(a) = self.call(MSG_USBDEV_CLAIMS, [h as u64, 0, 0, 0]) {
+                let w = self.region();
+                let ours = (0..(a[0] as usize).min(w.len() / 8)).any(|k| {
+                    let r = &w[k * 8..k * 8 + 8];
+                    r[0] == d.out.iface && r[2] & 1 == 0 && u32::from_le_bytes([r[4], r[5], r[6], r[7]]) == ENDPOINT_LX_SOUND
+                });
+                if !ours {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn region(&self) -> &'static mut [u8] {
@@ -201,9 +228,10 @@ impl State {
             let w = self.region();
             (0..n.min(USBDEV_REGION / USBDEV_RECORD)).map(|i| w[i * USBDEV_RECORD..(i + 1) * USBDEV_RECORD].try_into().unwrap_or([0; USBDEV_RECORD])).collect()
         };
-        // (the lowest handle first, as the kernel's `audio_card`: the card it announces)
-        let mut recs = recs;
-        recs.sort_by_key(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]));
+        // (review round 2, R1: every candidate's rates first, then `uac::pick`, the
+        // kernel's `audio_card` choice: the card it announces)
+        let mut cands: Vec<(u32, UacOut)> = Vec::new();
+        let mut more: Vec<([u8; USBDEV_RECORD], Vec<u8>, Vec<u8>)> = Vec::new();
         for e in recs {
             let handle = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
             if e[15] & USBDEV_F_INTERNAL != 0 || handle == 0 {
@@ -212,7 +240,6 @@ impl State {
             let Some(dd) = self.descriptor(handle, 1, 0) else { continue };
             let Some(conf) = self.descriptor(handle, 2, 0) else { continue };
             let Some(mut out) = uac::find_playback(&conf) else { continue };
-            let speed = e[11];
             if out.uac2 {
                 // the clock's rates; the request goes to the AudioControl interface, which
                 // is claimed for it (usb-driver refuses requests to interfaces not claimed:
@@ -230,10 +257,17 @@ impl State {
                 }
             }
             if out.rates.is_empty() {
-                // (no rate guessed: not card 1 then, as the kernel's first such device is)
+                // (no rate guessed: skipped, as the kernel skips it)
                 println!("[sound-server] USB audio device {}: no rate of {:?} it takes", handle, uac::RATES);
-                return None;
             }
+            cands.push((handle, out));
+            more.push((e, dd, conf));
+        }
+        {
+            let i = uac::pick(&cands, false)?;
+            let (handle, out) = cands.swap_remove(i);
+            let (e, dd, conf) = more.swap_remove(i);
+            let speed = e[11];
             let name = if dd.len() >= 18 { self.string(handle, dd[15]) } else { String::new() };
             let maker = if dd.len() >= 18 { self.string(handle, dd[14]) } else { String::new() };
             let f = Found {
@@ -259,9 +293,8 @@ impl State {
                 ["no sync", "asynchronous", "adaptive", "synchronous"][f.out.sync as usize & 3],
                 f.out.rates
             );
-            return Some(f);
+            Some(f)
         }
-        None
     }
 
     fn release(&mut self) {
@@ -572,6 +605,10 @@ impl Hw for UsbHw {
                 Ok(_) => s.claimed = true,
                 Err(e) => {
                     println!("[sound-server] card 1: interface {} not claimed: {}", d.out.iface, e);
+                    if d.out.uac2 {
+                        // (review round 2, R5: the AudioControl claim goes back too)
+                        let _ = s.call(MSG_USBDEV_RELEASE, [d.handle as u64, d.out.ac_iface as u64, 0, 0]);
+                    }
                     if e == ENODEV {
                         s.lost();
                     }
@@ -619,8 +656,10 @@ impl Hw for UsbHw {
             s.progress = sys::uptime_ticks();
             s.running = true;
             s.pump();
-            if s.inflight.is_empty() {
-                s.running = false;
+            // (review round 2, R6: a start with nothing written yet is fine, as Linux: the
+            // ticks queue the frames once they are there; only a device that took no
+            // transfer fails it)
+            if !s.running {
                 return Err(EIO);
             }
         } else {

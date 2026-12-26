@@ -89,6 +89,12 @@ pub const URBS_MAX: usize = 128;
 pub const MEM_BUDGET: usize = 16 << 20;
 static MEM_USED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+/// Adds `len` bytes to [`MEM_USED`] if they fit in [`MEM_BUDGET`].
+fn reserve(len: usize) -> bool {
+    use core::sync::atomic::Ordering::{AcqRel, Acquire};
+    MEM_USED.try_update(AcqRel, Acquire, |u| (u + len <= MEM_BUDGET).then_some(u + len)).is_ok()
+}
+
 /// The bytes the URBs of all files hold now (for the tests).
 pub fn mem_used() -> usize {
     MEM_USED.load(core::sync::atomic::Ordering::Acquire)
@@ -196,6 +202,8 @@ pub struct UsbGen {
     pub claimed: Vec<(u8, u8)>,
     /// `USBDEVFS_DROP_PRIVILEGES`: only the interfaces in this mask may be claimed.
     pub allowed_mask: u32,
+    /// `USBDEVFS_DROP_PRIVILEGES` was called (any mask, `0xffffffff` too: review round 2).
+    pub dropped: bool,
     urbs: VecDeque<Urb>,
     seq: u64,
     /// The device went: pending URBs end with `ENODEV`, new ones are refused.
@@ -273,7 +281,7 @@ pub fn interfaces(conf: &[u8]) -> Vec<(u8, u8, Vec<udesc::EpDesc>)> {
 
 impl UsbGen {
     pub fn new(info: DevInfo) -> Self {
-        UsbGen { info, claimed: Vec::new(), allowed_mask: u32::MAX, urbs: VecDeque::new(), seq: 0, gone: false, charged: 0 }
+        UsbGen { info, claimed: Vec::new(), allowed_mask: u32::MAX, dropped: false, urbs: VecDeque::new(), seq: 0, gone: false, charged: 0 }
     }
 
     /// URBs not finished (for tests and logs).
@@ -607,13 +615,19 @@ impl UsbGen {
             }
         }
         // (review 1, U2: the budget before the data is copied in)
-        if mem_used() + len > MEM_BUDGET {
+        // (review round 2: reserved at once, so two files cannot both pass the check; the
+        // push's `recharge` then counts the URB itself in place of the reservation)
+        if !reserve(len) {
             return ENOMEM;
         }
+        self.charged += len;
         let data = if !is_in && len > 0 {
             match mem.read(buffer, len) {
                 Ok(d) => d,
-                Err(e) => return e,
+                Err(e) => {
+                    self.recharge();
+                    return e;
+                }
             }
         } else {
             Vec::new()

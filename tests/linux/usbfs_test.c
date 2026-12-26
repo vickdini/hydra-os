@@ -469,6 +469,52 @@ static int busy(void) {
     return 0;
 }
 
+/* Review round 2 (N1): a blocking reap with nothing submitted, and a synchronous bulk IN
+ * with no timeout that nothing answers, must sleep (a signal ends them with EINTR): the
+ * kernel spun in them before, holding the kernel lock, and the machine hung. */
+static void on_alarm(int s) {
+    (void)s;
+}
+
+static int reapblock(void) {
+    char path[96];
+    if (find_dev(0x46f4, 0x0004, path, sizeof path) < 0) {
+        CHECK(0, "QEMU usb-mtp (46f4:0004) has a node");
+        return 1;
+    }
+    int fd = open(path, O_RDWR);
+    CHECK(fd >= 0, "open %s read-write (%s)", path, fd < 0 ? strerror(errno) : "ok");
+    if (fd < 0)
+        return 1;
+    struct sigaction sa = {0};
+    sa.sa_handler = on_alarm; /* no SA_RESTART */
+    sigaction(SIGALRM, &sa, 0);
+    for (int round = 0; round < 3; round++) {
+        struct usbdevfs_urb *u = 0;
+        double t0 = now();
+        alarm(1);
+        int r = ioctl(fd, USBDEVFS_REAPURB, &u);
+        int e = errno;
+        alarm(0);
+        double dt = now() - t0;
+        CHECK(r < 0 && e == EINTR && dt > 0.5 && dt < 5, "REAPURB with nothing submitted sleeps until the signal (%s after %.2f s)", r < 0 ? strerror(e) : "returned", dt);
+    }
+    unsigned ifn = 0;
+    CHECK(ioctl(fd, USBDEVFS_CLAIMINTERFACE, &ifn) == 0, "claim interface 0 (%s)", strerror(errno));
+    unsigned char buf[512];
+    struct usbdevfs_bulktransfer bt = {.ep = 0x81, .len = sizeof buf, .timeout = 0, .data = buf};
+    double t0 = now();
+    alarm(1);
+    int r = ioctl(fd, USBDEVFS_BULK, &bt);
+    int e = errno;
+    alarm(0);
+    double dt = now() - t0;
+    CHECK(r < 0 && dt > 0.5 && dt < 5, "BULK IN without a timeout, nothing to read: ends at the signal (%s after %.2f s)", r < 0 ? strerror(e) : "returned", dt);
+    ioctl(fd, USBDEVFS_RELEASEINTERFACE, &ifn);
+    close(fd);
+    return 0;
+}
+
 /* Review round 1 (A4): aplay on card 1 while the device is unplugged (the harness's
  * device_del): aplay must end with an error soon after the device's node goes. */
 static int unplug(const char *wav) {
@@ -552,10 +598,12 @@ int main(int argc, char **argv) {
         audio(argc > 2 ? atoi(argv[2]) : 3);
     else if (!strcmp(m, "busy"))
         busy();
+    else if (!strcmp(m, "reapblock"))
+        reapblock();
     else if (!strcmp(m, "unplug") && argc > 2)
         unplug(argv[2]);
     else {
-        fprintf(stderr, "usage: usbfs_test list|mtp|audio [seconds]|busy|wav FILE [secs [rate]]|unplug WAV\n");
+        fprintf(stderr, "usage: usbfs_test list|mtp|audio [seconds]|busy|reapblock|wav FILE [secs [rate]]|unplug WAV\n");
         return 2;
     }
     if (fails)

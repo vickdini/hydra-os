@@ -859,3 +859,28 @@ fn synchronous_transfers_are_per_thread() {
     assert_eq!(g.sync_result(&mem, &dev, 1, false), Some(3));
     assert_eq!(mem.get(0x50000, 3), b"one");
 }
+
+// ---------------------------------------------------------------------------------------
+// Review round 2
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn card_1_is_the_first_device_with_a_usable_rate() {
+    let only96 = uac::UacOut { rates: vec![], ..Default::default() };
+    let dac48 = uac::UacOut { rates: vec![48000], ..Default::default() };
+    // A (handle 1) plays only 96 kHz, B (handle 2) 48 kHz: both choose B
+    let c = vec![(1, only96.clone()), (2, dac48.clone())];
+    assert_eq!(uac::pick(&c, false), Some(1));
+    assert_eq!(uac::pick(&c, true), Some(1), "the kernel's choice is the same");
+    // the lowest handle wins among usable ones, whatever the order
+    let c = vec![(5, dac48.clone()), (3, dac48.clone()), (1, only96.clone())];
+    assert_eq!(uac::pick(&c, false), Some(1));
+    // a UAC2 device whose rates were not asked: the kernel counts it, the sound service
+    // (which asked, and found none) does not
+    let uac2 = uac::UacOut { uac2: true, rates: vec![], ..Default::default() };
+    let c = vec![(1, uac2), (2, dac48)];
+    assert_eq!(uac::pick(&c, true), Some(0));
+    assert_eq!(uac::pick(&c, false), Some(1));
+    assert_eq!(uac::pick(&[(1, only96)], false), None);
+}
+
