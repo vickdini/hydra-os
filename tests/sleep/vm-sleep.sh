@@ -369,10 +369,10 @@ for mode in "$@"; do
         loop=$(since $m | grep -a 'W28LOOP=[0-9]' | grep -av echo | tail -1 | sed 's/.*W28LOOP=//')
         W "  the Linux loop ran ${loop:-?} (seconds, rounds)"
         # (a disk write after the sleep's pool commit waits on the suspending AHCI driver: a
-        # disk-path stall, reported apart; the network's calls are endpoints 0x22 0x28 0x2e
-        # 0x38 0x39 0x3a)
+        # disk-path stall (also zfs-server's slow commit line), reported apart; the network's
+        # calls are endpoints 0x22 0x28 0x2e 0x38 0x39 0x3a)
         held=$(since $m | grep -aE '\[handoff\] expired|inside a hand-off|took [0-9]{4,} ms|no reply \(.*Handoff\)')
-        netheld=$(echo "$held" | grep -avE '(hand-off call to|endpoint) 0x2[01]\b' | grep -a .)
+        netheld=$(echo "$held" | grep -avE '(hand-off call to|endpoint) 0x2[01]\b|\[zfs-server\] slow commit' | grep -a .)
         if [ -n "$netheld" ] || since $m | grep -aqE 'suspend ahci_driver: Suspended \(([6-9][0-9]{3}|[0-9]{5,}) ms'; then
             W "w28net stall: FAIL (a call to the suspended network driver held the system)"
         elif ! since $m | grep -aqE 'suspend ahci_driver: Suspended \((4[0-9]{3}|5[0-9]{3}) ms' || [ "${loop%%s*}" -lt 15 ] 2>/dev/null || [ -z "$loop" ]; then
