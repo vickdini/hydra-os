@@ -435,7 +435,21 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             if a[1] == 0 {
                 return Some(0);
             }
-            let caps = crate::task::with_current_task_mut(|t| t.caps).unwrap_or(crate::task::tcb::Caps::for_euid(0));
+            // w29-a: of the thread the header names (its pid, as the caller's PID namespace
+            // shows it; 0: the caller): Linux answers for any thread (getpcaps, libcap)
+            let pid = match super::vfs::copy_in(a[0], 8) {
+                Ok(v) => i32::from_le_bytes(v[4..8].try_into().unwrap()),
+                Err(e) => return Some(e),
+            };
+            let caps = if pid == 0 {
+                crate::task::with_current_task_mut(|t| t.caps).unwrap_or(crate::task::tcb::Caps::for_euid(0))
+            } else {
+                let sys = if pid < 0 { None } else { crate::lx::procview::ProcView::current().inward_with(|| super::proc::PROCS.lock(), pid as u64) };
+                match sys.and_then(|s| crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(s), |t| t.caps)) {
+                    Some(c) => c,
+                    None => return Some(-3), // ESRCH
+                }
+            };
             let mut data = alloc::vec![0u8; 12 * words];
             for w in 0..words {
                 // effective, permitted (inheritable stays empty)

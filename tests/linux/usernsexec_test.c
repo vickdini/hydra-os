@@ -383,6 +383,16 @@ static void c_status_plain(void) {
     CHECK(status_cap("CapEff") == (long long)FULL_CAPS && status_cap("CapBnd") == (long long)FULL_CAPS, "root: status CapEff/CapBnd full");
     become_user();
     CHECK(status_cap("CapEff") == 0 && status_cap("CapPrm") == 0 && status_cap("CapBnd") == (long long)FULL_CAPS, "user: CapEff/CapPrm 0, CapBnd full");
+    // capget of another process (getpcaps): the root parent's sets
+    struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, getppid()};
+    struct __user_cap_data_struct d[2];
+    int r = syscall(SYS_capget, &h, d);
+    unsigned long long e = d[0].effective | ((unsigned long long)d[1].effective << 32);
+    CHECK(r == 0 && e == FULL_CAPS, "capget(parent pid): root's effective set (%d, %#llx)", r, e);
+    h.version = _LINUX_CAPABILITY_VERSION_3;
+    h.pid = 0x3ffffff0;
+    errno = 0;
+    CHECK(syscall(SYS_capget, &h, d) != 0 && errno == ESRCH, "capget(no such pid): ESRCH (%s)", strerror(errno));
 }
 
 int main(int argc, char **argv) {
