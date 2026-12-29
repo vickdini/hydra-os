@@ -144,3 +144,58 @@ impl RxWatch {
         a
     }
 }
+
+// w29-n begin: the cable's replug after a wake
+/// The cable pulled and put back after a wake while nothing has come in since it: the
+/// receive side is set up again (the NUC, 2026-12-29: a replug did not bring a dead receive
+/// path back, though the w28 notes said it would; a link change alone re-programs nothing).
+/// Once per wake: the re-init's own link change does not count, and a re-init that did not
+/// help leaves the rest to the watchdog.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Replug {
+    /// 0: waiting for the first link up after the set-up; 1: up; 2: down after an up.
+    state: u8,
+    /// A frame came in since the set-up.
+    rx_seen: bool,
+    /// The adapter was set up after a wake (not at boot).
+    armed: bool,
+    /// The replug's re-init was asked for since the wake.
+    used: bool,
+}
+
+impl Replug {
+    /// The adapter was set up after a wake.
+    pub fn wake(&mut self) {
+        *self = Replug { armed: true, ..Default::default() };
+    }
+
+    /// The adapter was set up again (a re-init): the link's history starts again; whether
+    /// the replug's re-init was used this wake stays.
+    pub fn reinit(&mut self) {
+        self.state = 0;
+        self.rx_seen = false;
+    }
+
+    /// Frames came in.
+    pub fn received(&mut self) {
+        self.rx_seen = true;
+    }
+
+    /// The link went `up` or down: whether to re-initialise now.
+    pub fn link(&mut self, up: bool) -> bool {
+        match (self.state, up) {
+            (0, true) => self.state = 1,
+            (1, false) => self.state = 2,
+            (2, true) => {
+                self.state = 1;
+                if self.armed && !self.rx_seen && !self.used {
+                    self.used = true;
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+}
+// w29-n end

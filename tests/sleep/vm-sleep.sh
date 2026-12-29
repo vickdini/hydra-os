@@ -46,6 +46,10 @@
 #           for blocked children) across two sleeps: every child is killed after the
 #           wakes (none over before them); every parent must see it at once ("KILLWAIT
 #           PASS"); and the drivers' lines are in dmesg.
+#   w29net  (w29-n) w28net's (b) with a second network card present (QEMU usb-net on a dead
+#           hub: usb0 up after each wake, DHCP without a lease, as the NUC's Wi-Fi), then a
+#           replug (QMP set_link off/on 4 s after a rxdead wake): the replug's re-init must
+#           bring the path back before the watchdog; lsusb with a USB hub, keyboard and mouse
 #   net     (w27-a) the display check's safety net, through hydra-sleep-test: `--fail once`
 #           (the first check fails: one re-init, then OK: PASS), then `--fail always` (still
 #           failing after the re-init: the machine must restart: a second boot)
@@ -422,6 +426,58 @@ for mode in "$@"; do
         if since $m | grep -av grep | grep -aqE 'DMESGDRV=[1-9]'; then W "w28kill: driver lines in dmesg: PASS"; else W "w28kill: driver lines in dmesg: FAIL"; fi
         ;;
     # w28-f end
+    # w29-n begin
+    w29net)
+        # A second network card next to the e1000, as the NUC's Wi-Fi (up, DHCP, no lease):
+        # QEMU's usb-net on a hub port with nothing behind it (usb0: up after each wake, DHCP,
+        # never a lease); a USB hub with a keyboard and a mouse behind it (lsusb, item 3)
+        EXTRA="$EXTRA -device usb-hub,bus=xhci.0,port=5 -device usb-kbd,bus=xhci.0,port=5.1 -device usb-mouse,bus=xhci.0,port=5.2 -netdev hubport,id=deadnet,hubid=7 -device usb-net,bus=xhci.0,port=6,netdev=deadnet"
+        shell_boot w29net "--nic ${NIC:-e1000}" || continue
+        sleep 20
+        m=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo LSUSB-BEGIN; lsusb; ls /dev/bus/usb/*/ | tr \"\\n\" \" \"; echo; ip -o link | cut -d: -f2 | tr \"\\n\" \" \"; echo; echo LSUSB-END'" >/dev/null
+        wait_log 'LSUSB-END' 30 $m
+        since $m | sed -n '/^LSUSB-BEGIN/,/^LSUSB-END/p' | grep -av 'LSUSB' | sed 's/^/W26P   /' | tee -a $SUMMARY
+        n=$(since $m | sed -n '/^LSUSB-BEGIN/,/^LSUSB-END/p' | grep -ac '^Bus ')
+        since $m | grep -aq 'ID 0627:0001\|QEMU USB Keyboard\|QEMU USB Mouse' && W "w29net lsusb: $n devices, the HID devices behind the hub listed" || W "w29net lsusb: $n devices, FAIL (no HID device listed)"
+        since 0 | grep -aq 'usb0: adapter up' && W "w29net: usb0 (the second card) is up" || W "w29net: FAIL: no usb0"
+        # (b) the dead receive path on an idle machine with the second card: the wake probe
+        # and the watchdog must act
+        m=$(size)
+        NOCHECKS=1 CLOCKCHECK=0 shell_cycle 1 "rxdead=net_driver"
+        wait_log 'receive path back after' 150 $m
+        since $m | grep -a 'e1000-driver\]\|usb0\|wake probe' | grep -av counters | sed 's/.*\(\[e1000\|\[net-server\)/\1/' | head -16 | tee -a $SUMMARY
+        if since $m | grep -aq 'test (rxdead): the receive filter is shut' && since $m | grep -aq 'RECEIVE PATH DEAD' && since $m | grep -aq 'receive path back after 1 re-init'; then
+            W "w29net rxdead with a second card: the probe and the watchdog brought the network back: PASS"
+        else
+            W "w29net rxdead with a second card: FAIL"
+        fi
+        shell_checks 2 && W "w29net: everything works after it"
+        # (c) the replug: dead receive path after the wake, the cable out and in 4 s later
+        # (before the watchdog's 15 s): the replug's re-init must bring it back
+        nicname=$(step '?{"execute":"human-monitor-command","arguments":{"command-line":"info network"}}' | grep -o "[a-z0-9.]*: index=[0-9]*,type=nic,model=${NIC:-e1000}" | head -1 | cut -d: -f1)
+        W "  the NIC's name for set_link: ${nicname:-?}"
+        m=$(size)
+        t0=$(now_ms)
+        step "suspend rxdead=net_driver" >/dev/null
+        wake_after_sleep $t0 >/dev/null || W "  replug cycle: no S3"
+        wait_log 'test \(rxdead\): the receive filter is shut' 120 $m
+        sleep 4
+        step "?{\"execute\":\"set_link\",\"arguments\":{\"name\":\"$nicname\",\"up\":false}}" >/dev/null
+        sleep 3
+        step "?{\"execute\":\"set_link\",\"arguments\":{\"name\":\"$nicname\",\"up\":true}}" >/dev/null
+        wait_log '\[\*\] Resumed' 60 $m
+        wait_log 're-init after the replug done' 60 $m
+        sleep 8
+        since $m | grep -a 'e1000-driver\]' | grep -av counters | sed 's/.*\[e1000/[e1000/' | head -12 | tee -a $SUMMARY
+        if since $m | grep -aq 'the link came back (a replug)' && since $m | grep -aq 're-init after the replug done' && ! since $m | grep -aq 'RECEIVE PATH DEAD'; then
+            W "w29net replug: the replug's re-init (no watchdog needed): PASS"
+        else
+            W "w29net replug: FAIL"
+        fi
+        shell_checks 4 && W "w29net: everything works after the replug"
+        ;;
+    # w29-n end
     kde)
         start_vm kde "--no-cancel --login="
         wait_log 'Starting KDE Plasma|sddm-greeter|hydra-logind: session [0-9]+ for sddm' 300 0
