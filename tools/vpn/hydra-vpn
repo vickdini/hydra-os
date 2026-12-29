@@ -29,6 +29,18 @@
 #   hydra-vpn list                       the configurations kept
 #   hydra-vpn boot                       at boot (hydra-vpn-boot.service): the last choice again
 #
+# Per-app tunnels (w29-p; docs/vpn.md "Per-app VPNs"): any number at once, each its own
+# network namespace, next to the all-programs mode above (which then means every program
+# not bound to a tunnel):
+#   hydra-vpn tunnel add NAME wg|openvpn CONFIG   a tunnel with a kept configuration
+#   hydra-vpn tunnel add NAME tor [CC|any]        a tunnel through a Tor of its own
+#   hydra-vpn tunnel up|down|remove NAME
+#   hydra-vpn tunnel list                         the tunnels, their programs and apps
+#   hydra-vpn run --via NAME [--] PROGRAM [ARGS]  PROGRAM (and its children) through NAME
+#                                                 only (no network while NAME is down)
+#   hydra-vpn apps add APP.desktop NAME [--user]  the menu entry starts APP through NAME
+#   hydra-vpn apps remove APP.desktop [--user] | apps list | apps sync [--user]
+#
 # Security (review 1): only the tunnel's own settings are taken from a configuration file
 # (hydra-vpn-import: no PreUp/PostUp, no OpenVPN scripts, plugins, files or logs), and a
 # file to import is read with the rights of the user who asked (pkexec's/sudo's), so the
@@ -73,9 +85,15 @@ GENF=/run/hydra-vpn.gen
 say() { echo "hydra-vpn: $*"; }
 die() { echo "hydra-vpn: $*" >&2; exit "${FAIL_RC:-1}"; }
 
+# w29-p: the per-app tunnels
+TUNNELS_LIB=$LIB/hydra-vpn-tunnels
+[ -r "$TUNNELS_LIB" ] || TUNNELS_LIB=$(dirname "$(readlink -f "$0")")/hydra-vpn-tunnels
+. "$TUNNELS_LIB"
+
 if [ "$(id -u)" != 0 ]; then
-    case "${1:-}" in
-        status|list|"") ;;
+    case "${1:-} ${2:-}" in
+        "status "*|"list "*|" "|"run "*|"tunnel list"|"tunnel ") ;;
+        "apps "*) case " $* " in *" --user "*|*" list "*) ;; *) exec sudo -- "$0" "$@" ;; esac ;;
         *) exec sudo -- "$0" "$@" ;;
     esac
 fi
@@ -122,18 +140,20 @@ allow_args() { local a; for a in "$@"; do printf -- '--allow\n%s\n' "$a"; done; 
 # that is about to come up, or none.
 pol_blocked() {
     local args=(); mapfile -t args < <(allow_args "$@")
-    $VPNCTL set --mode vpn --killswitch "$(lan_flag)" --mark $RESOLVE_MARK "${args[@]}"
+    local ap=(); mapfile -t ap < <(app_policy_args)  # (w29-p: the per-app tunnels' packets)
+    $VPNCTL set --mode vpn --killswitch "$(lan_flag)" --mark $RESOLVE_MARK "${ap[@]}" "${args[@]}"
 }
 
 pol_tor() {
     local cc=$1
-    $VPNCTL set --mode tor --killswitch "$(lan_flag)" --mark $RESOLVE_MARK --tor-uid "$(id -u debian-tor)" --trans-port $TRANS_PORT --dns-port $DNS_PORT ${cc:+--country "$cc"}
+    $VPNCTL set --mode tor --killswitch "$(lan_flag)" --mark $RESOLVE_MARK --mark $APP_MARK --tor-uid "$(id -u debian-tor)" --trans-port $TRANS_PORT --dns-port $DNS_PORT ${cc:+--country "$cc"}
 }
 
 # The policy for the running mode; non-zero if it could not be set.
 apply_policy() {
     local mode ks=(); mode=$(state mode)
     [ "$KILLSWITCH" = 1 ] && ks=(--killswitch)
+    local ap=(); mapfile -t ap < <(app_policy_args)  # (w29-p: the per-app tunnels' packets)
     case "$mode" in
         wg)
             local ifc mark args=() ep marks=(--mark $RESOLVE_MARK)
@@ -144,10 +164,10 @@ apply_policy() {
                 [[ $ep =~ ^([0-9.]+):([0-9]+)$ ]] && args+=("${BASH_REMATCH[1]}/32:udp:${BASH_REMATCH[2]}")
             done < <(wg show "$ifc" endpoints 2>/dev/null)
             local a=(); mapfile -t a < <(allow_args "${args[@]:0:16}")
-            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" "${marks[@]}" "${a[@]}" --ifname "$ifc" ;;
+            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" "${marks[@]}" "${ap[@]}" "${a[@]}" --ifname "$ifc" ;;
         openvpn)
             local r a=(); mapfile -t a < <(allow_args $(state remotes))
-            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" --mark $RESOLVE_MARK "${a[@]}" --ifname "$(state iface)" ;;
+            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" --mark $RESOLVE_MARK "${ap[@]}" "${a[@]}" --ifname "$(state iface)" ;;
         tor)
             # (review 1, tools 5: Tor mode always blocks what Tor cannot carry: UDP (QUIC,
             # WebRTC, fixed DNS servers) would leave with the real address)
@@ -562,6 +582,8 @@ cmd_status() {
             echo "public address: $ip  country: ${cc:-??}  through Tor: $([[ $j == *'"IsTor":true'* ]] && echo yes || echo no)"
         fi
     fi
+    # w29-p: the per-app tunnels (the mode above is for every program not bound to one)
+    tunnel_status
 }
 
 cmd_list() {
@@ -675,5 +697,11 @@ case "${1:-status} ${2:-}" in
         $VPNCTL off || die "the policy could not be cleared (hydra-vpnctl)"
         say "off" ;;
     "boot "*) cmd_boot ;;
+    # w29-p: per-app tunnels
+    "tunnel list"|"tunnel ") cmd_tunnel list ;;
+    "tunnel "*) shift; [ "${1:-}" = list ] || take_lock; cmd_tunnel "$@" ;;
+    "run "*) shift; cmd_run "$@" ;;
+    "enter "*) shift; cmd_enter "$@" ;;
+    "apps "*) shift; cmd_apps "$@" ;;
     *) sed -n '2,/^set -u/p' "$0" | sed 's/^# \{0,1\}//; /^set -u/d'; exit 1 ;;
 esac

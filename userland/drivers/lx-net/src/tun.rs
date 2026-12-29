@@ -76,6 +76,11 @@ const SIOCGIFHWADDR: u64 = 0x8927;
 /// Hydra's own: the egress policy record (256 bytes) in and out.
 pub const HYDRA_TUNSETEGRESS: u64 = 0x410054f0;
 pub const HYDRA_TUNGETEGRESS: u64 = 0x810054f1;
+// w29-p begin: a per-app Tor tunnel's namespace: its TCP redirection (8 bytes in and out;
+// lx-net/src/appns.rs)
+pub const HYDRA_TUNSETNSREDIR: u64 = 0x400854f2;
+pub const HYDRA_TUNGETNSREDIR: u64 = 0x800854f3;
+// w29-p end
 
 /// `TUNSETIFF` flags (see net-server's `tun.rs`).
 const IFF_TUN: u32 = 0x0001;
@@ -330,6 +335,7 @@ fn ioctl(cx: &Cx, t: &Arc<YLock<Tun>>, cmd: u64, arg: u64) -> i64 {
         TUNGETFEATURES => return put_int(cx, arg, FEATURES as i32),
         TUNSETIFF => return setiff(cx, t, arg),
         HYDRA_TUNSETEGRESS | HYDRA_TUNGETEGRESS => return egress_ioctl(cx, cmd, arg),
+        HYDRA_TUNSETNSREDIR | HYDRA_TUNGETNSREDIR => return nsredir_ioctl(cx, cmd, arg), // w29-p
         TUNGETSNDBUF => return put_int(cx, arg, t.lock().sndbuf),
         TUNSETSNDBUF => {
             return match int_at(cx, arg) {
@@ -471,6 +477,9 @@ struct View {
     tor_uid: u32,
     trans_port: u16,
     allow_lan: bool,
+    /// w29-p: the policy lets Tor's mark out in another mode (a per-app Tor tunnel's Tor
+    /// runs as Tor's user): its sockets get the mark then too.
+    tor_mark: bool,
 }
 
 /// The copy, and whether it was read from net-server since it (or we) started.
@@ -481,7 +490,10 @@ const TOR_MARK: u32 = 0x4859_5452;
 
 fn view_of(rec: &[u8]) -> View {
     let u = |i: usize| u32::from_le_bytes(rec[i..i + 4].try_into().unwrap());
-    View { tor: u(4) == 2 && u(0) == 0x3147_4745, tor_uid: u(12), trans_port: u16::from_le_bytes([rec[16], rec[17]]), allow_lan: u(8) & 2 != 0 }
+    let magic = u(0) == 0x3147_4745;
+    let nm = (u(20) as usize).min(4);
+    let tor_mark = magic && (0..nm).any(|i| u(24 + i * 4) == TOR_MARK); // w29-p
+    View { tor: u(4) == 2 && magic, tor_uid: u(12), trans_port: u16::from_le_bytes([rec[16], rec[17]]), allow_lan: u(8) & 2 != 0, tor_mark }
 }
 
 /// The policy as net-server holds it (read again after a net-server restart).
@@ -535,7 +547,8 @@ pub fn mark_for(uid: u32, so_mark: u32, ns: u32) -> u32 {
         return so_mark;
     }
     let v = view();
-    if v.tor && uid == v.tor_uid {
+    // (w29-p: also when the policy lets Tor's mark out in another mode; never for root)
+    if (v.tor || (v.tor_mark && v.tor_uid != 0)) && uid == v.tor_uid {
         TOR_MARK
     } else {
         0
@@ -546,7 +559,11 @@ pub fn mark_for(uid: u32, so_mark: u32, ns: u32) -> u32 {
 /// instead (Tor's `TransPort` on 127.0.0.1), `None` to make it as asked.
 pub fn tor_target(ns: u32, uid: u32, ip: [u8; 4], _port: u16) -> Option<([u8; 4], u16)> {
     if ns != 0 {
-        return None;
+        // w29-p: a per-app Tor tunnel's namespace (every user there)
+        // (the table's lock is not held over the address lookup, a call to net-server)
+        NSREDIR.lock().get(ns)?;
+        let local = crate::netc::is_local_in(ns, ip);
+        return NSREDIR.lock().target(ns, ip, crate::netc::is_v6(ip), local);
     }
     let v = view();
     if !v.tor || uid == v.tor_uid || v.trans_port == 0 {
@@ -562,46 +579,72 @@ pub fn tor_target(ns: u32, uid: u32, ip: [u8; 4], _port: u16) -> Option<([u8; 4]
     Some(([127, 0, 0, 1], v.trans_port))
 }
 
-/// The original destinations of redirected connections, by the client's local port.
-static ORIG: YLock<(BTreeMap<u16, ([u8; 4], u16)>, VecDeque<u16>)> = YLock::new((BTreeMap::new(), VecDeque::new()));
+// w29-p: by the client's address and port (the first namespace's and the per-app Tor
+// tunnels' clients share the table), with where the connection was made to
+/// The original destinations of redirected connections.
+static ORIG: YLock<crate::appns::Origs> = YLock::new(crate::appns::Origs::new());
+/// w29-p: the per-app Tor tunnels' redirections, by namespace.
+static NSREDIR: YLock<crate::appns::Redirs> = YLock::new(crate::appns::Redirs::new());
 
-/// Notes that the redirected connection from local port `lport` was for `dst`.
-pub fn note_orig(lport: u16, dst: ([u8; 4], u16)) {
-    let mut o = ORIG.lock();
-    if o.0.insert(lport, dst).is_none() {
-        o.1.push_back(lport);
-    }
-    while o.1.len() > 4096 {
-        if let Some(p) = o.1.pop_front() {
-            o.0.remove(&p);
-        }
-    }
+/// Notes that the redirected connection from `lip:lport` to `to` was for `dst`.
+pub fn note_orig(lip: [u8; 4], lport: u16, dst: ([u8; 4], u16), to: ([u8; 4], u16)) {
+    // (the first namespace's connections to 127.0.0.1 come from 127.0.0.1)
+    let lip = if lip == [0; 4] && to.0[0] == 127 { [127, 0, 0, 1] } else { lip };
+    ORIG.lock().note((lip, lport), dst, to);
 }
 
-/// `SO_ORIGINAL_DST` of an accepted connection from 127.0.0.1 port `rport`: the
-/// `sockaddr_in` the client asked for (`ENOENT` when it was not redirected).
-pub fn orig_dst(rport: u16) -> Result<[u8; 16], i64> {
-    let (ip, port) = *ORIG.lock().0.get(&rport).ok_or(ENOENT)?;
+/// `SO_ORIGINAL_DST` of an accepted connection from `rip:rport`: the `sockaddr_in` the
+/// client asked for (`ENOENT` when it was not redirected).
+pub fn orig_dst(rip: [u8; 4], rport: u16) -> Result<[u8; 16], i64> {
+    let (ip, port) = ORIG.lock().orig((rip, rport)).ok_or(ENOENT)?;
     let mut b = [0u8; 16];
     b[0..2].copy_from_slice(&2u16.to_le_bytes());
     b[2..4].copy_from_slice(&port.to_be_bytes());
     b[4..8].copy_from_slice(&ip);
     Ok(b)
 }
+
+/// w29-p: `HYDRA_TUNSETNSREDIR` / `HYDRA_TUNGETNSREDIR`, for the caller's own namespace
+/// (not the first); setting it: root of the first user namespace with `CAP_NET_ADMIN`.
+fn nsredir_ioctl(cx: &Cx, cmd: u64, arg: u64) -> i64 {
+    let ns = cx.c.net_ns;
+    if cmd == HYDRA_TUNGETNSREDIR {
+        let (ip, port) = NSREDIR.lock().get(ns).unwrap_or(([0; 4], 0));
+        return cx.copy_out(arg, &crate::appns::arg_bytes(ip, port)).map_or_else(|e| e, |()| 0);
+    }
+    if cx.c.euid != 0 || cx.c.user_ns != 0 || !cx.has_cap(CAP_NET_ADMIN) {
+        return EPERM;
+    }
+    let b = match cx.copy_in(arg, 8) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let (ip, port) = match crate::appns::parse_arg(&b) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match NSREDIR.lock().set(ns, ip, port) {
+        Ok(()) => {
+            hydra_rt::println!("[lx-net] namespace {}: TCP redirected to {}.{}.{}.{}:{} (a per-app Tor tunnel)", ns, ip[0], ip[1], ip[2], ip[3], port);
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// w29-p: network namespace `ns` is gone: its redirection goes.
+pub fn ns_gone(ns: u32) {
+    NSREDIR.lock().gone(ns);
+}
 // w28-v end
 
 // w28-v begin
 /// `getpeername` of a TCP connection (local port `lport`, peer `rip:rport`): the original
 /// destination when Tor mode redirected it.
-pub fn peer_of(lport: u16, rip: [u8; 4], rport: u16) -> ([u8; 4], u16) {
-    if rip == [127, 0, 0, 1] {
-        if let Some(&d) = ORIG.lock().0.get(&lport) {
-            let v = VIEW.lock().map(|(v, _)| v);
-            if v.is_some_and(|v| v.trans_port == rport) {
-                return d;
-            }
-        }
-    }
-    (rip, rport)
+pub fn peer_of(lip: [u8; 4], lport: u16, rip: [u8; 4], rport: u16) -> ([u8; 4], u16) {
+    // (w29-p: the entry says where the connection was made to: Tor mode's TransPort or a
+    // per-app Tor tunnel's)
+    let lip = if lip == [0; 4] && rip[0] == 127 { [127, 0, 0, 1] } else { lip };
+    ORIG.lock().peer((lip, lport), (rip, rport)).unwrap_or((rip, rport))
 }
 // w28-v end

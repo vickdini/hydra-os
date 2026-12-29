@@ -58,8 +58,62 @@ After a restart, Hydra connects to your last choice again. With the kill switch 
     vpn "Private VPN - WireGuard or OpenVPN (your provider's configuration file)" "$vpn_on" \
     tor "Tor - all connections through the Tor network; .onion sites work" "$(on tor)" \
     check "Check my address (what websites see)" "$sel_check" \
-    killswitch "Kill switch: $([ "$ks" = off ] && echo "off - turn it on" || echo "$ks - turn it off")" off) || exit 0
+    killswitch "Kill switch: $([ "$ks" = off ] && echo "off - turn it on" || echo "$ks - turn it off")" off \
+    apps "Per-app tunnels - one application (or a few) through its own VPN or Tor... (w29-p)" off) || exit 0
+# w29-p begin: per-app tunnels (hydra-vpn tunnel/apps; the choice above is for every
+# program that is not bound to a tunnel)
+per_app() {
+    local t d pick kind conf cc app
+    while :; do
+        local list args=()
+        list=$($HV tunnel list 2>/dev/null)
+        while read -r t d; do [ -n "$t" ] && args+=("tun:${t%:}" "Tunnel ${t%:} - $d" off); done < <(sed -n 's/^tunnel //p' <<<"$list")
+        args+=(add "Add a tunnel..." off bind "Bind an application to a tunnel (its menu entry always uses it)..." off
+            unbind "Unbind an application..." off run "Run an application through a tunnel now..." off)
+        pick=$(K --radiolist "Per-app tunnels: programs bound to a tunnel use only that tunnel (no network while it is down); everything else follows the choice for all programs.
+
+$(sed 's/^/  /' <<<"$list")" "${args[@]}") || return 0
+        case "$pick" in
+            tun:*)
+                t=${pick#tun:}
+                d=$(K --radiolist "Tunnel $t" up "Connect it now" on down "Disconnect it (its programs lose their network)" off remove "Remove it" off) || continue
+                run tunnel "$d" "$t"; show $? ;;
+            add)
+                t=$(K --inputbox "Name of the new tunnel (a-z, 0-9, - and _; up to 11):" "tor") || continue
+                kind=$(K --radiolist "What should tunnel $t go through?" tor "Tor (a Tor of its own; .onion sites work)" on vpn "A kept WireGuard or OpenVPN configuration" off) || continue
+                if [ "$kind" = tor ]; then
+                    cc=$(K --inputbox "Exit country for tunnel $t (two letters, or any):" any) || continue
+                    run tunnel add "$t" tor "${cc,,}"; show $?
+                else
+                    args=()
+                    while read -r n k; do [ -n "$n" ] && args+=("$([ "$k" = "(WireGuard)" ] && echo wg || echo openvpn):$n" "$n $k" off); done < <($HV list 2>/dev/null)
+                    [ ${#args[@]} -gt 0 ] || { K --sorry "No VPN configuration is kept yet: import one with \"Private VPN\" first."; continue; }
+                    conf=$(K --radiolist "Which configuration for tunnel $t?" "${args[@]}") || continue
+                    run tunnel add "$t" "${conf%%:*}" "${conf#*:}"; show $?
+                fi ;;
+            bind)
+                app=$(kdialog --title "$T" --getopenfilename /usr/share/applications "*.desktop") || continue
+                args=()
+                while read -r t d; do [ -n "$t" ] && args+=("${t%:}" "${t%:} - $d" off); done < <(sed -n 's/^tunnel //p' <<<"$list")
+                [ ${#args[@]} -gt 0 ] || { K --sorry "Add a tunnel first."; continue; }
+                t=$(K --radiolist "Tunnel for $(basename "$app")" "${args[@]}") || continue
+                OUT=$($HV apps add "$(basename "$app")" "$t" --user 2>&1); show $? ;;
+            unbind)
+                args=()
+                while read -r a t w; do [ -n "$t" ] && args+=("$a" "$a ($t) $w" off); done < <($HV apps list 2>/dev/null)
+                [ ${#args[@]} -gt 0 ] || { K --sorry "No application is bound to a tunnel."; continue; }
+                app=$(K --radiolist "Which application should start directly again?" "${args[@]}") || continue
+                OUT=$($HV apps remove "$app" --user 2>&1); show $? ;;
+            run)
+                setsid /usr/local/bin/hydra-vpn-run >/dev/null 2>&1 &
+                return 0 ;;
+        esac
+    done
+}
+# w29-p end
+
 case "$choice" in
+    apps) per_app ;; # w29-p
     off) run off; show $? ;;
     check)
         out=$($HV status --check 2>&1)

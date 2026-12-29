@@ -213,33 +213,133 @@ net-server (no tun window). Steps: genetlink family registry in lx-net; the cryp
 net-server with the UDP socket on the stack's side; then rtnetlink/genetlink glue. Worth it
 when the tun path's throughput is the limit (measure first).
 
-## Per-app VPNs: how this design extends
+## Per-app VPNs (wave 29, group 29-P)
 
-Backlog (2026-12-26, not built in wave 28): a VPN (private or Tor) for all programs, or for one
-program or a subset, and different programs on different VPNs at once (a browser through Tor,
-another app through WireGuard, the rest direct). Nothing above assumes one global tunnel:
+A VPN or Tor for **one program or a chosen set**, several at once, next to the
+all-programs mode above: e.g. Firefox through Tor, a game through WireGuard country A, a work
+tool through OpenVPN, everything else direct (or through the all-programs VPN).
 
-- **Tunnels are ordinary links**, any number at once (`wg0`, `tun0`, ...), each with its own
-  routes in a numbered table. Routing already picks by rule and mark, so a per-app VPN is a
-  rule `fwmark M lookup T` plus a way to give the app's sockets mark M.
-- **Selecting the apps**: two routes that cost about the same, both fitting what exists:
-  (1) a **network namespace per VPN** (the tunnel moved into it, as the `wg` VM test does;
-  wireguard-go's UDP socket stays outside) and the apps started in it (`hydra-vpn run --via
-  wg0 -- firefox`, a setns wrapper). Namespaces already have their own stack, routes, rules
-  and `/etc/resolv.conf` view through the mount namespace, so DNS is per namespace for free.
-  (2) a **mark per cgroup** (systemd scope per app): lx-net would stamp the cgroup's mark as it
-  stamps `SO_MARK` today (`tun::mark_for` is the one place that chooses a socket's mark), and a
-  rule sends that mark to the VPN's table. DNS then needs a per-mark resolver address (the VPN's
-  DNS reached through its own table).
-- **Tor per app**: the redirect test `tun::tor_target` is per (namespace, uid) today; it would
-  take a namespace or cgroup selector instead of "everything in namespace 0".
-- **Kill switch per tunnel**: the egress policy is one record today (`netns::EGRESS`, checked
-  in one place, `card_ok`, where a packet would leave by a card). Per-app means a map of such
-  records keyed by namespace or mark, looked up at that same check; the record format
-  (`NETS_EGRESS_RECORD`) stays, with a key in front.
-- **Global state to split later**: `hydra-vpn`'s `/run/hydra-vpn` state and `/etc/hydra/vpn.conf`
-  hold one mode; they become one entry per profile (name, kind, apps, kill switch). The desktop
-  switch keeps "Off / Private VPN / Tor" as the all-programs case.
+### Design: a network namespace per tunnel
+
+Two ways were weighed (backlog note of wave 28): a mark per cgroup (lx-net stamps the mark of
+the program's systemd scope, a rule sends it to the tunnel's table) or a **network namespace
+per tunnel**. Chosen: the namespace, because
+
+- Hydra's net-server already gives every namespace its own stack, links, routes and rules,
+  and a namespace has no way to a network card at all (`netns::pick`: only the first
+  namespace has the cards' table). A program in a tunnel's namespace can only use the
+  tunnel's link: **the per-tunnel kill switch is the namespace itself.** When the tunnel is
+  down, reconnecting or its daemon died, the programs get `ENETUNREACH`/connection refused,
+  never the direct path or another tunnel; nothing needs to be checked per packet.
+- Children inherit it (fork/exec keep the namespace), whatever they are; a cgroup mark would
+  need the kernel to pass the caller's cgroup to lx-net (the `LxCall` has none) and per-mark
+  DNS.
+- DNS per tunnel comes with a mount namespace: the program sees an `/etc/resolv.conf` with
+  the tunnel's servers only (a bind mount), as `ip netns exec` does with `/etc/netns`.
+- IPv6: Hydra routes none; the namespace has no IPv6 route, so nothing leaks.
+- It is what Linux users do for per-app VPNs (WireGuard's "netns" pattern, vopono,
+  namespaced-openvpn), so the tools behave as documented elsewhere.
+
+How each kind is built (`tools/vpn/hydra-vpn-tunnels`, state in `/run/hydra-vpn/apps/NAME`):
+
+| Kind | In the first namespace | In the tunnel's namespace |
+|---|---|---|
+| holder | `hydra-vpn-hold NAME` (`unshare --net` + `sleep`; Hydra's first mount namespace takes no `/run/netns` mounts, so the namespace is named by `/proc/PID/ns/net`; its `net:[N]` is kept and checked before each use) | `lo` up |
+| `wg` | `wireguard-go hv-NAME`, `wg setconf` (the kept config without wg-quick's keys), `wg set fwmark APP_MARK`; its UDP socket stays here | `hv-NAME` moved in: address, MTU, a route per `AllowedIPs` (`0.0.0.0/0`: default) |
+| `openvpn` | `openvpn --dev hv-NAME --ifconfig-noexec --route-noexec --mark APP_MARK --up hydra-vpn-appup --up-restart` | the up script moves `hv-NAME` in: address, MTU, default route; pushed DNS (again after each reconnect) |
+| `tor` | veth `hvt-NAME` 10.201.N.1/30; a Tor of its own (user `debian-tor`, `TransPort`/`DNSPort`/`SocksPort` on 10.201.N.1, control port 9160+N, data in `/var/lib/hydra-vpn/tor-NAME`, own exit country) | `eth0` 10.201.N.2/30, no default route; `hydra-vpnctl nsredir 10.201.N.1:9040`: lx-net makes every TCP connection of the namespace to Tor's `TransPort` (`lx-net/src/appns.rs`, `tun::tor_target`), DNS to 10.201.N.1 |
+
+- **Several tunnels at once**: one namespace, interface, daemon (and Tor) each; their names
+  and /30s do not collide (up to 64 Tor tunnels).
+- **The tunnels' own packets** (wireguard-go's and OpenVPN's UDP/TCP to their servers) carry
+  the mark `APP_MARK` 0x48594150 ("HYAP"); a per-app Tor's relay connections are Tor's user's
+  and get `TOR_MARK` (lx-net now gives Tor's user that mark whenever the policy lists it, in
+  any mode). `hydra-vpn` adds both to every all-programs policy, so the all-programs kill
+  switch (blocked, a VPN, Tor) never blocks a per-app tunnel's own traffic.
+- **What "all programs" means now**: the mode of the first namespace (Off, Private VPN, Tor,
+  kill switch: as before) applies to every program **not** bound to a tunnel. A per-app
+  tunnel's outer packets follow the first namespace's routing: with the all-programs mode
+  off they go by the card; with an all-programs VPN they go inside it (VPN over VPN: the
+  program's exit is its own tunnel's); with Tor for all programs, per-app WireGuard/OpenVPN
+  packets (UDP) go by the card (Tor cannot carry them) through the kill switch's
+  `APP_MARK` exception.
+- **The Tor redirection** is set from inside the namespace by root of the first user
+  namespace with `CAP_NET_ADMIN` (`HYDRA_TUNSETNSREDIR` 0x400854F2 / `HYDRA_TUNGETNSREDIR`
+  0x800854F3 on `/dev/net/tun`, 8 bytes: address, port), never for the first namespace,
+  forgotten when the namespace goes (`LX_NOTE_NETNS`). Not redirected: loopback, the
+  namespace's own address and 10.201.N.1 itself (Tor's `SocksPort`). Original destinations
+  are now kept by the client's address and port, so Tor mode's and the tunnels' connections
+  do not mix (`SO_ORIGINAL_DST`, `getpeername`). An lx-net restart forgets the redirection:
+  the tunnel's programs then have no network (the namespace has only the /30) until
+  `hydra-vpn tunnel up NAME` again.
+- **Running a program**: `hydra-vpn run --via NAME -- PROG` asks for root (pkexec in a
+  desktop session, else sudo; the polkit rule lets the active desktop user enter a defined
+  tunnel and bring tunnels up and down without a password), brings the tunnel up if it is
+  defined and down, then `nsenter --net` + `unshare --mount` + `hydra-vpn-exec`: the bind
+  mount of the tunnel's resolv.conf, then `setpriv` to the caller (pkexec's/sudo's uid, its
+  groups, no capabilities) with a fixed list of the session's variables (display, D-Bus,
+  locale, XDG; `HYDRA_VPN_TUNNEL=NAME`). Path sockets (Wayland, X11's `/tmp/.X11-unix`, the
+  session bus, PipeWire) work across namespaces.
+
+Limits: a program that hands its work to an instance already running outside the tunnel
+(Firefox's or a KDE app's single-instance D-Bus hand-off, an app started by D-Bus
+activation) runs outside: start such programs through the tunnel while they are not running
+(Firefox: `firefox --new-instance -P tunnel` for a profile of its own); `.local` names are
+still answered by Avahi (a path socket) from the LAN. The program's mount namespace is
+private: drives mounted after its start are not seen by it. Root inside a tunnel can leave it
+(as anywhere); the user's programs cannot (no `CAP_NET_ADMIN`, `ip route add` refused).
+
+### Using it
+
+```
+hydra-vpn wg import ~/Downloads/provider-de.conf     # kept configurations, as before
+hydra-vpn tunnel add game wg provider-de             # a tunnel with a kept WireGuard file
+hydra-vpn tunnel add work openvpn office             # ... or OpenVPN
+hydra-vpn tunnel add tor tor de                      # ... or a Tor of its own (exit country)
+hydra-vpn run --via tor -- firefox --new-instance -P tor
+hydra-vpn run --via game -- steam                    # at the same time
+hydra-vpn tunnel up|down|remove NAME
+hydra-vpn tunnel list                                # every tunnel, its DNS, counters, programs
+hydra-vpn status                                     # the all-programs mode + the tunnels
+hydra-vpn apps add firefox.desktop tor [--user]      # the menu entry always uses the tunnel
+hydra-vpn apps remove firefox.desktop [--user]; hydra-vpn apps list
+```
+
+Settings: `/etc/hydra/vpn-tunnels.conf` (`NAME wg|openvpn CONFIG`, `NAME tor [CC|any]`),
+`/etc/hydra/vpn-apps.conf` (every user) and `~/.config/hydra-vpn/apps.conf` (`--user`), lines
+`APP.desktop TUNNEL`. A bound app gets a menu entry of the same id in
+`/usr/local/share/applications` (or `~/.local/share/applications`) whose `Exec=` lines start
+with `hydra-vpn run --via TUNNEL --` and without `DBusActivatable` (marked `X-Hydra-VPN=`);
+`apps sync` writes them again after an app update.
+
+**Desktop**: **Run through VPN...** in the menu and in Dolphin's context menu of programs and
+`.desktop` files (`hydra-vpn-run`, kdialog: the application, then the tunnel; it reads the
+entry's `Exec=` itself, no shell, and never through KIO/systemd so the program stays a child
+in the tunnel). The **Network Privacy** window has **Per-app tunnels**: the tunnels with
+their state, add (Tor + country, or a kept WireGuard/OpenVPN), connect/disconnect/remove,
+bind/unbind an application, run one now.
+
+## KDE network settings and nmcli (hydra-nm, wave 29)
+
+WireGuard and OpenVPN connections can be imported, shown and switched from KDE's network
+applet/settings or nmcli: `nmcli connection import type wireguard file NAME.conf`, or
+`nmcli connection add type vpn vpn-type openvpn vpn.data ...` (the OpenVPN import of plasma-nm
+and `nmcli connection import type openvpn` need network-manager-openvpn's import plugin:
+`install-vpn.sh` unpacks only its two files, not the package, which would pull
+NetworkManager). hydra-nm keeps them as NetworkManager keyfiles in
+`/etc/NetworkManager/system-connections` (mode 600, the only place their secrets are kept).
+To activate one it writes the tunnel configuration into a root-only directory under
+`/run/hydra-nm-vpn` and runs `hydra-vpn wg|openvpn import FILE`, `hydra-vpn openvpn
+credentials NAME` (user and password on stdin, OpenVPN only), then `hydra-vpn wg|openvpn up
+NAME` (the all-programs mode); deactivating runs `hydra-vpn down`. OpenVPN files are read with
+the rights of the user who activated it (`PKEXEC_UID`), so certificate and key paths cannot
+name root's files; WireGuard runs as root (its file names no other files and holds a shared
+connection's private key). The tunnel's name is the connection's interface name (or its name):
+1-15 of letters, digits and `_=+.-`. A tunnel hydra-vpn starts itself (at boot, from the
+switch) shows as active in KDE (`hydra-vpn status` every 30 s while VPN connections exist).
+Code: `userland/hydra-nm/nmvpn.h` (types, keyfiles, the wg-quick/.ovpn builders) and the
+`w29-p` blocks of `hydra-nm.c`; tests `tests/hydra-nm/vpn.sh` (Ubuntu's nmcli against a stub
+hydra-vpn) and `nmcore_test.c`.
 
 ## Tests
 
@@ -272,9 +372,10 @@ another app through WireGuard, the rest direct). Nothing above assumes one globa
   retries wins; W7: a boot that gives up is shown); nsrestart 9/9 (+ V1: lx-net killed, then
   net-server: the policy stays; V4: `[fe80::2%eth0]:53` refused, `:5355` sent). Host:
   host-w28-v 21/21 (+ V3 odd-offset MSS checksum, V4/V7).
-- Not tested in a VM: plasma-nm/NetworkManager import of WireGuard/OpenVPN profiles (hydra-nm
-  has no VPN connection types yet; the desktop switch `hydra-vpn-switch` is the UI), Firefox
-  itself in Tor mode (the prefs are written; checked on the NUC).
+- Not tested in a VM: Firefox itself in Tor mode (the prefs are written; checked on the NUC).
+- Wave 29 (per-app): host `tests/host-w29-p` (the redirection table, original destinations by
+  client, the ioctl argument, the kill switch with `APP_MARK`/`TOR_MARK`); hydra-nm
+  `tests/hydra-nm/vpn.sh`; VM `tests/vpn/vm-vpn.sh apps` (see the results below).
 
 ## NUC test (over SSH)
 

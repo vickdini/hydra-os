@@ -239,6 +239,7 @@ def main():
     # wave16 GR begin: SSH tests from the VM host (QEMU user networking's port forwards)
     ap.add_argument("--hostfwd", action="append", default=[], metavar="RULE", help="wave16 GR: a QEMU user-network port forward, e.g. tcp:127.0.0.1:2222-:22 (repeatable)")
     ap.add_argument("--usernet", default="", metavar="OPTS", help="wave16 GR: more QEMU user-network options, e.g. net=192.0.2.0/24,host=192.0.2.2")
+    ap.add_argument("--pcap", default=None, metavar="FILE", help="w29-p: every frame of the user-network card into FILE (QEMU's filter-dump)")
     ap.add_argument("--tap", default=None, metavar="IFNAME", help="w27-m: the card on an existing tap device of the host (no user network), e.g. one in a network namespace for multicast tests (tests/discovery)")
     # wave16 GR end
     ap.add_argument("--usb", action="store_true", help="add an xHCI controller with a USB keyboard and tablet")
@@ -374,6 +375,12 @@ def main():
         args += ["-nic", "none"]
     elif a.tap:
         args += ["-nic", f"tap,ifname={a.tap},script=no,downscript=no,model={a.nic}"]
+    elif a.pcap:
+        # w29-p: a named user network with QEMU's packet dump (the VPN leak tests)
+        extra = "".join(",hostfwd=" + r for r in a.hostfwd) + ("," + a.usernet if a.usernet else "")
+        model = a.nic
+        args += ["-netdev", f"user,id=hrnet0{extra}", "-device", f"{model},netdev=hrnet0",
+                 "-object", f"filter-dump,id=hrdump0,netdev=hrnet0,file={a.pcap},maxlen=2048"]
     elif a.nic != "e1000" or a.machine == "q35" or a.hostfwd or a.usernet:
         # QEMU's default for the pc machine is an e1000 with user networking (q35's is
         # an e1000e, so the model is named there)

@@ -2,19 +2,20 @@
 """A stand-in for Tor's TransPort and DNSPort (w28-v tests, no internet needed): the TCP
 port answers every connection with "ORIG ip:port" (its SO_ORIGINAL_DST) as an HTTP reply;
 the DNS port answers A queries for *.onion with 100.64.0.7 (as Tor's automap would), and
-NXDOMAIN otherwise.  python3 torstub.py TRANSPORT DNSPORT"""
+NXDOMAIN otherwise.  python3 torstub.py TRANSPORT DNSPORT [ADDRESS]"""
 import socket
 import struct
 import sys
 import threading
 
 tport, dport = int(sys.argv[1]), int(sys.argv[2])
+host = sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1"  # (w29-p: a per-app Tor tunnel's address)
 
 
 def tcp():
     l = socket.socket()
     l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    l.bind(("127.0.0.1", tport))
+    l.bind((host, tport))
     l.listen(8)
     while True:
         c, peer = l.accept()
@@ -40,7 +41,7 @@ def tcp():
 
 def dns():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", dport))
+    s.bind((host, dport))
     while True:
         q, peer = s.recvfrom(1500)
         i, labels = 12, []

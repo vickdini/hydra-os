@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Run through VPN...
+GenericName=Start an application through a VPN tunnel
+Comment=Start one application through a WireGuard, OpenVPN or Tor tunnel of its own; other programs are not affected
+Exec=/usr/local/bin/hydra-vpn-run
+Icon=network-vpn
+Terminal=false
+Categories=Network;
+Keywords=vpn;wireguard;openvpn;tor;per-app;split tunnel;

@@ -1,0 +1,18 @@
+#!/bin/bash
+# hydra-vpn-exec RESOLV UID GID TUNNEL [K=V]... -- PROGRAM [ARGS] (w29-p; docs/vpn.md): run
+# by "hydra-vpn enter" as root inside a per-app tunnel's network namespace and a new mount
+# namespace: /etc/resolv.conf shows the tunnel's DNS servers only (bind mount of RESOLV),
+# then PROGRAM runs as UID:GID (its supplementary groups, no capabilities) with exactly
+# the K=V environment given (+ HYDRA_VPN_TUNNEL).
+set -u
+resolv=$1 uid=$2 gid=$3 t=$4; shift 4
+envs=()
+while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+[ "${1:-}" = -- ] && shift
+[ $# -gt 0 ] || { echo "hydra-vpn-exec: no program" >&2; exit 2; }
+target=$(readlink -f /etc/resolv.conf)
+mount --bind "$resolv" "$target" || { echo "hydra-vpn: the tunnel's DNS could not be set; not started" >&2; exit 1; }
+if [ "$uid" = 0 ]; then
+    exec env -i "${envs[@]}" HYDRA_VPN_TUNNEL="$t" "$@"
+fi
+exec setpriv --reuid="$uid" --regid="$gid" --init-groups --inh-caps=-all -- env -i "${envs[@]}" HYDRA_VPN_TUNNEL="$t" "$@"
