@@ -1728,3 +1728,10 @@ Wave 29 group N (docs/nuc-fixes-w29.md): NUC follow-ups. Shared files changed:
   tools/updater/test/test_hydra_update.py, vm-sleep mode `w29net` (a second card, replug,
   lsusb behind a hub), tools/lxbench/greeter.sh + greeter.py (the login screen's start).
 - NUC scripts: tools/remote/w29n-nuc-install.sh, tools/remote/w29n-login-measure.sh.
+- Review 2: all of e1000-driver's PCH code checked against and aligned with FreeBSD's Intel
+  shared code (the older wave-11/28 parts that cited Linux included; the table and what is
+  still not matched in docs/nuc-fixes-w29.md section 2); `userland/drivers/e1000-driver/THIRD-PARTY.md`
+  (Intel's BSD-3 notice, the files and functions used); no PHY reset with FEXTNVM.SW_CONFIG
+  (the NVM's LCD configuration is not ported); host-t30/host-t32 stubs for the rtc changes.
+  hydra-trial: the arming lines carry the boot ID (the arming boot's late record is skipped by
+  it), a cancel after a recorded boot keeps the verdict, last-boot written after the record.

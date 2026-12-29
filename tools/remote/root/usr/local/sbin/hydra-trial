@@ -173,7 +173,7 @@ PY
     sum=${full:0:16}
     mkdir -p "$STATE"
     printf 'entry=%s\nsha=%s\nsha256=%s\nwords=%s\ninstalled=%s\n' "$n" "$sum" "$full" "$words" "$(date -u '+%F %T')" > "$STATE/current"
-    note "install $sum entry Boot$n words: $words"
+    note "install $sum entry Boot$n boot=$(boot_id) words: $words"
     sync
     echo "hydra-trial: $k -> $TRIAL_PATH ($size bytes, sha256 $sum...)"
     echo "hydra-trial: entry Boot$n \"Hydra trial\" ($words), BootNext=$n (once; BootOrder unchanged: $(efibootmgr | sed -n 's/^BootOrder: //p'))"
@@ -194,7 +194,7 @@ cmd_reboot() {
     echo "  the trial kernel boots this same pool. If it damages files, restore them from a backup,"
     echo "  or check the pool from the Hydra shell of the good kernel (Ctrl+Alt+F1: zfs verify,"
     echo "  zfs fsck /) - see docs/remote-access.md, \"What a bad trial kernel can still break\"."
-    note "reboot into the trial (Boot$n)"
+    note "reboot into the trial (Boot$n) boot=$(boot_id)"
     sync
     echo "hydra-trial: restarting now into the trial kernel (once)"
     echo "HYDRA-TRIAL REBOOTING"
@@ -225,8 +225,8 @@ last_trial_log() {
 }
 
 # w29-n: one record per boot in the history (hydra-remote-start calls it at every start, after
-# sshd, under a timeout): the boot ID, when the boot began (Unix time: boots that began before
-# an arming are not its result, review 1), what the firmware says (BootCurrent, and BootNext
+# sshd, under a timeout): the boot ID, when the boot began (Unix time, for the reader only:
+# the wall clock before NTP can be far off, review 2), what the firmware says (BootCurrent, and BootNext
 # after the start: the firmware clears it when it uses it), what the kernel says (its image
 # file, trial or not, its stamp) and whether the chipset watchdog caused the restart before
 # it. The status judges the last trial from these records. Before, it took "a trial up line
@@ -240,19 +240,24 @@ cmd_note_boot() {
     last=$(cat "$STATE/last-boot" 2>/dev/null)
     [ "$id" = "$last" ] && return 0
     mkdir -p "$STATE"
-    echo "$id" > "$STATE/last-boot"
     local img cur nxt start lr
     img=$(running_image); cur=$(boot_current); nxt=$(boot_next)
     start=$(( $(date -u +%s) - $(cut -d. -f1 /proc/uptime) ))
     lr=$(sed -n 's/^last_reset=//p' /run/hydra/watchdog 2>/dev/null)
     note "boot id=$id current=${cur:-?} next=${nxt:-none} trial=$(is_trial_boot && echo 1 || echo 0) image=${img:-unknown} start=$start lastreset=${lr:-unknown} kernel=$(kernel_ident | tr ' ' '_')"
+    # (review 2: marked done only after the record is written: a timeout kill before it
+    # leaves the next call to write it)
+    echo "$id" > "$STATE/last-boot"
 }
 
 # w29-n: the last trial, judged from the history. The arming is the last "install" or "reboot
 # into the trial" line after the last install (review 1: a second `hydra-trial reboot` arms
 # again; its result is not the first one's); the trial's sha and entry are the last install's.
-# A "cancel" after the arming disarms it. Boot records of boots that began before the arming
-# are skipped. The first boot record after the arming says whether the trial ran: a trial
+# A "cancel" after the arming disarms it, unless a boot was already recorded after the arming
+# and before the cancel (review 2: cancelling a failed trial keeps its verdict). The arming
+# lines carry the boot ID they were written in (review 2): that boot's own record, written
+# late, is skipped (before, boots that began before the arming by the wall clock, which is
+# wrong before NTP when the battery clock is behind). The first boot record after the arming says whether the trial ran: a trial
 # boot (REACHED only with a "trial up" line of the same boot ID); a normal boot with BootNext
 # still the trial entry = the firmware did not use it; a normal boot with BootNext gone =
 # the trial ran and stopped before recording itself (hydra-remote-start), or BootNext was
@@ -260,7 +265,7 @@ cmd_note_boot() {
 # (Arguments: the history, this boot's ID, this boot is a trial (1/0), BootNext now, the
 # trial entry now.)
 LAST_TRIAL_PY='
-import calendar, re, sys, time
+import re, sys
 logf, cur_boot, is_trial, next_now, entry_now = sys.argv[1:6]
 try:
     lines = open(logf, errors="replace").read().splitlines()
@@ -268,34 +273,30 @@ except OSError:
     sys.exit(0)
 def what(l):
     return l[20:] if len(l) > 20 else ""
-def when(l):
-    try:
-        return calendar.timegm(time.strptime(l[:19], "%Y-%m-%d %H:%M:%S"))
-    except ValueError:
-        return None
 inst = max((i for i, l in enumerate(lines) if what(l).startswith("install ")), default=None)
 if inst is None:
     sys.exit(0)
 m = re.search(r"^install (\S+) entry Boot(\S+)", what(lines[inst]))
 sha, entry = (m.group(1), m.group(2)) if m else ("?", "?")
 arm = max(i for i, l in enumerate(lines) if i >= inst and (what(l).startswith("install ") or what(l).startswith("reboot into the trial")))
-arm_t = when(lines[arm])
-print("armed trial: %s..., entry Boot%s, armed at %s UTC (%s)" % (sha, entry, lines[arm][:19], "installed" if arm == inst else "hydra-trial reboot"))
-after = lines[arm + 1:]
-cancel = next((l for l in after if what(l).startswith("cancel")), None)
-if cancel:
-    print("last trial: CANCELLED at %s UTC (%s): disarmed" % (cancel[:19], what(cancel)))
-    sys.exit(0)
 def kv(l):
     return dict(re.findall(r"(\w+)=(\S+)", l))
+arm_boot = {kv(lines[i]).get("boot") for i in (inst, arm)} - {None}
+print("armed trial: %s..., entry Boot%s, armed at %s UTC (%s)" % (sha, entry, lines[arm][:19], "installed" if arm == inst else "hydra-trial reboot"))
+after = lines[arm + 1:]
 boots = []
+cancel = None
 for l in after:
     if what(l).startswith("boot id="):
         b = kv(l)
-        st = b.get("start", "")
-        if st.isdigit() and arm_t is not None and int(st) < arm_t:
-            continue  # (a boot that began before the arming, recorded late)
+        if b.get("id") in arm_boot:
+            continue  # (the arming boot\x27s own record, written late)
         boots.append((l[:19], b))
+    elif what(l).startswith("cancel") and not boots and cancel is None:
+        cancel = l
+if cancel:
+    print("last trial: CANCELLED at %s UTC (%s): disarmed" % (cancel[:19], what(cancel)))
+    sys.exit(0)
 ups = [l for l in after if " trial up " in l]
 armed_now = entry_now == entry and next_now == entry
 if not boots:

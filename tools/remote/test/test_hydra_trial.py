@@ -133,20 +133,37 @@ class LastTrial(unittest.TestCase):
         out = judge(h)
         self.assertIn("CANCELLED", out)
 
-    def test_boot_that_began_before_the_arming_is_skipped(self):
-        # review 1: a late note-boot (after the install line) of the boot that armed: its
-        # start is before the arming, so it is not the trial's result
-        t_arm = 1798531260  # 2026-12-29 08:01:00 UTC
+    def test_cancel_after_a_recorded_boot_keeps_the_verdict(self):
+        # review 2: the trial ran and failed, then the user cancelled: the verdict stays
         h = (ARM1
-             + "2026-12-29 08:01:30 boot id=%s current=0002 next=0003 trial=0 image=\\EFI\\hydra\\hydra.efi start=%d lastreset=other kernel=x\n" % (B1, t_arm - 3600))
+             + "2026-12-29 08:01:05 reboot into the trial (Boot0003)\n"
+             + "2026-12-29 08:05:00 boot id=%s current=0002 next=none trial=0 image=\\EFI\\hydra\\hydra.efi lastreset=watchdog kernel=x\n" % B2
+             + "2026-12-29 08:06:00 cancel\n")
+        out = judge(h, cur=B2)
+        self.assertNotIn("CANCELLED", out)
+        self.assertIn("did NOT come up", out)
+
+    def test_the_arming_boots_own_late_record_is_skipped(self):
+        # review 2: the arming lines carry their boot ID; that boot's record, written late
+        # (after the install line), is not the trial's result, whatever its start= says
+        arm = ARM1.replace(" words:", " boot=%s words:" % B1)
+        h = (arm
+             + "2026-12-29 08:01:30 boot id=%s current=0002 next=0003 trial=0 image=\\EFI\\hydra\\hydra.efi start=1798527660 lastreset=other kernel=x\n" % B1)
         out = judge(h, cur=B1, next_now="0003", entry_now="0003")
         self.assertNotIn("NOT STARTED", out)
         self.assertIn("not started yet", out)
-        # a boot that began after the arming with BootNext still set: the firmware ignored it
-        h2 = h + "2026-12-29 08:10:00 boot id=%s current=0002 next=0003 trial=0 image=\\EFI\\hydra\\hydra.efi start=%d lastreset=other kernel=x\n" % (B2, t_arm + 500)
+        # the next boot with BootNext still set: the firmware ignored it, even when its start=
+        # (the wall clock before NTP, the battery clock behind) is before the arming
+        h2 = h + "2026-12-29 08:10:00 boot id=%s current=0002 next=0003 trial=0 image=\\EFI\\hydra\\hydra.efi start=1798520000 lastreset=other kernel=x\n" % B2
         out = judge(h2, cur=B2, next_now="0003", entry_now="0003")
         self.assertIn("NOT STARTED", out)
         self.assertIn("firmware did not use it", out)
+        # the same through a "reboot into the trial" line of the arming boot
+        h3 = (ARM1 + "2026-12-29 08:01:05 reboot into the trial (Boot0003) boot=%s\n" % B1
+              + "2026-12-29 08:01:06 boot id=%s current=0002 next=0003 trial=0 image=x lastreset=other kernel=x\n" % B1
+              + "2026-12-29 08:03:00 boot id=%s current=0003 next=none trial=1 image=x kernel=x\n" % B2
+              + "2026-12-29 08:03:20 trial up (sshd) x boot=%s\n" % B2)
+        self.assertIn("REACHED", judge(h3, cur=B2))
 
     def test_no_arming(self):
         self.assertEqual(judge("2026-12-29 08:00:00 cancel\n"), "")

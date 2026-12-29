@@ -59,15 +59,22 @@ recorded nothing per boot). The new records answer it next time (below).
   out): once per boot ID (`/proc/sys/kernel/random/boot_id`) a history line `boot id=...
   current=BootNNNN next=BootNNNN|none trial=0|1 image=\EFI\hydra\... start=UNIXTIME
   lastreset=watchdog|other kernel=...`: BootCurrent and BootNext as the firmware left them,
-  when the boot began, whether the chipset watchdog caused the restart before it, and the
+  when the boot began (for the reader only, review 2: the wall clock before NTP can be far
+  off), whether the chipset watchdog caused the restart before it, and the
   kernel's own identity (`/run/hydra/boot-image`, the watchdog's trial flag,
   `/run/hydra/kernel-stamp` checked against boot-image: a stamp more than 2 s older than
   boot-image is a previous boot's).
-- The `trial up` line carries `boot=<boot ID>`.
+- The `trial up` line carries `boot=<boot ID>`, and (review 2) so do the arming lines
+  (`install ... boot=<ID>`, `reboot into the trial (BootN) boot=<ID>`).
+- `last-boot` (once per boot) is written after the history record, so a `timeout 10` kill
+  before it leaves the next call to write the record.
 - `status` (review 1 corrections included): the arming is the last `install` or `reboot into
   the trial` line after the last install (a second `hydra-trial reboot` arms again; the sha
-  and entry are the last install's); a `cancel` after it disarms (`CANCELLED`). Boot records
-  of boots that began before the arming (a late note-boot) are skipped. The first boot record
+  and entry are the last install's); a `cancel` after it disarms (`CANCELLED`) unless a boot
+  was already recorded after the arming (review 2: cancelling a failed trial keeps its
+  verdict). The record of the boot that armed (its ID is in the arming line), written late,
+  is skipped (review 2; review 1 used the boot's start time, which is wrong when the battery
+  clock is behind UTC before NTP). The first boot record
   after the arming decides:
   - a trial boot: REACHED only if a `trial up` line has the same boot ID, else "did NOT come
     up" (or "this boot (not up yet)");
@@ -82,11 +89,12 @@ recorded nothing per boot). The new records answer it next time (below).
   stamp ...`), then `firmware: BootCurrent N ("label")`, with a WARNING when the two
   disagree. Histories from before w29-n still get the old answer (no records to judge by).
 - The history keeps its last 500 lines once it passes 600.
-- Test: `tools/remote/test/test_hydra_trial.py` (12 cases: the 2026-12-29 NUC scenario
+- Test: `tools/remote/test/test_hydra_trial.py` (13 cases: the 2026-12-29 NUC scenario
   (arming 1 good, arming 2 with `-n`, a cold start into Boot0002 -> NOT STARTED, "the
   firmware did not use it"), a trial that crashed before its record (watchdog or not), a
   second `hydra-trial reboot` whose trial crashed (not REACHED from the first), cancel, a
-  late record of the boot that armed).
+  cancel after a recorded failed boot (verdict kept), the arming boot's late record skipped by
+  boot ID, also when the next boot's start time is before the arming).
 
 ## 2. e1000 after S3: hardening (a526e3ae)
 
@@ -96,17 +104,54 @@ a second card.
 
 ### The resume sequence for the PCH LAN (I217/I218)
 
-**Source (corrected in review 1).** The first version said "written from the datasheets".
-That was not true: I wrote the sequence from memory, and that memory is of Intel's e1000
-code as it appears in Linux's e1000e (GPL-2) and in Intel's BSD-licensed shared code (the
-two share register names, values and step order), so it could not count as clean. The
-sequence is now a port of Intel's BSD-3-Clause shared code as FreeBSD carries it
-(`sys/dev/e1000/e1000_ich8lan.c` and `.h`, `e1000_regs.h`, `e1000_hw.h`, `e1000_defines.h`:
-`e1000_resume_workarounds_pchlan`, `e1000_init_phy_workarounds_pchlan`,
-`e1000_disable_ulp_lpt_lp`, `e1000_post_phy_reset_ich8lan`, `e1000_oem_bits_config_ich8lan`),
-with Intel's copyright and licence notice kept in `userland/drivers/e1000-driver/src/main.rs`
-above the constants. Ported: on every wake, and on watchdog re-inits that ask for the PHY
-power cycle (`rxwatch::PHY_CYCLE_TO`; the others no longer run it), `pch_resume()` does:
+**Source (corrected in reviews 1 and 2).** The first version said "written from the
+datasheets". That was not true: I wrote the sequence from memory, and that memory is of
+Intel's e1000 code as it appears in Linux's e1000e (GPL-2) and in Intel's BSD-licensed shared
+code (the two share register names, values and step order), so it could not count as clean.
+All the PCH LAN code of the driver is now a port of Intel's BSD-3-Clause shared code as
+FreeBSD carries it (`sys/dev/e1000/`: `e1000_ich8lan.c/.h`, `e1000_phy.c/.h`, `e1000_mac.c`,
+`e1000_defines.h`, `e1000_regs.h`, `e1000_hw.h`), with Intel's notice and
+`SPDX-License-Identifier: BSD-3-Clause` kept in `userland/drivers/e1000-driver/src/main.rs`
+at the PCH register block and in `userland/drivers/e1000-driver/THIRD-PARTY.md` (with the
+function-by-function table).
+
+**The older parts (review 2).** The wave-11 and wave-28 code cited Linux e1000e in its
+comments. Each part was checked against the FreeBSD function, aligned where it differed, and
+its comment now names that function:
+
+| Part | FreeBSD function | Result |
+|---|---|---|
+| PCH register/bit constants | `e1000_ich8lan.h`, `e1000_defines.h`, `e1000_regs.h` | all values the same |
+| `acquire_swflag` / `release_swflag` | `e1000_acquire_swflag_ich8lan` / `_release_` | aligned: 100 ms for the flag to be free, 1 s for it to stick (they were the other way round), the request withdrawn on failure |
+| `reset_blocked` (new) | `e1000_check_reset_block_ich8lan` | FWSM.RSPCIPHY asked every 10 ms for up to 300 ms (it was one read) |
+| `toggle_lanphypc` | `e1000_toggle_lanphypc_pch_lpt` | the same (counter 50 ms, toggle, LPCD up to 100 ms, 30 ms) |
+| `phy_id` | `e1000_get_phy_id` | aligned: two tries, the revision masked for the validity check |
+| `pch_phy_reachable` + `lanphypc_cycle` | `e1000_init_phy_workarounds_pchlan` | rewritten as `phy_make_reachable_locked` (shared with the resume): the SMBus switch is now tried with management firmware too (only the old pchlan skipped it), the whole sequence under one semaphore hold, SMBus unforced once the PHY answers (without firmware); `lanphypc_cycle` removed |
+| RCTL.SBP off on PCH | (behaviour, no function) | comment reworded |
+| `pch_hw_bits` | `e1000_initialize_hw_bits_ich8lan` | the same, bit by bit |
+| `kmrn` | `e1000_read/write_kmrn_reg_locked` | the same (offset, REN, at least 2 us) |
+| `link_check` K1 part, `K1_WORKAROUND_IDS` | `e1000_k1_workaround_lpt_lp`, `e1000_check_for_copper_link_ich8lan` | IDs the same; added the missing part: on PHY revisions up to 5 at 10 Mb/s or 100 Mb/s half duplex, I217_INBAND_CTRL's link-status timeout and FEXTNVM6's K1 entry condition |
+| `reset` (PCH) | `e1000_reset_hw_ich8lan`, `e1000_disable_pcie_master_generic` | added the PCI-E master disable before and KABGTXD.BGSQLBIAS after |
+
+**Where the driver still differs (not matched):**
+- `reset`: a MAC-only reset. The shared code sets CTRL.PHY_RST with CTRL.RST and then runs
+  `e1000_post_phy_reset_ich8lan`; the configuration-space read and STRAP write around the
+  reset are not done (20 ms wait as there).
+- `e1000_sw_lcd_config_ich8lan` (the PHY's extended configuration, SMBus address and LEDs
+  loaded from the NVM after every PHY reset when FEXTNVM.SW_CONFIG is set) is not ported: it
+  needs the NVM flash (BAR1 on Lynx Point), which the driver is not given. So (review 2)
+  `phy_reset` does not reset the PHY when SW_CONFIG is set (log: `no PHY reset
+  (FEXTNVM.SW_CONFIG: ...)`); the PHY keeps its settings. The first start does no PHY reset
+  either (the shared code resets it in `e1000_init_phy_workarounds_pchlan`).
+- `phy_accessible_locked`: no comparison with an ID read earlier, no slow MDIO mode (pre-Lynx
+  Point only), no PHY retry-mechanism switch.
+- Not ported: the automatic PHY configuration gate (82579 only), I217_PROXY_CTRL on page
+  800 (needs the wake-up register access path), the FEXTNVM4 beacon duration and the other
+  link-time I217 settings of `e1000_check_for_copper_link_ich8lan` apart from the K1 part.
+
+**What runs.** On every wake, and on watchdog re-inits that ask for it
+(`rxwatch::PHY_CYCLE_TO`; the others do not), `pch_resume()` (log label `PCH resume
+sequence`) does:
 
 1. ULP off (`e1000_disable_ulp_lpt_lp(force)`), skipped as there for I217-LM/V and
    I218-LM2/V2 (0x153A, 0x153B, 0x15A0, 0x15A1; the NUC's I218-V is 0x1559): with management
@@ -114,11 +159,13 @@ power cycle (`rxwatch::PHY_CYCLE_TO`; the others no longer run it), `pch_resume(
    without, LANPHYPC toggled, SMBus mode off in the PHY (CV_SMB_CTRL, forcing the MAC to
    SMBus for 50 ms if the PHY does not answer) and the MAC, K1 on (HV_PM_CTRL), the ULP set-up
    cleared and committed (I218_ULP_CONFIG1, START), FEXTNVM7's DISABLE_SMB_PERST cleared, a
-   PHY reset and 50 ms.
-2. The PHY made reachable: MAC to SMBus and 50 ms, then a LANPHYPC toggle unless PHY resets
-   are blocked, then the MAC out of SMBus.
-3. Unless blocked: a PHY reset, then 10 ms and the host wake-up bit cleared
-   (BM_PORT_GEN_CFG).
+   PHY reset (`phy_reset`, below) and 50 ms.
+2. The PHY made reachable (`phy_make_reachable_locked`). If it still does not answer, the
+   rest is skipped (review 2: the shared code returns there too, without the PHY reset).
+3. `phy_reset`: unless SW_CONFIG is set (above) or resets are blocked: CTRL.PHY_RST under the
+   semaphore, then `e1000_get_cfg_done_ich8lan` (10 ms, LAN_INIT_DONE awaited up to 150 ms
+   and cleared, PHYRA cleared) and `e1000_post_phy_reset_ich8lan` for Lynx Point (10 ms, the
+   host wake-up bit cleared, BM_PORT_GEN_CFG).
 4. I217/I218 (the shared code's `e1000_phy_i217`): automatic LPI off; without management
    firmware the SMBus release kept off (I217_MEMPWR); the multicast table's reset bit
    cleared (I217_CGFREG).
@@ -127,16 +174,6 @@ After the init, `pch_oem_bits()` (`e1000_oem_bits_config_ich8lan` for D0) writes
 GBE-disable and LPLU bits from PHY_CTRL only when FEXTNVM.SW_CONFIG says the PHY's
 configuration is software's, and (review 1) never with management firmware running or PHY
 resets blocked.
-
-Not ported: the automatic PHY configuration gate, the MDIO retry switch, the slow-MDIO path
-(pre-Lynx Point only) and the I217_PROXY_CTRL write on page 800 (it needs the wake-up
-register access path, which this driver does not have). The PHY-reachable check is a
-simplified `e1000_phy_is_accessible_pchlan` (the PHY ID registers read back).
-
-Older parts of the driver (wave 11 and 28-F: `toggle_lanphypc`, the PHY wake-up at start,
-the K1 workaround, the "hardware bits") say in their comments that they do "what Linux
-e1000e does". They are not w29-n's work and were not reviewed here; their provenance should
-be checked the same way.
 
 The VM's e1000 (82540EM) is not a PCH part: these steps run only on the NUC. **Whether they
 fix the NUC's dead receive path only the NUC can show.**
@@ -203,7 +240,11 @@ the RTC's frame. hydra-update logged with `gmtime` of the system clock, so `10:1
     (clock_settime, settimeofday, ADJ_SETOFFSET) or that status change writes the RTC when it
     is more than 2 s off. This is the rule of Linux's 11-minute mode. A plain `date -s` with
     no NTP client in sync is not written. Limitation: Hydra cannot tell an NTP client's
-    `clock_settime` from another program's while the status says synchronised;
+    `clock_settime` from another program's while the status says synchronised. In
+    particular, once a client has set the status to synchronised, a later `date -s` (for
+    example after the NTP client died without clearing the status) is written to the RTC
+    too; the status goes back to unsynchronised only when a program sets STA_UNSYNC
+    (adjtimex) or at the next boot;
   - not when the installed system's `/etc/adjtime` says `LOCAL` (`timedatectl set-local-rtc
     1`): Hydra reads the RTC as UTC, so a local-time RTC is left alone (logged:
     `[rtc] the battery clock is N s off, but /etc/adjtime says LOCAL: not written`), and
