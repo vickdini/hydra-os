@@ -5,7 +5,8 @@
 #   integration: tests/hydra-nm/integration.sh, only when the Ubuntu 26.04 chroot /opt/u2604
 #                is there (Ubuntu's real nmcli 1.54 and busctl against the stand-in): inner.sh,
 #                security.sh, wpa3.sh (wave 24: AP paths, WPA2/WPA3, saved connections), restart.sh
-#                (wave 25: driver restart, the Wi-Fi country), wired
+#                (wave 25: driver restart, the Wi-Fi country), vpn.sh
+#                (wave 29: WireGuard and OpenVPN connections, a stub hydra-vpn), wired
 # Run from WSL as root:  bash tests/hydra-nm/run.sh
 set -e
 cd "$(dirname "$0")/../.."
@@ -23,9 +24,9 @@ gcc -O2 -DHYDRA_NM_TEST -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -W
     -o "$OUT/hydra-nm-test" userland/hydra-nm/hydra-nm.c -I/usr/include/dbus-1.0 \
     -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
 echo "hydra-nm: builds without warnings (shipped and test builds)"
-n=$(strings "$OUT/hydra-nm" | grep -c -e test-polkit -e no-polkit || true)
-[ "$n" = 0 ] || { echo "FAIL: the shipped hydra-nm build contains polkit test switches ($n)"; exit 1; }
-for o in --no-polkit "--test-polkit allow"; do
+n=$(strings "$OUT/hydra-nm" | grep -c -e test-polkit -e no-polkit -e vpn-tool -e vpn-run -e vpn-settings || true)
+[ "$n" = 0 ] || { echo "FAIL: the shipped hydra-nm build contains polkit or VPN test switches ($n)"; exit 1; }
+for o in --no-polkit "--test-polkit allow" "--vpn-tool /bin/true"; do
     rc=0; "$OUT/hydra-nm" $o --bus unix:path=/nonexistent >/dev/null 2>&1 || rc=$?
     [ "$rc" = 2 ] || { echo "FAIL: the shipped hydra-nm accepts $o (rc $rc)"; exit 1; }
 done
