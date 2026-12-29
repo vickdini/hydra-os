@@ -214,8 +214,13 @@ impl Caps {
         !self.in_userns && self.effective & cap != 0
     }
     pub fn on_exec(&mut self, uid: u32, euid: u32) {
-        self.permitted = if uid == 0 || euid == 0 { Self::FULL & self.bound } else { 0 };
-        self.effective = if euid == 0 { self.permitted } else { 0 };
+        self.on_exec_as(uid, euid, Some(0));
+    }
+    /// w29-a: verbatim from the kernel (`Caps::on_exec_as`).
+    pub fn on_exec_as(&mut self, uid: u32, euid: u32, root: Option<u32>) {
+        let is_root = |u: u32| root == Some(u);
+        self.permitted = if is_root(uid) || is_root(euid) { Self::FULL & self.bound } else { 0 };
+        self.effective = if is_root(euid) { self.permitted } else { 0 };
         self.keep = false;
     }
     /// Verbatim from the kernel (`Caps::on_uid_change`).

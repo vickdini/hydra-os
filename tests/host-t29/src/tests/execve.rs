@@ -563,3 +563,132 @@ fn a_planned_object_of_another_generation_is_not_run() {
     assert!(fake::GEN_HELD.with(|h| h.borrow().is_empty()));
     fake::STALE_GEN.with(|s| s.set(0));
 }
+
+// w29-a begin: execve inside a user namespace (capabilities(7), user_namespaces(7))
+
+/// Puts the running process `pid` (uid `uid`) into a new user namespace mapping `inner`
+/// (`None`: no maps) to its own uid and gid.
+fn userns(pid: u64, uid: u32, inner: Option<u32>) {
+    assert_eq!(crate::compat::linux::ns::sys_unshare(0x1000_0000), 0);
+    if let Some(i) = inner {
+        let line = format!("{i} {uid} 1");
+        assert_eq!(crate::compat::linux::ns::write_file(&format!("{pid}/setgroups"), b"deny"), 4);
+        assert_eq!(crate::compat::linux::ns::write_file(&format!("{pid}/uid_map"), line.as_bytes()), line.len() as i64);
+        assert_eq!(crate::compat::linux::ns::write_file(&format!("{pid}/gid_map"), line.as_bytes()), line.len() as i64);
+    }
+}
+
+fn caps_of(pid: u64) -> (u64, u64, bool) {
+    fake::task(pid, |t| (t.caps.effective, t.caps.permitted, t.caps.in_userns)).unwrap()
+}
+
+const FULL: u64 = (1 << 41) - 1;
+
+#[test]
+fn a_user_namespace_root_keeps_its_capabilities_across_execve() {
+    let _g = setup();
+    file("/bin/prog", 50, 0o100755, program());
+    // 0 -> 1000: root inside, every capability inside after the exec (the 28-V finding)
+    proc_(1200, 1000);
+    userns(1200, 1000, Some(0));
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1200), (FULL, FULL, true), "the namespace's root holds every capability there");
+    assert!(!fake::task(1200, |t| t.caps.has(1 << 21)).unwrap(), "none of them count outside");
+    // And again (a second program)
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1200), (FULL, FULL, true));
+    // Identity map (Chromium's): uid 0 of the namespace is not mapped, nobody is root there
+    proc_(1201, 1000);
+    userns(1201, 1000, Some(1000));
+    assert_eq!(caps_of(1201).0, FULL, "the maker holds every capability until it runs a program");
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1201), (0, 0, true));
+    // No maps at all
+    proc_(1202, 1000);
+    userns(1202, 1000, None);
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1202), (0, 0, true));
+}
+
+#[test]
+fn no_new_privs_in_a_user_namespace() {
+    let _g = setup();
+    file("/bin/prog", 50, 0o100755, program());
+    // Dropped, then exec: the root of the namespace gets everything again ...
+    proc_(1210, 1000);
+    userns(1210, 1000, Some(0));
+    fake::task(1210, |t| (t.caps.effective, t.caps.permitted) = (0, 0));
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1210).1, FULL);
+    // ... but not under no_new_privs (only what it held before)
+    proc_(1211, 1000);
+    userns(1211, 1000, Some(0));
+    fake::task(1211, |t| {
+        (t.caps.effective, t.caps.permitted) = (1 << 21, 1 << 21 | 1 << 18);
+        t.seccomp.no_new_privs = true;
+    });
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1211), (1 << 21 | 1 << 18, 1 << 21 | 1 << 18, true));
+    // Held before: kept
+    proc_(1212, 1000);
+    userns(1212, 1000, Some(0));
+    fake::task(1212, |t| t.seccomp.no_new_privs = true);
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1212).1, FULL);
+    // Root of the system, no namespace: the same rule
+    proc_(1213, 0);
+    fake::task(1213, |t| {
+        (t.caps.effective, t.caps.permitted) = (0, 0);
+        t.seccomp.no_new_privs = true;
+    });
+    assert_eq!(exec("/bin/prog", &["prog"], &[]).0, 0);
+    assert_eq!(caps_of(1213), (0, 0, false));
+}
+
+#[test]
+fn set_id_programs_and_file_capabilities_in_a_user_namespace() {
+    let _g = setup();
+    let ids = |pid| fake::task(pid, |t| (t.uid, t.euid, t.egid)).unwrap();
+    // set-user-ID root, root not mapped: ignored; the namespace's root stays root there
+    file("/bin/su", 80, 0o104755, program());
+    proc_(1220, 1000);
+    userns(1220, 1000, Some(0));
+    assert_eq!(exec("/bin/su", &["su"], &[]).0, 0);
+    assert_eq!(ids(1220), (1000, 1000, 1000));
+    assert_eq!(caps_of(1220), (FULL, FULL, true));
+    proc_(1221, 1000);
+    userns(1221, 1000, Some(1000));
+    assert_eq!(exec("/bin/su", &["su"], &[]).0, 0);
+    assert_eq!(ids(1221), (1000, 1000, 1000), "identity map: still 1000");
+    assert_eq!(caps_of(1221), (0, 0, true));
+    // set-user-ID to a user mapped there: honoured
+    file("/bin/mine", 81, 0o106755, program());
+    owner(81, 1000, 1000);
+    proc_(1222, 1000);
+    userns(1222, 1000, Some(1000));
+    assert_eq!(exec("/bin/mine", &["mine"], &[]).0, 0);
+    assert_eq!(ids(1222), (1000, 1000, 1000));
+    // File capabilities: honoured, as the namespace's capabilities
+    file("/bin/ping", 90, 0o100755, program());
+    fake::FILE_CAPS.with_borrow_mut(|m| m.insert(90, (1 << 13, true)));
+    proc_(1223, 1000);
+    userns(1223, 1000, Some(1000));
+    assert_eq!(exec("/bin/ping", &["ping"], &[]).0, 0);
+    assert_eq!(caps_of(1223), (1 << 13, 1 << 13, true));
+    assert!(!fake::task(1223, |t| t.caps.has(1 << 13)).unwrap());
+    // ... not gained under no_new_privs after the maker dropped them
+    proc_(1224, 1000);
+    userns(1224, 1000, Some(1000));
+    fake::task(1224, |t| {
+        (t.caps.effective, t.caps.permitted) = (0, 0);
+        t.seccomp.no_new_privs = true;
+    });
+    assert_eq!(exec("/bin/ping", &["ping"], &[]).0, 0);
+    assert_eq!(caps_of(1224), (0, 0, true));
+    // Without a namespace, no_new_privs: no file capabilities either
+    proc_(1225, 1000);
+    fake::task(1225, |t| t.seccomp.no_new_privs = true);
+    assert_eq!(exec("/bin/ping", &["ping"], &[]).0, 0);
+    assert_eq!(caps_of(1225), (0, 0, false));
+}
+// w29-a end

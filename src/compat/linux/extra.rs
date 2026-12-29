@@ -317,11 +317,13 @@ pub fn uts_write(domain: bool, data: &[u8], off: u64) -> i64 {
     const EPERM: i64 = -1;
     const EINVAL: i64 = -22;
     use crate::lx::uts_rules::{uts_apply, uts_may_write, UTS_LEN};
-    if !crate::task::with_current_task_mut(|t| uts_may_write(t.caps.effective)).unwrap_or(false) {
+    // (w29-a: over the caller's UTS namespace: a user namespace's root only in one its user
+    // namespace owns)
+    let pid = super::proc::current_ids().1;
+    if !uts_may_write(super::ns::caps_over(0, uts_names_of(pid).0)) {
         return EPERM;
     }
     // (review 1: at the file's offset, as Linux's; not UTF-8: refused, not made lossy)
-    let pid = super::proc::current_ids().1;
     let (_, (host, dom)) = uts_names_of(pid);
     let mut out = [0u8; UTS_LEN];
     match uts_apply(if domain { dom.as_bytes() } else { host.as_bytes() }, off, data, &mut out) {

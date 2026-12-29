@@ -2342,6 +2342,12 @@ fn setsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32) -> i64 {
         }
         return r;
     }
+    // w29-a review 2: SO_SNDBUFFORCE/SO_RCVBUFFORCE are the machine's memory: CAP_NET_ADMIN of
+    // the initial user namespace (Linux's `sockopt_capable`), not one held through the
+    // caller's own user namespace (LX_OBJ_FLAGS_NSCAPS)
+    if a[1] == 1 && matches!(a[2], 32 | 33) && cx.c.obj_flags & LX_OBJ_FLAGS_NSCAPS != 0 {
+        return EPERM;
+    }
     let r = s.opts.set(a[1] as u32, a[2] as u32, &val, stream, v6, caps);
     if r == 0 {
         mc_after_set(&mut s, a[1] as u32, a[2] as u32); // w27-m

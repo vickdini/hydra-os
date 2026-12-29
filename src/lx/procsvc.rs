@@ -173,6 +173,12 @@ fn run(client: u64, tgid: u64, sub: u64, x: &mut LxProcIo) -> i64 {
             if a[1] > 64 || a[0] > 1 {
                 return EINVAL;
             }
+            // w29-a: lx-proc checked CAP_SYS_ADMIN; it must hold over the caller's UTS
+            // namespace (a user namespace's root: only one its user namespace owns)
+            let uts = crate::compat::linux::extra::uts_names_of(tgid).0;
+            if crate::compat::linux::ns::caps_over(client, uts) & (1 << 21) == 0 {
+                return -1; // EPERM
+            }
             let mut v = alloc::string::String::from_utf8_lossy(&x.b[..a[1] as usize]).into_owned();
             // (a replaced byte takes 3: the name stays within 64 bytes, cut at a character)
             while v.len() > 64 {

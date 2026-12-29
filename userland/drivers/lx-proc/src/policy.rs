@@ -394,7 +394,9 @@ fn setrlimit<K: Kernel, M: Mem>(k: &K, m: &M, res: u64, ptr: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let cap = task(k, 0, false).is_ok_and(|t| t.eff_has(CAP_SYS_RESOURCE));
+    // (w29-a review 1: limits are the machine's: CAP_SYS_RESOURCE of the initial user
+    // namespace, not a namespace's own)
+    let cap = task(k, 0, false).is_ok_and(|t| t.has(CAP_SYS_RESOURCE));
     match set_limit(k, 0, res, new, cap) {
         Ok(_) => 0,
         Err(e) => e,
@@ -422,7 +424,7 @@ fn prlimit<K: Kernel, M: Mem>(k: &K, m: &M, c: &Call, a: [u64; 6]) -> i64 {
     };
     if target != me {
         // Another process: CAP_SYS_RESOURCE, or the same credentials (`may_access`)
-        if !mine.eff_has(CAP_SYS_RESOURCE) && !may_access(k, &mine, target) {
+        if !mine.has(CAP_SYS_RESOURCE) && !may_access(k, &mine, target) {
             return EPERM;
         }
     }
@@ -435,7 +437,7 @@ fn prlimit<K: Kernel, M: Mem>(k: &K, m: &M, c: &Call, a: [u64; 6]) -> i64 {
         None
     };
     let old = match new {
-        Some(n) => match set_limit(k, target, res, n, mine.eff_has(CAP_SYS_RESOURCE)) {
+        Some(n) => match set_limit(k, target, res, n, mine.has(CAP_SYS_RESOURCE)) {
             Ok(old) => old,
             Err(e) => return e,
         },
@@ -633,10 +635,9 @@ fn setns<K: Kernel>(k: &K, fd: u64, nstype: u64) -> Out {
     if kinds & CLONE_NEWUSER != 0 {
         let same = theirs[9] & 2 != 0;
         if same {
-            // Joining the namespace one is already in is refused (only for user namespaces)
-            if kinds == CLONE_NEWUSER {
-                return Out::Ret(EINVAL);
-            }
+            // Joining the user namespace one is already in is refused, also with other kinds
+            // (w29-a review 2: Linux's `userns_install`; a no-op CLONE_NEWUSER is no capability)
+            return Out::Ret(EINVAL);
         } else {
             if t.threads > 1 {
                 return Out::Ret(EINVAL);

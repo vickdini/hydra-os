@@ -244,6 +244,16 @@ fn capabilities_follow_uid_changes_and_exec() {
     assert_eq!((e.effective, e.permitted), (0, Caps::FULL));
     e.on_exec(1000, 1000);
     assert_eq!((e.effective, e.permitted), (0, 0));
+    // w29-a: root of a user namespace (system uid 1000 is its uid 0); none mapped
+    e.on_exec_as(1000, 1000, Some(1000));
+    assert_eq!((e.effective, e.permitted), (Caps::FULL, Caps::FULL));
+    e.on_exec_as(1000, 5, Some(1000));
+    assert_eq!((e.effective, e.permitted), (0, Caps::FULL), "a real uid of root: permitted only");
+    e.on_exec_as(0, 0, None);
+    assert_eq!((e.effective, e.permitted), (0, 0), "uid 0 not mapped: nobody is root");
+    e.limit_bound(!Caps::SETUID);
+    e.on_exec_as(1000, 1000, Some(1000));
+    assert_eq!(e.permitted, Caps::FULL & !Caps::SETUID, "the bound holds");
     // In a user namespace: all capabilities, none of them count outside
     let mut n = Caps::for_euid(1000);
     n.enter_userns();

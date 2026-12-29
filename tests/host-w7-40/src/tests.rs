@@ -140,7 +140,7 @@ fn split_who_and_check_len() {
 #[test]
 fn info_structs_have_stable_layouts() {
     assert_eq!(core::mem::size_of::<LxMapEntry>(), 32);
-    assert_eq!(core::mem::size_of::<LxTaskInfo>(), 18 * 8 + 6 * 4 + 8 + 8 + LX_INFO_NS * 8 + 16 + 8 + 8 + 2 * (LX_INFO_NS + 1) * 8); // (wave13 GFX: + jail, pad; wave16 GS: + ns_ids_n, ns_tgids, ns_tids)
+    assert_eq!(core::mem::size_of::<LxTaskInfo>(), 18 * 8 + 6 * 4 + 8 + 8 + LX_INFO_NS * 8 + 16 + 8 + 8 + 2 * (LX_INFO_NS + 1) * 8 + 3 * 8); // (wave13 GFX: + jail, pad; wave16 GS: + ns_ids_n, ns_tgids, ns_tids; w29-a: + caps)
     assert_eq!(core::mem::size_of::<LxSysInfo>(), 8 * (2 + 3 * LX_INFO_CPUS + 3 + 11 + 2 + 1)); // (wave15 GD: + tsc_khz, ucode; w26-p: + slept_ns)
 }
 
@@ -617,6 +617,7 @@ fn task() -> LxTaskInfo {
         ids: [1000, 1001, 1002, 100, 101, 102],
         nnp: 1,
         seccomp: 2 | 3 << 8,
+        caps: [0x2000, 0x3000, 0x1ff_ffff_ffff],
         ..Default::default()
     };
     i.comm[..4].copy_from_slice(b"bash");
@@ -662,6 +663,8 @@ fn pid_status_lines() {
     assert_eq!(get("NoNewPrivs").unwrap(), "1");
     assert_eq!(get("Seccomp").unwrap(), "2");
     assert!(t.ends_with("Seccomp:\t2\nSeccomp_filters:\t3\n"));
+    // w29-a: the capability sets, before NoNewPrivs as on Linux
+    assert!(t.contains("CapInh:\t0000000000000000\nCapPrm:\t0000000000003000\nCapEff:\t0000000000002000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\n"));
 }
 
 #[test]

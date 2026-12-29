@@ -1215,6 +1215,11 @@ pub mod compat {
         }
 
         pub mod ns {
+            /// w29-a: *stub* (no user namespaces own anything here): the effective set,
+            /// unless it is a namespace's.
+            pub fn caps_over(_tid: u64, _id: u64) -> u64 {
+                crate::task::with_current_task_mut(|t| if t.caps.in_userns { 0 } else { t.caps.effective }).unwrap_or(0)
+            }
             /// w26-k review 2: *stub* (no thread has a mount namespace of its own).
             pub fn thread_reroot(_ns: u64, _old: (u64, usize), _new: (u64, usize)) {}
             /// w27-c: *stub* (no thread has a file system state of its own).

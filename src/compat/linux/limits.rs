@@ -106,8 +106,11 @@ pub fn store_limit(tgid: u64, res: usize, v: (u64, u64)) {
     put(tgid, p);
 }
 
+/// Whether the caller holds capability `bit` in the initial user namespace (w29-a review 1:
+/// limits, priorities, real-time scheduling and memory locks are the machine's, not a user
+/// namespace's: a namespace's root has none of these over them, as Linux's `capable`).
 fn cap(bit: u32) -> bool {
-    crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << bit) != 0).unwrap_or(false)
+    crate::task::with_current_task_mut(|t| t.caps.has(1u64 << bit)).unwrap_or(false)
 }
 
 /// A new thread `child` of process `child_tgid` (a new process unless `thread`): it

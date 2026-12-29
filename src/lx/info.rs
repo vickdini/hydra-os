@@ -322,16 +322,6 @@ pub mod glue {
     }
     // wave16 GS end
 
-    /// Copies plain struct `v` to linux-server's `ptr`.
-    pub(crate) fn out<T: Copy>(ptr: u64, v: &T) -> i64 {
-        // SAFETY: `T` is a repr(C) struct of plain integers
-        let raw = unsafe { core::slice::from_raw_parts(v as *const T as *const u8, core::mem::size_of::<T>()) };
-        match lx::vfs::copy_out(ptr, raw) {
-            Ok(()) => 0,
-            Err(_) => EFAULT,
-        }
-    }
-
     // wave15 GD begin
     /// `LxSysInfo`'s size before wave 15 (`tsc_khz`, `ucode` appended): what a caller that
     /// passes no size (0) gets, so an older program's struct is never overrun.
@@ -431,7 +421,7 @@ pub mod glue {
         let Some(fds) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.fds.clone()) else { return ESRCH };
         let net = crate::compat::linux::ns::net_of_fd(&fds.lock(), fd);
         match net {
-            Ok(n) => out(ptr, &LxTaskInfo { net_ns: n as u32, ..Default::default() }),
+            Ok(n) => out_task(ptr, &LxTaskInfo { net_ns: n as u32, ..Default::default() }, false),
             Err(e) => e,
         }
     }
@@ -443,7 +433,8 @@ pub mod glue {
             Err(e) => return e,
         };
         let ctgid = c.tgid;
-        let (p, t) = split_who(who & !LX_INFO_TASK_NOMEM);
+        let tail = who & crate::ipc::protocol::LX_INFO_TASK_CAPS != 0;
+        let (p, t) = split_who(who & !(LX_INFO_TASK_NOMEM | crate::ipc::protocol::LX_INFO_TASK_CAPS));
         // wave11 GP, wave17 G17-A: a process outside the caller's view is not there
         let (pid, tid) = match (target(&c, p), if t == 0 { Ok(0) } else { target(&c, t) }) {
             (Ok(pid), Ok(0)) => (pid, pid),
@@ -460,9 +451,21 @@ pub mod glue {
                         *v = lx::ns::id_seen_by(ctgid, *v, k >= 3);
                     }
                 }
-                out(ptr, &info)
+                out_task(ptr, &info, tail)
             }
             None => ESRCH,
+        }
+    }
+
+    /// w29-a review 1: an `LxTaskInfo` answer: whole with `tail` (`LX_INFO_TASK_CAPS`: the
+    /// caller's struct has `caps`), else its first `LX_TASK_INFO_V1` bytes.
+    fn out_task(ptr: u64, v: &LxTaskInfo, tail: bool) -> i64 {
+        let n = if tail { core::mem::size_of::<LxTaskInfo>() } else { crate::ipc::protocol::LX_TASK_INFO_V1 };
+        // SAFETY: `LxTaskInfo` is a repr(C) struct of plain integers, `n` at most its size
+        let raw = unsafe { core::slice::from_raw_parts(v as *const LxTaskInfo as *const u8, n) };
+        match lx::vfs::copy_out(ptr, raw) {
+            Ok(()) => 0,
+            Err(_) => EFAULT,
         }
     }
 
@@ -533,6 +536,8 @@ pub mod glue {
         for (k, v) in inits.iter().take(LX_INFO_NS).enumerate() {
             i.ns_inits[k] = *v;
         }
+        // w29-a: the thread's capability sets (`/proc/<pid>/status` Cap* lines)
+        i.caps = crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(tid), |t| [t.caps.effective, t.caps.permitted, t.caps.bound]).unwrap_or([0; 3]);
         i.ns_ids_n = tg.len().min(LX_INFO_NS + 1) as u64;
         for k in 0..i.ns_ids_n as usize {
             i.ns_tgids[k] = tg[k];

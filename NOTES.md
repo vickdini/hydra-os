@@ -1762,3 +1762,64 @@ Wave 29 group N (docs/nuc-fixes-w29.md): NUC follow-ups. Shared files changed:
   SW_CONFIG and a non-zero EXTCNF_SIZE. hydra-remote-start: a trial's `trial-ok` needs the
   network proven (inbound ssh connection or the default gateway's ping answer;
   `/etc/hydra/remote/trial-net-proof` = off drops it); src/arch/trial.rs: comment and log text only.
+
+## w29-a
+
+Wave 29 group 29-A (big apps step 1: user-namespace capabilities across execve, Chromium /
+Electron sandbox, VS Code, apps probe; `docs/apps-probe-w29.md`).
+
+- execve in a user namespace (`src/compat/linux/execve.rs`, `src/task/tcb.rs`
+  `Caps::on_exec_as`, `src/compat/linux/ns.rs` `exec_user_ns`): the root rules apply to the
+  uid that maps to 0 in the caller's user namespace (no map or an identity map: no root);
+  caps gained under no_new_privs are cut to the old permitted set; set-id bits count only
+  when the file's owner is mapped (else ignored, as Linux); file capabilities apply in a
+  user namespace as namespace caps. Before, every execve in a namespace dropped to the
+  plain uid rules (a namespace's root lost all caps after exec).
+- Namespace ownership (`ns.rs` `NS_OWNER`, `note_owners`, `caps_over(tid, ns_id)`): which
+  user namespace created each mount/UTS/IPC/cgroup namespace; a namespace's caps count
+  only over namespaces its user namespace (or a child of it) owns. Users:
+  `mount.rs` (`admin_ns`, FUSE), `src/lx/fileh.rs` (LX_FS_MNTADMIN only with CAP_SYS_ADMIN
+  over the caller's mount ns), `extra.rs` (`uts_write`), `src/lx/procsvc.rs` (LXP_UTS_SET).
+- Shared: `src/ipc/protocol.rs` `LxTaskInfo` gained `caps: [u64; 3]` (effective, permitted,
+  bounding) at its end, filled in `src/lx/info.rs`: kernel and lx-proc must be deployed
+  together. `/proc/<pid>/status` shows CapInh/CapPrm/CapEff/CapBnd/CapAmb (lx-proc
+  `procfs/text.rs`, kernel `fs.rs`).
+- `capget` (`process.rs`) answers for the pid in the header (as the caller's PID namespace
+  numbers it), ESRCH for an unknown one; before, always the caller.
+- Host-test fakes: host-t26 (`Caps` fields, `with_task_mut`, `ns::caps_over`), host-t30
+  (`ns::caps_over`), host-t29/t31/w7-40 new asserts.
+- New test `tests/linux/usernsexec_test.c` → `esp/bin/usernsexec.elf` (`gcc -O1 -w`, Ubuntu
+  20.04); run as root: `sudo ./usernsexec` → `USERNSEXEC PASS: 0 failure(s)`. The run_suite
+  line is in os-165 `scratch/run_suite.py` (EXTRA_TESTS `usernsexec`, `sudo
+  ./usernsexec`).
+- `tests/apps/vm-apps.sh` + `apps-check.sh`: VM test (base overlay with VS Code, a Chromium
+  snapshot, onedrive, rclone, JRE, Antigravity; one run boot, synced to the guest via
+  `--prompt 'W29A SYNC'`). `tools/apps/install-vscode.sh`: VS Code from Microsoft's APT
+  repository (needs the user's OK on the NUC).
+- Review 1 (`docs/userns-caps-audit.md`: every capability check classified, machine vs
+  namespace): lx-proc `setrlimit`/`prlimit` take CAP_SYS_RESOURCE of the initial user
+  namespace (`Task::has`); kernel `limits.rs` `cap()` (nice, real-time scheduling, mlock,
+  RLIMIT_NPROC, ioprio) and `efivars.rs` `admin()` use `Caps::has`; anonymous-inode fchown
+  ignores namespace CAP_CHOWN; `sys_setns` needs CAP_SYS_ADMIN over the owner of each
+  joined mount/UTS/IPC/cgroup/PID namespace (`may_join_owned`; `NS_OWNER` records PID
+  namespaces too) and ptrace read access for a pidfd target, also after lx-proc's
+  approval; set-ID bits in a namespace dropped unless owner and group are both mapped;
+  capget of a negative pid EINVAL.
+- Shared: `src/ipc/protocol.rs` `LX_INFO_TASK_CAPS` (word bit 61) and `LX_TASK_INFO_V1`:
+  the kernel writes `LxTaskInfo`'s `caps` tail only to callers that ask (lx-proc procfs);
+  others (lx-net `rtnl.rs`, lx-proc `fbsd.rs`, any service built before w29-a) get the old
+  size, never an overrun. Deploy kernel + lx-proc + lx-net together (one drivers build).
+  `src/lx/info.rs`: `out` replaced by `out_task`.
+- `tools/apps/install-vscode.sh`: key fingerprint pinned (BC52 8686 B50D 79E3 39D3 721C
+  EB3E 94AD BE12 29CF), keyring built in a temp dir and moved, 0644, debconf
+  `code/add-microsoft-repo false` (no second vscode.sources).
+- `usernsexec.elf` rebuilt (cases "machine resources from a namespace's root",
+  "rejoining namespaces made outside"): copy into esp/bin at merge.
+- Review 2: `sys_setns` always needs CAP_SYS_ADMIN over each joined namespace's owner
+  (lx-proc's approval no longer skips it); CLONE_NEWUSER into the caller's own user
+  namespace is EINVAL with any other kinds (kernel and lx-proc `setns`); "is a pidfd" comes
+  from the same table look as the target; `after_clone` records the owner of a PID
+  namespace made by clone. lx-ipc `unix.rs` and lx-net `inet.rs`: SO_SNDBUFFORCE /
+  SO_RCVBUFFORCE refused with `LX_OBJ_FLAGS_NSCAPS`. Host tests (host-t29) updated: an
+  approval is no capability, NEWUSER into one's own namespace EINVAL. usernsexec.elf
+  rebuilt (cases "no-op CLONE_NEWUSER in setns", "nsenter into clone(NEWUSER|NEWPID|NEWNS)").

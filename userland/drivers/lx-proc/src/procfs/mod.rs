@@ -983,7 +983,8 @@ fn task(id: u64, who: Who, tid: u64) -> Result<LxTaskInfo, i64> {
         return Err(EINVAL);
     }
     let mut i = LxTaskInfo::default();
-    sys::lx_obj(LX_INFO_TASK, id, pid | tid << 32, &mut i as *mut LxTaskInfo as u64)?;
+    // (w29-a review 1: LX_INFO_TASK_CAPS: this struct has the `caps` tail, `status`'s Cap*)
+    sys::lx_obj(LX_INFO_TASK, id, pid | tid << 32 | crate::proto::LX_INFO_TASK_CAPS, &mut i as *mut LxTaskInfo as u64)?;
     Ok(i)
 }
 
