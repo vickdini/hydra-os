@@ -1698,3 +1698,26 @@ Shared-file changes (small):
     is kept while a containerd lives.
   - killwait: wait4-dfl/any-dfl in normal runs and in `hold` (24 cases); rebuilt
     `killwait.elf`.
+
+## w29-n
+
+Wave 29 group N (docs/nuc-fixes-w29.md): NUC follow-ups. Shared files changed:
+
+- `src/arch/rtc.rs`: `write_utc(secs)` (the CMOS clock written in UTC: SET bit, BCD or
+  binary, 12/24 h, weekday, century register only if non-zero) and
+  `set_now_from_linux(secs, nanos)` (set_now, then the RTC written when it is more than 2 s
+  off: the NUC's RTC held local time). `src/arch/acpi_s5.rs`: `civil_from_unix`,
+  `rtc_needs_write`.
+- `src/compat/linux/extra.rs`: clock_settime, settimeofday and adjtimex's ADJ_SETOFFSET call
+  `rtc::set_now_from_linux`. `tests/host-t29/src/arch.rs`: the fake's
+  `set_now_from_linux`.
+- e1000-driver: the PCH (I217/I218) resume sequence on every wake and re-init, the receive
+  registers logged at the wake and 10 s later, a replug after a wake re-inits
+  (`rxwatch::Replug`), stalled transmits count for the watchdog. net-server: unchanged.
+- tools/remote: hydra-trial (per-boot records, `note-boot`, status from them),
+  hydra-remote-start (boot ID on the trial-up line, `note-boot` before sshd);
+  tools/updater: hydra-update's log lines in local time with the offset.
+- Tests: tests/host-w29-n (new crate), tools/remote/test/test_hydra_trial.py, LogClock in
+  tools/updater/test/test_hydra_update.py, vm-sleep mode `w29net` (a second card, replug,
+  lsusb behind a hub), tools/lxbench/greeter.sh + greeter.py (the login screen's start).
+- NUC scripts: tools/remote/w29n-nuc-install.sh, tools/remote/w29n-login-measure.sh.
