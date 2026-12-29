@@ -63,7 +63,15 @@ peer_down() {
     ip link del w29pwgb 2>/dev/null; ip netns pids w29ppeerb 2>/dev/null | xargs -r kill 2>/dev/null; ip netns del w29ppeerb 2>/dev/null
     umount $R/run/netns-w28vovpn 2>/dev/null; rm -f $R/run/netns-w28vovpn
     ip link del w28vwg 2>/dev/null
-    for n in w28vpeer w28vovpn; do ip netns pids $n 2>/dev/null | xargs -r kill 2>/dev/null; ip netns del $n 2>/dev/null; done
+    for n in w28vpeer w28vovpn; do ip netns pids $n 2>/dev/null | xargs -r kill 2>/dev/null; done
+    # (w29-p review 4: the next phase's peer must not meet this one's: a process still in a
+    # namespace keeps it, and its WireGuard interface keeps the listening port)
+    for n in w28vpeer w28vovpn w29ppeerb; do
+        for _ in $(seq 1 50); do [ -z "$(ip netns pids $n 2>/dev/null)" ] && break; sleep 0.1; done
+        ip netns pids $n 2>/dev/null | xargs -r kill -KILL 2>/dev/null
+        ip netns del $n 2>/dev/null
+    done
+    for _ in $(seq 1 50); do ss -Huan "sport = :$WGPORT" 2>/dev/null | grep -q . || break; sleep 0.1; done
 }
 # the peers' web files (a 2 MB random file and its sum for the guest)
 peer_www() {
