@@ -60,30 +60,37 @@ for name in "$@"; do
         rm -f $R$BASE
         chroot $R qemu-img create -q -f qcow2 -F qcow2 -b /root/pool/hydrapool.qcow2 $BASE
         DISK=$BASE
-        STEPS=("${CONSOLE[@]}" "$(C base)" '~2400' "$OFF")
+        # (one typed line: the power-off follows the install at once)
+        STEPS=("${CONSOLE[@]}" "@linux chroot /ubuntu /usr/bin/bash -c '$G base http://10.0.2.2:$PORT 2>&1|grep --line-buffered W29A;echo hydra|sudo -S bash -c \"sync;/sbin/poweroff -f\"'")
         WAIT=2700
+        HARGS=""
     else
         [ "${KEEP_OVERLAY:-0}" = 1 ] && [ -e $R$RUNOV ] ||
             { rm -f $R$RUNOV; chroot $R qemu-img create -q -f qcow2 -F qcow2 -b $BASE $RUNOV; }
         DISK=$RUNOV
-        STEPS=("${CONSOLE[@]}"
-          "$(C unit)" '~60'
-          "$(C chromium)" '~150'
-          "${LOGIN[@]}" '%ctrl-alt-f1' '~4'
-          "$(C chromegui ' &')" '~6' "${TOGUI[@]}" '~40' "$(SHOT chromium-sandbox)" '~8'
-          '%ctrl-alt-f1' '~10'
-          "$(C code ' &')" '~6' "${TOGUI[@]}" '~50' "$(SHOT code-start)"
-          # (the editor has a.txt focused: a line typed at its start, then ctrl-s)
-          '%ctrl-home' '~1' '@W29EDIT typed in the editor' '~2' '%ctrl-s' '~4' "$(SHOT code-edit)"
+        # (the session part is one background start, `gui`, which powers off at its end. The
+        # harness runs with --prompt "W29A SYNC": a step without "@" waits for the guest's next
+        # SYNC line, so screenshots and typing follow the apps; every other step has "@")
+        A=(); for x in "${CONSOLE[@]}" "${LOGIN[@]}"; do case $x in @*) A+=("$x");; *) A+=("@$x");; esac; done
+        STEPS=("${A[@]:0:7}"
+          "$(C unit)" '@~60'
+          "$(C chromium)" '@~150'
+          "${A[@]:7}" '@%ctrl-alt-f1' '@~4'
+          "$(C gui ' &')" '@~3' '@%ctrl-alt-f2'
+          '~1' "@$(SHOT chromium-sandbox)"
+          # (VS Code up, its AI/sign-in pages off by settings: a click into the editor's text
+          # area, a line typed at the start of a.txt, ctrl-s)
+          '~1' "@$(SHOT code-start)" '@>click 640 300' '@~2'
+          '@%ctrl-home' '@~1' '@W29EDIT typed in the editor' '@~2' '@%ctrl-s'
           # (the integrated terminal: ctrl-`; its working directory is the folder)
-          '%ctrl-grave_accent' '~15' '@echo W29TERM-$((6*7)) > term.txt' '~5' "$(SHOT code-terminal)"
-          '%ctrl-alt-f1' '~4' "$(C codecheck)" '~25'
-          "$(C probe)" '~200'
-          "$(C agui ' &')" '~6' "${TOGUI[@]}" '~60' "$(SHOT antigravity)" '%ctrl-alt-f1' '~10'
-          "$OFF")
+          '~1' "@$(SHOT code-edit)" '@%ctrl-grave_accent'
+          '~1' '@echo W29TERM-$((6*7)) > term.txt'
+          '~1' "@$(SHOT code-terminal)"
+          '~1' "@$(SHOT antigravity)")
+        HARGS="--prompt 'W29A SYNC' --prompt-timeout 900"
         WAIT=2400
     fi
-    RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout $((WAIT + 300)) python3 tools/hydra_run.py --accel kvm --smp ${SMP:-4} --mem ${MEM:-8G} --shared-host --disk $DISK --log /tmp/$TAG/vm-$name.log --no-cancel --wait $WAIT --until 'Powering off|CPU EXCEPTION|KERNEL PANIC'"
+    RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso timeout $((WAIT + 300)) python3 tools/hydra_run.py --accel kvm --smp ${SMP:-4} --mem ${MEM:-8G} --shared-host --disk $DISK --log /tmp/$TAG/vm-$name.log --no-cancel --wait $WAIT --until 'Powering off|CPU EXCEPTION|KERNEL PANIC' $HARGS"
     ARGS=""
     for a in "${STEPS[@]}"; do ARGS="$ARGS $(printf '%q' "$a")"; done
     echo "== $name ($(date +%T))"

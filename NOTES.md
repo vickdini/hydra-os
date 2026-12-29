@@ -1698,3 +1698,37 @@ Shared-file changes (small):
     is kept while a containerd lives.
   - killwait: wait4-dfl/any-dfl in normal runs and in `hold` (24 cases); rebuilt
     `killwait.elf`.
+
+## w29-a
+
+Wave 29 group 29-A (big apps step 1: user-namespace capabilities across execve, Chromium /
+Electron sandbox, VS Code, apps probe; `docs/apps-probe-w29.md`).
+
+- execve in a user namespace (`src/compat/linux/execve.rs`, `src/task/tcb.rs`
+  `Caps::on_exec_as`, `src/compat/linux/ns.rs` `exec_user_ns`): the root rules apply to the
+  uid that maps to 0 in the caller's user namespace (no map or an identity map: no root);
+  caps gained under no_new_privs are cut to the old permitted set; set-id bits count only
+  when the file's owner is mapped (else ignored, as Linux); file capabilities apply in a
+  user namespace as namespace caps. Before, every execve in a namespace dropped to the
+  plain uid rules (a namespace's root lost all caps after exec).
+- Namespace ownership (`ns.rs` `NS_OWNER`, `note_owners`, `caps_over(tid, ns_id)`): which
+  user namespace created each mount/UTS/IPC/cgroup namespace; a namespace's caps count
+  only over namespaces its user namespace (or a child of it) owns. Users:
+  `mount.rs` (`admin_ns`, FUSE), `src/lx/fileh.rs` (LX_FS_MNTADMIN only with CAP_SYS_ADMIN
+  over the caller's mount ns), `extra.rs` (`uts_write`), `src/lx/procsvc.rs` (LXP_UTS_SET).
+- Shared: `src/ipc/protocol.rs` `LxTaskInfo` gained `caps: [u64; 3]` (effective, permitted,
+  bounding) at its end, filled in `src/lx/info.rs`: kernel and lx-proc must be deployed
+  together. `/proc/<pid>/status` shows CapInh/CapPrm/CapEff/CapBnd/CapAmb (lx-proc
+  `procfs/text.rs`, kernel `fs.rs`).
+- `capget` (`process.rs`) answers for the pid in the header (as the caller's PID namespace
+  numbers it), ESRCH for an unknown one; before, always the caller.
+- Host-test fakes: host-t26 (`Caps` fields, `with_task_mut`, `ns::caps_over`), host-t30
+  (`ns::caps_over`), host-t29/t31/w7-40 new asserts.
+- New test `tests/linux/usernsexec_test.c` → `esp/bin/usernsexec.elf` (`gcc -O1 -w`, Ubuntu
+  20.04); run as root: `sudo ./usernsexec` → `USERNSEXEC PASS: 0 failure(s)`. The run_suite
+  line is in os-165 `scratch/run_suite.py` (EXTRA_TESTS `usernsexec`, `sudo
+  ./usernsexec`).
+- `tests/apps/vm-apps.sh` + `apps-check.sh`: VM test (base overlay with VS Code, a Chromium
+  snapshot, onedrive, rclone, JRE, Antigravity; one run boot, synced to the guest via
+  `--prompt 'W29A SYNC'`). `tools/apps/install-vscode.sh`: VS Code from Microsoft's APT
+  repository (needs the user's OK on the NUC).
