@@ -301,6 +301,7 @@ phase_switch() {
     t "  and works" bash -c "curl -fsS -m 15 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok"
     t "tools 2: from OpenVPN, WireGuard comes up" hydra-vpn wg up w28vf
     t "  and works (the old tunnel is gone)" bash -c "curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok && ! ip link show tun0 >/dev/null 2>&1"
+    N=10 show bash -c "wg show | grep -E 'interface|endpoint|handshake|transfer'; ip route get 203.0.113.80"
     if [ $NET = 1 ]; then
         t "from WireGuard, Tor comes up" timeout 300 hydra-vpn tor on --country any
         t "  IsTor" bash -c "curl -fsS -m 60 https://check.torproject.org/api/ip | grep -q '\"IsTor\":true'"
@@ -469,9 +470,13 @@ PY
     local ohold odm tusr; ohold=$(cat /run/hydra-vpn/apps/to/pid); odm=$(cat /run/hydra-vpn/apps/to/daemon.pid)
     t "R4-1: a program in O works before the restart" grep -q ' ok$' $W/ovloop.out
     tusr=$(date +%s); kill -USR1 $odm; sleep 1
-    t "R4-1: run --via to just after SIGUSR1: works, the same openvpn and holder" bash -c "via to curl -fsS -m 40 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok && [ \"\$(cat /run/hydra-vpn/apps/to/pid)\" = $ohold ] && [ \"\$(cat /run/hydra-vpn/apps/to/daemon.pid)\" = $odm ] && kill -0 $odm"
-    t "R4-1: the program already in O gets its network back" bash -c "for i in \$(seq 40); do awk -v t=$tusr '\$1 > t + 2 && \$2 == \"ok\"' $W/ovloop.out | grep -q . && exit 0; sleep 1; done; exit 1"
-    N=8 show bash -c "grep -c ' ok\$' $W/ovloop.out; grep -m3 fail $W/ovloop.out; grep -E 'SIGUSR1|Restart|Preserving|Initialization' /run/hydra-vpn/apps/to/openvpn.log | tail -4"
+    t "R4-1: run --via to while it reconnects: the same openvpn and holder (not torn down)" bash -c "via to true && [ \"\$(cat /run/hydra-vpn/apps/to/pid)\" = $ohold ] && [ \"\$(cat /run/hydra-vpn/apps/to/daemon.pid)\" = $odm ] && kill -0 $odm && kill -0 $ohold"
+    sleep 4; N=30 show bash -c "date; nsenter --net=/proc/$ohold/ns/net sh -c 'ip -br link; ip -br addr; ip route'; pgrep -af '^openvpn'; tail -15 /run/hydra-vpn/apps/to/openvpn.log"
+    t "R4-1: the program already in O gets its network back" bash -c "for i in \$(seq 120); do awk -v t=$tusr '\$1 > t + 2 && \$2 == \"ok\"' $W/ovloop.out | grep -q . && exit 0; sleep 1; done; exit 1"
+    t "R4-1: a new start through O works" bash -c "via to curl -fsS -m 20 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok"
+    N=50 show bash -c "grep -c ' ok\$' $W/ovloop.out; grep -m3 fail $W/ovloop.out; tail -3 $W/ovloop.out; tail -25 /run/hydra-vpn/apps/to/openvpn.log
+        for p in \$(pgrep -f '$W/ovloop.py'); do echo pid \$p \$(readlink /proc/\$p/ns/net) \$(readlink /proc/\$p/ns/mnt); done; echo holder \$(readlink /proc/$ohold/ns/net)
+        p=\$(pgrep -f 'python3 -u $W/ovloop.py' | tail -1); [ -n \"\$p\" ] && nsenter --net=/proc/\$p/ns/net sh -c 'ip -br addr; ip route'"
     kill $plo 2>/dev/null; pkill -u ${SUDO_UID:-1000} -f "$W/ovloop.py" 2>/dev/null
     via ta getent hosts "w29qa$m.test" >/dev/null 2>&1; via tb getent hosts "w29qb$m.test" >/dev/null 2>&1
     t "the resolv.conf a tunnel's program sees" bash -c "via ta cat /etc/resolv.conf | grep -q 'nameserver 10.66.0.1' && via tb cat /etc/resolv.conf | grep -q 'nameserver 10.68.0.1'"

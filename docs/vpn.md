@@ -495,7 +495,9 @@ hydra-vpn) and `nmcore_test.c`.
   the next run passed everything. Review 4: that device check is WireGuard's only. A per-app
 OpenVPN runs with `--persist-tun`: on a reconnect (ping-restart, SIGUSR1) hv-NAME stays in
 the namespace (hydra-vpn-appup runs again: the device is not in the host namespace, so it
-is not moved; address and route are set again), and an OpenVPN that is restarting counts as
+is not moved; address (`ip addr replace`: on Hydra `ip addr flush` left it, and the "add"
+failed the restart, which OpenVPN treats as fatal) and route are set again), and an OpenVPN
+that is restarting counts as
 up, so `run --via` does not tear down the tunnel its programs use (VM check R4-1: SIGUSR1,
 then `run --via to` works with the same openvpn and holder, and a program already in O gets
 its network back).
