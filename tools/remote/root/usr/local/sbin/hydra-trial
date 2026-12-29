@@ -8,6 +8,7 @@
 #   hydra-trial promote     the running trial kernel becomes the good one (never automatic)
 #   hydra-trial cancel      no trial at the next start (BootNext and the entry go)
 #   hydra-trial log [N]     the last trial boot's log file from the EFI partition (N lines)
+#   hydra-trial note-boot   (hydra-remote-start, once per boot) this boot's facts into the history
 #
 # How: the kernel goes to \EFI\hydra\trial.efi on the EFI partition; a boot entry
 # "Hydra trial" (not in BootOrder) starts it with the boot words "trial trialwait=S ..."; the
@@ -86,6 +87,22 @@ boot_next() { efibootmgr 2>/dev/null | sed -n 's/^BootNext: //p'; }
 boot_current() { efibootmgr 2>/dev/null | sed -n 's/^BootCurrent: //p'; }
 running_image() { cat /run/hydra/boot-image 2>/dev/null; }
 is_trial_boot() { grep -qs '^trial=1' /run/hydra/watchdog; }
+# w29-n: this boot's ID (a new one at every start; the history's boot records carry it)
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+# w29-n: the running kernel as it says itself: /run/hydra/kernel-stamp (w28-u kernels write it
+# at every boot, just after boot-image; an older kernel writes none, so a file more than 2 s
+# older than boot-image is an earlier boot's, as hydra-update judges it)
+kernel_ident() {
+    local ks=/run/hydra/kernel-stamp bi=/run/hydra/boot-image id ver
+    if [ -f "$ks" ] && [ -f "$bi" ] && [ "$(stat -c %Y "$ks")" -ge $(( $(stat -c %Y "$bi") - 2 )) ]; then
+        id=$(sed -n 's/^id=//p' "$ks"); ver=$(sed -n 's/^version=//p' "$ks")
+        if [ "$id" = none ]; then echo "an unstamped kernel (a build, not a package)"; else echo "kernel $ver (stamp $id)"; fi
+    else
+        echo "a kernel older than wave 28 (it wrote no kernel-stamp this boot)"
+    fi
+}
+# w29-n: the label of boot entry NNNN (empty when there is none)
+entry_label() { [ -n "${1:-}" ] && efibootmgr 2>/dev/null | sed -n "s/^Boot$1\*\{0,1\} \([^\t]*\).*/\1/p" | head -1; }
 make_entry() { # LABEL PATH [WORDS]: a fresh entry not in BootOrder; prints its number
     local old
     while old=$(entry_of "$1"); [ -n "$old" ]; do efibootmgr -q -b "$old" -B >/dev/null || die "could not remove the old entry $old"; done
@@ -202,11 +219,104 @@ last_trial_log() {
     return 1
 }
 
+# w29-n: one record per boot in the history (hydra-remote-start calls it at every start):
+# the boot ID, what the firmware says (BootCurrent, and BootNext after the start: the firmware
+# clears it when it uses it) and what the kernel says (its image file, trial or not, its
+# stamp). The status judges the last trial from these records. Before, it took "a trial up
+# line after the last reboot line": on 2026-12-29 a trial armed with nuc-push.sh -n (install
+# only: no "reboot into the trial" line) and a cold start ran the old kernel (BootCurrent
+# 0002), and the status still said REACHED: the earlier trial's lines.
+cmd_note_boot() {
+    local id last
+    id=$(boot_id)
+    [ -n "$id" ] || return 0
+    last=$(cat "$STATE/last-boot" 2>/dev/null)
+    [ "$id" = "$last" ] && return 0
+    mkdir -p "$STATE"
+    echo "$id" > "$STATE/last-boot"
+    local img cur nxt
+    img=$(running_image); cur=$(boot_current); nxt=$(boot_next)
+    note "boot id=$id current=${cur:-?} next=${nxt:-none} trial=$(is_trial_boot && echo 1 || echo 0) image=${img:-unknown} kernel=$(kernel_ident | tr ' ' '_')"
+}
+
+# w29-n: the last trial, judged from the history: the last "install" line is the arming; the
+# first boot record after it says whether the firmware started the trial (trial=1) or not.
+# (Arguments: the history, this boot's ID, this boot is a trial (1/0), BootNext now, the
+# trial entry now.)
+LAST_TRIAL_PY='
+import re, sys
+logf, cur_boot, is_trial, next_now, entry_now = sys.argv[1:6]
+try:
+    lines = open(logf, errors="replace").read().splitlines()
+except OSError:
+    sys.exit(0)
+arm = max((i for i, l in enumerate(lines) if " install " in l), default=None)
+if arm is None:
+    sys.exit(0)
+m = re.search(r" install (\S+) entry Boot(\S+)", lines[arm])
+sha, entry = (m.group(1), m.group(2)) if m else ("?", "?")
+when = lines[arm][:19]
+after = lines[arm + 1:]
+def kv(l):
+    return dict(re.findall(r"(\w+)=(\S+)", l))
+boots = [(l[:19], kv(l)) for l in after if " boot id=" in l]
+ups = [l for l in after if " trial up " in l]
+print("armed trial: %s..., entry Boot%s, at %s UTC" % (sha, entry, when))
+armed_now = entry_now == entry and next_now == entry
+if not boots:
+    # (a history from before w29-n: no boot records)
+    if ups:
+        print("last trial: REACHED sshd or the login screen (%s)" % ups[-1])
+    elif is_trial == "1":
+        print("last trial: this boot (not up yet)")
+    elif armed_now:
+        print("last trial: not started yet (BootNext=%s points at it: the next restart starts it)" % entry)
+    else:
+        print("last trial: did NOT come up, or was never started (no boot records: from before w29-n)")
+    sys.exit(0)
+w, b = boots[0]
+if b.get("trial") != "1":
+    print("last trial: NOT STARTED: the first boot after the arming (%s UTC, boot %s) was a normal boot: BootCurrent %s, image %s, %s" % (
+        w, b.get("id", "?")[:8], b.get("current", "?"), b.get("image", "?"), b.get("kernel", "?").replace("_", " ")))
+    if b.get("next") == entry:
+        print("  BootNext was still Boot%s after that start: the firmware did not use it (it started BootOrder instead)" % entry)
+    else:
+        print("  BootNext was %s after that start: it was used or cleared, but the trial entry did not run" % b.get("next", "?"))
+trial_boots = [(w, b) for w, b in boots if b.get("trial") == "1"]
+if trial_boots:
+    w, b = trial_boots[0]
+    bid = b.get("id", "")
+    u = next((x for x in ups if "boot=" + bid in x), None)
+    if u is None and ups and not any("boot=" in x for x in ups):
+        u = ups[0]
+    if u:
+        print("last trial: REACHED sshd or the login screen: boot %s at %s UTC (%s)" % (bid[:8], w, u.strip()))
+    elif bid == cur_boot:
+        print("last trial: this boot (not up yet)")
+    else:
+        print("last trial: did NOT come up: its boot %s at %s UTC never reached sshd or the login screen" % (bid[:8], w))
+elif armed_now:
+    print("  the trial is still armed (BootNext=%s): hydra-trial reboot starts it" % entry)
+else:
+    print("  no trial boot since the arming")
+'
+
 cmd_status() {
-    local img n cur
+    local img n cur kind lab
     img=$(running_image)
     cur=$(boot_current)
-    echo "running kernel: ${img:-unknown} (BootCurrent ${cur:-?})$(is_trial_boot && echo ', a TRIAL boot')"
+    kind=$(is_trial_boot && echo "a TRIAL boot" || echo "a normal boot")
+    # (w29-n: the kernel's own record first: the file it started from and whether its boot
+    # words made it a trial; BootCurrent is the firmware's entry number, shown with its label)
+    echo "running kernel: ${img:-unknown}, $kind, $(kernel_ident)"
+    lab=$(entry_label "$cur")
+    if [ -n "$lab" ]; then echo "firmware: BootCurrent ${cur:-?} (\"$lab\")"; else echo "firmware: BootCurrent ${cur:-?} (no such entry now)"; fi
+    if is_trial_boot && [ "$(printf %s "$img" | tr A-Z a-z)" != "$(printf %s "$TRIAL_PATH" | tr A-Z a-z)" ]; then
+        echo "WARNING: the kernel says trial boot, but it started from ${img:-?}, not $TRIAL_PATH"
+    fi
+    if ! is_trial_boot && [ "$lab" = "Hydra trial" ]; then
+        echo "WARNING: BootCurrent is the trial entry, but the kernel's boot words were not a trial's"
+    fi
     echo "kernel version: $(uname -v 2>/dev/null)"
     if [ -f /run/hydra/watchdog ]; then
         local found armed
@@ -219,25 +329,12 @@ cmd_status() {
     n=$(entry_of "Hydra trial")
     echo "trial entry: $([ -n "$n" ] && echo "Boot$n" || echo none); BootNext: $(boot_next | grep . || echo none); BootOrder: $(efibootmgr | sed -n 's/^BootOrder: //p')"
     [ -f "$STATE/current" ] && echo "installed trial: $(sed -n 's/^sha=//p' "$STATE/current")... at $(sed -n 's/^installed=//p' "$STATE/current") UTC"
-    # The last trial: was it up? (its boot wrote "trial up" into the history when it was)
-    if [ -f "$LOGF" ]; then
-        local last_reboot last_up
-        last_reboot=$(grep -n ' reboot into the trial' "$LOGF" | tail -1 | cut -d: -f1)
-        last_up=$(grep -n ' trial up ' "$LOGF" | tail -1 | cut -d: -f1)
-        if [ -n "$last_reboot" ]; then
-            if [ -n "$last_up" ] && [ "$last_up" -gt "$last_reboot" ]; then
-                echo "last trial: REACHED sshd or the login screen ($(sed -n "${last_up}p" "$LOGF"))"
-            elif is_trial_boot; then
-                echo "last trial: this boot (not up yet)"
-            else
-                echo "last trial: did NOT come up (the good kernel runs again: watchdog reset, panic restart or the trial's own restart)"
-            fi
-        fi
-    fi
+    # The last trial: started? up? (w29-n: from the boot records after the arming)
+    [ -f "$LOGF" ] && python3 -c "$LAST_TRIAL_PY" "$LOGF" "$(boot_id)" "$(is_trial_boot && echo 1 || echo 0)" "$(boot_next)" "$n"
     local t f
     t=$(mktemp)
     if f=$(last_trial_log "$t"); then
-        echo "last trial boot's log: \\logs\\$f on the EFI partition (hydra-trial log)"
+        echo "the newest trial boot's log (maybe an earlier trial's: see above): \\logs\\$f on the EFI partition (hydra-trial log)"
         grep -a -E '\[watchdog\] (armed|no longer fed|not armed)|\[trial\] (the trial boot is up|restarting|testhang)|KERNEL PANIC' "$t" | head -4 | tr -d '\r' | sed 's/^/  /'
     fi
     rm -f "$t"
@@ -338,5 +435,6 @@ case ${1:-} in
     promote) cmd_promote ;;
     cancel) cmd_cancel ;;
     log) shift; cmd_log "${1:-80}" ;;
+    note-boot) cmd_note_boot ;;
     *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
