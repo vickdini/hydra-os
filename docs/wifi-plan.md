@@ -1093,7 +1093,7 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
   - the password is also a WPA2 PSK.
 
   The fallback then lasts 5 minutes (`SAE_FALLBACK_MS`) for that BSSID, after which SAE is tried again. A new passphrase or `wifi connect` clears it at once. The log says "SAE failed (...): this WPA2/WPA3 transition network is joined with WPA2-PSK next", then "SAE failed on this WPA2/WPA3 transition network: falling back to WPA2-PSK". `wifi status` shows a `sae:` line. When only a PMK is known (no password), PSK is used directly on such a network. A WPA3-only network never falls back.
-- **Residual risk of the fallback.** The beacon and the SAE status frames are not authenticated. Someone in radio range could forge a transition beacon for a WPA3-only network the station has not heard yet in this boot, then forge silence (jamming) or status 13. The station would then join with PSK and send message 2, whose MIC allows an offline dictionary attack on the password. Transition mode has this weakness by design. The standard's remedy is the Transition Disable KDE in message 3 (00-0F-AC:0x20). Review 2 implements it: bit 0 (WPA3-Personal) makes the SSID strict and pins it (`td=1` in MSG_WIFI_INFO). hydra-nm then changes the saved profile's key-mgmt from wpa-psk to sae and saves it, as NetworkManager does, so the protection survives a reboot. The driver's own strict list lasts only one boot. The strict SSID list, the MFPR rule and the 5-minute limit narrow it. A network that is really WPA3-only is only safe from this if it is heard once before such an attack. The boot word `rtwnosae` does not help here; the remedy is a WPA3-only network with PMF required.
+- **Residual risk of the fallback.** The beacon and the SAE status frames are not authenticated. Someone in radio range could forge a transition beacon for a WPA3-only network the station has not heard yet in this boot, then forge silence (jamming) or status 13. The station would then join with PSK and send message 2, whose MIC allows an offline dictionary attack on the password. Transition mode has this weakness by design. The standard's remedy is the Transition Disable KDE in message 3 (the Wi-Fi Alliance's 50-6F-9A:0x20; wave 24 looked for 00-0F-AC:0x20, fixed in wave 29, section 16). Review 2 implements it: bit 0 (WPA3-Personal) makes the SSID strict and pins it (`td=1` in MSG_WIFI_INFO). hydra-nm then changes the saved profile's key-mgmt from wpa-psk to sae and saves it, as NetworkManager does, so the protection survives a reboot. The driver's own strict list lasts only one boot. The strict SSID list, the MFPR rule and the 5-minute limit narrow it. A network that is really WPA3-only is only safe from this if it is heard once before such an attack. The boot word `rtwnosae` does not help here; the remedy is a WPA3-only network with PMF required.
 - **Wrong-password evidence (reviews 1 and 2).**
   - For SAE the password is never wiped automatically, because a forged confirm could trigger that. A failed SAE exchange always backs off with the password kept.
   - A confirm that does not check counts as a hint only when exactly one valid commit was seen and none was evicted. After `WRONG_TRIES` (2) such joins in a row, the driver logs "SAE confirm failed — the password may be wrong" and reports `pw_doubt=1`. hydra-nm then asks a registered secret agent (KDE) for a new password with REQUEST_NEW. The saved password stays until a new one is given, and without an agent it is kept and tried again.
@@ -1169,7 +1169,7 @@ While the link is up, the driver reports `akm=`, `pmf=` and `sae_fallback=1`. hy
 - **PMKSA caching:** done in wave 25 (section 15.1).
 - **SAE-PK, password identifiers, other groups (20, 21), FT-SAE, OWE, WPA3-Enterprise:** not done.
 - **Beacon protection:** not done.
-- **A hostapd-in-WSL cross-check:** not run. The host tests use the published vectors instead.
+- **A hostapd-in-WSL cross-check:** done in wave 29 (section 16); it found two bugs.
 
 ### 14.6 NUC test plan (the lead, over SSH; two steps at the screen)
 
@@ -1551,3 +1551,157 @@ new packages. Steps 3–4 need a WPA3 network: the phone hotspot in WPA2/WPA3 mo
   none).
 - The PMKSA cache does not survive a driver restart. Keeping it in the kernel would be
   possible, but key material outside the driver was rejected (section 4, Security).
+
+## 16. WPA3 against hostapd (wave 29, group 29-W)
+
+### 16.1 Where things stood
+
+Everything the wave 29 brief asked for was already in the tree from wave 24 (section 14:
+SAE with hunting and pecking and H2E, group 19, anti-clogging tokens, AKM 8, PMF with
+BIP-CMAC-128 and SA Query, transition mode; section 13.11: stable AccessPoint paths, the SSID
+taken from the access point, honest SAE/PMF flags) and wave 25 (PMKSA caching). It had never
+run against a real access point: the user paused Wi-Fi testing on 2026-12-22, before wave
+24 reached the NUC. Its tests were Hydra's own code on both sides (the scripted access
+point of `tests/host-w24-w` runs the driver's own `sae.rs`) plus two published vectors.
+
+So this wave cross-checked the code against an independent implementation, hostapd 2.11
+(the code in Android's hotspot and most Linux access points). That found two bugs, both
+fixed:
+
+- **H2E joins failed after association.** EAPOL-Key message 2 must repeat the RSNXE of the
+  association request (IEEE 802.11-2020 12.7.6.3); ours carried only the RSN element.
+  hostapd logs `RSNXE in EAPOL-Key msg 2/4 - hexdump(len=0): [NULL]` and disconnects the
+  station (reason 2). Every hash-to-element join of a hostapd access point therefore failed:
+  a WPA3 or transition-mode hotspot with `sae_pwe=1` or `2` (H2E advertised in its RSNXE)
+  after "waiting for the 4-way handshake". `link.rs` now appends `sta.rsnxe` to the
+  supplicant's own elements. Hunting and pecking was not affected (no RSNXE).
+- **The Transition Disable KDE was never recognised.** Its selector is the Wi-Fi Alliance's
+  50-6F-9A:0x20 (WPA3 Specification, hostapd `WFA_KEY_DATA_TRANSITION_DISABLE`); wave 24
+  looked for 00-0F-AC:0x20 (`eapol::parse_td_kde`). The protection of 14.1 (and hydra-nm's
+  profile rewrite to `sae`) never triggered on a real network.
+
+The scripted access points of `tests/host-w24-w` and `host-w25-w` had the same two
+assumptions; they now expect the RSNXE in message 2 and use the WFA selector.
+
+### 16.2 The hostapd peer
+
+`tools/wifi/hostap-peer/hostap_peer.c` (Hydra's, GPL-3.0) is an access point built from
+hostapd 2.11's own code: `src/common/sae.c` and `dragonfly.c` for SAE, `src/ap/wpa_auth.c`,
+`wpa_auth_ie.c` and `pmksa_cache_auth.c` for the 4-way and group key handshakes, PMF and
+the PMKSA cache, and hostapd's OpenSSL crypto. Only the radio, the MLME (authentication and
+association frames, as hostapd's `ieee802_11.c` handles them: commit then confirm on a
+commit, the anti-clogging request of `auth_build_token_req`, status 53 for an unknown
+PMKID) and a virtual-time event loop are the harness's. Its beacon elements come from
+hostapd (`wpa_auth_get_wpa_ie`).
+
+`tools/wifi/hostap-interop.sh` (as root in WSL) downloads `hostapd-2.11.tar.gz` from w1.fi
+into `/root/w29w` (checked by its SHA-256; no hostapd source in Hydra's tree) and builds
+the peer inside the Ubuntu 26.04 root (its gcc and libssl-dev, through a private mount
+namespace; nothing stays in the root). `vectors` writes `tests/host-w29-w/vectors/
+hostapd-2.11.txt`; `run ARGS` starts the peer.
+
+`tests/host-w29-w` (in `host_tests_all.py`):
+
+- **Vectors (always run, 4 tests):** 40 SAE exchanges made by hostapd for both ends (20
+  hunting and pecking, 20 H2E; random made-up SSIDs of 1..32 characters, passwords of 8..63,
+  addresses). The station's commit is rebuilt from hostapd's rand and mask and must be
+  hostapd's bytes; hostapd's AP commit must give our confirm byte for byte; hostapd's
+  confirm must check; KCK, PMK and PMKID must agree. A wrong password never checks. Each
+  case has an AKM 8 PTK (KCK, KEK, TK) and an EAPOL-Key MIC from hostapd's
+  `wpa_pmk_to_ptk` and `wpa_eapol_key_mic`.
+- **Live joins (13 tests, `#[ignore]`d: an ordinary run, `host_tests_all.py` included, lists
+  them as ignored; run with `--ignored` and `HYDRA_HOSTAP_PEER` set, without it they fail):**
+  the driver's whole link at the chip seam (group 20-W's chip model, frames as the chip
+  sends them) against the peer:
+  - WPA3-only with PMF required, hunting and pecking, and H2E;
+  - transition mode (AKMs 2+8, PMF capable, both PWE methods): SAE with H2E;
+  - the same with SAE off in the driver (`rtwnosae`): WPA2-PSK with PMF;
+  - WPA2-PSK without PMF;
+  - anti-clogging tokens (two rounds) for both methods: hostapd's parser finds the token;
+  - a wrong password: hostapd refuses our confirm, ours rejects hostapd's, no association;
+  - Transition Disable: `td` set, the SSID strict and pinned, no PSK fallback; on a
+    WPA2-PSK link (SAE off) it is not applied (review 1: a PSK-only station could
+    otherwise not rejoin until reboot);
+  - PMKSA caching: open authentication with the cached PMKID, hostapd's cache takes it,
+    no second SAE exchange;
+  - an access point that forgot the PMKSA (a restarted hotspot): status 53 twice, then a
+    full SAE join;
+  - beacon protection on (a BIGTK in message 3, which the driver ignores);
+  - AKMs 2, 8 and 24 offered (SAE-EXT-KEY): AKM 8;
+  - after each WPA3 or PMF join: both ends hold the same pairwise key; hostapd's own group
+    rekey timer gives a new GTK and IGTK (the other key ID) over the group key handshake;
+    a BIP-protected broadcast deauthentication with the new IGTK ends the link and a forged
+    one (bad MIC) does not.
+
+Run them: `bash tools/wifi/hostap-interop.sh build` in WSL (`hostap-interop.sh test`
+prints the next command for this tree), then on Windows
+`cd tests/host-w29-w && HYDRA_HOSTAP_PEER="wsl -u root -- bash /mnt/<drive>/<tree>/tools/wifi/hostap-interop.sh run" cargo test --offline -- --ignored --test-threads=1`
+(`HYDRA_HOSTAP_LOG=/mnt/peer.log` writes hostapd's debug log to `/root/w29w/peer.log`; from Git Bash
+also set `MSYS2_ENV_CONV_EXCL=HYDRA_HOSTAP_LOG`, or MSYS rewrites the path; a
+`log=` path outside `/mnt` is refused, it would land in `/opt/u2604`). Only an explicit
+`hostap-interop.sh vectors` rewrites the tracked vector file.
+
+### 16.3 What is proven and what only the NUC can show
+
+Proven against hostapd's code: the SAE exchange (both PWE methods, tokens, wrong
+passwords), the AKM 8 key hierarchy and MICs, the 4-way handshake with RSNE/RSNXE checks
+both ways, the IGTK, group rekeys, BIP, PMKSA caching and its refusal, transition mode and
+Transition Disable, the frame formats of authentication and association.
+
+Not proven (needs the NUC and the phone):
+
+- the radio: timing of the SAE frames (600 ms per frame, 4 tries) against a phone, frames
+  lost in the air;
+- the chip's own handling of protected management frames (14.2): whether the RTL8821CU
+  leaves chip-decrypted management frames with the MIC in place (if not, protected
+  deauthentications are dropped, logged once; `rtwswcrypto` avoids it);
+- SA Query against a real access point (the peer has no `sa_query.c`; the host tests of
+  14.4 cover our side only);
+- access points that are not hostapd (Apple's hotspot, router firmware).
+
+### 16.4 NUC test plan (the lead, over SSH; steps marked **person** need someone there)
+
+Install: the new kernel only (the driver is built into it; hydra-nm is unchanged since
+wave 25). No packages.
+
+1. Boot the new kernel, log in. Over SSH: `sudo cat /run/hydra-nm/log | grep caps` shows
+   "Wi-Fi driver caps: sae pmf h2e".
+2. **Person:** turn on the phone hotspot in WPA2/WPA3 transition mode (Android: "WPA3/WPA2-
+   Personal"; iPhone: hotspot with "Maximise Compatibility" off is WPA3/WPA2) and tell
+   the lead its name. Over SSH: `nmcli dev wifi list` shows it as "WPA2 WPA3".
+3. Remove stray profiles from earlier clicks: `nmcli -f NAME,TYPE con show`, `sudo nmcli con
+   delete NAME` for old copies of the hotspot.
+4. **Person:** click the hotspot in KDE's network applet and type the password (or, over SSH,
+   `nmcli dev wifi connect HOTSPOT --ask` with the user typing).
+5. Over SSH: `sudo dmesg | grep '\[wifi\]' | tail -20`. Each handshake step has its line:
+   - `[wifi] joining HOTSPOT (..:..) on channel N, signal -NN dBm, WPA3-SAE (CCMP, H2E, PMF)`
+     (`hunting and pecking` instead of `H2E` when the phone does not advertise H2E);
+   - `[wifi] SAE authentication done (hash-to-element, group 19); associating`;
+   - `[wifi] connected: AID N, HT20, QoS, rate mask 0x...`;
+   - `[wifi] waiting for the 4-way handshake (WPA3-SAE, AKM 8)`;
+   - `[wifi] WPA3-SAE 4-way handshake done: pairwise and group key 1 installed (the chip's
+     CCMP), PMF on (IGTK 4); the link is up` (IGTK 4 or 5).
+
+   Before this wave the H2E case stopped after "waiting for the 4-way handshake" and then
+   showed a deauthentication from the phone (reason 2); that was the RSNXE bug of 16.1.
+   If a line says "SAE failed (...)", send it to the lead: it has the status code.
+6. Over SSH: `sudo bash tools/wifi/hydra-wifi-req.sh S` shows `security: WPA3-SAE ...` and
+   `pmf: capable (active), IGTK n` (`required` on a WPA3-only hotspot);
+   `/run/hydra-nm/log` has "Wi-Fi link: method SAE (WPA3), management frame protection on".
+   `ip addr show wlan0` has an address; `ping -I wlan0 -c 3 1.1.1.1`.
+7. **Person:** disconnect and click the hotspot again: no new profile (no new "new
+   connection ... added and activated" line in `/run/hydra-nm/log`, and `nmcli con show`
+   lists the hotspot once); the `[wifi]` lines show "PMKSA cached for this
+   access point ... SAE skipped" (or status 53 and a full SAE join: both are right).
+8. Optional: leave it joined over an hour (the phone's group rekey):
+   `[wifi] group key handshake done (key 2)`.
+9. Optional (**person**): phone in WPA3-only mode: `pmf: required`. If the phone sends the
+   Transition Disable KDE, the log shows "the access point disables WPA2/WPA3 transition
+   for this network (Transition Disable)" and hydra-nm rewrites the profile to `sae`.
+
+### 16.5 Not done
+
+- SAE-EXT-KEY (AKM 24) and groups 20/21: not needed while access points also offer AKM 8
+  (the transition and WPA3 modes of phones do); the peer can model it when needed.
+- Beacon protection (BIGTK): ignored, as before.
+- SA Query against hostapd's `sa_query.c` (it needs hostapd's MLME).

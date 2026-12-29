@@ -395,6 +395,12 @@ impl Ap3 {
         let rsn = e.iter().find(|x| x.0 == 48).expect("RSN element").1.clone();
         let mut full = vec![48, rsn.len() as u8];
         full.extend_from_slice(&rsn);
+        // w29-w: message 2 repeats the request's RSNXE too (12.7.6.3; hostapd checks it)
+        if let Some(x) = e.iter().find(|x| x.0 == 244) {
+            full.push(244);
+            full.push(x.1.len() as u8);
+            full.extend_from_slice(&x.1);
+        }
         self.assoc_rsn = Some(full);
     }
 
@@ -461,7 +467,7 @@ impl Ap3 {
         if self.mic(&ptk.kck, k.raw) != k.mic {
             return false;
         }
-        assert_eq!(Some(k.data.to_vec()), self.assoc_rsn, "message 2 repeats the association's RSN element");
+        assert_eq!(Some(k.data.to_vec()), self.assoc_rsn, "message 2 repeats the association's RSN element (and RSNXE)");
         self.ptk = Some(ptk);
         true
     }
@@ -1404,7 +1410,7 @@ fn review2_strict_ssids_evict_the_least_recent_unpinned_only() {
 #[test]
 fn review2_transition_disable_pins_the_ssid() {
     let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
-    ap.msg3_extra = vec![0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x01];
+    ap.msg3_extra = vec![0xdd, 5, 0x50, 0x6f, 0x9a, 0x20, 0x01];
     let (_c, l) = wpa3_up(&mut ap);
     assert!(l.td, "{:?}", l.log);
     assert!(l.sae_strict.pinned(SSID));
@@ -1413,10 +1419,12 @@ fn review2_transition_disable_pins_the_ssid() {
     let i = ctl::Info { link: "authorized", bss: l.sta.bss.as_ref(), td: l.td, ..ctl::Info::default() };
     assert!(ctl::info(&i).contains("td=1\n"));
     // the KDE's parsing: other bits only, truncated, other OUI types
-    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x02]), Some(2));
-    assert_eq!(eapol::parse_td_kde(&[0xdd, 4, 0x00, 0x0f, 0xac, 0x20]), None);
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x50, 0x6f, 0x9a, 0x20, 0x02]), Some(2));
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 4, 0x50, 0x6f, 0x9a, 0x20]), None);
     assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x21, 0x01]), None);
-    assert_eq!(eapol::parse_td_kde(&[0xdd, 9, 0x00, 0x0f, 0xac, 0x20, 0x01]), None);
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 9, 0x50, 0x6f, 0x9a, 0x20, 0x01]), None);
+    // w29-w: wave 24's selector (00-0F-AC:0x20) is no Transition Disable KDE
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x01]), None);
     // without the KDE: no TD
     let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
     let (_c, l) = wpa3_up(&mut ap);
@@ -1506,4 +1514,28 @@ fn review2_status_13_77_spoof_falls_back_only_on_a_never_strict_ssid() {
         assert!(!fell_back(&l), "{} {:?}", status, l.log);
         assert!(next_join_is_sae(&mut c, &mut l, &ap, 2000));
     }
+}
+
+#[test]
+fn w29_transition_disable_on_a_psk_link_is_not_applied() {
+    // w29-w review 1: a WPA2-PSK link (here: the SAE fallback) that gets the Transition
+    // Disable KDE does not pin the SSID strict (the station could not rejoin with PSK)
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+    ap.msg3_extra = vec![0xdd, 5, 0x50, 0x6f, 0x9a, 0x20, 0x01];
+    let (mut c, mut l) = link3();
+    l.connect(&mut c, &ap.entry(), 1000).expect("connect");
+    l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, 13, 0]), Some(-40), 1010);
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 2000).expect("connect");
+    l.on_frame(&mut c, &auth_resp(), Some(-40), 2010);
+    let req = mgmt_sent(&c, at).into_iter().find(|f| f[0] == 0).unwrap();
+    ap.on_assoc_req(&req);
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 2020);
+    ap.sae_akm = false;
+    ap.pmk = crypto::psk_pmk(PASS, SSID);
+    assert!(handshake3(&mut c, &mut l, &mut ap, true, 2100), "{:?}", l.log);
+    assert!(l.authorized());
+    assert!(!l.td, "{:?}", l.log);
+    assert!(!l.sae_strict.pinned(SSID) && !l.sae_strict.contains(SSID));
+    assert!(l.log.iter().any(|x| x.contains("Transition Disable on a WPA2-PSK link: not applied")), "{:?}", l.log);
 }

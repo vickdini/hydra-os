@@ -414,6 +414,12 @@ impl Ap3 {
         let rsn = e.iter().find(|x| x.0 == 48).expect("RSN element").1.clone();
         let mut full = vec![48, rsn.len() as u8];
         full.extend_from_slice(&rsn);
+        // w29-w: message 2 repeats the request's RSNXE too (12.7.6.3; hostapd checks it)
+        if let Some(x) = e.iter().find(|x| x.0 == 244) {
+            full.push(244);
+            full.push(x.1.len() as u8);
+            full.extend_from_slice(&x.1);
+        }
         self.assoc_rsn = Some(full);
     }
 
@@ -481,7 +487,7 @@ impl Ap3 {
         if self.mic(&ptk.kck, k.raw) != k.mic {
             return false;
         }
-        assert_eq!(Some(k.data.to_vec()), self.assoc_rsn, "message 2 repeats the association's RSN element");
+        assert_eq!(Some(k.data.to_vec()), self.assoc_rsn, "message 2 repeats the association's RSN element (and RSNXE)");
         self.ptk = Some(ptk);
         true
     }
