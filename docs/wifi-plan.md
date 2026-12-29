@@ -1636,7 +1636,8 @@ hostapd-2.11.txt`; `run ARGS` starts the peer.
 Run them: `bash tools/wifi/hostap-interop.sh build` in WSL (`hostap-interop.sh test`
 prints the next command for this tree), then on Windows
 `cd tests/host-w29-w && HYDRA_HOSTAP_PEER="wsl -u root -- bash /mnt/<drive>/<tree>/tools/wifi/hostap-interop.sh run" cargo test --offline -- --ignored --test-threads=1`
-(`HYDRA_HOSTAP_LOG=/mnt/peer.log` writes hostapd's debug log to `/root/w29w/peer.log`; a
+(`HYDRA_HOSTAP_LOG=/mnt/peer.log` writes hostapd's debug log to `/root/w29w/peer.log`; from Git Bash
+also set `MSYS2_ENV_CONV_EXCL=HYDRA_HOSTAP_LOG`, or MSYS rewrites the path; a
 `log=` path outside `/mnt` is refused, it would land in `/opt/u2604`). Only an explicit
 `hostap-interop.sh vectors` rewrites the tracked vector file.
 
