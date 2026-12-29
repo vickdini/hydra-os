@@ -1705,13 +1705,16 @@ Shared-file changes (small):
   never ran against a real access point. New: an access point made of hostapd 2.11's own
   SAE and authenticator code (`tools/wifi/hostap-peer/`, Hydra's harness; hostapd is
   downloaded and SHA-256-checked by `tools/wifi/hostap-interop.sh` into the WSL disk, never
-  copied into the tree) and `tests/host-w29-w` (hostapd-made vectors always; live joins of
-  the driver's link when `HYDRA_HOSTAP_PEER` is set).
+  copied into the tree) and `tests/host-w29-w` (hostapd-made vectors always; 13 live joins
+  of the driver's link are `#[ignore]`d: `cargo test -- --ignored` with `HYDRA_HOSTAP_PEER`).
 - Bugs found and fixed (driver only):
   - `link.rs`: EAPOL-Key message 2 now repeats our RSNXE (H2E joins of hostapd access points
     were disconnected with reason 2 after message 2).
   - `eapol.rs` `parse_td_kde`: the Transition Disable KDE is 50-6F-9A:0x20 (WFA), not
     00-0F-AC:0x20.
+  - Review 1: `link.rs` applies Transition Disable only on a link that used SAE (a WPA2-PSK
+    link logs "... not applied"); test `w29_transition_disable_on_a_psk_link_is_not_applied`
+    in host-w24-w.
 - Test files changed outside the new crate: `tests/host-w24-w/src/link_tests.rs` and
   `tests/host-w25-w/src/link_tests.rs` (their scripted AP expects the RSNXE in message 2;
   the TD KDE uses the WFA selector).

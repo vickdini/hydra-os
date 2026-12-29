@@ -1453,7 +1453,12 @@ impl Link {
                 // w24-w review 2
                 eapol::Out::Note(t) => self.log.push(core::mem::take(t)),
                 eapol::Out::TransitionDisable(bits) => {
-                    if *bits & 1 != 0 {
+                    // w29-w review 1: only on a link that used SAE. On a WPA2-PSK link (SAE
+                    // off, or the fallback) pinning the SSID strict would leave a PSK-only
+                    // station unable to rejoin until reboot
+                    if *bits & 1 != 0 && !self.sec.is_some_and(|s| s.is_sae()) {
+                        self.log.push(String::from("the access point sent Transition Disable on a WPA2-PSK link: not applied (this link does not use WPA3-SAE)"));
+                    } else if *bits & 1 != 0 {
                         self.td = true;
                         if let Some(ssid) = self.sta.bss.as_ref().map(|b| b.ssid().to_vec()) {
                             self.sae_strict.add(&ssid, true);

@@ -1609,7 +1609,8 @@ hostapd-2.11.txt`; `run ARGS` starts the peer.
   confirm must check; KCK, PMK and PMKID must agree. A wrong password never checks. Each
   case has an AKM 8 PTK (KCK, KEK, TK) and an EAPOL-Key MIC from hostapd's
   `wpa_pmk_to_ptk` and `wpa_eapol_key_mic`.
-- **Live joins (12 tests, with `HYDRA_HOSTAP_PEER` set; without it they say so and pass):**
+- **Live joins (13 tests, `#[ignore]`d: an ordinary run, `host_tests_all.py` included, lists
+  them as ignored; run with `--ignored` and `HYDRA_HOSTAP_PEER` set, without it they fail):**
   the driver's whole link at the chip seam (group 20-W's chip model, frames as the chip
   sends them) against the peer:
   - WPA3-only with PMF required, hunting and pecking, and H2E;
@@ -1618,7 +1619,9 @@ hostapd-2.11.txt`; `run ARGS` starts the peer.
   - WPA2-PSK without PMF;
   - anti-clogging tokens (two rounds) for both methods: hostapd's parser finds the token;
   - a wrong password: hostapd refuses our confirm, ours rejects hostapd's, no association;
-  - Transition Disable: `td` set;
+  - Transition Disable: `td` set, the SSID strict and pinned, no PSK fallback; on a
+    WPA2-PSK link (SAE off) it is not applied (review 1: a PSK-only station could
+    otherwise not rejoin until reboot);
   - PMKSA caching: open authentication with the cached PMKID, hostapd's cache takes it,
     no second SAE exchange;
   - an access point that forgot the PMKSA (a restarted hotspot): status 53 twice, then a
@@ -1630,9 +1633,12 @@ hostapd-2.11.txt`; `run ARGS` starts the peer.
     a BIP-protected broadcast deauthentication with the new IGTK ends the link and a forged
     one (bad MIC) does not.
 
-Run them: `bash tools/wifi/hostap-interop.sh build` in WSL, then on Windows
-`cd tests/host-w29-w && HYDRA_HOSTAP_PEER="wsl -u root -- bash /mnt/e/os-164/tools/wifi/hostap-interop.sh run" cargo test --offline -- --test-threads=1`
-(`HYDRA_HOSTAP_LOG=/mnt/peer.log` writes hostapd's debug log to `/root/w29w/peer.log`).
+Run them: `bash tools/wifi/hostap-interop.sh build` in WSL (`hostap-interop.sh test`
+prints the next command for this tree), then on Windows
+`cd tests/host-w29-w && HYDRA_HOSTAP_PEER="wsl -u root -- bash /mnt/<drive>/<tree>/tools/wifi/hostap-interop.sh run" cargo test --offline -- --ignored --test-threads=1`
+(`HYDRA_HOSTAP_LOG=/mnt/peer.log` writes hostapd's debug log to `/root/w29w/peer.log`; a
+`log=` path outside `/mnt` is refused, it would land in `/opt/u2604`). Only an explicit
+`hostap-interop.sh vectors` rewrites the tracked vector file.
 
 ### 16.3 What is proven and what only the NUC can show
 

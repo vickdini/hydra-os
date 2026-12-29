@@ -3,8 +3,11 @@
 //! (hostapd's `src/common/sae.c` for SAE and `src/ap/wpa_auth.c` for the 4-way and group key
 //! handshakes, PMF and the IGTK; its own MLME). The peer runs in WSL; set
 //! `HYDRA_HOSTAP_PEER` to the command that starts it (see `tools/wifi/hostap-interop.sh`),
-//! e.g. `wsl -u root -- bash /mnt/e/os-164/tools/wifi/hostap-interop.sh run`. Without it
-//! these tests only say so and pass (the vectors in `vectors.rs` always run).
+//! e.g. `wsl -u root -- bash /mnt/X/REPO/tools/wifi/hostap-interop.sh run`. They are
+//! `#[ignore]`d (an ordinary `cargo test` runs only the vectors of `vectors.rs`): run them
+//! with `cargo test --offline -- --ignored --test-threads=1` and the variable set
+//! (`bash tools/wifi/hostap-interop.sh test` prints the command); without the variable an
+//! ignored run fails.
 #![allow(clippy::all, dead_code)]
 
 use std::collections::HashMap;
@@ -547,12 +550,9 @@ struct Joined {
     now: u64,
 }
 
-/// Joins the peer (started with `opts`) with the driver's `policy`; None without a peer.
-fn join(opts: &[&str], policy: eapol::Policy, ap_pass: &[u8], sta_pass: &[u8]) -> Option<Joined> {
-    let Some(mut peer) = Peer::start(opts, ap_pass) else {
-        eprintln!("HYDRA_HOSTAP_PEER is not set: the live hostapd test is skipped (tools/wifi/hostap-interop.sh)");
-        return None;
-    };
+/// Joins the peer (started with `opts`) with the driver's `policy`.
+fn join(opts: &[&str], policy: eapol::Policy, ap_pass: &[u8], sta_pass: &[u8]) -> Joined {
+    let mut peer = Peer::start(opts, ap_pass).expect(NEEDS_PEER);
     let entry = peer_entry(&mut peer);
     let (mut c, mut l) = link_with(policy, sta_pass);
     let mut at = c.hw.bus.trace.len();
@@ -560,7 +560,7 @@ fn join(opts: &[&str], policy: eapol::Policy, ap_pass: &[u8], sta_pass: &[u8]) -
     l.connect(&mut c, &entry, now).expect("connect");
     let mut a = Air::new();
     pump(&mut c, &mut l, &mut peer, &mut a, &mut at, &mut now);
-    Some(Joined { c, l, peer, a, at, now })
+    Joined { c, l, peer, a, at, now }
 }
 
 fn has(l: &link::Link, s: &str) -> bool {
@@ -613,12 +613,14 @@ fn rekey_and_bip(j: &mut Joined) {
 // ---------------------------------------------------------------------------------------
 
 const AKM_SAE: &str = "1024";
+const NEEDS_PEER: &str = "HYDRA_HOSTAP_PEER is not set: build the peer with tools/wifi/hostap-interop.sh build and set it (hostap-interop.sh test prints the command)";
 const AKM_PSK: &str = "2";
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_wpa3_hunting_and_pecking_pmf_required() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae", "pmf=2", "pwe=hnp"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae", "pmf=2", "pwe=hnp"], eapol::Policy::FULL, PASS, PASS);
     assert!(j.a.events.iter().any(|e| e.starts_with("SAEOK")), "{:?}", j.a.events);
     assert!(has(&j.l, "SAE authentication done (hunting and pecking, group 19)"), "{:?}", j.l.log);
     assert!(has(&j.l, "WPA3-SAE 4-way handshake done"), "{:?}", j.l.log);
@@ -627,57 +629,63 @@ fn hostapd_wpa3_hunting_and_pecking_pmf_required() {
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_wpa3_hash_to_element() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae", "pmf=2", "pwe=h2e"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae", "pmf=2", "pwe=h2e"], eapol::Policy::FULL, PASS, PASS);
     assert!(has(&j.l, "SAE authentication done (hash-to-element"), "{:?}", j.l.log);
     assert_up(&mut j, AKM_SAE, "1");
     rekey_and_bip(&mut j);
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_transition_mode_joins_with_sae() {
     // the phone hotspot's mode: AKMs 2 and 8, PMF capable, H2E and hunting and pecking
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS);
     assert!(has(&j.l, "SAE authentication done"), "{:?}", j.l.log);
     assert_up(&mut j, AKM_SAE, "1");
     rekey_and_bip(&mut j);
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_transition_mode_without_sae_joins_with_psk_and_pmf() {
     // the boot word rtwnosae: WPA2-PSK on the same network, PMF still used
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both"], eapol::Policy { sae: false, pmf: true }, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae+psk", "pmf=1", "pwe=both"], eapol::Policy { sae: false, pmf: true }, PASS, PASS);
     assert!(has(&j.l, "WPA2 4-way handshake done"), "{:?}", j.l.log);
     assert_up(&mut j, AKM_PSK, "1");
     rekey_and_bip(&mut j);
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_wpa2_psk_without_pmf() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=psk", "pmf=0"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=psk", "pmf=0"], eapol::Policy::FULL, PASS, PASS);
     assert_up(&mut j, AKM_PSK, "0");
     assert!(!j.l.pmf_active());
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_anti_clogging_tokens_both_methods() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for pwe in ["pwe=hnp", "pwe=h2e"] {
-        let Some(mut j) = join(&["akm=sae", "pmf=2", pwe, "token=2"], eapol::Policy::FULL, PASS, PASS) else { return };
+        let mut j = join(&["akm=sae", "pmf=2", pwe, "token=2"], eapol::Policy::FULL, PASS, PASS);
         assert!(j.a.events.iter().any(|e| e == "TOKENOK"), "{}: hostapd's parser found our token: {:?}", pwe, j.a.events);
         assert_up(&mut j, AKM_SAE, "1");
     }
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_wrong_password_never_associates() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     for pwe in ["pwe=hnp", "pwe=h2e"] {
-        let Some(mut j) = join(&["akm=sae", "pmf=2", pwe], eapol::Policy::FULL, b"another-password", PASS) else { return };
+        let mut j = join(&["akm=sae", "pmf=2", pwe], eapol::Policy::FULL, b"another-password", PASS);
         assert!(j.a.events.iter().any(|e| e == "CONFIRMBAD"), "{}: hostapd refused our confirm: {:?}", pwe, j.a.events);
         assert!(!j.a.events.iter().any(|e| e.starts_with("SAEOK") || e.starts_with("ASSOC")), "{:?}", j.a.events);
         assert!(!j.l.connected());
@@ -691,19 +699,35 @@ fn hostapd_wrong_password_never_associates() {
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_transition_disable_makes_the_ssid_strict() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both", "td=1"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae+psk", "pmf=1", "pwe=both", "td=1"], eapol::Policy::FULL, PASS, PASS);
     assert_up(&mut j, AKM_SAE, "1");
     assert!(j.l.td, "hostapd's Transition Disable KDE taken: {:?}", j.l.log);
+    assert!(j.l.sae_strict.pinned(SSID), "the SSID is strict and pinned");
+    assert!(!j.l.psk_fallback_ok(&peer_entry(&mut j.peer).bss), "never WPA2-PSK again");
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
+fn hostapd_transition_disable_on_a_psk_link_is_not_applied() {
+    // review 1: SAE off in the driver, the link is WPA2-PSK: hostapd's TD KDE is ignored
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = join(&["akm=sae+psk", "pmf=1", "pwe=both", "td=1"], eapol::Policy { sae: false, pmf: true }, PASS, PASS);
+    assert_up(&mut j, AKM_PSK, "1");
+    assert!(!j.l.td, "{:?}", j.l.log);
+    assert!(!j.l.sae_strict.pinned(SSID));
+    assert!(has(&j.l, "Transition Disable on a WPA2-PSK link: not applied"), "{:?}", j.l.log);
+}
+
+#[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_pmksa_caching_skips_sae() {
     // after a full SAE join, a new association names the cached PMKID after open
     // authentication; hostapd's PMKSA cache takes it and runs the 4-way with that PMK
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS);
     assert_up(&mut j, AKM_SAE, "1");
     let entry = peer_entry(&mut j.peer);
     j.l.disconnect(&mut j.c, "test");
@@ -720,14 +744,15 @@ fn hostapd_pmksa_caching_skips_sae() {
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_restarted_ap_refuses_the_cached_pmkid_then_sae() {
     // the access point forgot our PMKSA (a restarted hotspot): status 53, then full SAE
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae", "pmf=2", "pwe=h2e"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae", "pmf=2", "pwe=h2e"], eapol::Policy::FULL, PASS, PASS);
     assert_up(&mut j, AKM_SAE, "1");
     j.l.disconnect(&mut j.c, "test");
     pump(&mut j.c, &mut j.l, &mut j.peer, &mut j.a, &mut j.at, &mut j.now);
-    let mut peer = Peer::start(&["akm=sae", "pmf=2", "pwe=h2e"], PASS).unwrap();
+    let mut peer = Peer::start(&["akm=sae", "pmf=2", "pwe=h2e"], PASS).expect(NEEDS_PEER);
     let entry = peer_entry(&mut peer);
     let mut a = Air::new();
     j.now += 1000;
@@ -753,19 +778,21 @@ fn hostapd_restarted_ap_refuses_the_cached_pmkid_then_sae() {
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_beacon_protection_bigtk_is_ignored() {
     // hostapd sends a BIGTK KDE to PMF stations when beacon protection is on (newer
     // phones' hotspots): the station, which does not do beacon protection, joins anyway
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both", "bprot=1"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae+psk", "pmf=1", "pwe=both", "bprot=1"], eapol::Policy::FULL, PASS, PASS);
     assert_up(&mut j, AKM_SAE, "1");
     rekey_and_bip(&mut j);
 }
 
 #[test]
+#[ignore = "live: needs the hostapd peer (HYDRA_HOSTAP_PEER; tools/wifi/hostap-interop.sh test)"]
 fn hostapd_sae_ext_key_offered_too_joins_with_akm_8() {
     // a Wi-Fi 7 era access point offering AKMs 2, 8 and 24 (SAE-EXT-KEY): AKM 8
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut j) = join(&["akm=sae+saeext+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS) else { return };
+    let mut j = join(&["akm=sae+saeext+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS);
     assert_up(&mut j, AKM_SAE, "1");
 }

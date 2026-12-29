@@ -1515,3 +1515,27 @@ fn review2_status_13_77_spoof_falls_back_only_on_a_never_strict_ssid() {
         assert!(next_join_is_sae(&mut c, &mut l, &ap, 2000));
     }
 }
+
+#[test]
+fn w29_transition_disable_on_a_psk_link_is_not_applied() {
+    // w29-w review 1: a WPA2-PSK link (here: the SAE fallback) that gets the Transition
+    // Disable KDE does not pin the SSID strict (the station could not rejoin with PSK)
+    let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
+    ap.msg3_extra = vec![0xdd, 5, 0x50, 0x6f, 0x9a, 0x20, 0x01];
+    let (mut c, mut l) = link3();
+    l.connect(&mut c, &ap.entry(), 1000).expect("connect");
+    l.on_frame(&mut c, &mgmt(0xb0, &[3, 0, 1, 0, 13, 0]), Some(-40), 1010);
+    let at = c.hw.bus.trace.len();
+    l.connect(&mut c, &ap.entry(), 2000).expect("connect");
+    l.on_frame(&mut c, &auth_resp(), Some(-40), 2010);
+    let req = mgmt_sent(&c, at).into_iter().find(|f| f[0] == 0).unwrap();
+    ap.on_assoc_req(&req);
+    l.on_frame(&mut c, &assoc_resp(), Some(-40), 2020);
+    ap.sae_akm = false;
+    ap.pmk = crypto::psk_pmk(PASS, SSID);
+    assert!(handshake3(&mut c, &mut l, &mut ap, true, 2100), "{:?}", l.log);
+    assert!(l.authorized());
+    assert!(!l.td, "{:?}", l.log);
+    assert!(!l.sae_strict.pinned(SSID) && !l.sae_strict.contains(SSID));
+    assert!(l.log.iter().any(|x| x.contains("Transition Disable on a WPA2-PSK link: not applied")), "{:?}", l.log);
+}

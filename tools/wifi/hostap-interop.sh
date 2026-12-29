@@ -1,16 +1,21 @@
 #!/bin/bash
 # Wave 29 (29-W): cross-checks the Wi-Fi driver's WPA3 code against hostapd 2.11 (BSD).
 #
-#   bash tools/wifi/hostap-interop.sh [build|vectors|test|all]   (as root in WSL)
+#   bash tools/wifi/hostap-interop.sh [build|vectors|run ARGS|test|all]   (as root in WSL)
 #
+# (no argument or `all`: build, then print the test command; the tracked vector file is
+# rewritten only by an explicit `vectors`)
 # build:   downloads hostapd-2.11.tar.gz (checked by its SHA-256) into $W (default
 #          /root/w29w, on the WSL disk), builds tools/wifi/hostap-peer/hostap_peer.c
 #          against it inside the Ubuntu 26.04 root /opt/u2604 (its gcc and libssl-dev;
 #          a private mount namespace binds $W there, nothing is left in the root).
 # vectors: writes tests/host-w29-w/vectors/hostapd-2.11.txt (40 SAE cases, half H2E, and
 #          their AKM 8 PTK/MIC lines) made by hostapd for both ends.
-# test:    prints the command that runs the live tests (cargo runs on Windows; it starts
-#          the peer through wsl.exe): HYDRA_HOSTAP_PEER="wsl -u root -- $W/hostap-peer".
+# run:     starts the peer (`run ap OPTIONS`, `run vectors N`) inside the Ubuntu root,
+#          where it was linked; a log=PATH option must be under /mnt (= $W in the root).
+# test:    prints the command that runs the live tests (cargo runs on Windows and starts
+#          the peer through wsl.exe and `run`; the tests add `ap` and the options):
+#          HYDRA_HOSTAP_PEER="wsl -u root -- bash /mnt/X/REPO/tools/wifi/hostap-interop.sh run".
 #
 # No hostapd source goes into Hydra's tree. The SSIDs and passwords are made up.
 set -euo pipefail
@@ -21,13 +26,20 @@ ROOT=/opt/u2604
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 what=${1:-all}
+# the repository as Windows sees it (for the printed cargo command), e.g. E:\os-164
+case $REPO in
+/mnt/[a-z]/*) REPO_WIN="$(echo "${REPO:5:1}" | tr a-z A-Z):${REPO:6}" ;;
+*) REPO_WIN=$REPO ;;
+esac
 
 fetch() {
 	mkdir -p "$W/src"
 	cd "$W/src"
 	[ -f $HV.tar.gz ] || curl -sSfLO https://w1.fi/releases/$HV.tar.gz
 	echo "$SHA  $HV.tar.gz" | sha256sum -c --quiet
-	[ -d $HV ] || tar xzf $HV.tar.gz
+	# (extracted fresh each time: an interrupted extract never stays)
+	rm -rf $HV
+	tar xzf $HV.tar.gz
 }
 
 build() {
@@ -78,15 +90,30 @@ vectors() {
 }
 
 run_peer() {
-	# the peer was linked inside the Ubuntu root: it runs there (a private mount namespace)
-	unshare -m bash -c "mount --make-rprivate / && mount --bind '$W' $ROOT/mnt && exec chroot $ROOT /mnt/hostap-peer $*"
+	# hostapd's debug log is written inside the root: only under /mnt (= $W), never into
+	# /opt/u2604 itself
+	local a
+	for a in "$@"; do
+		case $a in
+		log=/mnt/*) [[ $a != *..* ]] || { echo "log= must not contain .." >&2; exit 2; } ;;
+		log=*) echo "log= must be under /mnt (it lands in $W)" >&2; exit 2 ;;
+		esac
+	done
+	# the peer was linked inside the Ubuntu root: it runs there (a private mount
+	# namespace); the arguments go as positional parameters, never into the shell text
+	unshare -m bash -c 'mount --make-rprivate / && mount --bind "$1" "$2/mnt" && root=$2 && shift 2 && exec chroot "$root" /mnt/hostap-peer "$@"' run-peer "$W" "$ROOT" "$@"
+}
+
+test_cmd() {
+	echo "On Windows (Git Bash):"
+	echo "  cd '$REPO_WIN/tests/host-w29-w' && HYDRA_HOSTAP_PEER='wsl -u root -- bash $REPO/tools/wifi/hostap-interop.sh run' cargo test --offline -- --ignored --test-threads=1"
 }
 
 case $what in
 build) build ;;
 vectors) vectors ;;
 run) shift; run_peer "$@" ;;
-test) echo "cd tests/host-w29-w && HYDRA_HOSTAP_PEER='wsl -u root -- bash $REPO_WSL/tools/wifi/hostap-interop.sh run ap' cargo test --offline" ;;
-all) build; vectors ;;
+test) test_cmd ;;
+all) build; test_cmd ;;
 *) echo "usage: $0 [build|vectors|run ARGS|test|all]" >&2; exit 2 ;;
 esac
