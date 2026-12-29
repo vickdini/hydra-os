@@ -395,6 +395,12 @@ impl Ap3 {
         let rsn = e.iter().find(|x| x.0 == 48).expect("RSN element").1.clone();
         let mut full = vec![48, rsn.len() as u8];
         full.extend_from_slice(&rsn);
+        // w29-w: message 2 repeats the request's RSNXE too (12.7.6.3; hostapd checks it)
+        if let Some(x) = e.iter().find(|x| x.0 == 244) {
+            full.push(244);
+            full.push(x.1.len() as u8);
+            full.extend_from_slice(&x.1);
+        }
         self.assoc_rsn = Some(full);
     }
 
@@ -461,7 +467,7 @@ impl Ap3 {
         if self.mic(&ptk.kck, k.raw) != k.mic {
             return false;
         }
-        assert_eq!(Some(k.data.to_vec()), self.assoc_rsn, "message 2 repeats the association's RSN element");
+        assert_eq!(Some(k.data.to_vec()), self.assoc_rsn, "message 2 repeats the association's RSN element (and RSNXE)");
         self.ptk = Some(ptk);
         true
     }
@@ -1404,7 +1410,7 @@ fn review2_strict_ssids_evict_the_least_recent_unpinned_only() {
 #[test]
 fn review2_transition_disable_pins_the_ssid() {
     let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
-    ap.msg3_extra = vec![0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x01];
+    ap.msg3_extra = vec![0xdd, 5, 0x50, 0x6f, 0x9a, 0x20, 0x01];
     let (_c, l) = wpa3_up(&mut ap);
     assert!(l.td, "{:?}", l.log);
     assert!(l.sae_strict.pinned(SSID));
@@ -1413,10 +1419,12 @@ fn review2_transition_disable_pins_the_ssid() {
     let i = ctl::Info { link: "authorized", bss: l.sta.bss.as_ref(), td: l.td, ..ctl::Info::default() };
     assert!(ctl::info(&i).contains("td=1\n"));
     // the KDE's parsing: other bits only, truncated, other OUI types
-    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x02]), Some(2));
-    assert_eq!(eapol::parse_td_kde(&[0xdd, 4, 0x00, 0x0f, 0xac, 0x20]), None);
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x50, 0x6f, 0x9a, 0x20, 0x02]), Some(2));
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 4, 0x50, 0x6f, 0x9a, 0x20]), None);
     assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x21, 0x01]), None);
-    assert_eq!(eapol::parse_td_kde(&[0xdd, 9, 0x00, 0x0f, 0xac, 0x20, 0x01]), None);
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 9, 0x50, 0x6f, 0x9a, 0x20, 0x01]), None);
+    // w29-w: wave 24's selector (00-0F-AC:0x20) is no Transition Disable KDE
+    assert_eq!(eapol::parse_td_kde(&[0xdd, 5, 0x00, 0x0f, 0xac, 0x20, 0x01]), None);
     // without the KDE: no TD
     let mut ap = Ap3::new(PASS, &[ieee80211::AKM_PSK, ieee80211::AKM_SAE], 0x80, false);
     let (_c, l) = wpa3_up(&mut ap);

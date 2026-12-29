@@ -521,9 +521,12 @@ pub fn parse_rsnxe(d: &[u8]) -> Option<u8> {
     None
 }
 
-/// w24-w review 2: the Transition Disable KDE (00-0F-AC:0x20) of the plaintext key data:
-/// its first bitmap octet (bit 0 WPA3-Personal), if any.
+/// w24-w review 2: the Transition Disable KDE of the plaintext key data: its first bitmap
+/// octet (bit 0 WPA3-Personal), if any. w29-w: its selector is the Wi-Fi Alliance's
+/// 50-6F-9A:0x20 (WPA3 Specification 3.x, hostapd's `WFA_KEY_DATA_TRANSITION_DISABLE`), not
+/// 00-0F-AC:0x20 as wave 24 had it: a real access point's KDE was never seen.
 pub fn parse_td_kde(d: &[u8]) -> Option<u8> {
+    const TD_KDE: [u8; 4] = [0x50, 0x6f, 0x9a, 0x20];
     let mut i = 0;
     while i + 2 <= d.len() {
         let (id, len) = (d[i], d[i + 1] as usize);
@@ -531,7 +534,7 @@ pub fn parse_td_kde(d: &[u8]) -> Option<u8> {
             break;
         }
         let body = d.get(i + 2..i + 2 + len)?;
-        if id == 0xdd && body.len() >= 5 && body[..4] == [0x00, 0x0f, 0xac, 0x20] {
+        if id == 0xdd && body.len() >= 5 && body[..4] == TD_KDE {
             return Some(body[4]);
         }
         i += 2 + len;

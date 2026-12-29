@@ -1,0 +1,17 @@
+[package]
+name = "hydra_hosttests_w29_w"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 29-W's host unit tests: the Wi-Fi driver's WPA3-SAE, AKM 8 and PMF code against hostapd 2.11 (vectors made by hostapd for both ends; with HYDRA_HOSTAP_PEER, live joins of the driver's link against hostapd's SAE and authenticator code)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ruzstd = { version = "0.7.3", default-features = false }
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "hash2curve", "expose-field"] }

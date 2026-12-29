@@ -1255,7 +1255,14 @@ impl Link {
             if let (true, Some(ap)) = (sec.secured(), b.rsn) {
                 let pmk = if sec.is_sae() { self.sae_pmk } else { Some(p.pmk) };
                 if let Some(mut pmk) = pmk {
-                    let ie = self.sta.rsn_ie.clone().unwrap_or_else(|| eapol::rsn_ie_for(&sec, None));
+                    let mut ie = self.sta.rsn_ie.clone().unwrap_or_else(|| eapol::rsn_ie_for(&sec, None));
+                    // w29-w: message 2 repeats the RSNXE of our association request too
+                    // (IEEE 802.11-2020 12.7.6.3); hostapd drops a station whose message 2
+                    // lacks it ("RSNXE in EAPOL-Key msg 2/4 ... [NULL]", reason 2), so every
+                    // H2E join failed against a hostapd access point (Android hotspots)
+                    if let Some(x) = self.sta.rsnxe {
+                        ie.extend_from_slice(&x);
+                    }
                     let mut sp = Supplicant::new_for(&pmk, b.bssid, self.sta.me, ap, &sec, ie, now);
                     sp.ap_rsnxe = b.rsnxe; // w24-w review 1
                     sp.cached_pmkid = self.pmksa_join.map(|j| j.1); // w25-w
