@@ -501,6 +501,13 @@ that is restarting counts as
 up, so `run --via` does not tear down the tunnel its programs use (VM check R4-1: SIGUSR1,
 then `run --via to` works with the same openvpn and holder, and a program already in O gets
 its network back).
+  Review 4 (2026-12-29, same VM): apps 113/113 + 32/32 (R4-1: SIGUSR1 to the per-app
+  OpenVPN: the tunnel kept, the program already in it back on the network, a new start
+  through it works; it first showed the up script failing on the reconnect, fixed in
+  hydra-vpn-appup), switch 31/31 (also right after apps, once the harness waits for the
+  previous phase's peers), ovpn 11/11; hydra-nm `run.sh` vpn 125/125. Still flaky: "run --via
+  tb while tb is down" (the first connection through a WireGuard tunnel brought back up
+  under the same key times out after a good handshake; the next checks through tb pass).
   **Open (VM-proven, cause not found)**: `tests/vpn/vm-vpn.sh wgns` (namespaces ending,
   Tor tunnels up and down next to WireGuard tunnel ta): after a per-app Tor
   tunnel whose Tor was killed is taken down and brought up again with `hydra-vpn tunnel up`
