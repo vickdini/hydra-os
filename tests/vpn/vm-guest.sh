@@ -610,7 +610,10 @@ except PermissionError: print('noraw')\" > $W/u.out; grep -qx 1000 $W/u.out && g
     t "A's link up again: A works" bash -c "via ta curl -fsS -m 10 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
     # (no "via" until "tunnel up": it would bring the tunnel back up first)
     N=4 show bash -c "cat /run/hydra-vpn/apps/ta/daemon.pid; pgrep -af wireguard-go"
-    kill $(cat /run/hydra-vpn/apps/ta/daemon.pid) 2>/dev/null; sleep 3
+    local dpid; dpid=$(cat /run/hydra-vpn/apps/ta/daemon.pid)
+    kill $dpid 2>/dev/null; sleep 3
+    # (review 3: once the process stayed after its device went: shown when it does)
+    kill -0 $dpid 2>/dev/null && N=10 show bash -c "echo wireguard-go $dpid still there 3 s after SIGTERM; grep -E '^(State|Threads)' /proc/$dpid/status; ls /proc/$dpid/task | tr '\n' ' '; echo; tail -4 /run/hydra-vpn/apps/ta/wg.log"
     t "A's wireguard-go gone: its interface is gone" bash -c "! nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/ta/pid)/ns/net ip link show hv-ta"
     t "A's wireguard-go gone: a program started meanwhile has no network (not direct)" bash -c "! nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/ta/pid)/ns/net curl -fsS -m 6 -o /dev/null 'http://203.0.113.80:8088/ok?w29px$m' && ! nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/ta/pid)/ns/net curl -fsS -m 6 -o /dev/null $U/marks"
     t "status says A is broken" bash -c "hydra-vpn tunnel list | grep -q '^tunnel ta: .* - broken: its daemon is gone'"

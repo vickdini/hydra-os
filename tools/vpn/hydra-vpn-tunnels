@@ -80,7 +80,11 @@ tunnel_up_p() {
         tor) d=$(cat "$APPDIR/$1/tor.pid" 2>/dev/null) ;;
         *) d=$(tstate "$1" daemon.pid) ;;
     esac
-    [ -n "$d" ] && pid_is "$d" $(tunnel_daemon "$1")
+    [ -n "$d" ] && pid_is "$d" $(tunnel_daemon "$1") || return 1
+    # (review 3: a WireGuard/OpenVPN daemon whose device is gone counts as gone, also when
+    # the process stays (seen once on Hydra after a SIGTERM); root looks into the namespace)
+    case "$(tstate "$1" kind)" in tor) return 0 ;; esac
+    [ "$(id -u)" != 0 ] || in_ns "$1" ip link show "$(tstate "$1" iface)" >/dev/null 2>&1
 }
 in_ns() { local t=$1; shift; nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- "$@"; }
 
@@ -141,6 +145,8 @@ tunnel_stop() {
         pid_is "$p" $dm || continue
         kill "$p" 2>/dev/null
         for _ in $(seq 1 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+        # (one that does not end on SIGTERM)
+        kill -0 "$p" 2>/dev/null && pid_is "$p" $dm && { say "the old $(echo $dm | cut -d' ' -f1) of $t did not end; killed" >&2; kill -KILL "$p" 2>/dev/null; sleep 0.5; }
     done
     # (the programs still in it lose their network: the namespace goes with the holder once
     # they end; its links go with it)
@@ -412,7 +418,7 @@ tunnel_status() {
     for t in $(tunnel_names); do
         kind=$(tstate "$t" kind); [ -n "$kind" ] || kind=$(tunnel_def "$t" | awk '{print $1}')
         if tunnel_up_p "$t"; then st=up
-        elif [ -d "$APPDIR/$t" ]; then st="broken: $(tunnel_alive "$t" && echo "its daemon is gone" || echo "its namespace is gone"); its programs have no network (hydra-vpn tunnel up $t)"
+        elif [ -d "$APPDIR/$t" ]; then st="broken: $(tunnel_alive "$t" && echo "its daemon is gone (or its device)" || echo "its namespace is gone"); its programs have no network (hydra-vpn tunnel up $t)"
         else st=down; fi
         echo "tunnel $t: $kind $(tunnel_def "$t" | awk '{print $2}') - $st"
         if [ "$st" = up ]; then
