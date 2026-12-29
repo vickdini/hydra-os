@@ -821,7 +821,9 @@ fn forward_try(frame: &SyscallFrame, tries: u32) -> Option<i64> {
     c.tgid = crate::task::with_current_task_mut(|t| t.tgid).unwrap_or(0);
     super::fill_ctx(&mut c, true);
     // wave8 GF begin: the mount calls
-    if is_mount_call(nr) && crate::task::with_current_task_mut(|t| t.caps.effective & CAP_SYS_ADMIN != 0).unwrap_or(false) {
+    // (w29-a: over the caller's mount namespace: the capabilities of a user namespace count
+    // only in a mount namespace that user namespace, or one above it, owns)
+    if is_mount_call(nr) && crate::compat::linux::ns::caps_over(0, c.mnt_ns as u64) & CAP_SYS_ADMIN != 0 {
         c.fs_flags |= crate::ipc::protocol::LX_FS_MNTADMIN;
     }
     let x = match host {

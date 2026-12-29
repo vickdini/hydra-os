@@ -533,6 +533,8 @@ pub mod glue {
         for (k, v) in inits.iter().take(LX_INFO_NS).enumerate() {
             i.ns_inits[k] = *v;
         }
+        // w29-a: the thread's capability sets (`/proc/<pid>/status` Cap* lines)
+        i.caps = crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(tid), |t| [t.caps.effective, t.caps.permitted, t.caps.bound]).unwrap_or([0; 3]);
         i.ns_ids_n = tg.len().min(LX_INFO_NS + 1) as u64;
         for k in 0..i.ns_ids_n as usize {
             i.ns_tgids[k] = tg[k];

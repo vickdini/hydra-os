@@ -340,6 +340,7 @@ pub fn after_clone(child: u64, flags: u64) {
     // (the child starts with the parent's namespaces: the plan is made from those;
     // wave16 GS: its new PID namespace was made before it could run, by `on_spawn`)
     let mut plan = plan_new(&parent, flags & !CLONE_NEWPID, false);
+    note_owners(&plan, user.as_ref().or(parent.user.as_ref())); // w29-a
     if let Some(u) = user.clone() {
         plan.insert(0, NsChange::User(Some(u)));
     }
@@ -513,6 +514,7 @@ pub fn sys_unshare(flags: u64) -> i64 {
     let old_mnt = mine.mnt;
     let old_net = mine.net; // wave13 GFX
     let mut plan = plan_new(&mine, ns_flags, true);
+    note_owners(&plan, user.as_ref().or(mine.user.as_ref())); // w29-a
     if let Some(u) = user.clone() {
         plan.insert(0, NsChange::User(Some(u)));
     }
@@ -591,6 +593,110 @@ fn map_down(ns: &UserNs, id: u32, gid: bool) -> Option<u32> {
     let offset = above.checked_sub(map.outer)?;
     (offset < map.count).then(|| map.inner + offset)
 }
+
+// w29-a begin: execve inside a user namespace, and the owners of the other namespaces
+/// Maps ID `inner` of user namespace `ns` up to the system (through every namespace above
+/// it); `None` if a level does not map it.
+fn map_up(ns: &UserNs, inner: u32, gid: bool) -> Option<u32> {
+    let map = (if gid { &ns.gid_map } else { &ns.uid_map }).lock().as_ref().copied()?;
+    let offset = inner.checked_sub(map.inner)?;
+    if offset >= map.count {
+        return None;
+    }
+    let outer = map.outer + offset;
+    match &ns.parent {
+        Some(p) => map_up(p, outer, gid),
+        None => Some(outer),
+    }
+}
+
+/// What `execve` needs to know about the caller's user namespace (capabilities(7): the
+/// rules for root are those of the namespace's uid 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecUserNs {
+    /// The caller is in a user namespace below the initial one.
+    pub inside: bool,
+    /// The system uid that is uid 0 of that namespace (`Some(0)` in the initial one;
+    /// `None`: uid 0 is not mapped there, nobody is root).
+    pub root: Option<u32>,
+}
+
+/// [`ExecUserNs`] of the calling process.
+pub fn exec_user_ns() -> ExecUserNs {
+    match current_ns().user {
+        Some(u) => ExecUserNs { inside: true, root: map_up(&u, 0, false) },
+        None => ExecUserNs { inside: false, root: Some(0) },
+    }
+}
+
+/// Whether system user (`gid == false`) or group ID `id` has a mapping in the calling
+/// process's user namespace (always in the initial one). A set-user/group-ID program whose
+/// owner is not mapped there runs without the change (Linux's `bprm_fill_uid`).
+pub fn id_mapped_current(id: u32, gid: bool) -> bool {
+    match current_ns().user {
+        Some(ns) => map_down(&ns, id, gid).is_some(),
+        None => true,
+    }
+}
+
+/// The user namespace that owns each mount, UTS, IPC and cgroup namespace made inside a
+/// user namespace (absent: the initial user namespace owns it). Weak: a record does not
+/// keep a user namespace alive (nor its count against `max_user_namespaces`); one whose
+/// owner is gone has no member left that could use it.
+static NS_OWNER: Mutex<alloc::collections::BTreeMap<u64, alloc::sync::Weak<UserNs>>> = Mutex::new(alloc::collections::BTreeMap::new());
+
+/// Records `owner` as the owner of the new mount, UTS, IPC and cgroup namespaces in `plan`,
+/// for [`caps_over`].
+fn note_owners(plan: &[NsChange], owner: Option<&Arc<UserNs>>) {
+    let Some(owner) = owner else { return };
+    let mut t = NS_OWNER.lock();
+    if t.len() >= 256 {
+        t.retain(|_, w| w.strong_count() > 0);
+    }
+    for c in plan {
+        if let NsChange::Id(NsKind::Mnt | NsKind::Uts | NsKind::Ipc | NsKind::Cgroup, id) = c {
+            if *id != 0 {
+                t.insert(*id, Arc::downgrade(owner));
+            }
+        }
+    }
+}
+
+/// Whether the user namespace `owner` of a namespace is `me` or lies above it.
+fn owns(owner: Arc<UserNs>, me: &UserNs) -> bool {
+    let mut cur = Some(owner);
+    while let Some(u) = cur {
+        if u.id == me.id {
+            return true;
+        }
+        cur = u.parent.clone();
+    }
+    false
+}
+
+/// The effective capabilities task `tid` (0: the caller) holds over namespace `id` (a mount,
+/// UTS, IPC or cgroup namespace; 0: the initial one): all of them for capabilities of the
+/// initial user namespace; for capabilities valid inside a user namespace only, all of
+/// them when that user namespace, or one above it, owns `id` (Linux's
+/// `ns_capable(ns->user_ns, ...)`), else none.
+pub fn caps_over(tid: u64, id: u64) -> u64 {
+    let read = |t: &mut crate::task::Task| (t.caps.effective, t.caps.in_userns, t.tgid);
+    let got = if tid == 0 { crate::task::with_current_task_mut(read) } else { crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(tid), read) };
+    let Some((effective, in_userns, pid)) = got else { return 0 };
+    if !in_userns {
+        return effective;
+    }
+    if id == 0 {
+        return 0;
+    }
+    let Some(me) = ns_of(pid).and_then(|n| n.user) else { return 0 };
+    let owner = NS_OWNER.lock().get(&id).and_then(|w| w.upgrade());
+    match owner {
+        Some(o) if owns(o.clone(), &me) => effective,
+        _ => 0,
+    }
+}
+// w29-a end
 
 /// A system user (`gid == false`) or group ID as the calling process's user namespace sees
 /// it: unmapped IDs read as 65534.

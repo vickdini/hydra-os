@@ -289,6 +289,8 @@ pub fn proc_pid_file_text(rest: &str) -> Option<alloc::vec::Vec<u8>> {
                 .flatten()
                 .map_or((0, 0, 0), |mm| mm.lock().memory_usage());
             let kib = |pages: u64| pages * 4;
+            // w29-a: the thread's capability sets (effective, permitted, bounding)
+            let caps = crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(tid), |t| [t.caps.effective, t.caps.permitted, t.caps.bound]).unwrap_or([0; 3]);
             let mem = alloc::format!(
                 "VmPeak:	{} kB
 VmSize:	{} kB
@@ -297,8 +299,13 @@ VmRSS:	{} kB
 RssAnon:	{} kB
 RssFile:	{} kB
 VmSwap:	0 kB
+CapInh:	0000000000000000
+CapPrm:	{:016x}
+CapEff:	{:016x}
+CapBnd:	{:016x}
+CapAmb:	0000000000000000
 ",
-                vm / 1024, vm / 1024, kib(anon + file), kib(anon + file), kib(anon), kib(file)
+                vm / 1024, vm / 1024, kib(anon + file), kib(anon + file), kib(anon), kib(file), caps[1], caps[0], caps[2]
             );
             Some(
                 alloc::format!(

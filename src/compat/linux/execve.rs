@@ -300,12 +300,27 @@ fn level_with(ino: u64, abs_path: &str, follow: bool, mnt_flags: u32, gen: u64) 
         return Err(EACCES);
     }
     let traced = super::ptrace::is_traced(super::proc::current_ids().0);
-    if nosuid || traced || crate::task::with_current_task_mut(|t| t.seccomp.no_new_privs || t.caps.in_userns).unwrap_or(false) {
-        // no_new_privs, or a user namespace (the owner, root, is not mapped in it):
+    let nnp = crate::task::with_current_task_mut(|t| t.seccomp.no_new_privs).unwrap_or(false);
+    if nosuid || traced || nnp {
         // set-user/group-ID bits are ignored
         set_uid = None;
         set_gid = None;
-        file_caps = None;
+        // w29-a: with no_new_privs, file capabilities are weighed at the commit: the program
+        // keeps only what the process held before (Linux's cap_bprm_creds_from_file)
+        if nosuid || traced {
+            file_caps = None;
+        }
+    }
+    // w29-a: in a user namespace a set-ID bit counts only when the file's owner (group) is
+    // mapped there (Linux's bprm_fill_uid: a set-user-ID-root program run where root is not
+    // mapped keeps the caller's ids). File capabilities (a v2 or root-id-0 v3 attribute: the
+    // initial namespace's root owns every namespace) are honoured, as capabilities of the
+    // caller's namespace.
+    if set_uid.is_some_and(|u| !super::ns::id_mapped_current(u, false)) {
+        set_uid = None;
+    }
+    if set_gid.is_some_and(|g| !super::ns::id_mapped_current(g, true)) {
+        set_gid = None;
     }
     Ok(Level { source, set_uid, set_gid, file_caps, caps_secure, ino })
 }
@@ -684,6 +699,10 @@ fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
     // Linux's: the effective ids changed or permitted capabilities were gained)
     let before = crate::task::with_current_task_mut(|t| (t.euid, t.egid, t.caps.permitted)).unwrap_or((0, 0, 0));
     // wave10 G8-1 end
+    // w29-a: who is root where the program runs (its user namespace's uid 0), and
+    // no_new_privs (read before the scheduler lock below)
+    let userns = super::ns::exec_user_ns();
+    let nnp = crate::task::with_current_task_mut(|t| t.seccomp.no_new_privs).unwrap_or(false);
     // ---- Point of no return ----
     // Robust mutexes the old image holds are released as at exit (Linux's
     // futex_exec_release), while it is still mapped
@@ -747,17 +766,29 @@ fn commit(frame: &mut SyscallFrame, fpu: *mut FpuState, r: Ready) -> i64 {
                 }
             }
             let (uid, euid) = (t.uid, t.euid);
-            t.caps.on_exec(uid, euid);
+            let old_permitted = t.caps.permitted;
+            // w29-a: root is the namespace's uid 0 (the 28-V finding: a user namespace's root
+            // lost its capabilities across execve, the system's uid 0 was asked)
+            t.caps.on_exec_as(uid, euid, userns.root);
+            if userns.inside {
+                t.caps.in_userns = true;
+            }
             // File capabilities: permitted = the file's permitted set (every capability is
             // in the bounding set); effective = all of them if the file's effective bit is
             // set. Root already holds everything.
             if let Some((fp, fe)) = file_caps {
-                if euid != 0 {
+                if userns.root != Some(euid) {
                     t.caps.permitted |= fp & crate::task::tcb::Caps::FULL & t.caps.bound; // wave13 GFX: the bound
                     if fe {
                         t.caps.effective = t.caps.permitted;
                     }
                 }
+            }
+            // w29-a: no_new_privs: no capability the process did not hold before the exec
+            // (Linux intersects the new permitted set with the old one)
+            if nnp && t.caps.permitted & !old_permitted != 0 {
+                t.caps.permitted &= old_permitted;
+                t.caps.effective &= t.caps.permitted;
             }
             t.clear_child_tid = 0;
             t.robust_list = 0;

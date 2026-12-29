@@ -571,3 +571,44 @@ fn uts_names_through_proc_sys_kernel() {
     run(770);
     assert_eq!(uts_names().0, "a".repeat(63), "the parent's namespace keeps its name");
 }
+
+// w29-a: capabilities of a user namespace hold over the namespaces it owns only
+#[test]
+fn user_namespace_capabilities_reach_only_owned_namespaces() {
+    use crate::compat::linux::extra::{uts_names, uts_write};
+    let _g = setup();
+    // A user namespace made together with a UTS namespace owns it
+    user_proc(780, 1000);
+    assert_eq!(sys_unshare(CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNS), 0);
+    let n = ns_of(780);
+    assert_eq!(caps_over(0, n.uts) & CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+    assert_eq!(caps_over(0, n.mnt) & CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+    assert_eq!(caps_over(780, n.uts) & CAP_SYS_ADMIN, CAP_SYS_ADMIN, "by thread id too");
+    assert_eq!(uts_write(false, b"inside\n", 0), 7);
+    assert_eq!(uts_names().0, "inside");
+    // ... and one made later, from inside it
+    user_proc(781, 1000);
+    assert_eq!(sys_unshare(CLONE_NEWUSER), 0);
+    assert_eq!(caps_over(0, 0), 0, "nothing over the initial namespaces");
+    assert_eq!(uts_write(false, b"leak\n", 0), EPERM, "the initial UTS namespace is not its");
+    assert_ne!(uts_names().0, "leak");
+    assert_eq!(sys_unshare(CLONE_NEWUTS), 0);
+    assert_eq!(caps_over(0, ns_of(781).uts) & CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+    // A namespace made outside (by root), then a user namespace: not owned
+    user_proc(782, 0);
+    assert_eq!(sys_unshare(CLONE_NEWUTS), 0);
+    let outer = ns_of(782).uts;
+    assert_eq!(caps_over(0, outer), (1 << 41) - 1, "root of the system holds everything everywhere");
+    assert_eq!(sys_unshare(CLONE_NEWUSER), 0);
+    assert_eq!(caps_over(0, outer), 0, "root's own UTS namespace is outside its new user namespace");
+    assert_eq!(uts_write(false, b"leak\n", 0), EPERM);
+    // A nested user namespace: nothing over what its parent owns (the owner must be the
+    // caller's user namespace or lie below it)
+    user_proc(783, 1000);
+    assert_eq!(sys_unshare(CLONE_NEWUSER | CLONE_NEWUTS), 0);
+    let parent_uts = ns_of(783).uts;
+    assert_eq!(sys_unshare(CLONE_NEWUSER), 0);
+    assert_eq!(caps_over(0, parent_uts), 0, "a child user namespace has no capabilities over its parent's namespaces");
+    assert_eq!(sys_unshare(CLONE_NEWUTS), 0);
+    assert_eq!(caps_over(0, ns_of(783).uts) & CAP_SYS_ADMIN, CAP_SYS_ADMIN);
+}

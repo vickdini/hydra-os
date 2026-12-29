@@ -15,6 +15,9 @@ pub struct Caps {
     pub effective: u64,
     /// Capabilities held only inside a user namespace.
     pub in_userns: bool,
+    /// w29-a: the permitted and bounding sets (`/proc/<pid>/status` Cap* lines).
+    pub permitted: u64,
+    pub bound: u64,
 }
 
 impl Caps {
@@ -63,7 +66,7 @@ impl Task {
             egid: uid,
             suid: uid,
             sgid: uid,
-            caps: Caps { effective: if uid == 0 { ALL_CAPS } else { 0 }, in_userns: false },
+            caps: Caps { effective: if uid == 0 { ALL_CAPS } else { 0 }, in_userns: false, permitted: if uid == 0 { ALL_CAPS } else { 0 }, bound: ALL_CAPS },
             fds: Arc::new(crate::sync::YieldLock::new(FdTable::new())),
             mm: None,
             exe: String::from("/usr/bin/test-program"),
@@ -181,6 +184,14 @@ impl Scheduler {
 }
 
 impl SchedulerGuard {
+    /// w29-a: thread `id` (the current task or one of [`add_process`]'s).
+    pub fn with_task_mut<R>(&mut self, id: TaskId, f: impl FnOnce(&mut Task) -> R) -> Option<R> {
+        let mine = CURRENT.with_borrow(|c| c.as_ref().is_some_and(|t| t.id == id));
+        if mine {
+            return CURRENT.with_borrow_mut(|c| c.as_mut().map(f));
+        }
+        OTHERS.with_borrow_mut(|o| o.iter_mut().find(|t| t.id == id).map(f))
+    }
     pub fn with_process<R>(&mut self, tgid: u64, f: impl FnOnce(&Task) -> R) -> Option<R> {
         let mine = CURRENT.with_borrow(|c| c.as_ref().is_some_and(|t| t.tgid == tgid));
         if mine {

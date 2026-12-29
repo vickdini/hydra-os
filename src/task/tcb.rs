@@ -667,8 +667,17 @@ impl Caps {
     /// * `uid` - Real user ID after execve.
     /// * `euid` - Effective user ID after execve.
     pub fn on_exec(&mut self, uid: u32, euid: u32) {
-        self.permitted = if uid == 0 || euid == 0 { Self::FULL & self.bound } else { 0 };
-        self.effective = if euid == 0 { self.permitted } else { 0 };
+        self.on_exec_as(uid, euid, Some(0));
+    }
+
+    /// w29-a: [`Caps::on_exec`] with `root` the system uid that is root where the process
+    /// runs: uid 0 of its user namespace (`Some(0)` in the initial one; `None`: uid 0 is not
+    /// mapped there). capabilities(7): a real or effective uid of root gives the bounding
+    /// set as the permitted set, an effective one also the effective set.
+    pub fn on_exec_as(&mut self, uid: u32, euid: u32, root: Option<u32>) {
+        let is_root = |u: u32| root == Some(u);
+        self.permitted = if is_root(uid) || is_root(euid) { Self::FULL & self.bound } else { 0 };
+        self.effective = if is_root(euid) { self.permitted } else { 0 };
         self.keep = false;
     }
 }

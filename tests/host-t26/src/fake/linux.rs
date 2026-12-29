@@ -375,6 +375,10 @@ pub mod ns {
         let Some((who, file)) = rest.split_once('/') else { return false };
         (who == "self" || who.bytes().all(|b| b.is_ascii_digit())) && (matches!(file, "uid_map" | "gid_map" | "setgroups") || file.starts_with("ns/"))
     }
+    /// w29-a: no user namespaces here: the effective set, unless it is a namespace's.
+    pub fn caps_over(_tid: u64, _id: u64) -> u64 {
+        crate::task::with_current_task_mut(|t| if t.caps.in_userns { 0 } else { t.caps.effective }).unwrap_or(0)
+    }
     pub fn max_user_namespaces_text() -> String {
         String::from("15000\n")
     }

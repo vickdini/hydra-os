@@ -2895,6 +2895,12 @@ pub struct LxTaskInfo {
     /// The same for the thread (`NSpid`).
     pub ns_tids: [u64; LX_INFO_NS + 1],
     // wave16 GS end
+    // w29-a begin
+    /// The thread's capability sets (`CapEff`, `CapPrm`, `CapBnd`: effective, permitted,
+    /// bounding; inheritable and ambient are always empty). Capabilities valid only inside
+    /// the thread's user namespace are shown as they are, as Linux does.
+    pub caps: [u64; 3],
+    // w29-a end
 }
 
 /// What [`LX_INFO_SYS`] tells about the system.

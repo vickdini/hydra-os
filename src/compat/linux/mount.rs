@@ -813,10 +813,12 @@ fn mount_at(t: &MountNs, path: &str, ino: u64, mnt: usize) -> Option<usize> {
 /// Whether the caller may change its mount namespace (`CAP_SYS_ADMIN`, in its user
 /// namespace), and the namespace.
 fn admin_ns() -> Result<Arc<Mutex<MountNs>>, i64> {
-    if !crate::task::with_current_task_mut(|t| t.caps.effective & CAP_SYS_ADMIN != 0).unwrap_or(false) {
+    let id = current_ns_id();
+    // w29-a: in the user namespace that owns the mount namespace (or one above it): the
+    // capabilities of a user namespace made after the mount namespace reach nothing in it
+    if super::ns::caps_over(0, id) & CAP_SYS_ADMIN == 0 {
         return Err(EPERM);
     }
-    let id = current_ns_id();
     // The initial namespace's layout is fixed
     if id == 0 {
         return Err(EPERM);
@@ -831,7 +833,8 @@ fn fuse_mount(source: u64, target: u64, fstype: u64, flags: u64, data: u64) -> O
     if !super::fuse::is_fuse_type(&fs) || flags & (MS_REMOUNT | MS_BIND | MS_MOVE) != 0 {
         return None;
     }
-    if !crate::task::with_current_task_mut(|t| t.caps.effective & CAP_SYS_ADMIN != 0).unwrap_or(false) {
+    // w29-a: over the caller's mount namespace (the initial one: real capabilities only)
+    if super::ns::caps_over(0, current_ns_id()) & CAP_SYS_ADMIN == 0 {
         return Some(EPERM);
     }
     let (tpath, tino, tmnt) = match locate(target, true) {
@@ -1201,7 +1204,7 @@ fn mount_core(ns: &Arc<Mutex<MountNs>>, src: Option<(i64, Vec<u8>)>, target: (St
 /// `umount2(2)`.
 fn umount2(target: u64, flags: u64) -> i64 {
     // A FUSE mount of the initial namespace (fusermount3 -u)
-    if current_ns_id() == 0 && crate::task::with_current_task_mut(|t| t.caps.effective & CAP_SYS_ADMIN != 0).unwrap_or(false) {
+    if current_ns_id() == 0 && super::ns::caps_over(0, 0) & CAP_SYS_ADMIN != 0 {
         if let Ok((_, ino, _)) = locate(target, flags & UMOUNT_NOFOLLOW == 0) {
             if super::fuse::is_fuse(ino) && super::fuse::ns0_remove(ino) {
                 return 0;
