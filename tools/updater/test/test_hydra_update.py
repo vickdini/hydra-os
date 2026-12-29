@@ -295,5 +295,24 @@ class Notices(unittest.TestCase):
         self.assertEqual([t for _, t, _ in hu.notices(st, None, {})], ["Hydra kernel update replaced"])
 
 
+class LogClock(unittest.TestCase):
+    def test_one_clock_local_with_offset(self):
+        # w29-n: every log line in local time with its UTC offset (syslog-like)
+        import re
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            old = hu.LOG
+            hu.LOG = os.path.join(t, "x.log")
+            try:
+                hu.log("one", echo=False)
+                hu.log("two", echo=False)
+                lines = open(hu.LOG).read().splitlines()
+            finally:
+                hu.LOG = old
+        self.assertEqual(len(lines), 2)
+        for l in lines:
+            self.assertRegex(l, r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d[+-]\d{4} ")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

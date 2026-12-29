@@ -270,3 +270,46 @@ pub fn alarm_off() -> bool {
     cmos_read(0x0C) & 0x20 != 0
 }
 // w27-a end
+
+// w29-n begin: the battery clock kept in UTC
+/// Writes the wall-clock time `secs` (UTC) into the battery clock, in the clock's own format
+/// (BCD or binary, 12- or 24-hour, status B), with updates held (SET) while it is written.
+fn write_utc(secs: u64) {
+    use super::acpi_s5::{civil_from_unix, rtc_encode, rtc_hour_encode};
+    let (y, mo, d, h, mi, s, wd) = civil_from_unix(secs);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let b = cmos_read(0x0B);
+        let (bcd, h24) = (b & 0x04 == 0, b & 0x02 != 0);
+        let had_century = cmos_read(0x32) != 0;
+        cmos_write(0x0B, b | 0x80);
+        cmos_write(0x00, rtc_encode(s, bcd));
+        cmos_write(0x02, rtc_encode(mi, bcd));
+        cmos_write(0x04, rtc_hour_encode(h, bcd, h24));
+        cmos_write(0x06, rtc_encode(wd, bcd));
+        cmos_write(0x07, rtc_encode(d, bcd));
+        cmos_write(0x08, rtc_encode(mo, bcd));
+        cmos_write(0x09, rtc_encode((y % 100) as u8, bcd));
+        if had_century {
+            cmos_write(0x32, rtc_encode((y / 100) as u8, bcd));
+        }
+        cmos_write(0x0B, b & !0x80);
+    });
+}
+
+/// The wall clock set from Linux (`settimeofday`, `clock_settime`, an `adjtimex` step: NTP,
+/// `date -s`): [`set_now`], then the battery clock written in UTC when it is more than 2 s
+/// off, as Linux systems keep it (chrony's `rtcsync`, `hwclock --systohc`). A battery clock
+/// in local time (another system's or the firmware set-up's habit) makes every boot start
+/// off by the zone's offset until NTP answers; once written it is right from the next boot.
+pub fn set_now_from_linux(secs: u64, nanos: u32) {
+    set_now(secs, nanos);
+    let rtc = cmos_seconds();
+    if super::acpi_s5::rtc_needs_write(rtc, secs) {
+        static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 3 {
+            crate::kprintln!("[rtc] the battery clock was {} s {} the time set: written in UTC", rtc.abs_diff(secs), if rtc > secs { "ahead of" } else { "behind" });
+        }
+        write_utc(secs);
+    }
+}
+// w29-n end
