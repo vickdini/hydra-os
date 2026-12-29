@@ -50,7 +50,16 @@ tunnel_alive() {
     local p ns; p=$(tstate "$1" pid); ns=$(tstate "$1" ns)
     [ -n "$p" ] && [ -n "$ns" ] && [ "$(readlink "/proc/$p/ns/net" 2>/dev/null)" = "$ns" ]
 }
-tunnel_up_p() { tunnel_alive "$1" && [ -e "$APPDIR/$1/ready" ]; }
+# Up: the namespace, and its daemon (wireguard-go, openvpn, tor) still running
+tunnel_up_p() {
+    tunnel_alive "$1" && [ -e "$APPDIR/$1/ready" ] || return 1
+    local d
+    case "$(tstate "$1" kind)" in
+        tor) d=$(cat "$APPDIR/$1/tor.pid" 2>/dev/null) ;;
+        *) d=$(tstate "$1" daemon.pid) ;;
+    esac
+    [ -n "$d" ] && kill -0 "$d" 2>/dev/null
+}
 in_ns() { local t=$1; shift; nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- "$@"; }
 
 # Marks and Tor's user for the all-programs policy: the per-app tunnels' packets may leave
@@ -69,7 +78,8 @@ app_policy_args() {
 # The namespace: a holder process (setsid, no descriptors of ours), lo up
 ns_make() {
     local t=$1 p ns
-    setsid unshare --net -- "$HOLD" "$t" </dev/null >/dev/null 2>&1 9>&- &
+    mkdir -p "$APPDIR/$t"
+    setsid unshare --net -- "$HOLD" "$t" </dev/null >"$APPDIR/$t/hold.err" 2>&1 9>&- &
     p=$!
     for _ in $(seq 1 50); do
         ns=$(readlink "/proc/$p/ns/net" 2>/dev/null)
@@ -143,10 +153,15 @@ tunnel_start_wg() {
     done < "$conf"
     ns_make "$t" || { say "the tunnel's network namespace could not be made"; return 1; }
     tsetstate "$t" "$dev" iface
-    WG_PROCESS_FOREGROUND=0 wireguard-go "$dev" 9>&- >/dev/null 2>&1 || { say "wireguard-go did not start"; return 1; }
+    # (it starts itself again in the background; no WG_PROCESS_FOREGROUND in its environment:
+    # a "0" there comes before the "1" it adds for the second start, which Go then ignores)
+    env -u WG_PROCESS_FOREGROUND wireguard-go "$dev" 9>&- >/dev/null 2>&1 || { say "wireguard-go did not start"; return 1; }
     for _ in $(seq 1 30); do [ -S "/var/run/wireguard/$dev.sock" ] && break; sleep 0.1; done
-    tsetstate "$t" "$(pgrep -nx wireguard-go)" daemon.pid
-    wg setconf "$dev" "$rt" || { say "wg setconf failed"; return 1; }
+    tsetstate "$t" "$(pgrep -fx "wireguard-go $dev" | tail -1)" daemon.pid
+    # (a time limit: wg waits for wireguard-go's answer)
+    local ok=0
+    for _ in 1 2 3; do timeout 15 wg setconf "$dev" "$rt" && { ok=1; break; }; sleep 1; done
+    [ $ok = 1 ] || { say "wg setconf failed"; return 1; }
     wg set "$dev" fwmark "$APP_MARK" || return 1
     ip link set "$dev" netns "$(tstate "$t" pid)" || { say "$dev could not be moved into the tunnel's namespace"; return 1; }
     for a in "${addrs[@]}"; do
@@ -157,7 +172,10 @@ tunnel_start_wg() {
     in_ns "$t" ip link set "$dev" mtu "$mtu" up || return 1
     for a in "${routes[@]}"; do
         [[ $a == *:* ]] && continue
-        case $a in 0.0.0.0/0) in_ns "$t" ip route add default dev "$dev" ;; *) in_ns "$t" ip route add "$a" dev "$dev" 2>/dev/null ;; esac
+        case $a in
+            0.0.0.0/0) in_ns "$t" ip route replace default dev "$dev" || { say "the default route of $dev could not be set"; return 1; } ;;
+            *) in_ns "$t" ip route replace "$a" dev "$dev" || { say "the route $a of $dev could not be set"; return 1; } ;;
+        esac
     done
     ns_resolv "$t" "${dns[@]}"
     tsetstate "$t" "$cname" config
@@ -192,9 +210,10 @@ tunnel_start_openvpn() {
     log=$APPDIR/$t/openvpn.log
     : > "$log"
     if ! openvpn --config "$rt" --dev "$dev" --dev-type tun --daemon "hydra-vpn-app-$t" --writepid "$APPDIR/$t/daemon.pid" --log "$log" \
-        --disable-dco --dns-updown disable --ifconfig-noexec --route-noexec --mark "$APP_MARK" \
+        --disable-dco --dns-updown disable --ifconfig-noexec --route-noexec --mark "$((APP_MARK))" \
         --script-security 2 --setenv HYDRA_APP_TUNNEL "$t" --setenv HYDRA_APP_PID "$(tstate "$t" pid)" --up "$APPUP" --up-restart 9>&-; then
-        say "openvpn did not start (log: $log)"; return 1
+        tail -6 "$log" | sed 's/^/hydra-vpn: openvpn: /'
+        say "openvpn did not start"; return 1
     fi
     local ok=0
     for _ in $(seq 1 60); do
@@ -225,7 +244,9 @@ tunnel_start_tor() {
     in_ns "$t" ip addr add "10.201.$n.2/30" dev eth0 && in_ns "$t" ip link set eth0 up || return 1
     # every TCP connection of the namespace to this Tor's TransPort (lx-net)
     in_ns "$t" "$VPNCTL" nsredir "$ip:$TRANS_PORT" || { say "the redirection to Tor could not be set (hydra-vpnctl nsredir)"; return 1; }
-    d=/var/lib/hydra-vpn/tor-$t
+    # (not under /var/lib/hydra-vpn: that is root's only, Tor runs as its user)
+    d=/var/lib/hydra-vpn-tor/$t
+    install -d -m 755 /var/lib/hydra-vpn-tor
     install -d -o debian-tor -g debian-tor -m 700 "$d"
     install -d -o debian-tor -g debian-tor -m 750 "$APPDIR/$t/tor"
     {
@@ -251,7 +272,10 @@ tunnel_start_tor() {
     tsetstate "$t" "$cc" country
     # (the all-programs policy lets this Tor's relay connections out: Tor's mark)
     apply_policy || say "WARNING: the all-programs policy could not be updated"
-    tor -f "$APPDIR/$t/torrc" >/dev/null 2>&1 9>&- || { say "tor did not start (/var/log/tor/hydra-tor-$t.log)"; return 1; }
+    if ! tor -f "$APPDIR/$t/torrc" > "$APPDIR/$t/tor.out" 2>&1 9>&-; then
+        tail -4 "$APPDIR/$t/tor.out" | sed "s/^/hydra-vpn: tor $t: /"
+        say "tor did not start (/var/log/tor/hydra-tor-$t.log)"; return 1
+    fi
     for _ in $(seq 1 30); do [ -s "$APPDIR/$t/tor/tor.pid" ] && break; sleep 0.2; done
     cp "$APPDIR/$t/tor/tor.pid" "$APPDIR/$t/tor.pid" 2>/dev/null
     [ -n "${HYDRA_VPN_TOR_NOWAIT:-}" ] && return 0
@@ -285,6 +309,7 @@ tunnel_up() {
     esac
     rc=$?
     if [ $rc != 0 ]; then
+        [ -s "$APPDIR/$t/hold.err" ] && sed 's/^/hydra-vpn: holder: /' "$APPDIR/$t/hold.err"
         tunnel_stop "$t"
         FAIL_RC=$rc die "tunnel $t did not come up (its programs get no network)"
     fi
@@ -351,11 +376,11 @@ tunnel_status() {
     for t in $(tunnel_names); do
         kind=$(tstate "$t" kind); [ -n "$kind" ] || kind=$(tunnel_def "$t" | awk '{print $1}')
         if tunnel_up_p "$t"; then st=up
-        elif [ -d "$APPDIR/$t" ]; then st="broken (hydra-vpn tunnel up $t)"
+        elif [ -d "$APPDIR/$t" ]; then st="broken: $(tunnel_alive "$t" && echo "its daemon is gone" || echo "its namespace is gone"); its programs have no network (hydra-vpn tunnel up $t)"
         else st=down; fi
         echo "tunnel $t: $kind $(tunnel_def "$t" | awk '{print $2}') - $st"
         if [ "$st" = up ]; then
-            read -r rx tx < <(in_ns "$t" cat "/sys/class/net/$([ "$kind" = tor ] && echo eth0 || tstate "$t" iface)/statistics/rx_bytes" "/sys/class/net/$([ "$kind" = tor ] && echo eth0 || tstate "$t" iface)/statistics/tx_bytes" 2>/dev/null | tr '\n' ' ')
+            read -r rx tx < <(in_ns "$t" ip -s link show dev "$([ "$kind" = tor ] && echo eth0 || tstate "$t" iface)" 2>/dev/null | awk '/RX:/{getline; r=$1} /TX:/{getline; x=$1} END{print r, x}')
             echo "  interface: $(tstate "$t" iface)${rx:+ (received $rx bytes, sent $tx)}  DNS: $(grep -m2 '^nameserver' "$APPDIR/$t/resolv.conf" 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
             tunnel_procs "$t" | sed 's/^/  program: /'
         fi
@@ -424,11 +449,12 @@ cmd_enter() {
     gid=$(id -g "$uid" 2>/dev/null) || die "no user $uid"
     if ! tunnel_up_p "$t"; then
         take_lock
-        tunnel_up_p "$t" || ( tunnel_up "$t" ) || exit $?
+        # (hydra-vpn's lines on stderr: stdout is the program's)
+        tunnel_up_p "$t" || ( tunnel_up "$t" ) >&2 || exit $?
         apply_policy >/dev/null 2>&1
         flock -u 9; exec 9>&-
     fi
-    say "running $1 through tunnel $t$([ "$uid" != 0 ] && echo " as $(id -un "$uid")")"
+    [ -n "${HYDRA_VPN_QUIET:-}" ] || say "running $1 through tunnel $t$([ "$uid" != 0 ] && echo " as $(id -un "$uid")")" >&2
     exec 9>&-
     exec nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- unshare --mount -- \
         "$APPEXEC" "$APPDIR/$t/resolv.conf" "$uid" "$gid" "$t" "${envs[@]}" -- "$@"

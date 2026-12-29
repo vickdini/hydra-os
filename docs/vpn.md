@@ -247,7 +247,7 @@ How each kind is built (`tools/vpn/hydra-vpn-tunnels`, state in `/run/hydra-vpn/
 | holder | `hydra-vpn-hold NAME` (`unshare --net` + `sleep`; Hydra's first mount namespace takes no `/run/netns` mounts, so the namespace is named by `/proc/PID/ns/net`; its `net:[N]` is kept and checked before each use) | `lo` up |
 | `wg` | `wireguard-go hv-NAME`, `wg setconf` (the kept config without wg-quick's keys), `wg set fwmark APP_MARK`; its UDP socket stays here | `hv-NAME` moved in: address, MTU, a route per `AllowedIPs` (`0.0.0.0/0`: default) |
 | `openvpn` | `openvpn --dev hv-NAME --ifconfig-noexec --route-noexec --mark APP_MARK --up hydra-vpn-appup --up-restart` | the up script moves `hv-NAME` in: address, MTU, default route; pushed DNS (again after each reconnect) |
-| `tor` | veth `hvt-NAME` 10.201.N.1/30; a Tor of its own (user `debian-tor`, `TransPort`/`DNSPort`/`SocksPort` on 10.201.N.1, control port 9160+N, data in `/var/lib/hydra-vpn/tor-NAME`, own exit country) | `eth0` 10.201.N.2/30, no default route; `hydra-vpnctl nsredir 10.201.N.1:9040`: lx-net makes every TCP connection of the namespace to Tor's `TransPort` (`lx-net/src/appns.rs`, `tun::tor_target`), DNS to 10.201.N.1 |
+| `tor` | veth `hvt-NAME` 10.201.N.1/30; a Tor of its own (user `debian-tor`, `TransPort`/`DNSPort`/`SocksPort` on 10.201.N.1, control port 9160+N, data in `/var/lib/hydra-vpn-tor/NAME`, own exit country) | `eth0` 10.201.N.2/30, no default route; `hydra-vpnctl nsredir 10.201.N.1:9040`: lx-net makes every TCP connection of the namespace to Tor's `TransPort` (`lx-net/src/appns.rs`, `tun::tor_target`), DNS to 10.201.N.1 |
 
 - **Several tunnels at once**: one namespace, interface, daemon (and Tor) each; their names
   and /30s do not collide (up to 64 Tor tunnels).
@@ -375,9 +375,51 @@ hydra-vpn) and `nmcore_test.c`.
 - Not tested in a VM: Firefox itself in Tor mode (the prefs are written; checked on the NUC).
 - Wave 29 (per-app): host `tests/host-w29-p` (the redirection table, original destinations by
   client, the ioctl argument, the kill switch with `APP_MARK`/`TOR_MARK`); hydra-nm
-  `tests/hydra-nm/vpn.sh`; VM `tests/vpn/vm-vpn.sh apps` (see the results below).
+  `tests/hydra-nm/vpn.sh`; VM `tests/vpn/vm-vpn.sh apps`.
+  Results 2026-12-29 (KVM VM, QEMU user network, two WireGuard peers + an OpenVPN server in
+  WSL namespaces, the real Tor network through the VM's NAT): host-w29-p 5/5; hydra-nm
+  `tests/hydra-nm/run.sh` all pass (vpn.sh 75); VM apps 72/72 in the guest and 32/32 on the
+  host side. The host side reads a QEMU `filter-dump` capture of the VM's card
+  (`hydra_run.py --pcap`) and tcpdump captures of the peers' decrypted interfaces for random
+  per-run markers in HTTP paths and DNS names: the programs in A, B and O are each seen only
+  inside their own tunnel and never in cleartext on the card; the direct program is only on
+  the card; A's tries while A's link was down, and its DNS, are nowhere; B's resolver never
+  saw A's names; UDP to the LAN resolver's address from A went into A. In the guest:
+  per-tunnel counters grow only for the tunnel used, 2 MB intact through each, DNS per tunnel
+  (three different answers for three names), no IPv6 route out of a tunnel, grandchildren in
+  the tunnel's namespace, a program run for uid 1000 is uid 1000 without raw sockets, the
+  all-programs kill switch (blocked after a dead OpenVPN) refuses unbound programs while A
+  and O still work, A's link down / A's wireguard-go killed leave A's programs without any
+  network while B and the direct path work, status shows "broken: its daemon is gone",
+  `tunnel up` and `run --via` of a down tunnel bring it back, the per-app menu entries
+  (`apps add/remove`), a Tor tunnel (stub plumbing: SO_ORIGINAL_DST, getpeername, DNSPort,
+  no UDP, unbound programs not redirected; stopped Tor = connection refused; then the real
+  Tor network: IsTor true for the program in the tunnel and false for an unbound one at the
+  same time, an .onion site answered), and no holder left after `tunnel remove`.
 
 ## NUC test (over SSH)
+
+Per-app tunnels (wave 29): after `nuc-stage-bin.sh` (lx-net, hydra-nm, hydra-vpnctl) and
+`nuc-install-vpn.sh` (ends NUC-VPN-INSTALL-OK):
+
+```
+ssh NUC sudo hydra-vpn tunnel add t1 tor any       # "hydra-vpn: tunnel t1: tor any (it comes up ...)"
+ssh NUC sudo hydra-vpn tunnel up t1                # "hydra-vpn: tunnel t1 is up (tor any); ..."; dmesg:
+                                                   # "[lx-net] namespace N: TCP redirected to 10.201.0.1:9040"
+ssh NUC hydra-vpn run --via t1 -- curl -s https://check.torproject.org/api/ip   # "IsTor":true
+ssh NUC curl -s https://check.torproject.org/api/ip                              # "IsTor":false
+ssh NUC hydra-vpn status                           # "tunnel t1: tor any - up", its programs
+ssh NUC sudo hydra-vpn tunnel remove t1            # no hydra-vpn-hold-t1 process left
+```
+
+At the screen (a person needed): "Run through VPN..." in the menu (and Dolphin's context
+menu) shows the tunnel chooser and starts the program; Network Privacy → Per-app tunnels
+lists tunnels and bound programs; `hydra-vpn apps add firefox.desktop t1 --user` makes the
+menu's Firefox open through t1 (check.torproject.org says "Congratulations" there while a
+Firefox started as `firefox --new-instance -P other` outside says not); KDE System Settings →
+Connections → "+" shows WireGuard and OpenVPN, importing the user's own provider file there
+starts it (`hydra-vpn status` shows it). Provider files and keys stay on the NUC, never in the
+repository.
 
 ```
 tools/vpn/nuc-install-vpn.sh -k KEY HOST      # ends NUC-VPN-INSTALL-OK

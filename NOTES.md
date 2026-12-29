@@ -1698,3 +1698,29 @@ Shared-file changes (small):
     is kept while a containerd lives.
   - killwait: wait4-dfl/any-dfl in normal runs and in `hold` (24 cases); rebuilt
     `killwait.elf`.
+
+## w29-p
+Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "KDE network settings").
+- lx-net (shared with nobody this wave): new `src/appns.rs` (per-namespace TCP redirection
+  table, original destinations keyed by client address+port); `tun.rs` private ioctls
+  `HYDRA_TUNSETNSREDIR` 0x400854F2 / `HYDRA_TUNGETNSREDIR` 0x800854F3, `tor_target` for
+  namespaces != 0, `note_orig/orig_dst/peer_of` take the client address, `mark_for` gives
+  Tor's user `TOR_MARK` whenever the policy lists that mark; `inet.rs` three call sites;
+  `main.rs` `LX_NOTE_NETNS` also clears the redirection. No net-server change, no new IPC
+  message numbers (protocol.rs untouched).
+- `userland/hydra-vpn/hydra-vpnctl.c`: `nsredir IP:PORT|off|show` (rebuild esp/bin/hydra-vpnctl.elf).
+- tools/vpn: `hydra-vpn-tunnels` (sourced by hydra-vpn), `hydra-vpn-hold`, `-exec`, `-appup`,
+  `-run` (+ `.desktop`, Dolphin service menu); `hydra-vpn` tunnel/run/enter/apps and
+  `APP_MARK` 0x48594150 in every policy; switch "Per-app tunnels"; install-vpn.sh installs
+  them, extends the polkit rule (enter/tunnel without password) and unpacks
+  network-manager-openvpn's import plugin only.
+- tools/hydra_run.py: `--pcap FILE` (QEMU filter-dump of the user-network card).
+- hydra-nm (shared with 29-W, Wi-Fi parts untouched): new `userland/hydra-nm/nmvpn.h`
+  (included from nmcore.h), all edits in `/* w29-p */` blocks. Shared functions touched (small
+  hooks): nmcore.h keyfile_parse/keyfile_write/nmc_wipe/struct nmconn; hydra-nm.c ifaces_of,
+  primary_act, conn_type_name, conn_available_on, props_active, props_of, InterfacesRemoved
+  (struct announced), append_settings, struct sin/sin_wipe, parse_settings, apply_settings,
+  act_end, refresh, main loop/options, handle_manager ActivateConnection, op_decided
+  (ACTIVATE/DEACTIVATE/DELETE/CLEAR). Makefile: nmvpn.h in the hydra-nm.elf dependencies.
+- Tests: host crate `tests/host-w29-p`; `tests/hydra-nm/vpn.sh` (+ nmcore_test t_w29p_vpn;
+  run.sh checks the shipped build has no --vpn-tool); VM `tests/vpn/vm-vpn.sh apps`.

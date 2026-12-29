@@ -2,4 +2,4 @@
 # hydra-vpn-hold NAME (w29-p; docs/vpn.md): keeps a per-app tunnel's network namespace (it
 # lives while a process is in it); hydra-vpn names the namespace by this process's
 # /proc/PID/ns/net and ends it with "hydra-vpn tunnel down NAME".
-exec -a "hydra-vpn-hold-$1" sleep infinity
+exec -a "hydra-vpn-hold-$1" sleep 2147483647

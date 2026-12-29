@@ -170,7 +170,7 @@ apps_check() { # the captures after the boot: which marker was seen where
     chk "tunnel B's program is in tunnel B" $D/peer/capb.pcap "w29pb$m" yes
     chk "tunnel B's DNS name went through tunnel B" $D/peer/capb.pcap "w29qb$m" yes
     chk "the OpenVPN tunnel's program is in it" $D/peer/capo.pcap "w29po$m" yes
-    for k in a qa b qb o; do
+    for k in a b o; do
         chk "no cleartext of tunnel $k's program on the card" $card "w29p$k$m" no
     done
     chk "no cleartext of tunnel A's DNS name on the card" $card "w29qa$m" no
@@ -187,6 +187,8 @@ apps_check() { # the captures after the boot: which marker was seen where
         chk "the Tor tunnel's program never in cleartext ($(basename $f))" $f "w29pt$m" no
     done
     chk "the DNS stub of B never asked A's name" $D/peer/dnsb.log "w29qa$m" no
+    chk "A's UDP to the LAN resolver's address went into tunnel A" $D/peer/capa.pcap "w29qz$m" yes
+    chk "A's UDP to the LAN resolver's address never on the card" $card "w29qz$m" no
 }
 ovpn_server_up() {
     peer_www
