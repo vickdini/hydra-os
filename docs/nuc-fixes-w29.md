@@ -96,6 +96,41 @@ recorded nothing per boot). The new records answer it next time (below).
   cancel after a recorded failed boot (verdict kept), the arming boot's late record skipped by
   boot ID, also when the next boot's start time is before the arming).
 
+### The trial's sign of life needs the network (review 3)
+
+What decided "up" before (checked in the code):
+- **Kernel** (`src/arch/trial.rs`): on a trial boot the chipset watchdog is armed and fed
+  while the supervisor's core services are healthy; the trial must make
+  `/run/hydra/trial-ok` appear within `trialwait` (600 s by default), or the feeder stops
+  (reason "trial not up"), the chipset resets the machine and the firmware starts
+  BootOrder's good kernel (BootNext was used up). The kernel only looks at the file; once it
+  appears, `up=1` in `/run/hydra/watchdog` and the feeding goes on as on a normal boot.
+- **Userland** (`hydra-remote-start`'s `trial_watch`, every 2 s): `trial-ok` as soon as sshd
+  runs and listens on port 22 (a local listening socket: no packet needs to cross the
+  network), or `sddm-greeter` or `plasmashell` runs. No network check at all.
+- **Promotion**: `hydra-trial promote` is never automatic; but `hydra-update`'s boot step
+  (`trial_wait_and_promote`) promotes a staged kernel once `trial-ok` exists and `up=1`, after
+  PROMOTE_SETTLE (120 s by default) more seconds of `feeding=yes`.
+
+So a kernel with a dead network card that reached the desktop was promoted after some 2
+minutes, and SSH was lost for good (only a person at the machine could recover it).
+
+Now `trial_watch` writes `trial-ok` only when one of those runs **and** the network is
+proven (`net_proof`): an established inbound TCP connection to port 22 (`/proc/net/tcp`,
+state 01, local port 0016: someone reached the machine), or the default gateway (from
+`/proc/net/route`) answers one ping (`ping -c 1 -W 2`: frames went out and came back in).
+Until then it logs `trial boot: <what> is up, but the network is not proven yet ...` and
+records `trial up locally (<what>), network not proven yet boot=<ID>` in the history; the
+`trial up` line names the proof (`trial up (sshd, the default gateway 10.0.2.2 answered)`).
+Without proof within `trialwait`, the kernel stops feeding as for any trial that did not
+come up: the watchdog resets the machine into the good kernel and nothing is promoted (the
+updater logs "did not come up"). `hydra-trial status` then says `did NOT come up: ... was up
+locally (desktop) but its network was never proven`. A machine with no network at all can
+drop the requirement: `echo off > /etc/hydra/remote/trial-net-proof`.
+Tests: test_hydra_trial.py (`NetProof`: a listening socket alone is no proof, an inbound ssh
+connection is, an outbound one is not, the gateway's answer, no default route, turned off;
+the status of a trial up locally without proof). 20 cases in all.
+
 ## 2. e1000 after S3: hardening (a526e3ae)
 
 The coordinator's direction: boot 009's dead receive path is the known pre-wave-28 bug;
@@ -126,7 +161,7 @@ its comment now names that function:
 | `reset_blocked` (new) | `e1000_check_reset_block_ich8lan` | FWSM.RSPCIPHY asked every 10 ms for up to 300 ms (it was one read) |
 | `toggle_lanphypc` | `e1000_toggle_lanphypc_pch_lpt` | the same (counter 50 ms, toggle, LPCD up to 100 ms, 30 ms) |
 | `phy_id` | `e1000_get_phy_id` | aligned: two tries, the revision masked for the validity check |
-| `pch_phy_reachable` + `lanphypc_cycle` | `e1000_init_phy_workarounds_pchlan` | rewritten as `phy_make_reachable_locked` (shared with the resume): the SMBus switch is now tried with management firmware too (only the old pchlan skipped it), the whole sequence under one semaphore hold, SMBus unforced once the PHY answers (without firmware); `lanphypc_cycle` removed |
+| `pch_phy_reachable` + `lanphypc_cycle` | `e1000_init_phy_workarounds_pchlan` | rewritten as `phy_make_reachable_locked` (shared with the resume; the logic in `src/pchseq.rs`, host-tested): the SMBus switch is now tried with management firmware too (only the old pchlan skipped it), the whole sequence under one semaphore hold, SMBus unforced once the PHY answers (without firmware); `lanphypc_cycle` removed. **Review 3, a deliberate difference:** the shared code resets the PHY right after this sequence, which also brings a MAC left forced to SMBus back to PCIe; Hydra's first start does no PHY reset, so with management firmware a PHY that answered only through SMBus left the MAC on SMBus (no data path: SSH lost). Now a PHY that answers through SMBus is asked again with the MAC unforced (no answer: on to the LANPHYPC toggle), the MAC is unforced before the probe after the toggle and on the blocked return; a PHY that answers at once is unchanged |
 | RCTL.SBP off on PCH | (behaviour, no function) | comment reworded |
 | `pch_hw_bits` | `e1000_initialize_hw_bits_ich8lan` | the same, bit by bit |
 | `kmrn` | `e1000_read/write_kmrn_reg_locked` | the same (offset, REN, at least 2 us) |
@@ -139,9 +174,12 @@ its comment now names that function:
   reset are not done (20 ms wait as there).
 - `e1000_sw_lcd_config_ich8lan` (the PHY's extended configuration, SMBus address and LEDs
   loaded from the NVM after every PHY reset when FEXTNVM.SW_CONFIG is set) is not ported: it
-  needs the NVM flash (BAR1 on Lynx Point), which the driver is not given. So (review 2)
-  `phy_reset` does not reset the PHY when SW_CONFIG is set (log: `no PHY reset
-  (FEXTNVM.SW_CONFIG: ...)`); the PHY keeps its settings. The first start does no PHY reset
+  needs the NVM flash (BAR1 on Lynx Point), which the driver is not given. So `phy_reset`
+  does not reset the PHY when SW_CONFIG is set **and** EXTCNF_SIZE's extended-configuration
+  length is not 0 (review 3: with a length of 0 the shared code loads nothing, so the reset is
+  done); log: `no PHY reset (FEXTNVM.SW_CONFIG with an NVM extended configuration ...)`. The
+  PHY keeps its settings then. The wake's log line starts with both values
+  (`resume (PCH): FEXTNVM 0x... EXTCNF_SIZE 0x...; ...`). The first start does no PHY reset
   either (the shared code resets it in `e1000_init_phy_workarounds_pchlan`).
 - `phy_accessible_locked`: no comparison with an ID read earlier, no slow MDIO mode (pre-Lynx
   Point only), no PHY retry-mechanism switch.
@@ -162,7 +200,7 @@ sequence`) does:
    PHY reset (`phy_reset`, below) and 50 ms.
 2. The PHY made reachable (`phy_make_reachable_locked`). If it still does not answer, the
    rest is skipped (review 2: the shared code returns there too, without the PHY reset).
-3. `phy_reset`: unless SW_CONFIG is set (above) or resets are blocked: CTRL.PHY_RST under the
+3. `phy_reset`: unless SW_CONFIG with an extended configuration (above) or resets are blocked: CTRL.PHY_RST under the
    semaphore, then `e1000_get_cfg_done_ich8lan` (10 ms, LAN_INIT_DONE awaited up to 150 ms
    and cleared, PHYRA cleared) and `e1000_post_phy_reset_ich8lan` for Lynx Point (10 ms, the
    host wake-up bit cleared, BM_PORT_GEN_CFG).

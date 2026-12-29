@@ -15,8 +15,10 @@
 //! - until the supervisor's first sweep: for at most [`BOOT_LIMIT_S`] seconds of boot;
 //! - then: the supervisor sweeps (once a second) and no core service has been dead, faulted,
 //!   restarting or deaf to its heartbeats for [`CORE_BAD_MS`] in a row;
-//! - on a trial boot, until `/run/hydra/trial-ok` (made by root when sshd or the login
-//!   screen is up, `hydra-remote-start`) appears: for at most `trialwait` seconds.
+//! - on a trial boot, until `/run/hydra/trial-ok` (made by root when sshd, the login screen
+//!   or the desktop is up and, w29-n review 3, the network is proven: an inbound ssh
+//!   connection or the default gateway answering; `hydra-remote-start`) appears: for at most
+//!   `trialwait` seconds.
 //!
 //! When it stops feeding, the chipset resets the machine within the watchdog's time. A
 //! hang with interrupts off everywhere stops the feeder too. A machine without the TCO
@@ -611,7 +613,7 @@ mod hw {
             let now = crate::arch::pit::uptime_ms();
             if c.trial && !UP.load(Ordering::Relaxed) && !c.test_noup && trial_ok() {
                 UP.store(true, Ordering::Relaxed);
-                crate::kprintln!("[trial] the trial boot is up (sshd or the login screen) after {} s", now / 1000);
+                crate::kprintln!("[trial] the trial boot is up (trial-ok: sshd, the login screen or the desktop, and the network) after {} s", now / 1000);
                 STATUS_DIRTY.store(true, Ordering::Release);
             }
             if now.saturating_sub(last_look) >= 30_000 {

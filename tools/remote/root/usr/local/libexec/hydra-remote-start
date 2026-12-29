@@ -4,15 +4,47 @@
 # restarted. Safe to run any number of times.
 #   - the SSH server, when remote access was enabled (add-lab-key: /etc/hydra/remote/enabled);
 #   - on a trial boot (hydra-trial), the sign of life the kernel waits for:
-#     /run/hydra/trial-ok once sshd answers or the login screen runs.
-[ "$(id -u)" = 0 ] || exit 0
+#     /run/hydra/trial-ok once sshd answers, the login screen or the desktop runs, AND the
+#     network is proven to work (w29-n review 3, see net_proof: a kernel with a dead network
+#     card must not count as up, or the updater promotes it and SSH is lost for good).
+# (HYDRA_REMOTE_START_LIB=1: only the functions, for tools/remote/test/test_hydra_trial.py)
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 CONF=/etc/hydra/remote/sshd_config
-LOG=/var/log/hydra-remote.log
-mkdir -p /run/hydra
-# The kernel writes its files here (following links): root-only, always
-chown root:root /run/hydra; chmod 755 /run/hydra
+LOG=${HYDRA_REMOTE_LOG:-/var/log/hydra-remote.log}
+PROC=${HYDRA_PROC:-/proc}
+NETPROOF_CONF=${HYDRA_NETPROOF_CONF:-/etc/hydra/remote/trial-net-proof}
 say() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+
+# w29-n review 3: the network works, for a trial boot's sign of life: an inbound TCP
+# connection to sshd established (someone reached this machine), or the default gateway
+# answers a ping (frames went out and came back in through the network card). Prints which.
+# /etc/hydra/remote/trial-net-proof saying "off" turns the requirement off (a machine with
+# no network at all: then a trial counts as up without it, as before wave 29).
+net_proof() {
+    if [ "$(cat "$NETPROOF_CONF" 2>/dev/null)" = off ]; then
+        echo "network proof off"
+        return 0
+    fi
+    if awk 'NR > 1 && $4 == "01" && $2 ~ /:0016$/ { f = 1 } END { exit !f }' "$PROC/net/tcp" "$PROC/net/tcp6" 2>/dev/null; then
+        echo "an inbound ssh connection"
+        return 0
+    fi
+    gw=$(default_gateway)
+    [ -n "$gw" ] || return 1
+    if ${HYDRA_PING:-ping} -c 1 -W 2 "$gw" >/dev/null 2>&1; then
+        echo "the default gateway $gw answered"
+        return 0
+    fi
+    return 1
+}
+
+# The default route's gateway from /proc/net/route (host-order hex words) as A.B.C.D
+default_gateway() {
+    awk 'function h(s,  i, v) { v = 0; s = toupper(s); for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789ABCDEF", substr(s, i, 1)) - 1; return v }
+        NR > 1 && $2 == "00000000" && $3 != "00000000" {
+            g = $3; printf "%d.%d.%d.%d\n", h(substr(g, 7, 2)), h(substr(g, 5, 2)), h(substr(g, 3, 2)), h(substr(g, 1, 2)); exit
+        }' "$PROC/net/route" 2>/dev/null
+}
 
 # The trial boot's watcher: once per boot, in the background
 trial_watch() {
@@ -35,6 +67,20 @@ trial_watch() {
             if [ -z "$why" ] && pgrep "^sddm-greeter" >/dev/null 2>&1; then why="login screen"; fi
             # w28-u: or the desktop (SDDM's autologin starts no greeter)
             if [ -z "$why" ] && pgrep -x plasmashell >/dev/null 2>&1; then why="desktop"; fi
+            # w29-n review 3: and the network proven (asked at every look while it is not)
+            if [ -n "$why" ]; then
+                if net=$(net_proof); then
+                    why="$why, $net"
+                else
+                    if [ -z "${waited:-}" ]; then
+                        waited=1
+                        say "trial boot: $why is up, but the network is not proven yet (no inbound ssh connection, the default gateway does not answer): waiting"
+                        mkdir -p /var/lib/hydra-trial
+                        printf '%s trial up locally (%s), network not proven yet boot=%s\n' "$(date -u '+%F %T')" "$why" "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" >> /var/lib/hydra-trial/history
+                    fi
+                    why=""
+                fi
+            fi
             if [ -n "$why" ]; then
                 echo "$why" > /run/hydra/trial-ok
                 say "trial boot up ($why)"
@@ -94,6 +140,11 @@ note_boot() {
     timeout 10 /usr/local/sbin/hydra-trial note-boot </dev/null >/dev/null 2>&1
 }
 
+[ "${HYDRA_REMOTE_START_LIB:-}" = 1 ] && return 0
+[ "$(id -u)" = 0 ] || exit 0
+mkdir -p /run/hydra
+# The kernel writes its files here (following links): root-only, always
+chown root:root /run/hydra; chmod 755 /run/hydra
 start_sshd
 note_boot
 trial_watch

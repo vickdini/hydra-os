@@ -1735,3 +1735,8 @@ Wave 29 group N (docs/nuc-fixes-w29.md): NUC follow-ups. Shared files changed:
   (the NVM's LCD configuration is not ported); host-t30/host-t32 stubs for the rtc changes.
   hydra-trial: the arming lines carry the boot ID (the arming boot's late record is skipped by
   it), a cancel after a recorded boot keeps the verdict, last-boot written after the record.
+- Review 3: e1000 `src/pchseq.rs` (the PHY-reachable sequence as plain logic, host-tested in
+  tests/host-w29-n): never leaves the MAC forced to SMBus; PHY reset skipped only with
+  SW_CONFIG and a non-zero EXTCNF_SIZE. hydra-remote-start: a trial's `trial-ok` needs the
+  network proven (inbound ssh connection or the default gateway's ping answer;
+  `/etc/hydra/remote/trial-net-proof` = off drops it); src/arch/trial.rs: comment and log text only.

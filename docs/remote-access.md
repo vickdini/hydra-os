@@ -139,8 +139,11 @@ Why it falls back:
 - **A trial boot arms the chipset watchdog.** It is fed only while the system is healthy
   (below).
 - **Until it is up, it is fed only for `trialwait` seconds (600).** "Up" means root made
-  `/run/hydra/trial-ok`. `hydra-remote-start` writes that file when sshd listens on port 22
-  or the SDDM greeter runs.
+  `/run/hydra/trial-ok`. `hydra-remote-start` writes that file when sshd listens on port 22,
+  the SDDM greeter or the desktop runs, and (w29-n) the network is proven: an inbound ssh
+  connection, or the default gateway answers a ping (`echo off >
+  /etc/hydra/remote/trial-net-proof` drops that part on a machine without network). See
+  docs/nuc-fixes-w29.md section 1.
 - **Without a watchdog** (or if it fails to reset), a trial that is not up restarts itself.
 
 Variables written: only `Boot####` (the "Hydra trial" and "Hydra previous" entries, made

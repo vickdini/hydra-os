@@ -48,6 +48,7 @@ use hydra_rt::protocol::POWER_PHASE_SUSPENDING; // w28-f
 hydra_rt::entry!(main);
 
 mod rxwatch; // w28-f
+mod pchseq; // w29-n review 3
 
 const REG_CTRL: usize = 0x0000;
 const REG_STATUS: usize = 0x0008;
@@ -242,6 +243,9 @@ const E1000_KABGTXD_BGSQLBIAS: u32 = 0x0005_0000;
 const E1000_CTRL_GIO_MASTER_DISABLE: u32 = 0x0000_0004;
 const E1000_STATUS_GIO_MASTER_ENABLE: u32 = 0x0008_0000;
 const E1000_STATUS_PHYRA: u32 = 0x0000_0400;
+const E1000_EXTCNF_SIZE: usize = 0x00F08;
+const E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK: u32 = 0x00FF_0000;
+const E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_SHIFT: u32 = 16;
 const E1000_STATUS_SPEED_100: u32 = 0x0000_0040;
 const E1000_STATUS_FD: u32 = 0x0000_0001;
 const PHY_REVISION_MASK: u32 = 0xFFFF_FFF0;
@@ -574,32 +578,11 @@ impl Nic {
     }
 
     /// The MAC-PHY interconnect may be in SMBus mode: e1000_init_phy_workarounds_pchlan for
-    /// Lynx Point and later. The PHY asked; if it does not answer, the MAC forced to SMBus
-    /// and 50 ms (for the MAC's retries), asked again; then, unless PHY resets are blocked, a
-    /// LANPHYPC toggle, asked again, the MAC out of SMBus (the toggle takes the PHY out of
-    /// it), asked again. The caller holds the semaphore. Returns the PHY ID (none: not
+    /// Lynx Point and later, as [`pchseq::make_reachable`] (review 3: never left with the MAC
+    /// forced to SMBus). The caller holds the semaphore. Returns the PHY ID (none: not
     /// reachable) and how, for the log.
     fn phy_make_reachable_locked(&self) -> (Option<u32>, &'static str) {
-        if let Some(id) = self.phy_accessible_locked() {
-            return (Some(id), "answers");
-        }
-        self.write(REG_CTRL_EXT, self.read(REG_CTRL_EXT) | CTRL_EXT_FORCE_SMBUS);
-        sys::sleep_ms(50);
-        if let Some(id) = self.phy_accessible_locked() {
-            return (Some(id), "answers after the SMBus switch");
-        }
-        if self.reset_blocked() {
-            return (None, "does not answer, and the management firmware blocks the LANPHYPC toggle");
-        }
-        self.toggle_lanphypc();
-        if let Some(id) = self.phy_accessible_locked() {
-            return (Some(id), "answers after a LANPHYPC toggle");
-        }
-        self.write(REG_CTRL_EXT, self.read(REG_CTRL_EXT) & !CTRL_EXT_FORCE_SMBUS);
-        if let Some(id) = self.phy_accessible_locked() {
-            return (Some(id), "answers after a LANPHYPC toggle (MAC out of SMBus)");
-        }
-        (None, "does not answer after a LANPHYPC toggle")
+        pchseq::make_reachable(&mut NicBus(self))
     }
     // wave11 GH end
 
@@ -645,7 +628,8 @@ impl Nic {
             self.read(REG_STATUS);
             sys::sleep_ms(10);
         }
-        let mut ctrl = self.read(REG_CTRL) | CTRL_RST;
+        // (review 3: GIO_MASTER_DISABLE not carried into the CTRL written back)
+        let mut ctrl = (self.read(REG_CTRL) & !E1000_CTRL_GIO_MASTER_DISABLE) | CTRL_RST;
         if self.model == Model::Pch {
             // The semaphore is released by the reset itself
             self.acquire_swflag();
@@ -728,7 +712,7 @@ impl Nic {
         let sbp = if self.model == Model::Pch { 0 } else { RCTL_SBP };
         self.write(REG_RCTL, RCTL_EN | sbp | RCTL_UPE | RCTL_MPE | RCTL_BAM | RCTL_SECRC);
 
-        let ctrl = self.read(REG_CTRL) & !CTRL_RST;
+        let ctrl = self.read(REG_CTRL) & !(CTRL_RST | E1000_CTRL_GIO_MASTER_DISABLE);
         let ctrl = if self.model == Model::I82540 {
             ctrl | CTRL_SLU | CTRL_ASDE | CTRL_FD | CTRL_SPEED_1000 | CTRL_FRCSPD | CTRL_FRCDPX
         } else {
@@ -1020,10 +1004,10 @@ impl Nic {
             println!("[e1000-driver] I218 at 1 Gb/s: K1 workaround applied (K1 config {:#x})", k1);
         } else {
             let mut f6 = fextnvm6 & !FEXTNVM6_REQ_PLL_CLK;
-            let rev = self.phy_id().map(|id| id & 0xF);
             let full100 = status & E1000_STATUS_SPEED_100 != 0 && status & E1000_STATUS_FD != 0;
-            // w29-n review 2: the in-band timeout part of the shared code
-            if up && !full100 && rev.is_some_and(|r| r <= 5) && self.acquire_swflag() {
+            // w29-n review 2: the in-band timeout part of the shared code (review 3: the PHY's
+            // revision asked only when it matters)
+            if up && !full100 && self.phy_id().is_some_and(|id| id & 0xF <= 5) && self.acquire_swflag() {
                 if let Some(v) = self.hv_phy(I217_INBAND_CTRL, None) {
                     let mut v = v & !I217_INBAND_CTRL_LINK_STAT_TX_TIMEOUT_MASK;
                     if status & E1000_STATUS_SPEED_100 != 0 {
@@ -1228,7 +1212,8 @@ impl Nic {
         let hx = |v: Option<u16>| v.map_or(alloc::string::String::from("?"), |v| format!("{:#x}", v));
         let fwsm = self.read(REG_FWSM);
         let fw = fwsm & FWSM_FW_VALID != 0;
-        let mut s = alloc::string::String::new();
+        // (review 3: the values that decide the PHY reset, for the NUC's log)
+        let mut s = format!("FEXTNVM {:#x} EXTCNF_SIZE {:#x}; ", self.read(E1000_FEXTNVM), self.read(E1000_EXTCNF_SIZE));
         // 1. ULP off
         if ULP_SKIP_IDS.contains(&self.dev_id) {
             s.push_str("ULP: not on this device");
@@ -1314,14 +1299,15 @@ impl Nic {
     /// 150 ms for LAN_INIT_DONE, which is then cleared, and the PHY-reset-asserted bit
     /// cleared) and the Lynx Point part of e1000_post_phy_reset_ich8lan (10 ms, the host
     /// wake-up bit cleared; the OEM bits follow after the set-up, [`Nic::pch_oem_bits`]).
-    /// Review 2: not when the PHY's configuration is software's (FEXTNVM.SW_CONFIG): the
-    /// shared code then loads the PHY's extended configuration from the NVM after every
-    /// reset (e1000_sw_lcd_config_ich8lan, the SMBus address and LEDs too), which needs the
-    /// NVM flash (BAR1) this driver does not have; the PHY keeps its settings instead.
-    /// What happened, for the log.
+    /// Review 2/3: not when the PHY's configuration is software's (FEXTNVM.SW_CONFIG) AND
+    /// the NVM has an extended configuration for it (EXTCNF_SIZE's length not 0): the shared
+    /// code then loads it after every reset (e1000_sw_lcd_config_ich8lan, the SMBus address
+    /// and LEDs too), which needs the NVM flash (BAR1) this driver does not have; the PHY
+    /// keeps its settings instead. With a length of 0 the shared code loads nothing either,
+    /// and the reset is done. What happened, for the log.
     fn phy_reset(&self) -> &'static str {
-        if self.read(E1000_FEXTNVM) & E1000_FEXTNVM_SW_CONFIG_ICH8M != 0 {
-            return "no PHY reset (FEXTNVM.SW_CONFIG: the NVM's PHY configuration could not be loaded again)";
+        if self.lcd_config_needed() {
+            return "no PHY reset (FEXTNVM.SW_CONFIG with an NVM extended configuration: it could not be loaded again)";
         }
         if self.reset_blocked() {
             return "no PHY reset (blocked)";
@@ -1354,6 +1340,13 @@ impl Nic {
             self.release_swflag();
         }
         if done { "PHY reset" } else { "PHY reset (no LAN_INIT_DONE)" }
+    }
+
+    /// w29-n review 3: e1000_sw_lcd_config_ich8lan would load something after a PHY reset:
+    /// FEXTNVM.SW_CONFIG set and EXTCNF_SIZE's extended-configuration length not 0.
+    fn lcd_config_needed(&self) -> bool {
+        self.read(E1000_FEXTNVM) & E1000_FEXTNVM_SW_CONFIG_ICH8M != 0
+            && (self.read(E1000_EXTCNF_SIZE) & E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK) >> E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_SHIFT != 0
     }
 
     /// After the set-up: e1000_oem_bits_config_ich8lan for D0: the PHY's gigabit-disable and
@@ -1422,6 +1415,28 @@ impl Nic {
 ///
 /// # Returns
 /// Formatted reply [`Message`].
+/// w29-n review 3: the adapter as [`pchseq::PhyBus`] (the caller holds the PHY semaphore).
+struct NicBus<'a>(&'a Nic);
+
+impl pchseq::PhyBus for NicBus<'_> {
+    fn accessible(&mut self) -> Option<u32> {
+        self.0.phy_accessible_locked()
+    }
+    fn force_smbus(&mut self, on: bool) {
+        let v = self.0.read(REG_CTRL_EXT);
+        self.0.write(REG_CTRL_EXT, if on { v | CTRL_EXT_FORCE_SMBUS } else { v & !CTRL_EXT_FORCE_SMBUS });
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        sys::sleep_ms(ms);
+    }
+    fn reset_blocked(&mut self) -> bool {
+        self.0.reset_blocked()
+    }
+    fn toggle_lanphypc(&mut self) {
+        self.0.toggle_lanphypc();
+    }
+}
+
 fn reply(args: [u64; 4]) -> Message {
     Message::new(MSG_NET_REPLY as u64, args)
 }

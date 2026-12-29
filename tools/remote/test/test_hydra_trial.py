@@ -5,6 +5,7 @@ tools/remote/root/usr/local/sbin/hydra-trial), run on histories like the NUC's.
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 SCRIPT = os.path.join(ROOT, "tools", "remote", "root", "usr", "local", "sbin", "hydra-trial")
+REMOTE_START = os.path.join(ROOT, "tools", "remote", "root", "usr", "local", "libexec", "hydra-remote-start")
 
 
 def code():
@@ -165,8 +167,84 @@ class LastTrial(unittest.TestCase):
               + "2026-12-29 08:03:20 trial up (sshd) x boot=%s\n" % B2)
         self.assertIn("REACHED", judge(h3, cur=B2))
 
+    def test_trial_up_locally_without_network_proof(self):
+        # review 3: sshd (or the desktop) ran but the network was never proven: not up, and
+        # the status says why
+        h = (ARM1
+             + "2026-12-29 08:01:05 reboot into the trial (Boot0003)\n"
+             + "2026-12-29 08:02:00 boot id=%s current=0003 next=none trial=1 image=x kernel=x\n" % B1
+             + "2026-12-29 08:02:20 trial up locally (desktop), network not proven yet boot=%s\n" % B1
+             + "2026-12-29 08:13:00 boot id=%s current=0002 next=none trial=0 image=x lastreset=watchdog kernel=x\n" % B2)
+        out = judge(h, cur=B2)
+        self.assertNotIn("REACHED", out)
+        self.assertIn("up locally (desktop) but its network was never proven", out)
+
     def test_no_arming(self):
         self.assertEqual(judge("2026-12-29 08:00:00 cancel\n"), "")
+
+
+SH = shutil.which("sh") or shutil.which("bash")
+
+
+@unittest.skipIf(SH is None, "no POSIX shell")
+class NetProof(unittest.TestCase):
+    """review 3: hydra-remote-start's net_proof, the network part of a trial's sign of life."""
+
+    def run_proof(self, tcp="", route="", ping="false", conf=None):
+        d = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(d, "net"))
+            head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            with open(os.path.join(d, "net", "tcp"), "w", newline="\n") as f:
+                f.write(head + tcp)
+            with open(os.path.join(d, "net", "tcp6"), "w", newline="\n") as f:
+                f.write(head)
+            with open(os.path.join(d, "net", "route"), "w", newline="\n") as f:
+                f.write("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" + route)
+            confp = os.path.join(d, "conf")
+            if conf is not None:
+                with open(confp, "w", newline="\n") as f:
+                    f.write(conf + "\n")
+            env = dict(os.environ, HYDRA_REMOTE_START_LIB="1", HYDRA_PROC=d.replace("\\", "/"),
+                       HYDRA_NETPROOF_CONF=confp.replace("\\", "/"), HYDRA_PING=ping,
+                       HYDRA_REMOTE_LOG=os.path.join(d, "log").replace("\\", "/"))
+            script = REMOTE_START.replace("\\", "/")
+            r = subprocess.run([SH, "-c", ". \"$0\"; net_proof", script], capture_output=True, text=True, env=env)
+            return r.returncode, r.stdout.strip()
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    LISTEN = "   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1\n"
+    INBOUND = "   1: 0F02000A:0016 0202000A:D431 01 00000000:00000000 00:00000000 00000000     0        0 2\n"
+    OUTBOUND = "   2: 0F02000A:9C40 0202000A:0050 01 00000000:00000000 00:00000000 00000000     0        0 3\n"
+    ROUTE = "eth0\t00000000\t0202000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\neth0\t0002000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+
+    def test_listening_only_is_no_proof(self):
+        rc, out = self.run_proof(tcp=self.LISTEN, route=self.ROUTE)
+        self.assertNotEqual(rc, 0)
+
+    def test_inbound_ssh_connection(self):
+        rc, out = self.run_proof(tcp=self.LISTEN + self.INBOUND)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "an inbound ssh connection")
+
+    def test_outbound_connection_is_not_inbound_ssh(self):
+        rc, _ = self.run_proof(tcp=self.LISTEN + self.OUTBOUND, route=self.ROUTE)
+        self.assertNotEqual(rc, 0)
+
+    def test_gateway_answers(self):
+        rc, out = self.run_proof(tcp=self.LISTEN, route=self.ROUTE, ping="true")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "the default gateway 10.0.2.2 answered")
+
+    def test_no_default_route(self):
+        rc, _ = self.run_proof(route="eth0\t0002000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n", ping="true")
+        self.assertNotEqual(rc, 0)
+
+    def test_turned_off(self):
+        rc, out = self.run_proof(conf="off")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "network proof off")
 
 
 if __name__ == "__main__":

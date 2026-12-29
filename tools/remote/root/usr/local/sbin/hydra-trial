@@ -15,7 +15,11 @@
 # firmware's BootNext points at it. The firmware clears BootNext when it uses it, so any
 # later restart (the watchdog's, a panic's, the power button) starts BootOrder's good kernel.
 # The kernel arms the chipset watchdog on a trial boot and stops feeding it when the trial
-# hangs or does not reach sshd or the login screen within --wait seconds (default 600).
+# hangs or does not come up within --wait seconds (default 600). Up (hydra-remote-start's
+# /run/hydra/trial-ok): sshd listening, the login screen or the desktop running, AND
+# (w29-n review 3) the network proven: an inbound ssh connection or the default gateway
+# answering a ping (/etc/hydra/remote/trial-net-proof "off" drops that part). Only an up
+# trial is promoted (by hand, or by hydra-update after PROMOTE_SETTLE more seconds).
 # See docs/remote-access.md. Root only.
 set -u
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -297,7 +301,8 @@ for l in after:
 if cancel:
     print("last trial: CANCELLED at %s UTC (%s): disarmed" % (cancel[:19], what(cancel)))
     sys.exit(0)
-ups = [l for l in after if " trial up " in l]
+ups = [l for l in after if " trial up " in l and " trial up locally " not in l]
+locals_ = [l for l in after if " trial up locally " in l]
 armed_now = entry_now == entry and next_now == entry
 if not boots:
     # (a history from before w29-n: no boot records)
@@ -321,7 +326,12 @@ if b.get("trial") == "1":
     elif bid == cur_boot:
         print("last trial: this boot (not up yet)")
     else:
-        print("last trial: did NOT come up: its boot %s at %s UTC never reached sshd or the login screen" % (bid[:8], w))
+        lo = next((x for x in locals_ if "boot=" + bid in x), None)
+        if lo:
+            m = re.search(r"trial up locally \((.*)\), network not proven", lo)
+            print("last trial: did NOT come up: its boot %s at %s UTC was up locally (%s) but its network was never proven (no inbound ssh connection, no answer from the default gateway): not promoted" % (bid[:8], w, m.group(1) if m else "?"))
+        else:
+            print("last trial: did NOT come up: its boot %s at %s UTC never reached sshd or the login screen" % (bid[:8], w))
     sys.exit(0)
 desc = "%s UTC, boot %s: BootCurrent %s, image %s, %s" % (w, b.get("id", "?")[:8], b.get("current", "?"), b.get("image", "?"), b.get("kernel", "?").replace("_", " "))
 if b.get("next") == entry:
