@@ -430,6 +430,24 @@ hydra-vpn) and `nmcore_test.c`.
   no UDP, unbound programs not redirected; stopped Tor = connection refused; then the real
   Tor network: IsTor true for the program in the tunnel and false for an unbound one at the
   same time, an .onion site answered), and no holder left after `tunnel remove`.
+  Review 1 (2026-12-29, same VM): apps 97/97 guest + 32/32 capture checks (adds: `tunnel
+  list` as uid 1000, the caller's folder and the HOME fallback, the tunnel's DNS kept over an
+  in-place rewrite and over resolvconf's rename (symlinked layout), a pid file naming another
+  program neither counts nor is killed while the real daemon is stopped, hydra-nm-headed
+  imports (`nm-` names, uuid check), the polkit rule, a single-instance program refused, menu
+  entries kept aside and put back for the administrator and the user, a system binding taken
+  from the system's entry under sudo, a hidden binding shown, Tor's SocksPolicy); regression
+  base 9/9, tun 80/80, sec 25/25, wg 30/30, ovpn 11/11, tor 21/21, switch 30/31 (the one
+  failure: check.torproject.org's TLS through the real Tor network cut off, "unexpected
+  eof"; other runs pass), nsrestart 2+7. hydra-nm `run.sh`: vpn 80/80 (activation needs
+  settings.modify.system; `nm-` names and the header; 13-character names refused), nmcore 679.
+  **Open (VM-proven, cause not found)**: `tests/vpn/vm-vpn.sh wgns` (namespaces ending,
+  Tor tunnels up and down next to WireGuard tunnel ta) passes 15 of 18: after a per-app Tor
+  tunnel whose Tor was killed is taken down and brought up again with `hydra-vpn tunnel up`
+  (Tor's cached consensus: bootstrapped within a second), ta's wireguard-go is gone and its
+  hv-ta with it; the same steps done by hand (new namespace, veth, nsredir, the policy with
+  Tor's mark, the namespace ended) leave ta working. Fails closed: ta shows as broken, its
+  programs have no network, the next `run --via ta` brings it up again.
 
 ## NUC test (over SSH)
 

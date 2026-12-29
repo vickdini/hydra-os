@@ -699,7 +699,28 @@ phase_wgns() {
         t "real Tor tunnel tq up: ta works" wgok
         kill $(cat /run/hydra-vpn/apps/tq/tor.pid) 2>/dev/null; sleep 3
         t "tq's Tor killed: ta works" wgok
-        timeout 300 hydra-vpn tunnel up tq >/dev/null 2>&1
+        local tap; tap=$(cat /run/hydra-vpn/apps/ta/pid)
+        dgn() { N=8 show bash -c "date; pgrep -af wireguard-go; nsenter --net=/proc/$tap/ns/net ip -br link; readlink /proc/$tap/ns/net; cat /run/hydra-vpn/apps/ta/ns"; }
+        dgn
+        hydra-vpn tunnel down tq > $W/tqd.out 2>&1; sleep 3
+        dgn
+        t "broken tq down: ta works" wgok
+        # (the steps of a Tor tunnel's start, one by one)
+        unshare --net sleep 600 & local hq=$!; sleep 1
+        t "step: a new namespace: ta works" wgok
+        ip link add hvt-tq type veth peer name eth0 netns $hq; ip addr add 10.201.0.1/30 dev hvt-tq; ip link set hvt-tq up
+        nsenter --net=/proc/$hq/ns/net ip addr add 10.201.0.2/30 dev eth0; nsenter --net=/proc/$hq/ns/net ip link set eth0 up
+        t "step: its veth pair: ta works" wgok
+        nsenter --net=/proc/$hq/ns/net hydra-vpnctl nsredir 10.201.0.1:9040
+        t "step: its redirection: ta works" wgok
+        hydra-vpnctl set --mode off --mark 0x48594150 --mark 0x48595452 --tor-uid $(id -u debian-tor) >/dev/null 2>&1
+        t "step: the policy with Tor's mark: ta works" wgok
+        hydra-vpnctl off >/dev/null 2>&1
+        kill $hq; sleep 3; ip link del hvt-tq 2>/dev/null
+        t "step: that namespace ended: ta works" wgok
+        timeout 300 hydra-vpn tunnel up tq > $W/tqu.out 2>&1
+        dgn
+        N=30 show cat $W/tqd.out $W/tqu.out
         t "tq up again: ta works" wgok
         N=6 show bash -c "date; pgrep -af wireguard-go"
         hydra-vpn tunnel down tq >/dev/null 2>&1; sleep 3
