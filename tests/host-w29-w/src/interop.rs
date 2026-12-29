@@ -477,7 +477,16 @@ fn pump(c: &mut chip::Chip<Model>, l: &mut link::Link, peer: &mut Peer, a: &mut 
                         // the association response first, then message 1
                         if ok {
                             a.to_sta.insert(0, assoc_resp());
+                        } else if let Some(st) = r.iter().find_map(|x| x.strip_prefix("ASSOCFAIL ").and_then(|n| n.parse::<u16>().ok())) {
+                            let mut f = assoc_resp();
+                            f[26..28].copy_from_slice(&st.to_le_bytes());
+                            a.to_sta.insert(0, f);
                         }
+                        a.take(peer, r);
+                    }
+                    // the station's deauthentication or disassociation
+                    0xc0 | 0xa0 => {
+                        let r = peer.cmd("DEAUTH");
                         a.take(peer, r);
                     }
                     _ => {}
@@ -687,4 +696,76 @@ fn hostapd_transition_disable_makes_the_ssid_strict() {
     let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both", "td=1"], eapol::Policy::FULL, PASS, PASS) else { return };
     assert_up(&mut j, AKM_SAE, "1");
     assert!(j.l.td, "hostapd's Transition Disable KDE taken: {:?}", j.l.log);
+}
+
+#[test]
+fn hostapd_pmksa_caching_skips_sae() {
+    // after a full SAE join, a new association names the cached PMKID after open
+    // authentication; hostapd's PMKSA cache takes it and runs the 4-way with that PMK
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS) else { return };
+    assert_up(&mut j, AKM_SAE, "1");
+    let entry = peer_entry(&mut j.peer);
+    j.l.disconnect(&mut j.c, "test");
+    pump(&mut j.c, &mut j.l, &mut j.peer, &mut j.a, &mut j.at, &mut j.now);
+    assert_eq!(j.peer.state()["authorized"], "0", "hostapd saw the station leave");
+    j.now += 1000;
+    j.l.connect(&mut j.c, &entry, j.now).expect("connect");
+    pump(&mut j.c, &mut j.l, &mut j.peer, &mut j.a, &mut j.at, &mut j.now);
+    assert!(j.a.events.iter().any(|e| e.starts_with("ASSOCOK") && e.contains("pmksa=1")), "hostapd found the PMKSA: {:?}", j.a.events);
+    assert!(has(&j.l, "PMKSA cached for this access point"), "{:?}", j.l.log);
+    assert_eq!(j.a.events.iter().filter(|e| e.starts_with("SAEOK")).count(), 1, "no second SAE exchange");
+    assert_up(&mut j, AKM_SAE, "1");
+    assert_eq!(j.l.pmksa_hits, 1);
+}
+
+#[test]
+fn hostapd_restarted_ap_refuses_the_cached_pmkid_then_sae() {
+    // the access point forgot our PMKSA (a restarted hotspot): status 53, then full SAE
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut j) = join(&["akm=sae", "pmf=2", "pwe=h2e"], eapol::Policy::FULL, PASS, PASS) else { return };
+    assert_up(&mut j, AKM_SAE, "1");
+    j.l.disconnect(&mut j.c, "test");
+    pump(&mut j.c, &mut j.l, &mut j.peer, &mut j.a, &mut j.at, &mut j.now);
+    let mut peer = Peer::start(&["akm=sae", "pmf=2", "pwe=h2e"], PASS).unwrap();
+    let entry = peer_entry(&mut peer);
+    let mut a = Air::new();
+    j.now += 1000;
+    j.l.connect(&mut j.c, &entry, j.now).expect("connect");
+    pump(&mut j.c, &mut j.l, &mut peer, &mut a, &mut j.at, &mut j.now);
+    assert!(a.events.iter().any(|e| e == "ASSOCFAIL 53"), "{:?}", a.events);
+    // the driver's rejoins (main.rs joins again after rejoin_ms): the cached PMKSA once
+    // more (review 1 of 25-W), refused again and dropped, then a full SAE exchange
+    for _ in 0..4 {
+        if j.l.authorized() {
+            break;
+        }
+        assert!(!j.l.joining() && !j.l.connected(), "{:?}", j.l.log);
+        j.now += j.l.rejoin_ms.unwrap_or(500) + 10;
+        j.l.connect(&mut j.c, &entry, j.now).expect("connect");
+        pump(&mut j.c, &mut j.l, &mut peer, &mut a, &mut j.at, &mut j.now);
+    }
+    assert_eq!(a.events.iter().filter(|e| *e == "ASSOCFAIL 53").count(), 2, "{:?}", a.events);
+    assert!(a.events.iter().any(|e| e.starts_with("SAEOK")), "{:?}\n{:?}", a.events, j.l.log);
+    j.peer = peer;
+    j.a = a;
+    assert_up(&mut j, AKM_SAE, "1");
+}
+
+#[test]
+fn hostapd_beacon_protection_bigtk_is_ignored() {
+    // hostapd sends a BIGTK KDE to PMF stations when beacon protection is on (newer
+    // phones' hotspots): the station, which does not do beacon protection, joins anyway
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut j) = join(&["akm=sae+psk", "pmf=1", "pwe=both", "bprot=1"], eapol::Policy::FULL, PASS, PASS) else { return };
+    assert_up(&mut j, AKM_SAE, "1");
+    rekey_and_bip(&mut j);
+}
+
+#[test]
+fn hostapd_sae_ext_key_offered_too_joins_with_akm_8() {
+    // a Wi-Fi 7 era access point offering AKMs 2, 8 and 24 (SAE-EXT-KEY): AKM 8
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut j) = join(&["akm=sae+saeext+psk", "pmf=1", "pwe=both"], eapol::Policy::FULL, PASS, PASS) else { return };
+    assert_up(&mut j, AKM_SAE, "1");
 }

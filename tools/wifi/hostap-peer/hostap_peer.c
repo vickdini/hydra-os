@@ -15,16 +15,18 @@
  *   hostap-peer ap OPTIONS       the access point; commands on stdin, one per line, each
  *                                answered by output lines and then "END".
  *
- * AP options: ssid=HEX pass=HEX ap=MAC sta=MAC akm=sae|psk|sae+psk pmf=0|1|2
+ * AP options: ssid=HEX pass=HEX ap=MAC sta=MAC akm=sae|psk|sae+psk|sae+saeext+psk pmf=0|1|2
  *             pwe=hnp|h2e|both token=N (anti-clogging requests before a commit is taken)
- *             td=N (Transition Disable bitmap in message 3)
+ *             td=N (Transition Disable bitmap in message 3) bprot=1 (beacon protection:
+ *             a BIGTK in message 3) log=FILE (hostapd's debug log)
  * Commands:
  *   IES                     -> "IES hex" (the RSN element and RSNXE of the beacon)
  *   AUTH hex                station's authentication frame body (algorithm, sequence,
  *                           status, fields) -> "AUTH hex" answers, "SAEOK pmkid" when done
- *   ASSOC hex               the association request's elements -> "ASSOCOK" or
- *                           "ASSOCFAIL n", then EAPOL lines (message 1)
+ *   ASSOC hex               the association request's elements -> "ASSOCOK akm= mfp=
+ *                           pmksa=" or "ASSOCFAIL n", then EAPOL lines (message 1)
  *   EAPOL hex               an EAPOL frame from the station -> "EAPOL enc hex" lines
+ *   DEAUTH                  the station left (its deauthentication or disassociation)
  *   TICK ms                 virtual time passes (retransmissions)
  *   REKEY                   an hour passes: hostapd's group rekey (new GTK and IGTK)
  *   BIPDEAUTH reason        -> "MGMT hex": a broadcast deauthentication with BIP's MMIE
@@ -414,12 +416,12 @@ static u8 ap_addr[6], sta_addr[6], ssid[32], pass[64];
 static size_t ssid_len, pass_len;
 static u8 psk[32];
 static int akm = WPA_KEY_MGMT_SAE, pmf = 2, pwe = SAE_PWE_HUNT_AND_PECK;
-static int token_rounds, td;
+static int token_rounds, td, bprot;
 static struct wpa_authenticator *wpa;
 static struct wpa_state_machine *sm;
 static struct sae_data sae;
 static struct sae_pt *pt;
-static int sae_ok, authorized;
+static int sae_ok, sae_fresh, authorized;
 static u8 tk[16], igtk[16];
 static int have_tk, igtk_id;
 static u8 igtk_seq[6];
@@ -459,7 +461,8 @@ static const u8 * cb_get_psk(void *ctx, const u8 *addr, const u8 *p2p,
 		*psk_len = 32;
 	if (prev_psk)
 		return NULL;
-	if (sae_ok && sm && wpa_auth_sta_key_mgmt(sm) == WPA_KEY_MGMT_SAE)
+	if (sae.state == SAE_ACCEPTED && sm &&
+	    wpa_auth_sta_key_mgmt(sm) == WPA_KEY_MGMT_SAE)
 		return sae.pmk;
 	if (akm & WPA_KEY_MGMT_PSK)
 		return psk;
@@ -474,7 +477,9 @@ static int cb_set_key(void *ctx, int vlan_id, enum wpa_alg alg,
 	    key_len == 16) {
 		os_memcpy(tk, key, 16);
 		have_tk = 1;
-	} else if (alg == WPA_ALG_BIP_CMAC_128 && key_len == 16) {
+	} else if (alg == WPA_ALG_BIP_CMAC_128 && key_len == 16 &&
+		   (idx == 4 || idx == 5)) {
+		/* (the IGTK; a BIGTK has key ID 6 or 7) */
 		os_memcpy(igtk, key, 16);
 		igtk_id = idx;
 		bip_ipn = 0;
@@ -573,11 +578,9 @@ static void on_auth(const u8 *b, size_t n)
 	seq = WPA_GET_LE16(b + 2);
 	status = WPA_GET_LE16(b + 4);
 	if (alg == WLAN_AUTH_OPEN) {
-		if (!(akm & WPA_KEY_MGMT_PSK)) {
-			auth_reply(alg, 2, WLAN_STATUS_NOT_SUPPORTED_AUTH_ALG,
-				   NULL);
-			return;
-		}
+		/* (hostapd's default auth_algs takes open system: WPA2, and SAE's
+		 * PMKSA caching, whose association must then name a cached PMKID) */
+		sae_fresh = 0;
 		auth_reply(alg, 2, 0, NULL);
 		return;
 	}
@@ -690,6 +693,7 @@ static void on_auth(const u8 *b, size_t n)
 		}
 		sae.state = SAE_ACCEPTED;
 		sae_ok = 1;
+		sae_fresh = 1;
 		wpa_auth_pmksa_add_sae(wpa, sta_addr, sae.pmk, sae.pmk_len,
 				       sae.pmkid, WPA_KEY_MGMT_SAE);
 		printf("SAEOK ");
@@ -729,18 +733,38 @@ static void on_assoc(const u8 *ies, size_t n)
 	r = wpa_validate_wpa_ie(wpa, sm, 2437, rsn, 2 + rsn[1],
 				x, x ? 2 + x[1] : 0, NULL, 0, NULL, 0, NULL);
 	if (r != WPA_IE_OK) {
-		printf("ASSOCFAIL %d\n", r);
+		/* the status hostapd answers (its wpa_res_to_status_code) */
+		static const u16 st[] = {
+			[WPA_INVALID_IE] = WLAN_STATUS_INVALID_IE,
+			[WPA_INVALID_GROUP] = WLAN_STATUS_GROUP_CIPHER_NOT_VALID,
+			[WPA_INVALID_PAIRWISE] =
+			WLAN_STATUS_PAIRWISE_CIPHER_NOT_VALID,
+			[WPA_INVALID_AKMP] = WLAN_STATUS_AKMP_NOT_VALID,
+			[WPA_MGMT_FRAME_PROTECTION_VIOLATION] =
+			WLAN_STATUS_ROBUST_MGMT_FRAME_POLICY_VIOLATION,
+			[WPA_INVALID_MGMT_GROUP_CIPHER] =
+			WLAN_STATUS_CIPHER_REJECTED_PER_POLICY,
+			[WPA_INVALID_PMKID] = WLAN_STATUS_INVALID_PMKID,
+		};
+		u16 code = (unsigned) r < ARRAY_SIZE(st) && st[r] ? st[r] :
+			WLAN_STATUS_UNSPECIFIED_FAILURE;
+
+		printf("ASSOCFAIL %u\n", code);
 		return;
 	}
 	if (wpa_auth_sta_key_mgmt(sm) == WPA_KEY_MGMT_SAE) {
-		if (!sae_ok) {
-			printf("ASSOCFAIL sae-not-done\n");
+		if (sae_fresh) {
+			wpa_auth_add_sae_pmkid(sm, sae.pmkid);
+		} else if (!wpa_auth_sta_get_pmksa(sm)) {
+			/* as hostapd's check_assoc_ies: SAE AKM after open
+			 * authentication needs a cached PMKSA */
+			printf("ASSOCFAIL %d\n", WLAN_STATUS_INVALID_PMKID);
 			return;
 		}
-		wpa_auth_add_sae_pmkid(sm, sae.pmkid);
 	}
-	printf("ASSOCOK akm=%d mfp=%d\n", wpa_auth_sta_key_mgmt(sm),
-	       wpa_auth_uses_mfp(sm));
+	printf("ASSOCOK akm=%d mfp=%d pmksa=%d\n", wpa_auth_sta_key_mgmt(sm),
+	       wpa_auth_uses_mfp(sm), !sae_fresh && wpa_auth_sta_get_pmksa(sm));
+	sae_fresh = 0;
 	wpa_auth_sm_event(sm, WPA_ASSOC);
 	wpa_auth_sta_associated(wpa, sm);
 	vt_run();
@@ -797,6 +821,7 @@ static int ap_init(void)
 	c.ieee80211w = pmf;
 	c.group_mgmt_cipher = WPA_CIPHER_AES_128_CMAC;
 	c.sae_require_mfp = 1;
+	c.beacon_prot = bprot;
 	c.sae_pwe = pwe;
 	c.transition_disable = td;
 	c.disable_pmksa_caching = 0;
@@ -839,6 +864,11 @@ static int ap_main(int argc, char **argv)
 			akm = WPA_KEY_MGMT_PSK;
 		else if (os_strcmp(a, "akm=sae+psk") == 0)
 			akm = WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_PSK;
+		else if (os_strcmp(a, "akm=sae+saeext+psk") == 0)
+			akm = WPA_KEY_MGMT_SAE | WPA_KEY_MGMT_SAE_EXT_KEY |
+				WPA_KEY_MGMT_PSK;
+		else if (os_strcmp(a, "bprot=1") == 0)
+			bprot = 1;
 		else if (os_strncmp(a, "pmf=", 4) == 0)
 			pmf = atoi(a + 4);
 		else if (os_strcmp(a, "pwe=hnp") == 0)
@@ -898,6 +928,18 @@ static int ap_main(int argc, char **argv)
 				printf("ERR no station\n");
 			else
 				wpa_receive(wpa, sm, buf, n);
+			vt_run();
+		} else if (os_strcmp(line, "DEAUTH") == 0) {
+			/* the station left: its state machine goes, a new SAE
+			 * exchange may follow; the PMKSA cache stays */
+			if (sm) {
+				wpa_auth_sm_event(sm, WPA_DEAUTH);
+				wpa_auth_sta_deinit(sm);
+				sm = NULL;
+			}
+			sae_clear_data(&sae);
+			os_memset(&sae, 0, sizeof(sae));
+			sae_fresh = authorized = have_tk = 0;
 			vt_run();
 		} else if (os_strcmp(line, "TICK") == 0) {
 			vt_now_us += (u64) atoi(arg) * 1000;
