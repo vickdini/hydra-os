@@ -740,6 +740,10 @@ pub mod fs {
     /// *stub*
     pub struct ZfsClient;
     impl ZfsClient {
+        /// w29-n review 1: `arch/rtc.rs` reads /etc/adjtime (no file in the stub: UTC)
+        pub fn read_file_by_path(_path: &str, _out: &mut [u8]) -> Result<usize, &'static str> {
+            Err("no file")
+        }
         pub fn touch_file(path: &str) -> Result<(), &'static str> {
             rec!("zfs::touch {}", path);
             Ok(())
