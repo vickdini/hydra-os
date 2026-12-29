@@ -1734,4 +1734,10 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   kept-name change: VJ_FORGET jobs); same kept name refused at activation; VPN deactivation and
   deleting the running VPN need modify.system; `run` finds the program past `env` (prog_index),
   matches soffice.bin, checks the invoker under sudo, Firefox without `--no-remote`;
-  hydra-vpn-exec handles stub-resolv.conf; wireguard-go started with `setsid`, LOG_LEVEL=verbose.
+  hydra-vpn-exec handles stub-resolv.conf; wireguard-go started with `setsid`.
+- Review 3: forgets in their own slot (`vfj`, not `vj`; exit 3 = its VPN still runs, retried
+  after the next job); hydra-vpn `forget` takes only the lock (no generation bump, boot-failed
+  kept) and saves `LAST=blocked` with the kill switch on or the card blocked; the connected
+  VPN's kept name cannot change; same kept name: the copy's UUID owner wins, else every user's
+  connection, other connections named only to callers who may see them (test option
+  `--vpn-copies WGDIR OVDIR`); wireguard-go LOG_LEVEL=error unless /run/hydra-vpn-wg-verbose.

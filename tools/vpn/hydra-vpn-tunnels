@@ -184,7 +184,10 @@ tunnel_start_wg() {
     tsetstate "$t" "$dev" iface
     # (it starts itself again in the background; no WG_PROCESS_FOREGROUND in its environment:
     # a "0" there comes before the "1" it adds for the second start, which Go then ignores)
-    setsid env -u WG_PROCESS_FOREGROUND LOG_LEVEL=verbose wireguard-go "$dev" 9>&- >"$APPDIR/$t/wg.log" 2>&1 || { say "wireguard-go did not start"; return 1; }
+    # (review 3: errors only; verbose while /run/hydra-vpn-wg-verbose exists, which tests set:
+    # /run is memory)
+    local lvl=error; [ -e /run/hydra-vpn-wg-verbose ] && lvl=verbose
+    setsid env -u WG_PROCESS_FOREGROUND LOG_LEVEL=$lvl wireguard-go "$dev" 9>&- >"$APPDIR/$t/wg.log" 2>&1 || { say "wireguard-go did not start"; return 1; }
     for _ in $(seq 1 30); do [ -S "/var/run/wireguard/$dev.sock" ] && break; sleep 0.1; done
     tsetstate "$t" "$(pgrep -u 0 -fx "wireguard-go $dev" | tail -1)" daemon.pid
     # (a time limit: wg waits for wireguard-go's answer)

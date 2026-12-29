@@ -373,8 +373,18 @@ Review 2: when a connection is deleted, or its kept name changes (interface name
 edited), hydra-nm removes its old copy with `hydra-vpn wg|openvpn forget nm-NAME UUID`
 (under hydra-vpn's lock; removed only when the first line names that UUID, never while it is
 the VPN running; the `.auth` file goes with it), so the keys do not stay on disk and a new
-connection of the same name can be activated. Two connections of one type whose names give
-the same kept name are refused at activation ("rename one"). Activating a VPN connection,
+connection of the same name can be activated. Review 3: forgets run in a slot of their own,
+one at a time and only while no up/down job runs, so a forget waiting for hydra-vpn's lock
+(a boot retry, a tunnel starting) never holds up a VPN's down or up; one refused because its
+VPN still runs (exit 3) is tried again after the next VPN change. `forget` is no user's
+choice for hydra-vpn: it takes the lock only, so the boot unit's retries go on and its
+"boot-failed" notice stays; when it removes the boot choice (`LAST`) with the kill switch on
+or the card blocked, `LAST` becomes `blocked` (the next boot blocks, never the direct path).
+The kept name of a connected VPN cannot change ("disconnect it first"). Two connections of
+one type with the same kept name: the one whose UUID hydra-vpn's copy carries wins, else a
+connection for every user wins over a private one (a user cannot block the system's VPN with
+a private connection of that name); the refusal names the other connection only to a caller
+who may see it. Activating a VPN connection,
 deactivating it, and deleting the connection of the VPN running all change every user's
 path, so they need polkit's
 `org.freedesktop.NetworkManager.settings.modify.system` (not `network-control`). Hydra's
@@ -474,8 +484,9 @@ hydra-vpn) and `nmcore_test.c`.
   (Tor's cached consensus: bootstrapped within a second), ta's wireguard-go can be gone and its
   hv-ta with it; the same steps done by hand (new namespace, veth, nsredir, the policy with
   Tor's mark, the namespace ended) leave ta working. Review 2: wireguard-go now starts with
-  `setsid` (no signal through the caller's group or session) and `LOG_LEVEL=verbose`
-  (`/run/hydra-vpn/apps/NAME/wg.log`). Runs since: 1 of 5 wgns runs failed (15/18, the
+  `setsid` (no signal through the caller's group or session); its log
+  (`/run/hydra-vpn/apps/NAME/wg.log`) has errors only, verbose while
+  `/run/hydra-vpn-wg-verbose` exists (review 3: /run is memory; the wgns phase sets it). Runs since: 1 of 5 wgns runs failed (15/18, the
   first, untraced); its wg.log ends with an orderly "Device closed", "Shutting down"
   (wireguard-go ended itself: a SIGTERM/SIGINT, its UAPI listener failing or its TUN
   device's read failing; not a SIGKILL); the 4 later runs (3 with `tunnel up tq` traced

@@ -3111,24 +3111,36 @@ static int activate(int ci, int dv, int apx, const char *psk, const uid_t *req, 
 #define VPN_TOOL "/usr/local/bin/hydra-vpn"
 #define VPN_SETTINGS "/etc/hydra/vpn.conf"
 #define VPN_RUN "/run/hydra-nm-vpn"
+#define VPN_WGDIR "/etc/wireguard"      /* hydra-vpn's copies (review 3: their header read) */
+#define VPN_OVDIR "/etc/openvpn/client"
 #define VPN_PROBE_MS 30000
 #ifdef HYDRA_NM_TEST
-/* (tests only: --vpn-tool, --vpn-settings, --vpn-run; the shipped build has neither) */
+/* (tests only: --vpn-tool, --vpn-settings, --vpn-run, --vpn-copies; the shipped build has none) */
 static const char *vpn_tool = VPN_TOOL, *vpn_settings = VPN_SETTINGS, *vpn_run = VPN_RUN;
+static const char *vpn_wgdir = VPN_WGDIR, *vpn_ovdir = VPN_OVDIR;
 #else
 static const char *const vpn_tool = VPN_TOOL, *const vpn_settings = VPN_SETTINGS, *const vpn_run = VPN_RUN;
+static const char *const vpn_wgdir = VPN_WGDIR, *const vpn_ovdir = VPN_OVDIR;
 #endif
 
-enum { VJ_NONE, VJ_UP, VJ_DOWN, VJ_FORGET };
+enum { VJ_NONE, VJ_UP, VJ_DOWN };
 /* review 2 (29-P bug 1): hydra-nm's copies of deleted or renamed connections, removed by
- * `hydra-vpn wg|openvpn forget nm-NAME UUID` (hydra-vpn checks the header) once hydra-vpn is
- * free */
+ * `hydra-vpn wg|openvpn forget nm-NAME UUID` (hydra-vpn checks the header). Review 3 (1): in
+ * a slot of their own (vfj), so a forget waiting for hydra-vpn's lock never holds up a
+ * VPN's up or down; one starts only while no up/down job runs (a deleted VPN's down comes
+ * first), and one refused because its VPN still runs (exit 3) waits for the next job. */
 #define MAX_FORGET 8
 static struct {
-    int wg;
+    int wg, waiting, wait_gen;
     char name[16], uuid[40];
 } vforget[MAX_FORGET];
 static int nforget;
+static struct {
+    pid_t pid;
+    int wg, wait_gen;
+    char name[16], uuid[40];
+    char dir[128], out[160];
+} vfj;
 #define VJ_STEPS 3
 static struct {
     int kind, act_id, step, nsteps, input_step, cancel;
@@ -3147,7 +3159,7 @@ static struct {
 static int vj_gen; /* counts hydra-vpn changes: a status read before one is not used */
 
 static int vpn_busy(void) {
-    return vj.pid > 0 || vprobe.pid > 0;
+    return vj.pid > 0 || vprobe.pid > 0 || vfj.pid > 0;
 }
 
 /* a fresh directory under vpn_run (root's, 0711: the activating user reaches its own file
@@ -3376,12 +3388,6 @@ static void vpn_step_done(int status) {
             vpn_set_state(a, NM_VPN_STATE_ACTIVATED, NM_AC_REASON_NONE);
             logmsg("%s: VPN %s is up (hydra-vpn: %s)", conns[acts[a].conn].c.id, nm_vpn_name(&conns[acts[a].conn].c), tail);
         }
-    } else if (vj.kind == VJ_FORGET) {
-        if (code != 0)
-            logmsg("hydra-vpn %s forget %s failed (exit %d): %s", vj.args[0][0], vj.args[0][2], code, tail);
-        else
-            logmsg("hydra-vpn: %s", tail);
-        vpn_job_clear();
     } else {
         if (code != 0)
             logmsg("hydra-vpn down failed (exit %d): %s", code, tail);
@@ -3601,6 +3607,58 @@ static void vpn_ask_agent(int a) {
     dbus_pending_call_unref(pc);
 }
 
+/* The connection whose UUID the first line of hydra-vpn's copy of kept name `kept` (type)
+ * carries, or -1 (no copy, not hydra-nm's, no such connection) */
+static int vpn_copy_owner(int type, const char *kept) {
+    char path[256], line[160] = "";
+    snprintf(path, sizeof path, "%s/%s.conf", type == NMC_WIREGUARD ? vpn_wgdir : vpn_ovdir, kept);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, line, sizeof line - 1);
+    close(fd);
+    line[n > 0 ? n : 0] = 0;
+    static const char head[] = "# written by hydra-nm for connection ";
+    if (strncmp(line, head, sizeof head - 1))
+        return -1;
+    char u[40];
+    size_t k = 0;
+    for (const char *q = line + sizeof head - 1; *q && *q != '\n' && k + 1 < sizeof u; q++)
+        u[k++] = *q;
+    u[k] = 0;
+    return conn_by_uuid(u);
+}
+
+/* Whether uid may see connection i (one for every user, root, or the user's own) */
+static int vpn_conn_visible_to(int i, uid_t uid) {
+    char n[64];
+    return !conns[i].c.perm_user[0] || uid == 0 || (user_name(uid, n, sizeof n) == 0 && !strcmp(n, conns[i].c.perm_user));
+}
+
+/* Another connection of ci's type and kept name that ci must give way to, or -1 */
+static int vpn_name_blocker(int ci, const char *kept) {
+    const struct nmconn *c = &conns[ci].c;
+    int other = -1, other_sys = -1;
+    for (int i = 0; i < MAX_CONN; i++) {
+        char ko[16];
+        if (i != ci && conns[i].used && conns[i].c.type == c->type && nm_vpn_kept_name(&conns[i].c, ko, sizeof ko) == 0 && !strcmp(ko, kept)) {
+            if (other < 0)
+                other = i;
+            if (other_sys < 0 && !conns[i].c.perm_user[0])
+                other_sys = i;
+        }
+    }
+    if (other < 0)
+        return -1;
+    int owner = vpn_copy_owner(c->type, kept);
+    if (owner == ci)
+        return -1;
+    if (owner >= 0)
+        return owner;
+    /* (no owner yet: every user's connection first; among equals the first to start takes it) */
+    return c->perm_user[0] && other_sys >= 0 ? other_sys : -1;
+}
+
 /* ActivateConnection of VPN connection ci by uid (polkit allowed it): the active
  * connection, or -1 with err. */
 static int vpn_activate(int ci, uid_t uid, char *err, size_t el) {
@@ -3614,13 +3672,16 @@ static int vpn_activate(int ci, uid_t uid, char *err, size_t el) {
                  name);
         return -1;
     }
-    /* (review 2: two connections of one name would share hydra-vpn's copy) */
-    for (int i = 0; i < MAX_CONN; i++) {
-        char ko[16];
-        if (i != ci && conns[i].used && conns[i].c.type == c->type && nm_vpn_kept_name(&conns[i].c, ko, sizeof ko) == 0 && !strcmp(ko, kept)) {
-            snprintf(err, el, "'%s' and the connection '%s' both name the VPN %s; rename one (connection.interface-name)", c->id, conns[i].c.id, kept);
-            return -1;
-        }
+    /* (review 2: two connections of one name would share hydra-vpn's copy; review 3, 5: the
+     * one whose UUID the copy carries wins, else a connection for every user wins over a
+     * private one; a connection the caller may not see is never named) */
+    int blocker = vpn_name_blocker(ci, kept);
+    if (blocker >= 0) {
+        if (vpn_conn_visible_to(blocker, uid))
+            snprintf(err, el, "'%s' and the connection '%s' both name the VPN %s; rename one (connection.interface-name)", c->id, conns[blocker].c.id, kept);
+        else
+            snprintf(err, el, "another connection already names the VPN %s; rename '%s' (connection.interface-name)", kept, c->id);
+        return -1;
     }
     for (int a = 0; a < MAX_ACT; a++)
         if (acts[a].used && acts[a].vpn && acts[a].conn == ci && acts[a].state <= NM_AC_STATE_ACTIVATED)
@@ -3695,34 +3756,66 @@ static void vpn_forget_add(const struct nmconn *c) {
         return;
     }
     vforget[nforget].wg = wg;
+    vforget[nforget].waiting = 0;
     snprintf(vforget[nforget].name, sizeof vforget[nforget].name, "%s", kept);
     snprintf(vforget[nforget].uuid, sizeof vforget[nforget].uuid, "%s", c->uuid);
     nforget++;
 }
 
-/* from vpn_poll: the next queued removal, when hydra-vpn is free */
+/* from vpn_poll: the next queued removal (its own slot), while no up/down job runs */
 static void vpn_forget_next(void) {
-    if (!nforget || vj.kind != VJ_NONE || vprobe.pid > 0)
+    if (!nforget || vfj.pid > 0 || vj.kind != VJ_NONE)
         return;
-    memset(&vj, 0, sizeof vj);
-    vj_gen++;
-    vj.kind = VJ_FORGET;
-    vj.nsteps = 1;
-    vj.input_step = -1;
-    snprintf(vj.args[0][0], 96, "%s", vforget[0].wg ? "wg" : "openvpn");
-    snprintf(vj.args[0][1], 96, "forget");
-    snprintf(vj.args[0][2], 96, "%s", vforget[0].name);
-    snprintf(vj.args[0][3], 96, "%s", vforget[0].uuid);
-    memmove(&vforget[0], &vforget[1], sizeof vforget[0] * (size_t)(nforget - 1));
+    int k = -1;
+    for (int i = 0; i < nforget && k < 0; i++)
+        if (!vforget[i].waiting || vforget[i].wait_gen != vj_gen)
+            k = i;
+    if (k < 0)
+        return;
+    memset(&vfj, 0, sizeof vfj);
+    vfj.wg = vforget[k].wg;
+    snprintf(vfj.name, sizeof vfj.name, "%s", vforget[k].name);
+    snprintf(vfj.uuid, sizeof vfj.uuid, "%s", vforget[k].uuid);
+    memmove(&vforget[k], &vforget[k + 1], sizeof vforget[0] * (size_t)(nforget - k - 1));
     nforget--;
-    if (vpn_dir_new(vj.dir, sizeof vj.dir) == 0) {
-        snprintf(vj.out, sizeof vj.out, "%s/out", vj.dir);
-        if (vpn_step_run() == 0)
+    char args[4][96];
+    snprintf(args[0], 96, "%s", vfj.wg ? "wg" : "openvpn");
+    snprintf(args[1], 96, "forget");
+    snprintf(args[2], 96, "%s", vfj.name);
+    snprintf(args[3], 96, "%s", vfj.uuid);
+    if (vpn_dir_new(vfj.dir, sizeof vfj.dir) == 0) {
+        snprintf(vfj.out, sizeof vfj.out, "%s/out", vfj.dir);
+        vfj.pid = vpn_spawn(args, 0, NULL, vfj.out);
+        if (vfj.pid > 0) {
+            logmsg("running %s %s forget %s %s (PKEXEC_UID=0)", vpn_tool, args[0], vfj.name, vfj.uuid);
             return;
-    } else
-        vj.dir[0] = 0;
+        }
+        vfj.pid = 0;
+        vpn_dir_remove(vfj.dir);
+    }
     logmsg("hydra-vpn forget could not be started: %s", strerror(errno));
-    vpn_job_clear();
+    memset(&vfj, 0, sizeof vfj);
+}
+
+static void vpn_forget_done(int status) {
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+    char tail[700];
+    vpn_tail(vfj.out, tail, sizeof tail, 4);
+    vpn_dir_remove(vfj.dir);
+    if (code == 0)
+        logmsg("hydra-vpn: %s", tail);
+    else if (code == 3 && nforget < MAX_FORGET) {
+        /* (its VPN still runs: again after the next up/down job) */
+        logmsg("hydra-vpn %s forget %s: its VPN still runs; again after the next VPN change", vfj.wg ? "wg" : "openvpn", vfj.name);
+        vforget[nforget].wg = vfj.wg;
+        vforget[nforget].waiting = 1;
+        vforget[nforget].wait_gen = vj_gen;
+        snprintf(vforget[nforget].name, sizeof vforget[nforget].name, "%s", vfj.name);
+        snprintf(vforget[nforget].uuid, sizeof vforget[nforget].uuid, "%s", vfj.uuid);
+        nforget++;
+    } else
+        logmsg("hydra-vpn %s forget %s failed (exit %d): %s", vfj.wg ? "wg" : "openvpn", vfj.name, code, tail);
+    memset(&vfj, 0, sizeof vfj);
 }
 
 static void vpn_conn_removed(int ci) {
@@ -3799,6 +3892,12 @@ static void vpn_probe_done(int status) {
     for (int i = 0; name[0] && i < MAX_CONN && ci < 0; i++)
         if (conns[i].used && conns[i].c.type == type && nm_vpn_kept_name(&conns[i].c, kept, sizeof kept) == 0 && !strcmp(kept, name))
             ci = i;
+    /* (review 3: of two connections of that name, the one whose UUID the copy carries) */
+    if (ci >= 0) {
+        int ow = vpn_copy_owner(type, name);
+        if (ow >= 0 && conns[ow].c.type == type && nm_vpn_kept_name(&conns[ow].c, kept, sizeof kept) == 0 && !strcmp(kept, name))
+            ci = ow;
+    }
     for (int a = 0; a < MAX_ACT; a++) {
         if (!acts[a].used || !acts[a].vpn)
             continue;
@@ -3830,7 +3929,11 @@ static void vpn_poll(void) {
         vprobe.pid = 0;
         vpn_probe_done(r < 0 ? 127 << 8 : st);
     }
-    vpn_forget_next(); /* review 2 */
+    if (vfj.pid > 0 && ((r = waitpid(vfj.pid, &st, WNOHANG)) == vfj.pid || (r < 0 && errno == ECHILD))) {
+        vfj.pid = 0;
+        vpn_forget_done(r < 0 ? 127 << 8 : st);
+    }
+    vpn_forget_next(); /* review 2, 3 */
     if (!vprobe.pid && vj.kind == VJ_NONE && now_ms() >= vprobe.due && vpn_any_conn())
         vpn_probe_start();
 }
@@ -4805,12 +4908,24 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         }
         if (tmp.psk_flags)
             nm_wipe(tmp.psk, sizeof tmp.psk);
-        /* w29-p begin (review 2, 1): a VPN renamed: hydra-vpn's copy under the old name goes */
+        /* w29-p begin (review 2, 1): a VPN renamed: hydra-vpn's copy under the old name goes;
+         * review 3 (4): not while it is connected (its copy is in use, and the running
+         * tunnel would no longer be known as this connection's) */
         {
             char ko[16], kn[16];
             if (nm_is_vpn(tmp.type) && nm_vpn_kept_name(&conns[oci].c, ko, sizeof ko) == 0 &&
-                (nm_vpn_kept_name(&tmp, kn, sizeof kn) != 0 || strcmp(ko, kn)))
+                (nm_vpn_kept_name(&tmp, kn, sizeof kn) != 0 || strcmp(ko, kn))) {
+                int on = 0;
+                for (int a = 0; a < MAX_ACT; a++)
+                    if (acts[a].used && acts[a].vpn && acts[a].conn == oci && acts[a].state <= NM_AC_STATE_ACTIVATED)
+                        on = 1;
+                if (on) {
+                    nmc_wipe(&tmp);
+                    reply_error(m, ERR_SETTINGS_FAILED, "the VPN is connected: disconnect it first, then change its name (connection.interface-name)");
+                    break;
+                }
                 vpn_forget_add(&conns[oci].c);
+            }
         }
         /* w29-p end */
         conns[oci].c = tmp;
@@ -5908,6 +6023,10 @@ int main(int argc, char **argv) {
             vpn_settings = argv[++i];
         else if (!strcmp(argv[i], "--vpn-run") && i + 1 < argc)
             vpn_run = argv[++i];
+        else if (!strcmp(argv[i], "--vpn-copies") && i + 2 < argc) { /* review 3: WGDIR OVDIR */
+            vpn_wgdir = argv[++i];
+            vpn_ovdir = argv[++i];
+        }
         /* w29-p end */
 #endif
 #ifdef HYDRA_NM_TEST

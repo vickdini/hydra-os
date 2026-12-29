@@ -568,6 +568,23 @@ except PermissionError: print('noraw')\" > $W/u.out; grep -qx 1000 $W/u.out && g
     t "R2-1: forget of a file without hydra-nm's name: refused" bash -c "! hydra-vpn openvpn forget w29po $fu && [ -f /etc/openvpn/client/w29po.conf ]"
     t "R2-1: forget with its UUID: .conf and .auth gone" bash -c "hydra-vpn openvpn forget nm-w29f $fu && [ ! -e /etc/openvpn/client/nm-w29f.conf ] && [ ! -e /etc/openvpn/client/nm-w29f.auth ]"
     t "R2-1: forget again: nothing kept, not an error" hydra-vpn openvpn forget nm-w29f $fu
+    # review 3 (2, 3): forget is no user's choice (the boot's retries and notice stay); the
+    # boot choice of a forgotten VPN becomes "blocked" with the kill switch on, never direct
+    cp /etc/hydra/vpn.conf $W/vpn.conf.save
+    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
+    printf 'KILLSWITCH=1\nALLOW_LAN=1\nCOUNTRY=any\nLAST=openvpn\\ nm-w29f\n' > /etc/hydra/vpn.conf
+    echo blocked > /run/hydra-vpn/mode
+    printf 'openvpn nm-w29f\ntest\n' > /run/hydra-vpn/boot-failed
+    local g0; g0=$(cat /run/hydra-vpn.gen 2>/dev/null || echo 0)
+    t "R3-2: forget: the generation count unchanged, boot-failed kept" bash -c "hydra-vpn openvpn forget nm-w29f $fu && [ \"\$(cat /run/hydra-vpn.gen 2>/dev/null || echo 0)\" = '$g0' ] && [ -s /run/hydra-vpn/boot-failed ]"
+    t "R3-3: the forgotten boot choice with the kill switch on: LAST=blocked" grep -qx 'LAST=blocked' /etc/hydra/vpn.conf
+    show cat /etc/hydra/vpn.conf
+    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
+    printf 'KILLSWITCH=0\nALLOW_LAN=1\nCOUNTRY=any\nLAST=openvpn\\ nm-w29f\n' > /etc/hydra/vpn.conf
+    rm -f /run/hydra-vpn/mode
+    t "R3-3: ... kill switch off, not blocked: LAST cleared" bash -c "hydra-vpn openvpn forget nm-w29f $fu && grep -Eqx \"LAST=(''|)\" /etc/hydra/vpn.conf"
+    t "R3-6: wireguard-go's log: errors only outside wgns" bash -c "[ ! -e /run/hydra-vpn-wg-verbose ] && ! grep -q DEBUG /run/hydra-vpn/apps/ta/wg.log"
+    cp $W/vpn.conf.save /etc/hydra/vpn.conf; rm -f /run/hydra-vpn/boot-failed
     # (as a user, forget goes through sudo like every root verb: not tried here, sudo's
     # password prompt on the console is not killed by timeout on Hydra)
     # ---- the all-programs kill switch blocks unbound programs, not the bound ones ----
@@ -686,6 +703,8 @@ except PermissionError: print('noraw')\" > $W/u.out; grep -qx 1000 $W/u.out && g
 phase_wgns() {
     tools || return
     fetch wg-full.conf || return
+    # (review 3: wireguard-go's verbose log for this phase only)
+    touch /run/hydra-vpn-wg-verbose
     install -m 600 -o ${SUDO_UID:-0} $W/wg-full.conf $W/w29pa.conf
     hydra-vpn wg import $W/w29pa.conf >/dev/null 2>&1
     hydra-vpn tunnel add ta wg w29pa >/dev/null

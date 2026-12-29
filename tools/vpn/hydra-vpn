@@ -304,10 +304,15 @@ cmd_forget() {
     [ -f "$f" ] || { say "$name: no copy kept"; return 0; }
     [ "$(head -n 1 "$f")" = "# written by hydra-nm for connection $uuid" ] || die "$name is not that connection's copy: not removed"
     if [ "$(state mode)" = "$kind" ] && { [ "$(state iface)" = "$name" ] || [ "$LAST" = "$kind $name" ]; }; then
-        die "$name is the VPN running now: not removed (hydra-vpn down first)"
+        FAIL_RC=3 die "$name is the VPN running now: not removed (hydra-vpn down first)"
     fi
     rm -f "$f" "$dir/$name.auth"
-    [ "$LAST" = "$kind $name" ] && { LAST=; save_settings; }
+    # (review 3, 3: the boot choice of a removed VPN: with the kill switch on, or blocked
+    # now, the next boot blocks; never the direct path)
+    if [ "$LAST" = "$kind $name" ]; then
+        if [ "$KILLSWITCH" = 1 ] || [ "$(state mode)" = blocked ]; then LAST=blocked; else LAST=; fi
+        save_settings
+    fi
     local t; t=$(awk -v k="$kind" -v n="$name" '$2==k && $3==n {print $1}' "$TUNNELS" 2>/dev/null | tr '\n' ' ')
     say "forgot $name${t:+ (per-app tunnels that used it: $t)}"
 }
@@ -676,6 +681,9 @@ cmd_boot() {
 boot_done() { : > "$RUN/boot-done"; }
 
 case "${1:-status} ${2:-}" in
+    # (review 3, 2: hydra-nm's housekeeping is no choice of the user's: the boot unit's
+    # retries go on, its boot-failed notice stays)
+    "wg forget"|"openvpn forget"|"ovpn forget") take_lock ;;
     "wg "*|"openvpn "*|"ovpn "*|"down "*|"tor on"|"tor country"|"tor off"|"killswitch "*|"off "*) user_command ;;
 esac
 case "${1:-status} ${2:-}" in

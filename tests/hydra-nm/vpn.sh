@@ -52,6 +52,10 @@ wg | openvpn)
         stat -c '%a %u' "\$3" >"\$D/mode-\$b"
         [ -e "\$D/fail-import" ] && { echo "ERROR: test import refused"; exit 1; } ;;
     credentials) cat >"\$D/cred-\$3" ;;
+    forget)
+        # (review 3: a forget that waits, as one would on hydra-vpn's lock)
+        [ -e "\$D/slow-forget" ] && sleep 6
+        echo "forget-end \$3" >>\$D/calls ;;
     up)
         [ -e "\$D/slow" ] && sleep 3
         if [ -e "\$D/fail-up" ]; then echo "connecting \$3"; echo "ERROR: test handshake failed"; exit 3; fi
@@ -73,11 +77,12 @@ esac
 exit 0
 STUB
 chmod 755 "$S/hydra-vpn"
+mkdir -p "$S/wgc" "$S/ovc"
 printf '# none\n' >vnets
 mkdir -m 700 vconns
 start_nm() {
     ./hydra-nm -v --fake-wifi vnets --dir vconns --bus "$DBUS_SYSTEM_BUS_ADDRESS" --test-polkit "deny:0:${PKX:-network-control}" \
-        --vpn-tool "$S/hydra-vpn" --vpn-settings "$S/vpn.conf" --vpn-run "$T/vrun" --log vlog &
+        --vpn-tool "$S/hydra-vpn" --vpn-settings "$S/vpn.conf" --vpn-run "$T/vrun" --vpn-copies "$S/wgc" "$S/ovc" --log vlog &
     NMPID=$!
     for i in $(seq 50); do busctl --system status $NM >/dev/null 2>&1 && break; sleep 0.1; done
 }
@@ -281,6 +286,62 @@ check "rename wgtest's interface to wgren" nm connection modify wgtest connectio
 check "hydra-vpn wg forget nm-wgtest (the old name) after the rename" waitfor grep -qx "uid=0 args=wg forget nm-wgtest $WGU2" "$S/calls"
 check "nmcli connection delete (renamed)" nm connection delete wgtest
 check "hydra-vpn wg forget nm-wgren" waitfor grep -qx "uid=0 args=wg forget nm-wgren $WGU2" "$S/calls"
+
+# --- review 3 (1): a forget waiting for hydra-vpn's lock holds up no down and no up
+mkwg() {
+    printf '[Interface]\nPrivateKey = %s\nAddress = 10.66.0.2/24\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\nEndpoint = vpn.example.org:51820\n' "$(key)" "$(key)" >"$1.conf"
+    nm connection import type wireguard file "$1.conf" >/dev/null
+    rm -f "$1.conf"
+}
+notactive() { ! "$NMCLI" -t -f NAME con show --active | grep -qx "$1"; }
+mkwg r3a
+mkwg r3del
+check "R3-1: r3a up" nm connection up r3a
+touch "$S/slow-forget"
+: >"$S/calls"
+check "R3-1: delete r3del (its forget waits 6 s)" nm connection delete r3del
+check "R3-1:   its forget runs" waitfor grep -q 'args=wg forget nm-r3del ' "$S/calls"
+check "R3-1: r3a deactivated meanwhile: hydra-vpn down runs before that forget ends" bash -c "timeout 20 '$NMCLI' connection down r3a >/dev/null && grep -qx 'uid=0 args=down' '$S/calls' && ! grep -q 'forget-end nm-r3del\$' '$S/calls'"
+check "R3-1:   r3a not active" notactive r3a
+check "R3-1:   the forget ends" waitfor grep -qx 'forget-end nm-r3del' "$S/calls"
+mkwg r3del2
+check "R3-1: delete r3del2 (its forget waits 6 s)" nm connection delete r3del2
+check "R3-1:   its forget runs" waitfor grep -q 'args=wg forget nm-r3del2 ' "$S/calls"
+check "R3-1: r3a activated meanwhile: not busy, up before that forget ends" bash -c "timeout 20 '$NMCLI' connection up r3a >/dev/null && grep -qx 'uid=0 args=wg up nm-r3a' '$S/calls' && ! grep -q 'forget-end nm-r3del2' '$S/calls'"
+check "R3-1:   the forget ends" waitfor grep -qx 'forget-end nm-r3del2' "$S/calls"
+rm -f "$S/slow-forget"
+# (4) the connected VPN's kept name cannot change
+OUT=$(nm connection modify r3a connection.interface-name r3b 2>&1)
+check "R3-4: renaming the connected r3a refused (disconnect first)" bash -c "[ $? != 0 ] && grep -q 'disconnect it first' <<<\"\$1\"" _ "$OUT"
+check "R3-4:   its interface name unchanged, still active" bash -c "[ \"\$('$NMCLI' -g connection.interface-name connection show r3a)\" = r3a ] && '$NMCLI' -t -f NAME con show --active | grep -qx r3a"
+nm connection down r3a >/dev/null 2>&1
+check "R3-4: renaming it once down works" nm connection modify r3a connection.interface-name r3b
+# (5) two connections of one kept name: the copy's owner, else every user's connection, wins
+mkwg r3sys
+mkwg r3priv
+check "R3-5: a private connection (root's) named like r3sys" nm connection modify r3priv connection.interface-name r3sys connection.permissions user:root
+SYSU=$(nm -g connection.uuid connection show r3sys)
+PRIVU=$(nm -g connection.uuid connection show r3priv)
+OUT=$(nm connection up r3priv 2>&1)
+check "R3-5: no copy yet: the private one gives way (root is told which)" bash -c "grep -q \"both name the VPN nm-r3sys\" <<<\"\$1\" && grep -q r3sys <<<\"\$1\"" _ "$OUT"
+check "R3-5: no copy yet: every user's r3sys activates" nm connection up r3sys
+nm connection down r3sys >/dev/null 2>&1
+echo "# written by hydra-nm for connection $PRIVU" >"$S/wgc/nm-r3sys.conf"
+OUT=$(nm connection up r3sys 2>&1)
+check "R3-5: the copy is r3priv's: r3sys refused, r3priv named to root" bash -c "grep -q \"'r3priv'\" <<<\"\$1\"" _ "$OUT"
+stop_nm
+PKX=network-control,settings.modify.system start_nm
+SYSP=$(busctl --system call $NM $SET $NM.Settings GetConnectionByUuid s "$SYSU" | opath)
+OUT=$(setpriv --reuid=65534 --regid=65534 --clear-groups -- busctl --system call $NM /org/freedesktop/NetworkManager $NM ActivateConnection ooo "$SYSP" / / 2>&1)
+check "R3-5: nobody activating r3sys: refused, root's private connection not named" bash -c "grep -q 'another connection already names the VPN nm-r3sys' <<<\"\$1\" && ! grep -q r3priv <<<\"\$1\"" _ "$OUT"
+stop_nm
+start_nm
+echo "# written by hydra-nm for connection $SYSU" >"$S/wgc/nm-r3sys.conf"
+check "R3-5: the copy is r3sys's: r3sys activates" nm connection up r3sys
+nm connection down r3sys >/dev/null 2>&1
+check "R3-5:   and r3priv gives way" bash -c "! timeout 60 '$NMCLI' connection up r3priv >/dev/null 2>&1"
+for c in r3a r3sys r3priv; do nm connection delete $c >/dev/null 2>&1; done
+rm -f "$S/wgc/nm-r3sys.conf"
 check "hydra-nm still running (end)" kill -0 $NMPID
 stop_nm
 echo "vpn: $pass passed, $fail failed"
