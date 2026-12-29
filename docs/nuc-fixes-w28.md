@@ -136,8 +136,10 @@ The test runs Linux programs that ask net-server all the time (`ip -o link`,
   frames out the watchdog needs. Without a DHCP lease (no address or gateway) the probe
   sends nothing. net-server's DHCP attempts (4 discovers every 30 s) are then the only
   frames out, below the watchdog's rate, so a dead path on a card that never got an
-  address is not caught (unplugging the cable and plugging it in again re-inits the
-  link).
+  address is not caught. (Correction, w29-n: the wave-28 driver did NOT re-init the
+  adapter when the cable was plugged in again; it only logged the link and ran the K1
+  workaround, as the older kernel of boot 009 did too. Since w29-n a link down→up after a wake with
+  nothing received since re-inits the adapter: see docs/nuc-fixes-w29.md.)
 - The register dump on the NUC answers the open question: RCTL.EN off means our resume path
   lost the receive set-up; RCTL fine but the PHY's BMSR or K1 state odd means the PHY or
   LPLU/K1 path. Whether a re-init or the PHY cycle brings the path back says the same from

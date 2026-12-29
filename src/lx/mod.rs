@@ -606,6 +606,7 @@ pub fn init() {
     }
     svc::init(&words[..n]);
     pcache::boot_words(&words[..n]); // wave22 22-C
+    crate::arch::rtc::boot_words(&words[..n]); // w29-n review 1: rtcwrite=off
     pcache::init(); // wave22 22-C
     super::fs::zfs::linger_boot_words(&words[..n]); // wave22 22-C
     set_forwarding();

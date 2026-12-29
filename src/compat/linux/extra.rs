@@ -100,7 +100,17 @@ fn clock_settime(clock: u64, tp: u64) -> i64 {
     }
     crate::arch::rtc::set_now(s as u64, ns as u32);
     super::ptimer::clock_was_set(); // w26-p: timers on the wall clock move with it
+    rtc_sync_if_synced(); // w29-n
     0
+}
+
+/// w29-n (review 1): the battery clock follows the wall clock only while the time is
+/// synchronised (adjtimex's status without STA_UNSYNC, as an NTP client sets it), the rule
+/// of Linux's 11-minute mode: a plain `date -s` is not written. See `rtc::sync_rtc`.
+fn rtc_sync_if_synced() {
+    if NTP.lock().status & 0x40 == 0 {
+        crate::arch::rtc::sync_rtc();
+    }
 }
 
 /// The time zone `settimeofday` set (`gettimeofday` reports it).
@@ -140,6 +150,7 @@ fn settimeofday(tv: u64, tz: u64) -> i64 {
     if let Some((s, us)) = time {
         crate::arch::rtc::set_now(s as u64, (us * 1000) as u32);
         super::ptimer::clock_was_set(); // w26-p: timers on the wall clock move with it
+        rtc_sync_if_synced(); // w29-n
     }
     0
 }
@@ -240,6 +251,11 @@ fn adjtimex(clock: u64, buf: u64) -> i64 {
             }
         }
         let _ = ADJ_MICRO;
+        drop(n);
+        // w29-n: a step, or the status saying "synchronised", while synchronised
+        if modes & (ADJ_SETOFFSET | ADJ_STATUS) != 0 {
+            rtc_sync_if_synced();
+        }
     }
     let n = NTP.lock();
     let put = |t: &mut [u8], o: usize, v: i64| t[o..o + 8].copy_from_slice(&v.to_le_bytes());

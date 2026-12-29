@@ -1720,3 +1720,45 @@ Shared-file changes (small):
   the TD KDE uses the WFA selector).
 - No shared hot files changed (no protocol numbers, no hydra-nm change).
 - Deploy: the kernel (the driver is built into it). No packages, no hydra-nm change.
+
+## w29-n
+
+Wave 29 group N (docs/nuc-fixes-w29.md): NUC follow-ups. Shared files changed:
+
+- `src/arch/rtc.rs`: `write_utc(secs)` (the CMOS clock written in UTC: SET bit, BCD or
+  binary, 12/24 h, weekday, the century register only when the FADT names one) and
+  `sync_rtc()` (the RTC brought to the wall clock when more than 2 s off; not with the boot
+  word `rtcwrite=off`, not when `/ubuntu/etc/adjtime` says LOCAL); `boot_words`,
+  `set_century_reg`; the 12-hour read of 12 AM fixed. `src/arch/acpi_s5.rs`:
+  `civil_from_unix`, `rtc_needs_write`, `adjtime_says_local`, `fadt_century`.
+  `src/arch/power.rs`: the FADT's CENTURY field passed on. `src/lx/mod.rs`: the boot words
+  to `rtc::boot_words`.
+- `src/compat/linux/extra.rs`: clock_settime, settimeofday and adjtimex (ADJ_SETOFFSET, or
+  ADJ_STATUS) call `rtc::sync_rtc` only while the NTP status lacks STA_UNSYNC (Linux's
+  11-minute-mode rule). `tests/host-t29/src/arch.rs`: the fake's `sync_rtc`.
+- e1000-driver: the PCH (I217/I218) resume sequence ported from Intel's BSD-3-Clause shared
+  code (FreeBSD's e1000_ich8lan.c; the notice is in main.rs), run on every wake and on
+  watchdog re-inits with the PHY power cycle; OEM bits only with SW_CONFIG, never with
+  management firmware or blocked PHY resets; the receive registers logged at the wake and
+  10 s later; a replug after a wake re-inits (`rxwatch::Replug`); stalled transmits count
+  for the watchdog. net-server: unchanged.
+- tools/remote: hydra-trial (per-boot records with start time and the watchdog's last
+  reset, `note-boot`, status from them, the history bounded to 500 lines),
+  hydra-remote-start (boot ID on the trial-up line, `note-boot` after sshd under
+  `timeout 10`); tools/updater: hydra-update's log lines in local time with the offset.
+- Tests: tests/host-w29-n (new crate), tools/remote/test/test_hydra_trial.py, LogClock in
+  tools/updater/test/test_hydra_update.py, vm-sleep mode `w29net` (a second card, replug,
+  lsusb behind a hub), tools/lxbench/greeter.sh + greeter.py (the login screen's start).
+- NUC scripts: tools/remote/w29n-nuc-install.sh, tools/remote/w29n-login-measure.sh.
+- Review 2: all of e1000-driver's PCH code checked against and aligned with FreeBSD's Intel
+  shared code (the older wave-11/28 parts that cited Linux included; the table and what is
+  still not matched in docs/nuc-fixes-w29.md section 2); `userland/drivers/e1000-driver/THIRD-PARTY.md`
+  (Intel's BSD-3 notice, the files and functions used); no PHY reset with FEXTNVM.SW_CONFIG
+  (the NVM's LCD configuration is not ported); host-t30/host-t32 stubs for the rtc changes.
+  hydra-trial: the arming lines carry the boot ID (the arming boot's late record is skipped by
+  it), a cancel after a recorded boot keeps the verdict, last-boot written after the record.
+- Review 3: e1000 `src/pchseq.rs` (the PHY-reachable sequence as plain logic, host-tested in
+  tests/host-w29-n): never leaves the MAC forced to SMBus; PHY reset skipped only with
+  SW_CONFIG and a non-zero EXTCNF_SIZE. hydra-remote-start: a trial's `trial-ok` needs the
+  network proven (inbound ssh connection or the default gateway's ping answer;
+  `/etc/hydra/remote/trial-net-proof` = off drops it); src/arch/trial.rs: comment and log text only.

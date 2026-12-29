@@ -291,8 +291,14 @@ def now():
     return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
 
 
+def log_stamp():
+    """w29-n: the log's clock: local time with its UTC offset, as syslog writes it (one clock
+    for every line; the state file keeps UTC, now())."""
+    return time.strftime("%Y-%m-%d %H:%M:%S%z", time.localtime())
+
+
 def log(msg, echo=True):
-    line = "%s %s" % (now(), msg)
+    line = "%s %s" % (log_stamp(), msg)
     if echo:
         print("hydra-update: " + msg, flush=True)
     try:

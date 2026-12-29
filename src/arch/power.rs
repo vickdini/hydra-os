@@ -282,6 +282,7 @@ pub fn discover() {
         return;
     };
     let Some(f) = super::acpi_s5::parse_fadt(&fadt) else { return };
+    super::rtc::set_century_reg(super::acpi_s5::fadt_century(&fadt)); // w29-n review 1
     let s5 = if f.dsdt == 0 {
         None
     } else {

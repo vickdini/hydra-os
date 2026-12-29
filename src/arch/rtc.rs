@@ -122,10 +122,8 @@ pub fn init() {
     };
     let sec = conv(a[0]);
     let min = conv(a[1]);
-    let mut hour = conv(a[2] & 0x7F);
-    if status_b & 0x02 == 0 && a[2] & 0x80 != 0 {
-        hour = (hour % 12) + 12; // 12-hour mode, PM
-    }
+    // (w29-n review 1: 12-hour mode: 12 AM is hour 0, 12 PM hour 12)
+    let hour = super::acpi_s5::rtc_hour_decode(a[2], bcd, status_b & 0x02 != 0) as i64;
     let day = conv(a[3]);
     let month = conv(a[4]);
     let century = if a[6] != 0 { conv(a[6]) } else { 20 };
@@ -189,10 +187,7 @@ pub fn cmos_seconds() -> u64 {
     let status_b = cmos_read(0x0B);
     let bcd = status_b & 0x04 == 0;
     let conv = |v: u8| -> i64 { if bcd { ((v & 0x0F) + (v >> 4) * 10) as i64 } else { v as i64 } };
-    let mut hour = conv(a[2] & 0x7F);
-    if status_b & 0x02 == 0 && a[2] & 0x80 != 0 {
-        hour = (hour % 12) + 12;
-    }
+    let hour = super::acpi_s5::rtc_hour_decode(a[2], bcd, status_b & 0x02 != 0) as i64;
     let century = if a[6] != 0 { conv(a[6]) } else { 20 };
     let year = century * 100 + conv(a[5]);
     let unix = days_from_civil(year, conv(a[4]), conv(a[3])) * 86_400 + hour * 3600 + conv(a[1]) * 60 + conv(a[0]);
@@ -270,3 +265,86 @@ pub fn alarm_off() -> bool {
     cmos_read(0x0C) & 0x20 != 0
 }
 // w27-a end
+
+// w29-n begin: the battery clock kept in UTC
+/// Writes the wall-clock time `secs` (UTC) into the battery clock, in the clock's own format
+/// (BCD or binary, 12- or 24-hour, status B), with updates held (SET) while it is written.
+fn write_utc(secs: u64) {
+    use super::acpi_s5::{civil_from_unix, rtc_encode, rtc_hour_encode};
+    let (y, mo, d, h, mi, s, wd) = civil_from_unix(secs);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let b = cmos_read(0x0B);
+        let (bcd, h24) = (b & 0x04 == 0, b & 0x02 != 0);
+        // (review 1: the century register is the one the FADT names, none when it names none)
+        let creg = CENTURY_REG.load(Ordering::Relaxed);
+        cmos_write(0x0B, b | 0x80);
+        cmos_write(0x00, rtc_encode(s, bcd));
+        cmos_write(0x02, rtc_encode(mi, bcd));
+        cmos_write(0x04, rtc_hour_encode(h, bcd, h24));
+        cmos_write(0x06, rtc_encode(wd, bcd));
+        cmos_write(0x07, rtc_encode(d, bcd));
+        cmos_write(0x08, rtc_encode(mo, bcd));
+        cmos_write(0x09, rtc_encode((y % 100) as u8, bcd));
+        if creg >= 0x0E && creg < 0x80 {
+            cmos_write(creg, rtc_encode((y / 100) as u8, bcd));
+        }
+        cmos_write(0x0B, b & !0x80);
+    });
+}
+
+/// `rtcwrite=off`: the battery clock is never written (review 1).
+static WRITE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The FADT's CENTURY field: the CMOS register of the century, 0 when the firmware names
+/// none (then none is written).
+static CENTURY_REG: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The boot words: `rtcwrite=off`.
+pub fn boot_words(words: &[u8]) {
+    if words.split(|c| matches!(c, b' ' | b'\t' | b'+' | 0)).any(|w| w == b"rtcwrite=off") {
+        WRITE_OFF.store(true, Ordering::Relaxed);
+        crate::kprintln!("[rtc] rtcwrite=off: the battery clock is never written");
+    }
+}
+
+/// The FADT's CENTURY register (`power::discover`).
+pub fn set_century_reg(reg: u8) {
+    CENTURY_REG.store(reg, Ordering::Relaxed);
+}
+
+/// Whether the installed system keeps its battery clock in local time (`/etc/adjtime`'s third
+/// line `LOCAL`, as `timedatectl set-local-rtc 1` writes it).
+fn adjtime_local() -> bool {
+    let mut buf = [0u8; 256];
+    let n = crate::fs::ZfsClient::read_file_by_path("/ubuntu/etc/adjtime", &mut buf).unwrap_or(0);
+    super::acpi_s5::adjtime_says_local(&buf[..n.min(buf.len())])
+}
+
+/// The battery clock brought to the wall clock, in UTC, when it is more than 2 s off. Called
+/// by the Linux side's clock calls only while the time is synchronised (adjtimex status
+/// without STA_UNSYNC, as NTP clients set it: Linux's 11-minute mode does the same); a plain
+/// `date -s` is not written. Not with `rtcwrite=off`; not when `/etc/adjtime` says LOCAL
+/// (Hydra reads the battery clock as UTC, so a local-time clock is left alone and the boot
+/// starts off by the zone's offset until NTP answers, as before). The NUC's battery clock
+/// held local time from the firmware set-up: every boot started an hour ahead until NTP.
+pub fn sync_rtc() {
+    if WRITE_OFF.load(Ordering::Relaxed) {
+        return;
+    }
+    let (secs, _) = now();
+    let rtc = cmos_seconds();
+    if !super::acpi_s5::rtc_needs_write(rtc, secs) {
+        return;
+    }
+    static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if adjtime_local() {
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 3 {
+            crate::kprintln!("[rtc] the battery clock is {} s off, but /etc/adjtime says LOCAL: not written", rtc.abs_diff(secs));
+        }
+        return;
+    }
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 3 {
+        crate::kprintln!("[rtc] the battery clock was {} s {} the synchronised time: written in UTC", rtc.abs_diff(secs), if rtc > secs { "ahead of" } else { "behind" });
+    }
+    write_utc(secs);
+}
+// w29-n end

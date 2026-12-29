@@ -207,6 +207,10 @@ pub mod host {
 }
 
 pub mod arch {
+    /// w29-n review 1: *stub* the `rtcwrite=off` boot word `lx/mod.rs` hands on
+    pub mod rtc {
+        pub fn boot_words(_words: &[u8]) {}
+    }
     // wave14 GR: *stub* the render engine's stop when intel_gpu or display-server goes
     pub mod igfx {
         pub fn render_stop() {}
