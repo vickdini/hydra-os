@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # OpenVPN's --up script for a per-app tunnel of hydra-vpn (w29-p; docs/vpn.md): moves the
 # tun interface ($dev) into the tunnel's network namespace (the holder HYDRA_APP_PID) and
 # gives it there the address, MTU and a default route; the pushed DNS servers become the
@@ -23,6 +24,7 @@ for i in $(seq 1 100); do
     v="foreign_option_$i"; o=${!v:-}
     case "$o" in "dhcp-option DNS "*) dns+=("${o#dhcp-option DNS }") ;; "dhcp-option DOMAIN "*) dns+=("${o##* }") ;; esac
 done
+mkdir -p "$D/dns" && chmod 755 "$D/dns"
 {
     echo "# hydra-vpn: the DNS of tunnel $t (its programs only)"
     n=0
@@ -30,5 +32,5 @@ done
         if [[ $a =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "nameserver $a"; n=$((n + 1)); else echo "search $a"; fi
     done
     [ $n -gt 0 ] || printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n'
-} > "$D/resolv.conf.new" && chmod 644 "$D/resolv.conf.new" && cat "$D/resolv.conf.new" > "$D/resolv.conf" && rm -f "$D/resolv.conf.new"
+} > "$D/dns/resolv.conf.new" && chmod 644 "$D/dns/resolv.conf.new" && cat "$D/dns/resolv.conf.new" > "$D/dns/resolv.conf" && rm -f "$D/dns/resolv.conf.new"
 exit 0

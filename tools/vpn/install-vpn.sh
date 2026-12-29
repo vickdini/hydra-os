@@ -85,11 +85,12 @@ polkit.addRule(function(action, subject) {
     var c = action.lookup("command_line") || "";
     var name = "[A-Za-z0-9_=+.-]{1,15}";
     // w29-p: per-app tunnels: a program run through one runs as the asking user
-    // (hydra-vpn enter drops to PKEXEC_UID), so entering a defined tunnel needs no password
+    // (hydra-vpn enter drops to PKEXEC_UID), so entering a defined tunnel needs no password;
+    // adding or removing one (every user's: their bound programs' path changes) asks for an
+    // administrator's password (review 1, 6)
     var tun = "[a-z0-9][a-z0-9_-]{0,10}";
     if (new RegExp("^/usr/local/bin/hydra-vpn enter --via " + tun + " [\\s\\S]*$").test(c) ||
-        new RegExp("^/usr/local/bin/hydra-vpn tunnel (list|(up|down|remove) " + tun + "|add " + tun +
-            " ((wg|openvpn) " + name + "|tor( [a-z]{2}| any)?))$").test(c))
+        new RegExp("^/usr/local/bin/hydra-vpn tunnel (list|(up|down) " + tun + ")$").test(c))
         return polkit.Result.YES;
     var ok = new RegExp("^/usr/local/bin/hydra-vpn (" +
         "status( --check)?|list|off|down|tor exits|tor off|" +

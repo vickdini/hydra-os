@@ -1,18 +1,32 @@
 #!/bin/bash
-# hydra-vpn-exec RESOLV UID GID TUNNEL [K=V]... -- PROGRAM [ARGS] (w29-p; docs/vpn.md): run
-# by "hydra-vpn enter" as root inside a per-app tunnel's network namespace and a new mount
-# namespace: /etc/resolv.conf shows the tunnel's DNS servers only (bind mount of RESOLV),
-# then PROGRAM runs as UID:GID (its supplementary groups; the change of user clears the capabilities) with exactly
-# the K=V environment given (+ HYDRA_VPN_TUNNEL).
+# SPDX-License-Identifier: GPL-3.0-only
+# hydra-vpn-exec RESOLV UID GID TUNNEL CWD [K=V]... -- PROGRAM [ARGS] (w29-p; docs/vpn.md):
+# run by "hydra-vpn enter" as root inside a per-app tunnel's network namespace and a new
+# mount namespace: /etc/resolv.conf shows the tunnel's DNS servers only, then PROGRAM runs
+# as UID:GID (its supplementary groups; the change of user clears the capabilities) in CWD
+# (else its HOME, else /) with exactly the K=V environment given (+ HYDRA_VPN_TUNNEL).
+#
+# Review 1 (10): resolvconf replaces the system's file by a rename; a bind mount on that file
+# would go with it (the program would see the system's servers again). When /etc/resolv.conf
+# points into a folder of its own (/run/resolvconf, /run/systemd/resolve), the tunnel's
+# folder (RESOLV's) is mounted over that folder instead; only a plain /etc/resolv.conf gets
+# a file bind.
 set -u
-resolv=$1 uid=$2 gid=$3 t=$4; shift 4
+resolv=$1 uid=$2 gid=$3 t=$4 cwd=$5; shift 5
 envs=()
 while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
 [ "${1:-}" = -- ] && shift
 [ $# -gt 0 ] || { echo "hydra-vpn-exec: no program" >&2; exit 2; }
 target=$(readlink -f /etc/resolv.conf)
-mount --bind "$resolv" "$target" || { echo "hydra-vpn: the tunnel's DNS could not be set; not started" >&2; exit 1; }
+tdir=${target%/*}
+if [ "${target##*/}" = "${resolv##*/}" ] && [ -n "$tdir" ] && [ "$tdir" != /etc ] && [ "$tdir" != / ] && [ -d "$tdir" ]; then
+    mount --bind "${resolv%/*}" "$tdir"
+else
+    mount --bind "$resolv" "$target"
+fi || { echo "hydra-vpn: the tunnel's DNS could not be set; not started" >&2; exit 1; }
+# (the folder, after the change of user: the user's rights decide)
+go='cd -- "$1" 2>/dev/null || cd -- "${HOME:-/}" 2>/dev/null || cd /; shift; exec "$@"'
 if [ "$uid" = 0 ]; then
-    exec env -i "${envs[@]}" HYDRA_VPN_TUNNEL="$t" "$@"
+    exec env -i "${envs[@]}" HYDRA_VPN_TUNNEL="$t" /bin/sh -c "$go" sh "$cwd" "$@"
 fi
-exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i "${envs[@]}" HYDRA_VPN_TUNNEL="$t" "$@"
+exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- env -i "${envs[@]}" HYDRA_VPN_TUNNEL="$t" /bin/sh -c "$go" sh "$cwd" "$@"

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // w29-p begin (the whole file)
 //! # Per-app tunnels: Tor for one network namespace (wave 29, group 29-P; docs/vpn.md)
 //!

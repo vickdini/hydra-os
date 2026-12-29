@@ -274,17 +274,36 @@ How each kind is built (`tools/vpn/hydra-vpn-tunnels`, state in `/run/hydra-vpn/
   `hydra-vpn tunnel up NAME` again.
 - **Running a program**: `hydra-vpn run --via NAME -- PROG` asks for root (pkexec in a
   desktop session, else sudo; the polkit rule lets the active desktop user enter a defined
-  tunnel and bring tunnels up and down without a password), brings the tunnel up if it is
-  defined and down, then `nsenter --net` + `unshare --mount` + `hydra-vpn-exec`: the bind
-  mount of the tunnel's resolv.conf, then `setpriv` to the caller (pkexec's/sudo's uid, its
-  groups, no capabilities) with a fixed list of the session's variables (display, D-Bus,
-  locale, XDG; `HYDRA_VPN_TUNNEL=NAME`). Path sockets (Wayland, X11's `/tmp/.X11-unix`, the
-  session bus, PipeWire) work across namespaces.
+  tunnel and bring tunnels up and down without a password; adding or removing a tunnel, which
+  changes every user's bound programs, asks for an administrator's password), brings the
+  tunnel up if it is defined and down, then `nsenter --net` + `unshare --mount` +
+  `hydra-vpn-exec`: the tunnel's DNS (below), then `setpriv` to the caller (pkexec's/sudo's
+  uid, its groups, no capabilities) with a fixed list of the session's variables (display,
+  D-Bus, locale, XDG; `HYDRA_VPN_TUNNEL=NAME`), in the caller's folder (`--cwd`; their HOME
+  if they cannot enter it). Path sockets (Wayland, X11's `/tmp/.X11-unix`, the session bus,
+  PipeWire) work across namespaces.
+- **The tunnel's DNS** (`/run/hydra-vpn/apps/NAME/dns/resolv.conf`): when `/etc/resolv.conf`
+  points into a folder of its own (`/run/resolvconf`), the tunnel's `dns` folder is mounted
+  over that folder in the program's mount namespace, so resolvconf replacing the system's
+  file by a rename does not undo it (review 1: a bind mount of the file itself would go with
+  the rename: seen in the VM); a plain `/etc/resolv.conf` file (Hydra's own layout, which
+  hydra-vpn's resolvconf and the Linux root's setup write in place) gets a file bind, which a
+  rewrite in place keeps; a tool that replaced that plain file by a rename would undo it for
+  programs already running.
+- **Who may look**: `hydra-vpn tunnel list`/`status` work for every user: a tunnel is up when
+  its holder (`hydra-vpn-hold-NAME`, root's) and its daemon (wireguard-go/openvpn root's, tor
+  debian-tor's) run, checked from `/proc/PID/status` and `cmdline` (and, as root,
+  `/proc/PID/exe` and the namespace); a pid file that names another program counts as gone and
+  is never killed. Counters are shown to root only.
 
 Limits: a program that hands its work to an instance already running outside the tunnel
-(Firefox's or a KDE app's single-instance D-Bus hand-off, an app started by D-Bus
-activation) runs outside: start such programs through the tunnel while they are not running
-(Firefox: `firefox --new-instance -P tunnel` for a profile of its own); `.local` names are
+(a KDE app's single-instance D-Bus hand-off, an app started by D-Bus activation) would run
+outside. `hydra-vpn run` therefore gives Firefox (`--no-remote --profile
+~/.mozilla/hydra-vpn/NAME`) and Chromium/Chrome/Brave (`--user-data-dir`) a profile of
+their own per tunnel, and refuses known single-instance programs (KDE's Dolphin, Kate,
+Okular, ..., Thunderbird, LibreOffice, chat apps, Steam: the list in hydra-vpn-tunnels)
+while one runs outside the tunnel (the message in the terminal and in "Run through VPN..."'s
+dialog); for other programs it prints a note when one already runs elsewhere; `.local` names are
 still answered by Avahi (a path socket) from the LAN. The program's mount namespace is
 private: drives mounted after its start are not seen by it. Root inside a tunnel can leave it
 (as anywhere); the user's programs cannot (no `CAP_NET_ADMIN`, `ip route add` refused).
@@ -310,7 +329,12 @@ Settings: `/etc/hydra/vpn-tunnels.conf` (`NAME wg|openvpn CONFIG`, `NAME tor [CC
 `APP.desktop TUNNEL`. A bound app gets a menu entry of the same id in
 `/usr/local/share/applications` (or `~/.local/share/applications`) whose `Exec=` lines start
 with `hydra-vpn run --via TUNNEL --` and without `DBusActivatable` (marked `X-Hydra-VPN=`);
-`apps sync` writes them again after an app update.
+`apps sync` writes them again after an app update. An entry of the same id already there (the
+user's or the administrator's own) is kept aside (`~/.local/share/hydra-vpn/apps-kept`,
+`/var/lib/hydra-vpn/apps-kept`), bound from, and put back by `apps remove`. A system binding
+takes the system's entries only (never the caller's own, also under sudo). A user's own entry
+of the same id hides a system binding for that user: `apps list` and `status` say so (bind it
+with `--user` too).
 
 **Desktop**: **Run through VPN...** in the menu and in Dolphin's context menu of programs and
 `.desktop` files (`hydra-vpn-run`, kdialog: the application, then the tunnel; it reads the
@@ -331,11 +355,21 @@ NetworkManager). hydra-nm keeps them as NetworkManager keyfiles in
 To activate one it writes the tunnel configuration into a root-only directory under
 `/run/hydra-nm-vpn` and runs `hydra-vpn wg|openvpn import FILE`, `hydra-vpn openvpn
 credentials NAME` (user and password on stdin, OpenVPN only), then `hydra-vpn wg|openvpn up
-NAME` (the all-programs mode); deactivating runs `hydra-vpn down`. OpenVPN files are read with
+NAME` (the all-programs mode); deactivating runs `hydra-vpn down`. Since review 1 hydra-vpn
+keeps hydra-nm's copies as `nm-NAME`, with `# written by hydra-nm for connection UUID` as the
+first line, and refuses to replace a kept file that does not carry that same line, so a
+connection a user makes cannot overwrite the administrator's configurations (their per-app
+tunnels, the boot choice) or another connection's; other imports never take an `nm-` name.
+Activating a VPN connection changes every user's path, so it needs polkit's
+`org.freedesktop.NetworkManager.settings.modify.system` (not `network-control`). Hydra's
+defaults (`userland/hydra-nm/org.freedesktop.NetworkManager.policy`,
+`60-hydra-nm.rules`): `network-control` yes for local sessions; `settings.modify.system`
+an administrator's password (kept a few minutes); every NetworkManager action without a
+password for group `sudo` in the active local session (as on Ubuntu's desktop). OpenVPN files are read with
 the rights of the user who activated it (`PKEXEC_UID`), so certificate and key paths cannot
 name root's files; WireGuard runs as root (its file names no other files and holds a shared
-connection's private key). The tunnel's name is the connection's interface name (or its name):
-1-15 of letters, digits and `_=+.-`. A tunnel hydra-vpn starts itself (at boot, from the
+connection's private key). The tunnel's name is `nm-` and the connection's interface name (or its
+name): 1-12 of letters, digits and `_=+.-`. A tunnel hydra-vpn starts itself (at boot, from the
 switch) shows as active in KDE (`hydra-vpn status` every 30 s while VPN connections exist).
 Code: `userland/hydra-nm/nmvpn.h` (types, keyfiles, the wg-quick/.ovpn builders) and the
 `w29-p` blocks of `hydra-nm.c`; tests `tests/hydra-nm/vpn.sh` (Ubuntu's nmcli against a stub

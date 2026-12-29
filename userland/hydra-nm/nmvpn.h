@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 /*
  * nmvpn.h (wave 29, group 29-P; docs/vpn.md "KDE's network settings"): hydra-nm's VPN
  * connection types without D-Bus, so tests/hydra-nm/nmcore_test.c tests them alone:
@@ -77,6 +78,34 @@ static inline int nm_vpn_name_ok(const char *n) {
 /* The connection's name for hydra-vpn: connection.interface-name, else connection.id. */
 static inline const char *nm_vpn_name(const struct nmconn *c) {
     return c->ifname[0] ? c->ifname : c->id;
+}
+
+/* Review 1 (29-P, bug 1): the name hydra-vpn keeps hydra-nm's copy under is "nm-" and the
+ * connection's name (so 1-12 characters of it): never one of the administrator's kept
+ * configurations (hydra-vpn refuses to replace a file that hydra-nm did not write for the
+ * same connection: NM_VPN_HEADER). 0 and `out`, or -1 (the name cannot be used). */
+#define NM_VPN_PREFIX "nm-"
+#define NM_VPN_HEADER "# written by hydra-nm for connection "
+static inline int nm_vpn_kept_name(const struct nmconn *c, char *out, size_t n) {
+    const char *b = nm_vpn_name(c);
+    if (!nm_vpn_name_ok(b) || strlen(b) > 15 - strlen(NM_VPN_PREFIX) || n < 16)
+        return -1;
+    snprintf(out, n, "%s%s", NM_VPN_PREFIX, b);
+    return 0;
+}
+
+/* The first line of hydra-nm's copy: NM_VPN_HEADER and the connection's uuid (hydra-vpn
+ * compares it with the kept file's). -1 if the uuid is not a plain one. */
+static inline int nm_vpn_header(const struct nmconn *c, char *out, size_t n) {
+    size_t l = strlen(c->uuid);
+    if (l != 36)
+        return -1;
+    for (size_t i = 0; i < l; i++)
+        if (!isxdigit((unsigned char)c->uuid[i]) && c->uuid[i] != '-')
+            return -1;
+    if ((size_t)snprintf(out, n, "%s%s\n", NM_VPN_HEADER, c->uuid) >= n)
+        return -1;
+    return 0;
 }
 
 /* Text that may go into a keyfile value or a configuration line: UTF-8, no control

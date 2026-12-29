@@ -265,7 +265,7 @@ for name in "$@"; do
     name=${name//:/-}
     peer_down
     case $phase in
-        wg) wg_peer_up ;;
+        wg|wgns) wg_peer_up ;;
         ovpn) ovpn_server_up ;;
         all|switch) wg_peer_up; ovpn_server_up ;;
         apps) wg_peer_up; wgb_peer_up; ovpn_server_up; apps_capture ;;

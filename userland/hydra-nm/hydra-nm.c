@@ -3085,9 +3085,15 @@ static int activate(int ci, int dv, int apx, const char *psk, const uid_t *req, 
  * configuration (nmvpn.h: nm_wg_conf, nm_ovpn_conf) into a file of a fresh directory under
  * VPN_RUN and runs hydra-vpn's steps one after the other as child processes, watched from
  * the main loop (vpn_poll; hydra-vpn may take a minute):
- *   WireGuard: hydra-vpn wg import DIR/NAME.conf; hydra-vpn wg up NAME
- *   OpenVPN:   hydra-vpn openvpn import DIR/NAME.ovpn; [printf 'USER\nPASS\n' |
- *              hydra-vpn openvpn credentials NAME]; hydra-vpn openvpn up NAME
+ *   WireGuard: hydra-vpn wg import DIR/nm-NAME.conf; hydra-vpn wg up nm-NAME
+ *   OpenVPN:   hydra-vpn openvpn import DIR/nm-NAME.ovpn; [printf 'USER\nPASS\n' |
+ *              hydra-vpn openvpn credentials nm-NAME]; hydra-vpn openvpn up nm-NAME
+ * Review 1 (29-P, bug 1): hydra-vpn keeps hydra-nm's copies as "nm-NAME" (never an
+ * administrator's kept configuration), the first line "# written by hydra-nm for connection
+ * UUID"; hydra-vpn refuses to replace a file that does not carry that same line. Activating
+ * a VPN changes every user's path: polkit's settings.modify.system (Hydra's defaults: an
+ * administrator's password, none for group sudo at the computer: 60-hydra-nm.rules), not
+ * network-control.
  * with a clean environment and PKEXEC_UID: hydra-vpn's import reads the file, and the files
  * an OpenVPN configuration names (ca, cert, key, tls-auth, tls-crypt), with that user's
  * rights (hydra-vpn invoker()), so a user cannot make root put /etc/shadow inline. For
@@ -3389,7 +3395,13 @@ static int vpn_start(int a, const struct nmvpn *sec, char *err, size_t el) {
         goto failed;
     }
     *t = conns[ci].c;
-    snprintf(name, sizeof name, "%s", nm_vpn_name(t));
+    /* (review 1, 5: checked again here, an Update may have come in meanwhile; the kept
+     * name is "nm-NAME", never an administrator's configuration: bug 1) */
+    char head[80];
+    if (nm_vpn_kept_name(t, name, sizeof name) != 0 || nm_vpn_header(t, head, sizeof head) != 0) {
+        snprintf(why, sizeof why, "'%s' cannot name a VPN on Hydra (1-12 letters, digits or _=+.-)", nm_vpn_name(t));
+        goto failed;
+    }
     if (sec) {
         /* (the agent's secrets for this activation only) */
         if (sec->private_key[0])
@@ -3452,8 +3464,8 @@ static int vpn_start(int a, const struct nmvpn *sec, char *err, size_t el) {
     snprintf(vj.out, sizeof vj.out, "%s/out", vj.dir);
     snprintf(cfg, sizeof cfg, "%s/%s.%s", vj.dir, name, wg ? "conf" : "ovpn");
     int fd = open(cfg, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    size_t len = strlen(conf);
-    int ok = fd >= 0 && write(fd, conf, len) == (ssize_t)len;
+    size_t len = strlen(conf), hl = strlen(head);
+    int ok = fd >= 0 && write(fd, head, hl) == (ssize_t)hl && write(fd, conf, len) == (ssize_t)len;
     if (ok && vj.uid) {
         struct passwd *pw = getpwuid(vj.uid);
         ok = fchown(fd, vj.uid, pw ? pw->pw_gid : (gid_t)vj.uid) == 0;
@@ -3579,10 +3591,11 @@ static void vpn_ask_agent(int a) {
 static int vpn_activate(int ci, uid_t uid, char *err, size_t el) {
     struct nmconn *c = &conns[ci].c;
     const char *name = nm_vpn_name(c);
-    if (!nm_vpn_name_ok(name)) {
+    char kept[16];
+    if (nm_vpn_kept_name(c, kept, sizeof kept) != 0) {
         snprintf(err, el,
                  "'%s' cannot name a VPN on Hydra: its interface name (connection.interface-name), or without one the connection's name, "
-                 "must be 1-15 letters, digits or _=+.- (not starting with . or -); rename it",
+                 "must be 1-12 letters, digits or _=+.- (not starting with . or -); rename it",
                  name);
         return -1;
     }
@@ -3714,8 +3727,9 @@ static void vpn_probe_done(int status) {
             name[0] = 0;
     }
     int ci = -1;
+    char kept[16];
     for (int i = 0; name[0] && i < MAX_CONN && ci < 0; i++)
-        if (conns[i].used && conns[i].c.type == type && !strcmp(nm_vpn_name(&conns[i].c), name))
+        if (conns[i].used && conns[i].c.type == type && nm_vpn_kept_name(&conns[i].c, kept, sizeof kept) == 0 && !strcmp(kept, name))
             ci = i;
     for (int a = 0; a < MAX_ACT; a++) {
         if (!acts[a].used || !acts[a].vpn)
@@ -5001,7 +5015,9 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
             if (!o)
                 return no_memory(m);
             o->conn_id = conns[ci].id;
-            pk_check(m, "org.freedesktop.NetworkManager.network-control", op_decided, o);
+            /* (review 1, bug 1: hydra-vpn's VPN reroutes every user's traffic: the
+             * administrator's settings.modify.system, not network-control) */
+            pk_check(m, "org.freedesktop.NetworkManager.settings.modify.system", op_decided, o);
             return NULL;
         }
         /* w29-p end */

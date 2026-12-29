@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 use crate::appns::{arg_bytes, parse_arg, Origs, Redirs, MAX_ORIG, MAX_REDIR};
 use crate::egress::{Egress, F_ALLOW_LAN, F_KILLSWITCH, MODE_TOR, MODE_VPN, RESOLVE_MARK, TOR_MARK};
 

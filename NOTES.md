@@ -1724,3 +1724,9 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   (ACTIVATE/DEACTIVATE/DELETE/CLEAR). Makefile: nmvpn.h in the hydra-nm.elf dependencies.
 - Tests: host crate `tests/host-w29-p`; `tests/hydra-nm/vpn.sh` (+ nmcore_test t_w29p_vpn;
   run.sh checks the shipped build has no --vpn-tool); VM `tests/vpn/vm-vpn.sh apps`.
+- Review 1: hydra-nm's copies are `nm-NAME` with a `# written by hydra-nm for connection UUID`
+  first line (hydra-vpn cmd_import refuses to replace anything else); VPN activation needs
+  settings.modify.system; `tunnel add/remove` ask an administrator (polkit); non-root
+  `tunnel list` (pid_is: /proc status+cmdline, exe as root); kept-aside menu entries;
+  `--cwd`; the tunnel's DNS folder `/run/hydra-vpn/apps/NAME/dns`; single-instance checks and
+  per-tunnel browser profiles; Tor SocksPolicy; SPDX lines on the new files.

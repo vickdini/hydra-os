@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # hydra-vpn's per-app tunnels (w29-p; docs/vpn.md "Per-app VPNs"). Sourced by hydra-vpn
 # (installed as /usr/local/lib/hydra-vpn/hydra-vpn-tunnels); not a program of its own.
 #
@@ -45,10 +46,31 @@ tsetstate() { mkdir -p "$APPDIR/$1"; chmod 755 "$APPDIR" "$APPDIR/$1"; printf '%
 tunnel_def() { awk -v n="$1" '$1==n{$1=""; sub(/^ /,""); print; exit}' "$TUNNELS" 2>/dev/null; }
 tunnel_names() { { awk 'NF>=2 && $1 !~ /^#/{print $1}' "$TUNNELS" 2>/dev/null; ls "$APPDIR" 2>/dev/null; } | sort -u; }
 
-# Whether tunnel $1's namespace is alive (its holder, the same namespace as at the start)
+# Review 1 (9): whether PID $1 is root's (or uid $3's) and runs program $2 (its argv[0]'s base name), as
+# anyone can read it in /proc (status, cmdline); as root also /proc/PID/exe (the holder's
+# is sleep's). A pid file left from before, or a pid another program has now, is not it.
+pid_is() {
+    local p=$1 want=$2 u=${3:-0} a0 exe
+    [[ $p =~ ^[0-9]+$ ]] || return 1
+    [ "$(awk '/^Uid:/{print $2; exit}' "/proc/$p/status" 2>/dev/null)" = "$u" ] || return 1
+    a0=$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | head -n 1)
+    [ "${a0##*/}" = "$want" ] || return 1
+    if [ "$(id -u)" = 0 ]; then
+        exe=$(readlink "/proc/$p/exe" 2>/dev/null); exe=${exe% (deleted)}
+        case $want in hydra-vpn-hold-*) want=sleep ;; esac
+        [ -z "$exe" ] || [ "${exe##*/}" = "$want" ] || return 1
+    fi
+}
+# Whether tunnel $1's namespace is alive: its holder (and, as root, the same namespace as at
+# the start; review 1, 2: everyone may ask, the holder is root's)
 tunnel_alive() {
     local p ns; p=$(tstate "$1" pid); ns=$(tstate "$1" ns)
-    [ -n "$p" ] && [ -n "$ns" ] && [ "$(readlink "/proc/$p/ns/net" 2>/dev/null)" = "$ns" ]
+    [ -n "$p" ] && [ -n "$ns" ] && pid_is "$p" "hydra-vpn-hold-$1" || return 1
+    [ "$(id -u)" != 0 ] || [ "$(readlink "/proc/$p/ns/net" 2>/dev/null)" = "$ns" ]
+}
+# the program of tunnel $1's daemon, and its user (Tor drops to debian-tor)
+tunnel_daemon() {
+    case "$(tstate "$1" kind)" in tor) echo "tor $(id -u debian-tor 2>/dev/null)" ;; openvpn) echo "openvpn 0" ;; *) echo "wireguard-go 0" ;; esac
 }
 # Up: the namespace, and its daemon (wireguard-go, openvpn, tor) still running
 tunnel_up_p() {
@@ -58,7 +80,7 @@ tunnel_up_p() {
         tor) d=$(cat "$APPDIR/$1/tor.pid" 2>/dev/null) ;;
         *) d=$(tstate "$1" daemon.pid) ;;
     esac
-    [ -n "$d" ] && kill -0 "$d" 2>/dev/null
+    [ -n "$d" ] && pid_is "$d" $(tunnel_daemon "$1")
 }
 in_ns() { local t=$1; shift; nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- "$@"; }
 
@@ -95,7 +117,8 @@ ns_make() {
 # through the tunnel
 ns_resolv() {
     local t=$1; shift
-    local f=$APPDIR/$t/resolv.conf n=0 a
+    local f=$APPDIR/$t/dns/resolv.conf n=0 a
+    mkdir -p "$APPDIR/$t/dns"; chmod 755 "$APPDIR/$t/dns"
     {
         echo "# hydra-vpn: the DNS of tunnel $t (its programs only)"
         for a in "$@"; do
@@ -109,7 +132,13 @@ ns_resolv() {
 
 tunnel_stop() {
     local t=$1 p
-    for p in $(tstate "$t" daemon.pid) $(cat "$APPDIR/$t/tor.pid" 2>/dev/null); do
+    local dm; dm=$(tunnel_daemon "$t")
+    # (the pid files, if they name the daemon, and the daemon found by its command line:
+    # a pid file that names another program never stops the real one)
+    for p in $( { tstate "$t" daemon.pid; cat "$APPDIR/$t/tor.pid" 2>/dev/null
+                  pgrep -u 0 -fx "wireguard-go hv-$t"; pgrep -u 0 -f "^openvpn --config $APPDIR/$t/openvpn.conf "
+                  pgrep -u debian-tor -fx "tor -f $APPDIR/$t/torrc"; } 2>/dev/null | sort -u); do
+        pid_is "$p" $dm || continue
         kill "$p" 2>/dev/null
         for _ in $(seq 1 50); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
     done
@@ -155,9 +184,9 @@ tunnel_start_wg() {
     tsetstate "$t" "$dev" iface
     # (it starts itself again in the background; no WG_PROCESS_FOREGROUND in its environment:
     # a "0" there comes before the "1" it adds for the second start, which Go then ignores)
-    env -u WG_PROCESS_FOREGROUND wireguard-go "$dev" 9>&- >/dev/null 2>&1 || { say "wireguard-go did not start"; return 1; }
+    env -u WG_PROCESS_FOREGROUND LOG_LEVEL=error wireguard-go "$dev" 9>&- >"$APPDIR/$t/wg.log" 2>&1 || { say "wireguard-go did not start"; return 1; }
     for _ in $(seq 1 30); do [ -S "/var/run/wireguard/$dev.sock" ] && break; sleep 0.1; done
-    tsetstate "$t" "$(pgrep -fx "wireguard-go $dev" | tail -1)" daemon.pid
+    tsetstate "$t" "$(pgrep -u 0 -fx "wireguard-go $dev" | tail -1)" daemon.pid
     # (a time limit: wg waits for wireguard-go's answer)
     local ok=0
     for _ in 1 2 3; do timeout 15 wg setconf "$dev" "$rt" && { ok=1; break; }; sleep 1; done
@@ -257,6 +286,8 @@ tunnel_start_tor() {
         echo "RunAsDaemon 1"
         echo "Log notice file /var/log/tor/hydra-tor-$t.log"
         echo "SocksPort $ip:$SOCKS_PORT"
+        echo "SocksPolicy accept 10.201.$n.0/30"
+        echo "SocksPolicy reject *"
         echo "TransPort $ip:$TRANS_PORT"
         echo "DNSPort $ip:$DNS_PORT"
         echo "AutomapHostsOnResolve 1"
@@ -368,6 +399,8 @@ bound_apps() {
     local f
     for f in "$SYSAPPS" "$(user_apps_file)"; do
         [ -r "$f" ] && awk -v t="$1" -v w="$([ "$f" = "$SYSAPPS" ] && echo system || echo yours)" '$2==t{print $1 " (" w ")"}' "$f"
+    done | while read -r id w; do
+        echo "$id $w$([ "$w" = "(system)" ] && desktop_shadowed "$id" && echo " - hidden for you by your own menu entry $id")"
     done
 }
 
@@ -380,8 +413,9 @@ tunnel_status() {
         else st=down; fi
         echo "tunnel $t: $kind $(tunnel_def "$t" | awk '{print $2}') - $st"
         if [ "$st" = up ]; then
-            read -r rx tx < <(in_ns "$t" ip -s link show dev "$([ "$kind" = tor ] && echo eth0 || tstate "$t" iface)" 2>/dev/null | awk '/RX:/{getline; r=$1} /TX:/{getline; x=$1} END{print r, x}')
-            echo "  interface: $(tstate "$t" iface)${rx:+ (received $rx bytes, sent $tx)}  DNS: $(grep -m2 '^nameserver' "$APPDIR/$t/resolv.conf" 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
+            rx=; tx=
+            [ "$(id -u)" = 0 ] && read -r rx tx < <(in_ns "$t" ip -s link show dev "$([ "$kind" = tor ] && echo eth0 || tstate "$t" iface)" 2>/dev/null | awk '/RX:/{getline; r=$1} /TX:/{getline; x=$1} END{print r, x}')
+            echo "  interface: $(tstate "$t" iface)${rx:+ (received $rx bytes, sent $tx)}  DNS: $(grep -m2 '^nameserver' "$APPDIR/$t/dns/resolv.conf" 2>/dev/null | awk '{print $2}' | tr '\n' ' ')"
             tunnel_procs "$t" | sed 's/^/  program: /'
         fi
         bound_apps "$t" | sed 's/^/  app: /'
@@ -421,7 +455,30 @@ cmd_run() {
         esac
     done
     valid_tunnel "$t" && [ $# -gt 0 ] || die "usage: hydra-vpn run --via TUNNEL [--] PROGRAM [ARGS]"
+    [ "$(id -u)" = 0 ] || single_instance "$t" "$@" || exit 1
+    # (review 1, 7: browsers get a profile of their own per tunnel, so a window of theirs
+    # already open outside the tunnel does not take the start over)
+    local prog=${1##*/}
+    if [ "$(id -u)" != 0 ] && [ -n "${HOME:-}" ]; then
+        case $prog in
+            firefox|firefox-esr|firefox-bin)
+                if ! printf '%s\n' "$@" | grep -qE '^(-P|--?profile|-no-remote|--no-remote)$'; then
+                    local pd=$HOME/.mozilla/hydra-vpn/$t
+                    mkdir -p "$pd" && chmod 700 "$HOME/.mozilla/hydra-vpn" "$pd"
+                    set -- "$1" --no-remote --profile "$pd" "${@:2}"
+                    say "Firefox through tunnel $t uses a profile of its own ($pd)" >&2
+                fi ;;
+            chromium|chromium-browser|google-chrome|google-chrome-stable|brave-browser)
+                if ! printf '%s\n' "$@" | grep -q '^--user-data-dir'; then
+                    local pd=$HOME/.config/hydra-vpn/$prog-$t
+                    mkdir -p "$pd" && chmod 700 "$pd"
+                    set -- "$1" "--user-data-dir=$pd" "${@:2}"
+                fi ;;
+        esac
+    fi
     local e=(); mapfile -t e < <(env_args)
+    # (review 1, 4: the program starts in the caller's folder, not root's)
+    e+=(--cwd "$PWD")
     local me=/usr/local/bin/hydra-vpn; [ -x "$me" ] || me=$(readlink -f "$0")
     if [ "$(id -u)" = 0 ]; then
         cmd_enter --via "$t" "${e[@]}" -- "$@"
@@ -432,13 +489,35 @@ cmd_run() {
     fi
 }
 
+# Review 1 (7): programs that keep one instance per user (KDE's, Thunderbird, ...) hand a
+# second start to the instance already running: if that one runs outside tunnel $1, the
+# start would not go through the tunnel. Refused for them (with a message, stderr and a
+# dialog in hydra-vpn-run); a warning for other programs already running elsewhere.
+SINGLE_INSTANCE="dolphin kate kwrite okular gwenview spectacle elisa ark konversation kmail kontact korganizer akregator systemsettings plasma-discover thunderbird libreoffice soffice evolution telegram-desktop signal-desktop discord slack spotify steam code"
+single_instance() {
+    local t=$1 prog=${2##*/} ns p list=
+    ns=$(tstate "$t" ns)
+    local re; re=$(printf '%s' "$prog" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+    for p in $(pgrep -u "$(id -u)" -f "^([^ ]*/)?$re( |\$)" 2>/dev/null); do
+        [ -n "$ns" ] && [ "$(readlink "/proc/$p/ns/net" 2>/dev/null)" = "$ns" ] && continue
+        list="$list $p"
+    done
+    [ -n "$list" ] || return 0
+    if [[ " $SINGLE_INSTANCE " == *" $prog "* ]]; then
+        echo "hydra-vpn: $prog is already running outside tunnel $t (pid$list): a second start would only open a window of that one, on its own path. Close $prog first, then start it through the tunnel." >&2
+        return 1
+    fi
+    echo "hydra-vpn: note: $prog also runs outside tunnel $t (pid$list); if it keeps one instance, close that one first" >&2
+}
+
 # hydra-vpn enter --via NAME [--env K=V]... -- PROGRAM ARGS (root; pkexec's or sudo's
 # caller): the tunnel up if it is down, then the program in its namespaces as the caller
 cmd_enter() {
-    local t= envs=() uid gid
+    local t= envs=() uid gid cwd=/
     while [ $# -gt 0 ]; do
         case $1 in
             --via) t=${2:-}; shift 2 ;;
+            --cwd) [[ ${2:-} == /* && ${2:-} != *$'\n'* ]] || die "bad --cwd"; cwd=$2; shift 2 ;;
             --env) [[ ${2:-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "bad --env"; envs+=("$2"); shift 2 ;;
             --) shift; break ;;
             *) die "usage: hydra-vpn enter --via TUNNEL [--env K=V]... -- PROGRAM [ARGS]" ;;
@@ -457,22 +536,39 @@ cmd_enter() {
     [ -n "${HYDRA_VPN_QUIET:-}" ] || say "running $1 through tunnel $t$([ "$uid" != 0 ] && echo " as $(id -un "$uid")")" >&2
     exec 9>&-
     exec nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- unshare --mount -- \
-        "$APPEXEC" "$APPDIR/$t/resolv.conf" "$uid" "$gid" "$t" "${envs[@]}" -- "$@"
+        "$APPEXEC" "$APPDIR/$t/dns/resolv.conf" "$uid" "$gid" "$t" "$cwd" "${envs[@]}" -- "$@"
 }
 
 # ---- the per-app list ----
 # apps add APP.desktop TUNNEL [--user] | remove APP.desktop [--user] | list | sync [--user]
+# The entry APP is made from: the one kept aside when it was bound ($4: review 1, 3), else
+# the first of the menu's folders ($3 = system: not the caller's own folder, review 1 nit:
+# under sudo HOME may still be the user's)
 desktop_src() {
-    local id=$1 d
-    for d in ${XDG_DATA_HOME:-$HOME/.local/share} /usr/local/share /usr/share /var/lib/flatpak/exports/share /var/lib/snapd/desktop; do
+    local id=$1 scope=$2 keep=$3 d
+    [ -f "$keep/$id" ] && { echo "$keep/$id"; return 0; }
+    for d in $([ "$scope" = user ] && echo "${XDG_DATA_HOME:-$HOME/.local/share}") /usr/local/share /usr/share /var/lib/flatpak/exports/share /var/lib/snapd/desktop; do
         [ -f "$d/applications/$id" ] && ! grep -q '^X-Hydra-VPN=' "$d/applications/$id" && { echo "$d/applications/$id"; return 0; }
     done
     return 1
 }
-# The menu entry of APP that starts it through TUNNEL, into directory $3
+# The folder where an entry of folder $1 is kept aside while hydra-vpn's replaces it
+desktop_keep() {
+    case $1 in
+        /usr/local/share/applications) echo /var/lib/hydra-vpn/apps-kept ;;
+        *) echo "${1%/applications}/hydra-vpn/apps-kept" ;;
+    esac
+}
+# The menu entry of APP that starts it through TUNNEL, into directory $3 (scope $4: user|system)
 desktop_bind() {
-    local id=$1 t=$2 dir=$3 src
-    src=$(desktop_src "$id") || { say "no menu entry $id"; return 1; }
+    local id=$1 t=$2 dir=$3 scope=${4:-user} src keep
+    keep=$(desktop_keep "$dir")
+    # (an entry of the same name already there, not hydra-vpn's: the user's or the
+    # administrator's own; kept aside, put back by "apps remove")
+    if [ -f "$dir/$id" ] && ! grep -q '^X-Hydra-VPN=' "$dir/$id"; then
+        mkdir -p "$keep" && chmod 700 "$keep" && cp -p "$dir/$id" "$keep/$id" || { say "could not keep $dir/$id aside"; return 1; }
+    fi
+    src=$(desktop_src "$id" "$scope" "$keep") || { say "no menu entry $id"; return 1; }
     mkdir -p "$dir"
     awk -v t="$t" '
         /^DBusActivatable=/ {next}
@@ -482,9 +578,17 @@ desktop_bind() {
         {print}' "$src" > "$dir/$id.new" && chmod 644 "$dir/$id.new" && mv -f "$dir/$id.new" "$dir/$id"
 }
 desktop_unbind() {
-    local f=$2/$1
+    local f=$2/$1 keep
+    keep=$(desktop_keep "$2")
     [ -f "$f" ] && grep -q '^X-Hydra-VPN=' "$f" && rm -f "$f"
+    # (the entry that was there before comes back)
+    [ -f "$keep/$1" ] && [ ! -e "$f" ] && mv -f "$keep/$1" "$f"
     return 0
+}
+# Review 1 (8): a system binding the caller's own menu entry of the same name hides
+desktop_shadowed() {
+    local u=${XDG_DATA_HOME:-$HOME/.local/share}/applications/$1
+    [ "$(id -u)" != 0 ] && [ -f "$u" ] && ! grep -q '^X-Hydra-VPN=' "$u"
 }
 cmd_apps() {
     local op=${1:-list}; shift
@@ -503,7 +607,7 @@ cmd_apps() {
             local id=${1:-} t=${2:-}
             [[ $id =~ ^[A-Za-z0-9._-]+\.desktop$ ]] && valid_tunnel "$t" || die "usage: hydra-vpn apps add APP.desktop TUNNEL [--user]"
             [ -n "$(tunnel_def "$t")" ] || tunnel_up_p "$t" || say "note: no tunnel \"$t\" is defined yet (hydra-vpn tunnel add $t ...)"
-            desktop_bind "$id" "$t" "$dir" || die "$id was not bound"
+            desktop_bind "$id" "$t" "$dir" "$([ $user = 1 ] && echo user || echo system)" || die "$id was not bound"
             mkdir -p "${list%/*}"
             { grep -v "^$id " "$list" 2>/dev/null; echo "$id $t"; } > "$list.new" && mv -f "$list.new" "$list"
             command -v kbuildsycoca6 >/dev/null && [ "$(id -u)" != 0 ] && kbuildsycoca6 >/dev/null 2>&1
@@ -516,9 +620,13 @@ cmd_apps() {
             say "$id starts directly again" ;;
         sync)
             local id t
-            while read -r id t; do [ -n "$t" ] && [[ $id != \#* ]] && desktop_bind "$id" "$t" "$dir"; done < "$list" 2>/dev/null ;;
+            while read -r id t; do [ -n "$t" ] && [[ $id != \#* ]] && desktop_bind "$id" "$t" "$dir" "$([ $user = 1 ] && echo user || echo system)"; done < "$list" 2>/dev/null ;;
         list)
-            [ -r "$SYSAPPS" ] && sed 's/$/ (system)/' "$SYSAPPS"
+            local id t
+            [ -r "$SYSAPPS" ] && while read -r id t; do
+                [ -n "$t" ] && [[ $id != \#* ]] || continue
+                echo "$id $t (system)$(desktop_shadowed "$id" && echo " - but your own menu entry $id hides it: it starts directly for you (hydra-vpn apps add $id $t --user)")"
+            done < "$SYSAPPS"
             [ "$(id -u)" != 0 ] && [ -r "$HOME/.config/hydra-vpn/apps.conf" ] && sed 's/$/ (yours)/' "$HOME/.config/hydra-vpn/apps.conf"
             return 0 ;;
         *) die "usage: hydra-vpn apps add|remove|list|sync ..." ;;

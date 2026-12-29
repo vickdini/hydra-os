@@ -269,6 +269,19 @@ cmd_import() {
     fi
     sed 's/^hydra-vpn-import: /hydra-vpn: /' "$tmp.err" >&2
     rm -f "$tmp.raw" "$tmp.err"
+    # (w29-p review 1, bug 1: hydra-nm's copies, names "nm-NAME" with its header line for
+    # the connection's uuid as the first line, never replace a configuration hydra-nm did not
+    # write for that same connection; any other file never takes an "nm-" name)
+    local head old=""
+    head=$(head -n 1 "$tmp")
+    [ -f "$dir/$name.conf" ] && old=$(head -n 1 "$dir/$name.conf")
+    if [[ $head =~ ^"# written by hydra-nm for connection "[0-9a-fA-F-]{36}$ ]]; then
+        [[ $name == nm-* ]] || { rm -f "$tmp"; die "hydra-nm's configurations are kept as nm-NAME, not $name"; }
+        [ ! -f "$dir/$name.conf" ] || [ "$old" = "$head" ] ||
+            { rm -f "$tmp"; die "$name is not this connection's (written for another one, or not by hydra-nm): not replaced"; }
+    elif [[ $name == nm-* ]]; then
+        rm -f "$tmp"; die "names starting with nm- are hydra-nm's (KDE's network settings); rename the file"
+    fi
     # (review 2, W3: a file imported again may be another provider's: its old user name and
     # password are not sent to it)
     rm -f "$dir/$name.auth"

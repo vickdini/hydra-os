@@ -666,6 +666,25 @@ static void t_w29p_vpn(void) {
     CHECK(nm_wg_key_ok(K1) && nm_wg_key_ok(K2) && !nm_wg_key_ok("abc") && !nm_wg_key_ok("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmj="));
     CHECK(nm_vpn_name_ok("wg0") && nm_vpn_name_ok("a=b+c.d_e-f") && !nm_vpn_name_ok("my vpn") && !nm_vpn_name_ok("0123456789abcdef") &&
           !nm_vpn_name_ok(".x") && !nm_vpn_name_ok("-x") && !nm_vpn_name_ok("") && !nm_vpn_name_ok("a/b"));
+    {
+        /* review 1 (29-P bug 1, 5): hydra-nm's kept names "nm-NAME" (1-12), the header */
+        static struct nmconn k;
+        char kn[16], hd[80];
+        snprintf(k.id, sizeof k.id, "work");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) == 0 && !strcmp(kn, "nm-work"));
+        snprintf(k.id, sizeof k.id, "123456789012");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) == 0 && !strcmp(kn, "nm-123456789012"));
+        snprintf(k.id, sizeof k.id, "1234567890123");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) != 0);
+        snprintf(k.id, sizeof k.id, "../../etc/x");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) != 0);
+        snprintf(k.ifname, sizeof k.ifname, "wg0");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) == 0 && !strcmp(kn, "nm-wg0"));
+        snprintf(k.uuid, sizeof k.uuid, "0b7c4d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e");
+        CHECK(nm_vpn_header(&k, hd, sizeof hd) == 0 && !strcmp(hd, "# written by hydra-nm for connection 0b7c4d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e\n"));
+        snprintf(k.uuid, sizeof k.uuid, "0b7c4d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0\n");
+        CHECK(nm_vpn_header(&k, hd, sizeof hd) != 0);
+    }
     CHECK(nm_vpn_type("wireguard") == NMC_WIREGUARD && nm_vpn_type("vpn") == NMC_VPN && !nm_vpn_type("802-3-ethernet"));
     CHECK(nm_endpoint_ok("1.2.3.4:51820") && nm_endpoint_ok("[2001:db8::1]:51820") && nm_endpoint_ok("vpn.example.com:1") &&
           !nm_endpoint_ok("1.2.3.4") && !nm_endpoint_ok("1.2.3.4:0") && !nm_endpoint_ok("a b:1") && !nm_endpoint_ok("x:1\nPostUp=y"));

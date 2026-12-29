@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # Inside /opt/u2604 (tests/hydra-nm/integration.sh), after restart.sh: wave 29 (29-P), the
 # VPN connection types of hydra-nm (WireGuard, OpenVPN) against Ubuntu's nmcli and busctl.
 # hydra-nm runs with its own bus, --test-polkit deny:0:network-control (other users may
@@ -75,7 +76,7 @@ chmod 755 "$S/hydra-vpn"
 printf '# none\n' >vnets
 mkdir -m 700 vconns
 start_nm() {
-    ./hydra-nm -v --fake-wifi vnets --dir vconns --bus "$DBUS_SYSTEM_BUS_ADDRESS" --test-polkit deny:0:network-control \
+    ./hydra-nm -v --fake-wifi vnets --dir vconns --bus "$DBUS_SYSTEM_BUS_ADDRESS" --test-polkit "deny:0:${PKX:-network-control}" \
         --vpn-tool "$S/hydra-vpn" --vpn-settings "$S/vpn.conf" --vpn-run "$T/vrun" --log vlog &
     NMPID=$!
     for i in $(seq 50); do busctl --system status $NM >/dev/null 2>&1 && break; sleep 0.1; done
@@ -140,11 +141,12 @@ check "wgtest still there" bash -c "$NMCLI -t -f NAME con show | grep -qx wgtest
 check "nmcli connection up wgtest" nm connection up wgtest
 check "wgtest active" active wgtest
 check "hydra-vpn calls: wg import FILE, wg up wgtest (PKEXEC_UID=0)" bash -c "
-    [ \$(wc -l <'$S/calls') = 2 ] && sed -n 1p '$S/calls' | grep -Eqx 'uid=0 args=wg import $T/vrun/job\.[A-Za-z0-9]+/wgtest\.conf' &&
-    sed -n 2p '$S/calls' | grep -qx 'uid=0 args=wg up wgtest'"
-check "the wg-quick file: mode 600, root's" grep -qx '600 0' "$S/mode-wgtest.conf"
-check "the wg-quick file: [Interface]" bash -c "grep -qxF 'PrivateKey = $PRIV' '$S/got-wgtest.conf' && grep -qx 'Address = 10.66.0.2/24' '$S/got-wgtest.conf' && grep -qx 'DNS = 10.66.0.1' '$S/got-wgtest.conf' && grep -qx 'ListenPort = 51820' '$S/got-wgtest.conf'"
-check "the wg-quick file: [Peer]" bash -c "grep -qxF 'PublicKey = $PUB' '$S/got-wgtest.conf' && grep -qxF 'PresharedKey = $PSK' '$S/got-wgtest.conf' && grep -qx 'AllowedIPs = 0.0.0.0/0,::/0' '$S/got-wgtest.conf' && grep -qx 'Endpoint = vpn.example.org:51820' '$S/got-wgtest.conf' && grep -qx 'PersistentKeepalive = 25' '$S/got-wgtest.conf'"
+    [ \$(wc -l <'$S/calls') = 2 ] && sed -n 1p '$S/calls' | grep -Eqx 'uid=0 args=wg import $T/vrun/job\.[A-Za-z0-9]+/nm-wgtest\.conf' &&
+    sed -n 2p '$S/calls' | grep -qx 'uid=0 args=wg up nm-wgtest'"
+check "the wg-quick file: mode 600, root's" grep -qx '600 0' "$S/mode-nm-wgtest.conf"
+check "the wg-quick file: hydra-nm's header for this connection first (review 1)" bash -c "[ \"\$(head -n 1 '$S/got-nm-wgtest.conf')\" = '# written by hydra-nm for connection $WGU' ]"
+check "the wg-quick file: [Interface]" bash -c "grep -qxF 'PrivateKey = $PRIV' '$S/got-nm-wgtest.conf' && grep -qx 'Address = 10.66.0.2/24' '$S/got-nm-wgtest.conf' && grep -qx 'DNS = 10.66.0.1' '$S/got-nm-wgtest.conf' && grep -qx 'ListenPort = 51820' '$S/got-nm-wgtest.conf'"
+check "the wg-quick file: [Peer]" bash -c "grep -qxF 'PublicKey = $PUB' '$S/got-nm-wgtest.conf' && grep -qxF 'PresharedKey = $PSK' '$S/got-nm-wgtest.conf' && grep -qx 'AllowedIPs = 0.0.0.0/0,::/0' '$S/got-nm-wgtest.conf' && grep -qx 'Endpoint = vpn.example.org:51820' '$S/got-nm-wgtest.conf' && grep -qx 'PersistentKeepalive = 25' '$S/got-nm-wgtest.conf'"
 check "the job directory removed" bash -c "[ -z \"\$(ls -A '$T/vrun')\" ]"
 check "vpn_run: root's, 0711" bash -c "[ \"\$(stat -c '%a %u' '$T/vrun')\" = '711 0' ]"
 : >"$S/calls"
@@ -184,9 +186,12 @@ OUT=$(nm connection up "Office VPN" 2>&1) || urc=$?
 check "bad name refused (nmcli fails)" bash -c "[ $urc != 0 ]"
 check "bad name: the error says why" grep -q "'Office VPN' cannot name a VPN on Hydra" <<<"$OUT"
 check "bad name: hydra-vpn not run" bash -c "[ ! -s '$S/calls' ]"
+check "nmcli connection modify: a 13-character interface name" nm connection modify "Office VPN" connection.interface-name office1234567
+OUT=$(nm connection up "Office VPN" 2>&1) && urc=0 || urc=$?
+check "13 characters refused (nm- and the name must fit 15)" bash -c "[ $urc != 0 ] && grep -q '1-12 letters' <<<\"\$1\" && [ ! -s '$S/calls' ]" _ "$OUT"
 check "nmcli connection modify: an interface name" nm connection modify "Office VPN" connection.interface-name office
 check "with an interface name: up" nm connection up "Office VPN"
-check "hydra-vpn wg up office" grep -qx 'uid=0 args=wg up office' "$S/calls"
+check "hydra-vpn wg up office" grep -qx 'uid=0 args=wg up nm-office' "$S/calls"
 nm connection down "Office VPN" >/dev/null 2>&1
 check "nmcli connection delete" nm connection delete "Office VPN"
 
@@ -206,11 +211,11 @@ check "nobody: GetSecrets refused (openvpn)" denied "$OVP" $NM.Settings.Connecti
 check "nmcli connection up ovtest" nm connection up ovtest
 check "ovtest active" active ovtest
 check "hydra-vpn calls: openvpn import, credentials, up (PKEXEC_UID=0)" bash -c "
-    [ \$(wc -l <'$S/calls') = 3 ] && sed -n 1p '$S/calls' | grep -Eqx 'uid=0 args=openvpn import $T/vrun/job\.[A-Za-z0-9]+/ovtest\.ovpn' &&
-    sed -n 2p '$S/calls' | grep -qx 'uid=0 args=openvpn credentials ovtest' && sed -n 3p '$S/calls' | grep -qx 'uid=0 args=openvpn up ovtest'"
-check "credentials on stdin: user, password" bash -c "[ \"\$(cat '$S/cred-ovtest')\" = \"\$(printf 'alice\ntest-only-pw')\" ]"
-G=$S/got-ovtest.ovpn
-check "the .ovpn: mode 600" grep -qx '600 0' "$S/mode-ovtest.ovpn"
+    [ \$(wc -l <'$S/calls') = 3 ] && sed -n 1p '$S/calls' | grep -Eqx 'uid=0 args=openvpn import $T/vrun/job\.[A-Za-z0-9]+/nm-ovtest\.ovpn' &&
+    sed -n 2p '$S/calls' | grep -qx 'uid=0 args=openvpn credentials nm-ovtest' && sed -n 3p '$S/calls' | grep -qx 'uid=0 args=openvpn up nm-ovtest'"
+check "credentials on stdin: user, password" bash -c "[ \"\$(cat '$S/cred-nm-ovtest')\" = \"\$(printf 'alice\ntest-only-pw')\" ]"
+G=$S/got-nm-ovtest.ovpn
+check "the .ovpn: mode 600" grep -qx '600 0' "$S/mode-nm-ovtest.ovpn"
 check "the .ovpn: client, dev tun, remote" bash -c "grep -qx client '$G' && grep -qx 'dev tun' '$G' && grep -qx 'remote vpn.example.org 1194' '$G'"
 check "the .ovpn: ca, cert, key, cipher, auth-user-pass" bash -c "grep -qx 'ca \"/etc/hydra/test/ca.pem\"' '$G' && grep -qx 'cert \"/etc/hydra/test/me.pem\"' '$G' && grep -qx 'key \"/etc/hydra/test/me.key\"' '$G' && grep -q '^cipher AES-256-GCM' '$G' && grep -qx 'auth-user-pass' '$G'"
 check "the .ovpn: no password in it" bash -c "! grep -q test-only-pw '$G'"
@@ -218,23 +223,33 @@ check "the .ovpn: no password in it" bash -c "! grep -q test-only-pw '$G'"
 check "nmcli connection down ovtest" nm connection down ovtest
 check "hydra-vpn down (ovtest)" grep -qx 'uid=0 args=down' "$S/calls"
 
-# other users: PKEXEC_UID is the activating caller's, the .ovpn is theirs
+# review 1 (bug 1): a VPN reroutes every user: activating one needs settings.modify.system
 : >"$S/calls"
-check "nobody: ActivateConnection (network-control allowed)" bash -c "setpriv --reuid=65534 --regid=65534 --clear-groups -- busctl --system call $NM /org/freedesktop/NetworkManager $NM ActivateConnection ooo '$OVP' / /"
+check "nobody: ActivateConnection of a VPN refused (network-control alone is not enough)" denied /org/freedesktop/NetworkManager $NM ActivateConnection ooo "$OVP" / /
+check "refused: hydra-vpn not run" bash -c "[ ! -s '$S/calls' ]"
+# other users allowed modify.system: PKEXEC_UID is the activating caller's, the .ovpn is theirs
+stop_nm
+PKX=network-control,settings.modify.system start_nm
+OVP=$(busctl --system call $NM $SET $NM.Settings GetConnectionByUuid s "$OVU" | opath)
+check "nobody: ActivateConnection (modify.system allowed)" bash -c "setpriv --reuid=65534 --regid=65534 --clear-groups -- busctl --system call $NM /org/freedesktop/NetworkManager $NM ActivateConnection ooo '$OVP' / /"
 check "nobody's activation: activated" waitfor active ovtest
-check "nobody's activation: PKEXEC_UID=65534" bash -c "grep -qx 'uid=65534 args=openvpn up ovtest' '$S/calls' && ! grep -q '^uid=0' '$S/calls'"
-check "nobody's activation: the .ovpn is 65534's, mode 600" grep -qx '600 65534' "$S/mode-ovtest.ovpn"
+check "nobody's activation: PKEXEC_UID=65534" bash -c "grep -qx 'uid=65534 args=openvpn up nm-ovtest' '$S/calls' && ! grep -v 'args=status\$' '$S/calls' | grep -q '^uid=0'"
+check "nobody's activation: the .ovpn is 65534's, mode 600" grep -qx '600 65534' "$S/mode-nm-ovtest.ovpn"
 nm connection down ovtest >/dev/null 2>&1
+stop_nm
+start_nm
+OVP=$(busctl --system call $NM $SET $NM.Settings GetConnectionByUuid s "$OVU" | opath)
+WGP=$(busctl --system call $NM $SET $NM.Settings GetConnectionByUuid s "$WGU" | opath)
 check "nobody: AddConnection refused" denied $SET $NM.Settings AddConnection 'a{sa{sv}}' 2 connection 3 id s x type s wireguard interface-name s wgx wireguard 1 private-key s "$(key)"
 check "a vpn service other than openvpn refused" bash -c "busctl --system call $NM $SET $NM.Settings AddConnection 'a{sa{sv}}' 2 connection 2 id s pptp type s vpn vpn 1 service-type s org.freedesktop.NetworkManager.pptp 2>&1 | grep -qi openvpn"
 check "a vpn.data line break refused" bash -c "! busctl --system call $NM $SET $NM.Settings AddConnection 'a{sa{sv}}' 2 connection 2 id s inj type s vpn vpn 2 service-type s org.freedesktop.NetworkManager.openvpn data 'a{ss}' 2 remote 'h.example.org' cipher \"\$(printf 'AES\nscript-security 2')\""
 
 # --- hydra-vpn status at start: a tunnel hydra-vpn runs by itself is shown as active
 stop_nm
-echo "wg wgtest" >"$S/state"
+echo "wg nm-wgtest" >"$S/state"
 start_nm
 check "restart: wgtest shown as active (hydra-vpn status)" waitfor active wgtest
-check "log: shown as active" grep -q 'wgtest: hydra-vpn runs wgtest (wg): shown as active' vlog
+check "log: shown as active" grep -q 'wgtest: hydra-vpn runs nm-wgtest (wg): shown as active' vlog
 
 # --- deleting: the keyfile goes
 check "nmcli connection delete wgtest" nm connection delete wgtest

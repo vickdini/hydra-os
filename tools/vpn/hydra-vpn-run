@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
 # hydra-vpn-run (w29-p; docs/vpn.md "Per-app VPNs"): "Run through VPN..." of the desktop.
 #   hydra-vpn-run                      choose an application and a tunnel (KDE dialogs)
 #   hydra-vpn-run FILE.desktop|PROGRAM choose the tunnel for it (Dolphin's service menu)
@@ -81,12 +82,17 @@ else
     cmd=("$target")
 fi
 [ ${#cmd[@]} -gt 0 ] && [ -n "${cmd[0]}" ] || { K --error "No command in $target"; exit 1; }
-out=$(mktemp)
-# (pkexec asks nothing for a defined tunnel; hydra-vpn's output only if it fails at once)
+# (pkexec asks nothing for a defined tunnel; hydra-vpn's output only if it fails at once.
+# Review 1 nit: the program keeps writing into it: a file kept in the session's runtime
+# folder (gone at logout), the old ones of a day ago removed, never a deleted /tmp file)
+ld=${XDG_RUNTIME_DIR:-$HOME/.cache}/hydra-vpn-run
+mkdir -p "$ld" && chmod 700 "$ld"
+find "$ld" -name '*.log' -mmin +1440 -delete 2>/dev/null
+out=$ld/$(date +%Y%m%d-%H%M%S)-$$.log
 setsid "$HV" run --via "$via" -- "${cmd[@]}" > "$out" 2>&1 &
 p=$!
 for _ in $(seq 1 30); do kill -0 $p 2>/dev/null || break; sleep 1; done
 if ! kill -0 $p 2>/dev/null && ! wait $p; then
     K --error "$(sed 's/^hydra-vpn: //' "$out" | tail -8)"
+    rm -f "$out"
 fi
-rm -f "$out"
