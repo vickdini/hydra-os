@@ -64,6 +64,7 @@ mod sockkept;
 mod sockopt;
 mod gso;
 mod tun; // w28-v: /dev/net/tun, the VPN modes' egress policy
+mod appns; // w29-p: per-app Tor tunnels' redirections
 
 use alloc::vec::Vec;
 
@@ -233,7 +234,10 @@ fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
             netsvc::interrupted(a);
         }
         LX_NOTE_CLOSE => obj::closed(a as u32, b as u32),
-        LX_NOTE_NETNS => netc::ns_gone(a as u32), // wave13 GFX
+        LX_NOTE_NETNS => {
+            tun::ns_gone(a as u32); // w29-p: a per-app Tor tunnel's redirection
+            netc::ns_gone(a as u32) // wave13 GFX
+        }
         LX_NOTE_NETFWD => {
             let _ = netc::ip_forward(a as u32, Some(b != 0)); // w26-k
         }

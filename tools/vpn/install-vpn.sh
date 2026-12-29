@@ -15,6 +15,22 @@ if [ "${NO_APT:-0}" != 1 ]; then
     apt-get update -q >/dev/null || echo "install-vpn: apt-get update failed (trying the install anyway)"
     apt-get install -y -q --no-install-recommends wireguard-tools wireguard-go openvpn tor tor-geoipdb curl iproute2 python3 util-linux >/dev/null
     apt-get install -y -q --no-install-recommends kdialog >/dev/null 2>&1 || echo "install-vpn: kdialog not installed (the desktop switch needs it)"
+    # w29-p: KDE's / nmcli's OpenVPN import (hydra-nm): only the import plugin and its
+    # .name file of network-manager-openvpn, unpacked (the package needs NetworkManager,
+    # which hydra-nm stands in for)
+    K=$(mktemp -d)
+    if (cd "$K" && apt-get download -q network-manager-openvpn >/dev/null 2>&1 && dpkg -x network-manager-openvpn_*.deb x); then
+        so=$(find "$K/x" -name 'libnm-vpn-plugin-openvpn.so' | head -1)
+        nm=$(find "$K/x" -name 'nm-openvpn-service.name' | head -1)
+        if [ -n "$so" ] && [ -n "$nm" ]; then
+            install -D -m 644 "$so" "/usr/lib/x86_64-linux-gnu/NetworkManager/$(basename "$so")"
+            install -D -m 644 "$nm" /usr/lib/NetworkManager/VPN/nm-openvpn-service.name
+            echo "install-vpn: OpenVPN import plugin for KDE/nmcli unpacked"
+        fi
+    else
+        echo "install-vpn: network-manager-openvpn could not be downloaded (KDE's OpenVPN import is missing; WireGuard import works)"
+    fi
+    rm -rf "$K"
 fi
 # Ubuntu's own Tor instance (tor.service, /etc/tor/torrc) stays off: Tor mode runs its own
 systemctl disable --now tor.service tor@default.service >/dev/null 2>&1 || true
@@ -41,6 +57,17 @@ fi
 install -d -m 700 /etc/wireguard /etc/openvpn/client
 install -d -o debian-tor -g debian-tor -m 2750 /var/log/tor 2>/dev/null || true
 install -m 755 "$SRC/hydra-vpn-import" "$SRC/hydra-vpn-resolve" /usr/local/lib/hydra-vpn/
+# w29-p: per-app tunnels (hydra-vpn tunnel/run/apps; the chooser "Run through VPN..." in the
+# menu and in Dolphin's context menu of programs and .desktop files)
+install -m 644 "$SRC/hydra-vpn-tunnels" /usr/local/lib/hydra-vpn/
+install -m 755 "$SRC/hydra-vpn-hold" "$SRC/hydra-vpn-exec" "$SRC/hydra-vpn-appup" /usr/local/lib/hydra-vpn/
+install -m 755 "$SRC/hydra-vpn-run" /usr/local/bin/
+install -m 644 "$SRC/hydra-vpn-run.desktop" /usr/share/applications/
+install -d /usr/share/kio/servicemenus
+install -m 755 "$SRC/hydra-vpn-run-servicemenu.desktop" /usr/share/kio/servicemenus/hydra-vpn-run.desktop
+install -d /usr/local/share/applications /var/lib/hydra-vpn
+[ -e /etc/hydra/vpn-tunnels.conf ] || printf '# hydra-vpn per-app tunnels: NAME wg|openvpn CONFIG, or NAME tor [CC|any]\n' > /etc/hydra/vpn-tunnels.conf
+[ -e /etc/hydra/vpn-apps.conf ] || printf '# hydra-vpn: APP.desktop TUNNEL (the menu entry starts APP through TUNNEL, for every user)\n' > /etc/hydra/vpn-apps.conf
 install -d -m 700 /var/lib/hydra-vpn
 # The switch asks for root through polkit (pkexec). Review 1, tools 1: without a password
 # only for what cannot run a program or read a file: kept configurations by name, Tor, the
@@ -57,6 +84,14 @@ polkit.addRule(function(action, subject) {
         return polkit.Result.NOT_HANDLED;
     var c = action.lookup("command_line") || "";
     var name = "[A-Za-z0-9_=+.-]{1,15}";
+    // w29-p: per-app tunnels: a program run through one runs as the asking user
+    // (hydra-vpn enter drops to PKEXEC_UID), so entering a defined tunnel needs no password;
+    // adding or removing one (every user's: their bound programs' path changes) asks for an
+    // administrator's password (review 1, 6)
+    var tun = "[a-z0-9][a-z0-9_-]{0,10}";
+    if (new RegExp("^/usr/local/bin/hydra-vpn enter --via " + tun + " [\\s\\S]*$").test(c) ||
+        new RegExp("^/usr/local/bin/hydra-vpn tunnel (list|(up|down) " + tun + ")$").test(c))
+        return polkit.Result.YES;
     var ok = new RegExp("^/usr/local/bin/hydra-vpn (" +
         "status( --check)?|list|off|down|tor exits|tor off|" +
         "tor on( --country [a-z]{2}| --country any)?|tor country ([a-z]{2}|any)|" +

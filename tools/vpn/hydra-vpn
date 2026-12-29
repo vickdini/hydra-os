@@ -29,6 +29,18 @@
 #   hydra-vpn list                       the configurations kept
 #   hydra-vpn boot                       at boot (hydra-vpn-boot.service): the last choice again
 #
+# Per-app tunnels (w29-p; docs/vpn.md "Per-app VPNs"): any number at once, each its own
+# network namespace, next to the all-programs mode above (which then means every program
+# not bound to a tunnel):
+#   hydra-vpn tunnel add NAME wg|openvpn CONFIG   a tunnel with a kept configuration
+#   hydra-vpn tunnel add NAME tor [CC|any]        a tunnel through a Tor of its own
+#   hydra-vpn tunnel up|down|remove NAME
+#   hydra-vpn tunnel list                         the tunnels, their programs and apps
+#   hydra-vpn run --via NAME [--] PROGRAM [ARGS]  PROGRAM (and its children) through NAME
+#                                                 only (no network while NAME is down)
+#   hydra-vpn apps add APP.desktop NAME [--user]  the menu entry starts APP through NAME
+#   hydra-vpn apps remove APP.desktop [--user] | apps list | apps sync [--user]
+#
 # Security (review 1): only the tunnel's own settings are taken from a configuration file
 # (hydra-vpn-import: no PreUp/PostUp, no OpenVPN scripts, plugins, files or logs), and a
 # file to import is read with the rights of the user who asked (pkexec's/sudo's), so the
@@ -73,9 +85,15 @@ GENF=/run/hydra-vpn.gen
 say() { echo "hydra-vpn: $*"; }
 die() { echo "hydra-vpn: $*" >&2; exit "${FAIL_RC:-1}"; }
 
+# w29-p: the per-app tunnels
+TUNNELS_LIB=$LIB/hydra-vpn-tunnels
+[ -r "$TUNNELS_LIB" ] || TUNNELS_LIB=$(dirname "$(readlink -f "$0")")/hydra-vpn-tunnels
+. "$TUNNELS_LIB"
+
 if [ "$(id -u)" != 0 ]; then
-    case "${1:-}" in
-        status|list|"") ;;
+    case "${1:-} ${2:-}" in
+        "status "*|"list "*|" "|"run "*|"tunnel list"|"tunnel ") ;;
+        "apps "*) case " $* " in *" --user "*|*" list "*) ;; *) exec sudo -- "$0" "$@" ;; esac ;;
         *) exec sudo -- "$0" "$@" ;;
     esac
 fi
@@ -122,18 +140,20 @@ allow_args() { local a; for a in "$@"; do printf -- '--allow\n%s\n' "$a"; done; 
 # that is about to come up, or none.
 pol_blocked() {
     local args=(); mapfile -t args < <(allow_args "$@")
-    $VPNCTL set --mode vpn --killswitch "$(lan_flag)" --mark $RESOLVE_MARK "${args[@]}"
+    local ap=(); mapfile -t ap < <(app_policy_args)  # (w29-p: the per-app tunnels' packets)
+    $VPNCTL set --mode vpn --killswitch "$(lan_flag)" --mark $RESOLVE_MARK "${ap[@]}" "${args[@]}"
 }
 
 pol_tor() {
     local cc=$1
-    $VPNCTL set --mode tor --killswitch "$(lan_flag)" --mark $RESOLVE_MARK --tor-uid "$(id -u debian-tor)" --trans-port $TRANS_PORT --dns-port $DNS_PORT ${cc:+--country "$cc"}
+    $VPNCTL set --mode tor --killswitch "$(lan_flag)" --mark $RESOLVE_MARK --mark $APP_MARK --tor-uid "$(id -u debian-tor)" --trans-port $TRANS_PORT --dns-port $DNS_PORT ${cc:+--country "$cc"}
 }
 
 # The policy for the running mode; non-zero if it could not be set.
 apply_policy() {
     local mode ks=(); mode=$(state mode)
     [ "$KILLSWITCH" = 1 ] && ks=(--killswitch)
+    local ap=(); mapfile -t ap < <(app_policy_args)  # (w29-p: the per-app tunnels' packets)
     case "$mode" in
         wg)
             local ifc mark args=() ep marks=(--mark $RESOLVE_MARK)
@@ -144,10 +164,10 @@ apply_policy() {
                 [[ $ep =~ ^([0-9.]+):([0-9]+)$ ]] && args+=("${BASH_REMATCH[1]}/32:udp:${BASH_REMATCH[2]}")
             done < <(wg show "$ifc" endpoints 2>/dev/null)
             local a=(); mapfile -t a < <(allow_args "${args[@]:0:16}")
-            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" "${marks[@]}" "${a[@]}" --ifname "$ifc" ;;
+            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" "${marks[@]}" "${ap[@]}" "${a[@]}" --ifname "$ifc" ;;
         openvpn)
             local r a=(); mapfile -t a < <(allow_args $(state remotes))
-            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" --mark $RESOLVE_MARK "${a[@]}" --ifname "$(state iface)" ;;
+            $VPNCTL set --mode vpn "${ks[@]}" "$(lan_flag)" --mark $RESOLVE_MARK "${ap[@]}" "${a[@]}" --ifname "$(state iface)" ;;
         tor)
             # (review 1, tools 5: Tor mode always blocks what Tor cannot carry: UDP (QUIC,
             # WebRTC, fixed DNS servers) would leave with the real address)
@@ -249,6 +269,19 @@ cmd_import() {
     fi
     sed 's/^hydra-vpn-import: /hydra-vpn: /' "$tmp.err" >&2
     rm -f "$tmp.raw" "$tmp.err"
+    # (w29-p review 1, bug 1: hydra-nm's copies, names "nm-NAME" with its header line for
+    # the connection's uuid as the first line, never replace a configuration hydra-nm did not
+    # write for that same connection; any other file never takes an "nm-" name)
+    local head old=""
+    head=$(head -n 1 "$tmp")
+    [ -f "$dir/$name.conf" ] && old=$(head -n 1 "$dir/$name.conf")
+    if [[ $head =~ ^"# written by hydra-nm for connection "[0-9a-fA-F-]{36}$ ]]; then
+        [[ $name == nm-* ]] || { rm -f "$tmp"; die "hydra-nm's configurations are kept as nm-NAME, not $name"; }
+        [ ! -f "$dir/$name.conf" ] || [ "$old" = "$head" ] ||
+            { rm -f "$tmp"; die "$name is not this connection's (written for another one, or not by hydra-nm): not replaced"; }
+    elif [[ $name == nm-* ]]; then
+        rm -f "$tmp"; die "names starting with nm- are hydra-nm's (KDE's network settings); rename the file"
+    fi
     # (review 2, W3: a file imported again may be another provider's: its old user name and
     # password are not sent to it)
     rm -f "$dir/$name.auth"
@@ -257,6 +290,31 @@ cmd_import() {
     [ "$kind" = openvpn ] && needs_credentials "$name" && [ ! -e "$OVDIR/$name.auth" ] &&
         echo "hydra-vpn: $name asks for a user name and password: hydra-vpn openvpn credentials $name" >&2
     echo "$name"
+}
+
+# w29-p (review 2, 1): hydra-nm's copy nm-NAME of a connection deleted or renamed in KDE's
+# settings goes (and its saved credentials), only if its header names that connection
+# (uuid $3) and it is not the VPN running now; the boot choice forgets it too.
+cmd_forget() {
+    local kind=$1 name=${2:-} uuid=${3:-} dir f
+    [[ $name == nm-* ]] && valid_name "$name" && [[ $uuid =~ ^[0-9a-fA-F-]{36}$ ]] ||
+        die "usage: hydra-vpn wg|openvpn forget nm-NAME UUID (hydra-nm's copies only)"
+    [ "$kind" = wg ] && dir=$WGDIR || dir=$OVDIR
+    f=$dir/$name.conf
+    [ -f "$f" ] || { say "$name: no copy kept"; return 0; }
+    [ "$(head -n 1 "$f")" = "# written by hydra-nm for connection $uuid" ] || die "$name is not that connection's copy: not removed"
+    if [ "$(state mode)" = "$kind" ] && { [ "$(state iface)" = "$name" ] || [ "$LAST" = "$kind $name" ]; }; then
+        FAIL_RC=3 die "$name is the VPN running now: not removed (hydra-vpn down first)"
+    fi
+    rm -f "$f" "$dir/$name.auth"
+    # (review 3, 3: the boot choice of a removed VPN: with the kill switch on, or blocked
+    # now, the next boot blocks; never the direct path)
+    if [ "$LAST" = "$kind $name" ]; then
+        if [ "$KILLSWITCH" = 1 ] || [ "$(state mode)" = blocked ]; then LAST=blocked; else LAST=; fi
+        save_settings
+    fi
+    local t; t=$(awk -v k="$kind" -v n="$name" '$2==k && $3==n {print $1}' "$TUNNELS" 2>/dev/null | tr '\n' ' ')
+    say "forgot $name${t:+ (per-app tunnels that used it: $t)}"
 }
 
 # A NAME, or a FILE (with a "/") to import first: prints the kept name.
@@ -562,6 +620,8 @@ cmd_status() {
             echo "public address: $ip  country: ${cc:-??}  through Tor: $([[ $j == *'"IsTor":true'* ]] && echo yes || echo no)"
         fi
     fi
+    # w29-p: the per-app tunnels (the mode above is for every program not bound to one)
+    tunnel_status
 }
 
 cmd_list() {
@@ -621,6 +681,9 @@ cmd_boot() {
 boot_done() { : > "$RUN/boot-done"; }
 
 case "${1:-status} ${2:-}" in
+    # (review 3, 2: hydra-nm's housekeeping is no choice of the user's: the boot unit's
+    # retries go on, its boot-failed notice stays)
+    "wg forget"|"openvpn forget"|"ovpn forget") take_lock ;;
     "wg "*|"openvpn "*|"ovpn "*|"down "*|"tor on"|"tor country"|"tor off"|"killswitch "*|"off "*) user_command ;;
 esac
 case "${1:-status} ${2:-}" in
@@ -629,6 +692,8 @@ case "${1:-status} ${2:-}" in
     "wg import") shift 2; cmd_import wg "$@" >/dev/null ;;
     "openvpn import"|"ovpn import") shift 2; cmd_import openvpn "$@" >/dev/null ;;
     "openvpn credentials"|"ovpn credentials") shift 2; cmd_credentials "$@" ;;
+    "wg forget") shift 2; cmd_forget wg "$@" ;;
+    "openvpn forget"|"ovpn forget") shift 2; cmd_forget openvpn "$@" ;;
     "wg up") shift 2; cmd_wg_up "$@" ;;
     "openvpn up"|"ovpn up") shift 2; cmd_openvpn_up "$@" ;;
     "down "*)
@@ -675,5 +740,11 @@ case "${1:-status} ${2:-}" in
         $VPNCTL off || die "the policy could not be cleared (hydra-vpnctl)"
         say "off" ;;
     "boot "*) cmd_boot ;;
+    # w29-p: per-app tunnels
+    "tunnel list"|"tunnel ") cmd_tunnel list ;;
+    "tunnel "*) shift; [ "${1:-}" = list ] || take_lock; cmd_tunnel "$@" ;;
+    "run "*) shift; cmd_run "$@" ;;
+    "enter "*) shift; cmd_enter "$@" ;;
+    "apps "*) shift; cmd_apps "$@" ;;
     *) sed -n '2,/^set -u/p' "$0" | sed 's/^# \{0,1\}//; /^set -u/d'; exit 1 ;;
 esac

@@ -1,0 +1,98 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# hydra-vpn-run (w29-p; docs/vpn.md "Per-app VPNs"): "Run through VPN..." of the desktop.
+#   hydra-vpn-run                      choose an application and a tunnel (KDE dialogs)
+#   hydra-vpn-run FILE.desktop|PROGRAM choose the tunnel for it (Dolphin's service menu)
+#   hydra-vpn-run --via NAME FILE.desktop|PROGRAM   no question
+#   hydra-vpn-run --exec-of FILE.desktop            the command line of a menu entry
+# The program runs as you, through the tunnel only (hydra-vpn run --via NAME), its children
+# too; a tunnel that is down comes up first (pkexec: no password for a defined tunnel).
+T="Run through VPN"
+K() { kdialog --title "$T" "$@"; }
+HV=/usr/local/bin/hydra-vpn
+[ -x "$HV" ] || HV=hydra-vpn
+
+# The Exec= command of a .desktop file, field codes removed, one word per line (no shell)
+exec_of() {
+    python3 - "$1" <<'PY'
+import shlex, sys, configparser
+c = configparser.RawConfigParser(interpolation=None, strict=False)
+c.optionxform = str
+c.read(sys.argv[1], encoding="utf-8")
+e = c.get("Desktop Entry", "Exec", fallback="")
+out = []
+for w in shlex.split(e):
+    if w in ("%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"):
+        continue
+    out.append(w.replace("%%", "%"))
+print("\n".join(out))
+PY
+}
+
+# Menu entries: "ID<TAB>Name" (no hidden ones, not already bound ones)
+entries() {
+    python3 - <<'PY'
+import configparser, glob, os
+seen = {}
+dirs = [os.path.expanduser("~/.local/share")] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+for d in dirs:
+    for f in sorted(glob.glob(os.path.join(d, "applications", "*.desktop"))):
+        i = os.path.basename(f)
+        if i in seen:
+            continue
+        c = configparser.RawConfigParser(interpolation=None, strict=False)
+        c.optionxform = str
+        try:
+            c.read(f, encoding="utf-8")
+            e = c["Desktop Entry"]
+        except Exception:
+            continue
+        seen[i] = None
+        if e.get("Type") != "Application" or e.get("NoDisplay") == "true" or e.get("Hidden") == "true" or not e.get("Exec"):
+            continue
+        seen[i] = (e.get("Name", i), f)
+for i, v in sorted(seen.items(), key=lambda x: (x[1] or ("",))[0].lower()):
+    if v:
+        print(f"{v[1]}\t{v[0]}")
+PY
+}
+
+tunnels() { $HV tunnel list 2>/dev/null | sed -n 's/^tunnel \([^:]*\): \(.*\)$/\1\t\2/p'; }
+
+if [ "${1:-}" = --exec-of ]; then exec_of "$2"; exit; fi
+via=
+[ "${1:-}" = --via ] && { via=$2; shift 2; }
+target=${1:-}
+if [ -z "$target" ]; then
+    args=()
+    while IFS=$'\t' read -r f n; do args+=("$f" "$n"); done < <(entries)
+    target=$(K --geometry 500x600 --menu "Which application should use a VPN tunnel?" "${args[@]}") || exit 0
+fi
+if [ -z "$via" ]; then
+    args=()
+    while IFS=$'\t' read -r t d; do args+=("$t" "$t - $d"); done < <(tunnels)
+    [ ${#args[@]} -gt 0 ] || { K --sorry "No VPN tunnel is set up yet. Open \"Network Privacy (VPN / Tor)\" and choose \"Per-app tunnels\" to add one (WireGuard, OpenVPN or Tor)."; exit 0; }
+    via=$(K --menu "Through which tunnel should $(basename "$target") run?
+
+It gets no network while that tunnel is down; other programs are not affected." "${args[@]}") || exit 0
+fi
+if [[ $target == *.desktop ]]; then
+    mapfile -t cmd < <(exec_of "$target")
+else
+    cmd=("$target")
+fi
+[ ${#cmd[@]} -gt 0 ] && [ -n "${cmd[0]}" ] || { K --error "No command in $target"; exit 1; }
+# (pkexec asks nothing for a defined tunnel; hydra-vpn's output only if it fails at once.
+# Review 1 nit: the program keeps writing into it: a file kept in the session's runtime
+# folder (gone at logout), the old ones of a day ago removed, never a deleted /tmp file)
+ld=${XDG_RUNTIME_DIR:-$HOME/.cache}/hydra-vpn-run
+mkdir -p "$ld" && chmod 700 "$ld"
+find "$ld" -name '*.log' -mmin +1440 -delete 2>/dev/null
+out=$ld/$(date +%Y%m%d-%H%M%S)-$$.log
+setsid "$HV" run --via "$via" -- "${cmd[@]}" > "$out" 2>&1 &
+p=$!
+for _ in $(seq 1 30); do kill -0 $p 2>/dev/null || break; sleep 1; done
+if ! kill -0 $p 2>/dev/null && ! wait $p; then
+    K --error "$(sed 's/^hydra-vpn: //' "$out" | tail -8)"
+    rm -f "$out"
+fi

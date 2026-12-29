@@ -1,0 +1,40 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# OpenVPN's --up script for a per-app tunnel of hydra-vpn (w29-p; docs/vpn.md): moves the
+# tun interface ($dev) into the tunnel's network namespace (the holder HYDRA_APP_PID) and
+# gives it there the address, MTU and a default route; the pushed DNS servers become the
+# tunnel's /etc/resolv.conf (its programs only). Runs again after a reconnect (--up-restart).
+set -u
+t=${HYDRA_APP_TUNNEL:?} p=${HYDRA_APP_PID:?} dev=${dev:?}
+D=/run/hydra-vpn/apps/$t
+NS="nsenter --net=/proc/$p/ns/net --"
+[ "$(readlink /proc/$p/ns/net)" = "$(cat $D/ns 2>/dev/null)" ] || { echo "hydra-vpn-appup: the tunnel $t has no namespace" >&2; exit 1; }
+ip link show "$dev" >/dev/null 2>&1 && { ip link set "$dev" netns "$p" || exit 1; }
+pfx=32
+if [ -n "${ifconfig_netmask:-}" ]; then
+    pfx=0; IFS=. read -r a b c d <<<"$ifconfig_netmask"
+    for o in $a $b $c $d; do while [ "$o" -gt 0 ]; do pfx=$((pfx + (o & 1))); o=$((o >> 1)); done; done
+fi
+$NS ip addr flush dev "$dev" 2>/dev/null
+# (review 4: after a reconnect (--persist-tun) the device keeps its address and route, and
+# on Hydra "flush" and "replace" can leave them and answer "File exists": what is already
+# there is fine; a failure here would end OpenVPN)
+have_addr() { $NS ip -4 -o addr show dev "$dev" | grep -q " inet ${ifconfig_local}/$pfx "; }
+have_addr || $NS ip addr add "${ifconfig_local:?}/$pfx" dev "$dev" || have_addr || { echo "hydra-vpn-appup: the address of $dev could not be set" >&2; exit 1; }
+$NS ip link set "$dev" mtu "${tun_mtu:-1500}" up || { echo "hydra-vpn-appup: $dev could not be brought up" >&2; exit 1; }
+$NS ip route replace default dev "$dev" || $NS ip route show default | grep -q " dev $dev" || { echo "hydra-vpn-appup: the default route of tunnel $t could not be set" >&2; exit 1; }
+dns=()
+for i in $(seq 1 100); do
+    v="foreign_option_$i"; o=${!v:-}
+    case "$o" in "dhcp-option DNS "*) dns+=("${o#dhcp-option DNS }") ;; "dhcp-option DOMAIN "*) dns+=("${o##* }") ;; esac
+done
+mkdir -p "$D/dns" && chmod 755 "$D/dns"
+{
+    echo "# hydra-vpn: the DNS of tunnel $t (its programs only)"
+    n=0
+    for a in "${dns[@]}"; do
+        if [[ $a =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "nameserver $a"; n=$((n + 1)); else echo "search $a"; fi
+    done
+    [ $n -gt 0 ] || printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n'
+} > "$D/dns/resolv.conf.new" && chmod 644 "$D/dns/resolv.conf.new" && cat "$D/dns/resolv.conf.new" > "$D/dns/resolv.conf" && rm -f "$D/dns/resolv.conf.new"
+exit 0

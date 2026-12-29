@@ -531,6 +531,41 @@ static inline int wlist_parse(const char *text, struct wbss *out, int max) {
 
 enum { NMC_WIFI = 1, NMC_ETHERNET = 2 };
 
+/* w29-p begin: VPN connection types (WireGuard, OpenVPN through hydra-vpn; nmvpn.h) */
+enum { NMC_WIREGUARD = 3, NMC_VPN = 4 };
+#define NMV_PEERS 4
+#define NMV_DATA 32
+#define NMV_SECRETS 4
+#define NMV_KEYLEN 48
+#define NMV_VAL 200
+struct nmwg_peer {
+    char public_key[NMV_KEYLEN];
+    char preshared_key[NMV_KEYLEN]; /* secret */
+    uint32_t preshared_key_flags;
+    char endpoint[128];
+    char allowed_ips[256]; /* "10.0.0.0/8,192.168.1.0/24" */
+    uint32_t keepalive;
+};
+struct nmvpn {
+    /* wireguard */
+    char private_key[NMV_KEYLEN]; /* secret */
+    uint32_t private_key_flags;
+    uint32_t listen_port, fwmark, mtu;
+    int npeers;
+    struct nmwg_peer peers[NMV_PEERS];
+    /* ipv4 (both types): "a.b.c.d/p,..." */
+    char addresses[256];
+    char dns[160];
+    char routes[256];
+    /* vpn (OpenVPN): vpn.service-type, vpn.user-name, vpn.data, vpn.secrets (secret) */
+    char service_type[96];
+    char user_name[64];
+    int ndata, nsec;
+    char dkey[NMV_DATA][40], dval[NMV_DATA][NMV_VAL];
+    char skey[NMV_SECRETS][40], sval[NMV_SECRETS][NMV_VAL];
+};
+/* w29-p end */
+
 struct nmconn {
     char id[128];
     char uuid[40];
@@ -548,6 +583,7 @@ struct nmconn {
     char ifname[16];
     char ipv4_method[16];
     char ipv6_method[16];
+    struct nmvpn vpn; /* w29-p: NMC_WIREGUARD and NMC_VPN only */
 };
 
 static inline void nmc_init(struct nmconn *c) {
@@ -559,7 +595,19 @@ static inline void nmc_init(struct nmconn *c) {
 
 static inline void nmc_wipe(struct nmconn *c) {
     nm_wipe(c->psk, sizeof c->psk);
+    /* w29-p begin: the VPN secrets */
+    nm_wipe(c->vpn.private_key, sizeof c->vpn.private_key);
+    for (int i = 0; i < NMV_PEERS; i++)
+        nm_wipe(c->vpn.peers[i].preshared_key, sizeof c->vpn.peers[i].preshared_key);
+    nm_wipe(c->vpn.sval, sizeof c->vpn.sval);
+    /* w29-p end */
 }
+
+/* w29-p begin: the VPN keyfiles (nmvpn.h, included at the end) */
+static inline int nm_vpn_keyfile_type(const char *text);
+static inline int nm_vpn_keyfile_parse(const char *text, struct nmconn *c, char *why, size_t whylen);
+static inline char *nm_vpn_keyfile_write(const struct nmconn *c);
+/* w29-p end */
 
 /* A UUID in canonical form: 36 characters, hex digits with dashes at 8, 13, 18 and 23.
  * Upper-case digits are accepted and turned into lower case in place (NetworkManager's
@@ -676,6 +724,10 @@ static inline void kf_ssid_write(const uint8_t *s, int n, char *out, size_t len)
 
 /* Reads a keyfile; 0 if it is a Wi-Fi or Ethernet connection Hydra can use, -1 with why. */
 static inline int keyfile_parse(const char *text, struct nmconn *c, char *why, size_t whylen) {
+    /* w29-p begin: WireGuard and OpenVPN keyfiles */
+    if (nm_vpn_keyfile_type(text))
+        return nm_vpn_keyfile_parse(text, c, why, whylen);
+    /* w29-p end */
     nmc_init(c);
     char section[48] = "";
     int has_type = 0;
@@ -812,6 +864,10 @@ static inline int keyfile_parse(const char *text, struct nmconn *c, char *why, s
  * keeps it (psk-flags 0); the file must be root's, mode 600 (the caller writes it so). */
 static inline char *keyfile_write(const struct nmconn *c) {
     size_t cap = 4096;
+    /* w29-p begin: WireGuard and OpenVPN keyfiles */
+    if (c->type == NMC_WIREGUARD || c->type == NMC_VPN)
+        return nm_vpn_keyfile_write(c);
+    /* w29-p end */
     /* (the values written as they are must be plain words: never a line of their own) */
     if (!nmc_words_ok(c))
         return NULL;
@@ -1412,5 +1468,9 @@ static inline void fake_list(const struct fake_wifi *f, char *out, size_t len) {
     }
     snprintf(out + o, len - o, "end %d\n", k);
 }
+
+/* w29-p begin: WireGuard and OpenVPN connections */
+#include "nmvpn.h"
+/* w29-p end */
 
 #endif

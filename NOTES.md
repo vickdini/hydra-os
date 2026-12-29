@@ -1823,3 +1823,49 @@ Electron sandbox, VS Code, apps probe; `docs/apps-probe-w29.md`).
   SO_RCVBUFFORCE refused with `LX_OBJ_FLAGS_NSCAPS`. Host tests (host-t29) updated: an
   approval is no capability, NEWUSER into one's own namespace EINVAL. usernsexec.elf
   rebuilt (cases "no-op CLONE_NEWUSER in setns", "nsenter into clone(NEWUSER|NEWPID|NEWNS)").
+## w29-p
+Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "KDE network settings").
+- lx-net (shared with nobody this wave): new `src/appns.rs` (per-namespace TCP redirection
+  table, original destinations keyed by client address+port); `tun.rs` private ioctls
+  `HYDRA_TUNSETNSREDIR` 0x400854F2 / `HYDRA_TUNGETNSREDIR` 0x800854F3, `tor_target` for
+  namespaces != 0, `note_orig/orig_dst/peer_of` take the client address, `mark_for` gives
+  Tor's user `TOR_MARK` whenever the policy lists that mark; `inet.rs` three call sites;
+  `main.rs` `LX_NOTE_NETNS` also clears the redirection. No net-server change, no new IPC
+  message numbers (protocol.rs untouched).
+- `userland/hydra-vpn/hydra-vpnctl.c`: `nsredir IP:PORT|off|show` (rebuild esp/bin/hydra-vpnctl.elf).
+- tools/vpn: `hydra-vpn-tunnels` (sourced by hydra-vpn), `hydra-vpn-hold`, `-exec`, `-appup`,
+  `-run` (+ `.desktop`, Dolphin service menu); `hydra-vpn` tunnel/run/enter/apps and
+  `APP_MARK` 0x48594150 in every policy; switch "Per-app tunnels"; install-vpn.sh installs
+  them, extends the polkit rule (enter/tunnel without password) and unpacks
+  network-manager-openvpn's import plugin only.
+- tools/hydra_run.py: `--pcap FILE` (QEMU filter-dump of the user-network card).
+- hydra-nm (shared with 29-W, Wi-Fi parts untouched): new `userland/hydra-nm/nmvpn.h`
+  (included from nmcore.h), all edits in `/* w29-p */` blocks. Shared functions touched (small
+  hooks): nmcore.h keyfile_parse/keyfile_write/nmc_wipe/struct nmconn; hydra-nm.c ifaces_of,
+  primary_act, conn_type_name, conn_available_on, props_active, props_of, InterfacesRemoved
+  (struct announced), append_settings, struct sin/sin_wipe, parse_settings, apply_settings,
+  act_end, refresh, main loop/options, handle_manager ActivateConnection, op_decided
+  (ACTIVATE/DEACTIVATE/DELETE/CLEAR). Makefile: nmvpn.h in the hydra-nm.elf dependencies.
+- Tests: host crate `tests/host-w29-p`; `tests/hydra-nm/vpn.sh` (+ nmcore_test t_w29p_vpn;
+  run.sh checks the shipped build has no --vpn-tool); VM `tests/vpn/vm-vpn.sh apps`.
+- Review 1: hydra-nm's copies are `nm-NAME` with a `# written by hydra-nm for connection UUID`
+  first line (hydra-vpn cmd_import refuses to replace anything else); VPN activation needs
+  settings.modify.system; `tunnel add/remove` ask an administrator (polkit); non-root
+  `tunnel list` (pid_is: /proc status+cmdline, exe as root); kept-aside menu entries;
+  `--cwd`; the tunnel's DNS folder `/run/hydra-vpn/apps/NAME/dns`; single-instance checks and
+  per-tunnel browser profiles; Tor SocksPolicy; SPDX lines on the new files.
+- Review 2: `hydra-vpn wg|openvpn forget nm-NAME UUID` (hydra-nm queues it on Delete and on a
+  kept-name change: VJ_FORGET jobs); same kept name refused at activation; VPN deactivation and
+  deleting the running VPN need modify.system; `run` finds the program past `env` (prog_index),
+  matches soffice.bin, checks the invoker under sudo, Firefox without `--no-remote`;
+  hydra-vpn-exec handles stub-resolv.conf; wireguard-go started with `setsid`.
+- Review 3: forgets in their own slot (`vfj`, not `vj`; exit 3 = its VPN still runs, retried
+  after the next job); hydra-vpn `forget` takes only the lock (no generation bump, boot-failed
+  kept) and saves `LAST=blocked` with the kill switch on or the card blocked; the connected
+  VPN's kept name cannot change; same kept name: the copy's UUID owner wins, else every user's
+  connection, other connections named only to callers who may see them (test option
+  `--vpn-copies WGDIR OVDIR`); wireguard-go LOG_LEVEL=error unless /run/hydra-vpn-wg-verbose.
+- Review 4: per-app OpenVPN `--persist-tun`, the device check in tunnel_up_p WireGuard's only;
+  vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
+  rename back and at activation (activation refused while a matching forget runs); the copy's
+  owner in vpn_name_blocker only with the same type and kept name.

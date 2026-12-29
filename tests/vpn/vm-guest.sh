@@ -43,14 +43,15 @@ udp_send() { python3 - "$1" <<'PY'
 import socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 try:
-    s.sendto(b"x", (sys.argv[1], 53)); print("sent")
+    s.sendto((sys.argv[2] if len(sys.argv) > 2 else "x").encode(), (sys.argv[1], 53)); print("sent")
 except PermissionError: print("EPERM")
 except OSError as e: print("error", e.errno)
 PY
 }
 export -f udp_send udp6_send
 tools() {
-    fetch install-vpn.sh hydra-vpn hydra-tor-ctl resolvconf openvpn-dns wg-quick-fw hydra-vpn-import hydra-vpn-resolve hydra-vpn-switch hydra-vpn.desktop hydra-vpn-notify hydra-vpn-notify.desktop hydra-vpnctl.elf || return 1
+    fetch install-vpn.sh hydra-vpn hydra-tor-ctl resolvconf openvpn-dns wg-quick-fw hydra-vpn-import hydra-vpn-resolve hydra-vpn-switch hydra-vpn.desktop hydra-vpn-notify hydra-vpn-notify.desktop hydra-vpnctl.elf \
+        hydra-vpn-tunnels hydra-vpn-hold hydra-vpn-exec hydra-vpn-appup hydra-vpn-run hydra-vpn-run.desktop hydra-vpn-run-servicemenu.desktop || return 1
     NO_APT=${1:-1} bash $W/install-vpn.sh $W > $W/install.out 2>&1
     local rc=$?
     tail -3 $W/install.out | sed 's/^/W28V   | /'
@@ -124,7 +125,8 @@ phase_wg() {
     t "DNS through the tunnel: vpn.test -> 203.0.113.80" bash -c "getent hosts vpn.test | grep -q 203.0.113.80"
     t "curl http://vpn.test:8088/ok" bash -c "curl -fsS -m 15 http://vpn.test:8088/ok | grep -q w28v-peer-ok"
     t "a 2 MB download through the full tunnel is intact" bash -c "curl -fsS -m 60 http://203.0.113.80:8088/big.bin | sha256sum | grep -q $(cat $W/big.sha)"
-    t "policy: mode vpn, kill switch, wg-quick's mark, the endpoint allowed" bash -c "hydra-vpnctl show | tr '\n' ' ' | grep -q 'mode=vpn killswitch=1 allow_lan=1.*marks=[^ ]*0xca6c.* allow=10.0.2.2/32:udp:51888'"
+    local wgp; wgp=$(sed -n 's/^Endpoint = .*://p' $W/w28vf.conf)
+    t "policy: mode vpn, kill switch, wg-quick's mark, the endpoint allowed" bash -c "hydra-vpnctl show | tr '\n' ' ' | grep -q 'mode=vpn killswitch=1 allow_lan=1.*marks=[^ ]*0xca6c.* allow=10.0.2.2/32:udp:$wgp'"
     t "with the tunnel up a UDP send to 1.1.1.1 goes (into the tunnel)" bash -c "[ \"\$(udp_send 1.1.1.1)\" = sent ]"
     t "the LAN stays reachable (allow-lan)" curl -fsS -m 10 -o /dev/null $U/big.sha
     t "K4: but not the LAN's DNS server (UDP 10.0.2.3:53: EPERM)" bash -c "[ \"\$(udp_send 10.0.2.3)\" = EPERM ]"
@@ -299,6 +301,7 @@ phase_switch() {
     t "  and works" bash -c "curl -fsS -m 15 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok"
     t "tools 2: from OpenVPN, WireGuard comes up" hydra-vpn wg up w28vf
     t "  and works (the old tunnel is gone)" bash -c "curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok && ! ip link show tun0 >/dev/null 2>&1"
+    N=10 show bash -c "wg show | grep -E 'interface|endpoint|handshake|transfer'; ip route get 203.0.113.80"
     if [ $NET = 1 ]; then
         t "from WireGuard, Tor comes up" timeout 300 hydra-vpn tor on --country any
         t "  IsTor" bash -c "curl -fsS -m 60 https://check.torproject.org/api/ip | grep -q '\"IsTor\":true'"
@@ -371,6 +374,448 @@ phase_ksb() {
     t "off" bash -c "hydra-vpnctl off && [ \"\$(udp_send 1.1.1.1)\" = sent ]"
 }
 
+# ---- w29-p: per-app tunnels ----
+# GET URL through tunnel T as the program "curl" (rc of curl)
+via() { local t=$1; shift; hydra-vpn run --via "$t" -- "$@"; }
+export -f via
+vian() { local t=$1; shift; nsenter --net=/proc/$(cat /run/hydra-vpn/apps/$t/pid)/ns/net -- unshare --mount -- /usr/local/lib/hydra-vpn/hydra-vpn-exec /run/hydra-vpn/apps/$t/dns/resolv.conf 0 0 $t / PATH=/usr/bin:/bin -- "$@"; }
+export -f vian
+# (programs in a tunnel get only the environment hydra-vpn passes: helpers as files)
+apps_helpers() {
+    cat > $W/udp.py <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    s.sendto((sys.argv[2] if len(sys.argv) > 2 else "x").encode(), (sys.argv[1], 53)); print("sent")
+except PermissionError: print("EPERM")
+except OSError as e: print("error", e.errno)
+PY
+    cat > $W/onion.py <<'PY'
+import http.client, sys
+c = http.client.HTTPConnection(sys.argv[1], 80, timeout=float(sys.argv[2]))
+c.request("GET", "/", headers={"Host": sys.argv[1]})
+r = c.getresponse()
+print(r.status)
+PY
+    chmod 644 $W/udp.py $W/onion.py; chmod 755 $W
+}
+phase_apps() {
+    tools || return
+    fetch wg-full.conf wg-b.conf client.ovpn big.sha marks torstub.py || return
+    local m; m=$(cat $W/marks)
+    apps_helpers
+    install -m 600 -o ${SUDO_UID:-0} $W/wg-full.conf $W/w29pa.conf; install -m 600 -o ${SUDO_UID:-0} $W/wg-b.conf $W/w29pb.conf; install -m 600 -o ${SUDO_UID:-0} $W/client.ovpn $W/w29po.ovpn
+    hydra-vpn off >/dev/null 2>&1; hydra-vpn killswitch off >/dev/null 2>&1
+    t "import A, B (WireGuard) and O (OpenVPN)" bash -c "hydra-vpn wg import $W/w29pa.conf && hydra-vpn wg import $W/w29pb.conf && hydra-vpn openvpn import $W/w29po.ovpn"
+    t "tunnel add ta wg w29pa" hydra-vpn tunnel add ta wg w29pa
+    t "tunnel add tb wg w29pb" hydra-vpn tunnel add tb wg w29pb
+    t "tunnel add to openvpn w29po" hydra-vpn tunnel add to openvpn w29po
+    # (the first one traced, with a time limit: a hang shows where)
+    t "tunnel up ta" timeout 120 hydra-vpn tunnel up ta
+    grep -q 'tunnel ta is up' $W/last.out || N=40 show tail -40 $W/last.out
+    N=20 show cat $W/last.out
+    N=8 show bash -c "cat /run/hydra-vpn/apps/ta/hold.err; ps -o pid,args -p \$(cat /run/hydra-vpn/apps/ta/pid); readlink /proc/\$(cat /run/hydra-vpn/apps/ta/pid)/ns/net; cat /run/hydra-vpn/apps/ta/ns; ls /run/hydra-vpn/apps/ta"
+    t "tunnel up tb" timeout 120 hydra-vpn tunnel up tb
+    t "tunnel up to (OpenVPN)" timeout 120 hydra-vpn tunnel up to
+    N=20 show cat $W/last.out
+    N=12 show tail -8 /run/hydra-vpn/apps/to/openvpn.log
+    N=30 show hydra-vpn tunnel list
+    # ---- three programs at once: A, B, OpenVPN, and one direct ----
+    local a0 b0; a0=$(wg show hv-ta transfer 2>/dev/null | awk '{print $3}'); b0=$(wg show hv-tb transfer 2>/dev/null | awk '{print $3}')
+    via ta curl -fsS -m 20 "http://203.0.113.80:8088/ok?w29pa$m" > $W/a.out 2>&1 &
+    local pa=$!
+    via tb curl -fsS -m 20 "http://203.0.113.82:8090/ok?w29pb$m" > $W/b.out 2>&1 &
+    local pb=$!
+    via to curl -fsS -m 20 "http://203.0.113.81:8089/ok?w29po$m" > $W/o.out 2>&1 &
+    local po=$!
+    curl -fsS -m 20 "$U/marks?w29pd$m" > $W/d.out 2>&1 &
+    local pd=$!
+    wait $pa; local ra=$?; wait $pb; local rb=$?; wait $po; local ro=$?; wait $pd; local rd=$?
+    t "at once: the program in tunnel A reaches A's server" bash -c "[ $ra = 0 ] && grep -q w28v-peer-ok $W/a.out"
+    t "at once: the program in tunnel B reaches B's server" bash -c "[ $rb = 0 ] && grep -q w28v-peer-ok $W/b.out"
+    t "at once: the program in the OpenVPN tunnel reaches its server" bash -c "[ $ro = 0 ] && grep -q w28v-peer-ok $W/o.out"
+    t "at once: the direct program reaches the LAN host" bash -c "[ $rd = 0 ] && grep -q $m $W/d.out"
+    show cat $W/a.out $W/b.out $W/o.out
+    t "counters: tunnel A's and B's WireGuard sent more" bash -c "[ \$(wg show hv-ta transfer | awk '{print \$3}') -gt ${a0:-0} ] && [ \$(wg show hv-tb transfer | awk '{print \$3}') -gt ${b0:-0} ]"
+    show wg show all transfer
+    t "a 2 MB download through tunnel A is intact" bash -c "via ta curl -fsS -m 60 http://203.0.113.80:8088/big.bin | sha256sum | grep -q $(cat $W/big.sha)"
+    t "a 2 MB download through tunnel B is intact" bash -c "via tb curl -fsS -m 60 http://203.0.113.82:8090/big.bin | sha256sum | grep -q $(cat $W/big.sha)"
+    # ---- each sees only its own tunnel ----
+    t "A's program cannot reach B's server" bash -c "! via ta curl -fsS -m 6 -o /dev/null http://203.0.113.82:8090/ok"
+    t "B's program cannot reach A's server" bash -c "! via tb curl -fsS -m 6 -o /dev/null http://203.0.113.80:8088/ok"
+    t "A's program cannot reach the direct path (the LAN host)" bash -c "! via ta curl -fsS -m 6 -o /dev/null $U/marks"
+    t "a direct program cannot reach A's or B's server" bash -c "! curl -fsS -m 6 -o /dev/null http://203.0.113.80:8088/ok && ! curl -fsS -m 6 -o /dev/null http://203.0.113.82:8090/ok"
+    t "A's routes: only the tunnel" bash -c "via ta ip route | grep -q 'default dev hv-ta' && ! via ta ip route | grep -q eth0"
+    show via ta ip -br addr
+    t "unbound programs: the card, as before" bash -c "ip route get 1.1.1.1 | grep -q 'dev eth0'"
+    # ---- DNS per tunnel ----
+    t "DNS in A: A's server (vpn.test -> 203.0.113.80)" bash -c "via ta getent hosts vpn.test | grep -q 203.0.113.80"
+    t "DNS in B: B's server (vpnb.test -> 203.0.113.82)" bash -c "via tb getent hosts vpnb.test | grep -q 203.0.113.82"
+    t "DNS in O: the pushed server (ovpn.test -> 203.0.113.81)" bash -c "via to getent hosts ovpn.test | grep -q 203.0.113.81"
+    t "B's DNS does not know A's name (no shared resolver)" bash -c "! via tb getent hosts vpn.test"
+    # review 4 (1): OpenVPN's soft restart (SIGUSR1, as a ping-restart) keeps tunnel O and its
+    # programs: one running in O gets its network back, a new start finds O up
+    cat > $W/ovloop.py <<'PY'
+import sys, time, urllib.request
+for i in range(120):
+    try:
+        urllib.request.urlopen("http://203.0.113.81:8089/ok", timeout=3).read()
+        print(f"{time.time():.1f} ok", flush=True)
+    except Exception as e:
+        print(f"{time.time():.1f} fail {e}", flush=True)
+    time.sleep(1)
+PY
+    via to python3 -u $W/ovloop.py > $W/ovloop.out 2>&1 & local plo=$!
+    sleep 6
+    local ohold odm tusr; ohold=$(cat /run/hydra-vpn/apps/to/pid); odm=$(cat /run/hydra-vpn/apps/to/daemon.pid)
+    t "R4-1: a program in O works before the restart" grep -q ' ok$' $W/ovloop.out
+    tusr=$(date +%s); kill -USR1 $odm; sleep 1
+    t "R4-1: run --via to while it reconnects: the same openvpn and holder (not torn down)" bash -c "via to true && [ \"\$(cat /run/hydra-vpn/apps/to/pid)\" = $ohold ] && [ \"\$(cat /run/hydra-vpn/apps/to/daemon.pid)\" = $odm ] && kill -0 $odm && kill -0 $ohold"
+    sleep 4; N=30 show bash -c "date; nsenter --net=/proc/$ohold/ns/net sh -c 'ip -br link; ip -br addr; ip route'; pgrep -af '^openvpn'; tail -15 /run/hydra-vpn/apps/to/openvpn.log"
+    t "R4-1: the program already in O gets its network back" bash -c "for i in \$(seq 120); do awk -v t=$tusr '\$1 > t + 2 && \$2 == \"ok\"' $W/ovloop.out | grep -q . && exit 0; sleep 1; done; exit 1"
+    t "R4-1: a new start through O works" bash -c "via to curl -fsS -m 20 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok"
+    N=50 show bash -c "grep -c ' ok\$' $W/ovloop.out; grep -m3 fail $W/ovloop.out; tail -3 $W/ovloop.out; tail -25 /run/hydra-vpn/apps/to/openvpn.log
+        for p in \$(pgrep -f '$W/ovloop.py'); do echo pid \$p \$(readlink /proc/\$p/ns/net) \$(readlink /proc/\$p/ns/mnt); done; echo holder \$(readlink /proc/$ohold/ns/net)
+        p=\$(pgrep -f 'python3 -u $W/ovloop.py' | tail -1); [ -n \"\$p\" ] && nsenter --net=/proc/\$p/ns/net sh -c 'ip -br addr; ip route'"
+    kill $plo 2>/dev/null; pkill -u ${SUDO_UID:-1000} -f "$W/ovloop.py" 2>/dev/null
+    via ta getent hosts "w29qa$m.test" >/dev/null 2>&1; via tb getent hosts "w29qb$m.test" >/dev/null 2>&1
+    t "the resolv.conf a tunnel's program sees" bash -c "via ta cat /etc/resolv.conf | grep -q 'nameserver 10.66.0.1' && via tb cat /etc/resolv.conf | grep -q 'nameserver 10.68.0.1'"
+    t "unbound programs keep the system's resolv.conf" bash -c "! grep -q 'nameserver 10.6[68].0.1' /etc/resolv.conf"
+    # (UDP to the LAN's resolver from A goes into tunnel A, like everything: the marker must
+    # not be on the card; apps_check on the host)
+    t "A's DNS to the LAN's resolver address goes into tunnel A (marker w29qz)" bash -c "[ \"\$(via ta python3 $W/udp.py 10.0.2.3 w29qz$m)\" = sent ]"
+    # ---- IPv6 ----
+    t "IPv6 from a tunnel: no route (nothing leaks)" bash -c "via ta python3 -c \"import socket;s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM)
+try:
+  s.sendto(b'x',('2606:4700:4700::1111',53)); print('sent'); raise SystemExit(1)
+except OSError as e: print('error',e.errno)\""
+    # ---- children inherit ----
+    t "children: a grandchild of A's program is in A (reaches A, not B)" bash -c "via ta bash -c 'bash -c \"curl -fsS -m 10 http://203.0.113.80:8088/ok && ! curl -fsS -m 5 http://203.0.113.82:8090/ok\"' | grep -q w28v-peer-ok"
+    t "children: the same network namespace as the tunnel" bash -c "[ \"\$(via ta bash -c 'sh -c \"readlink /proc/self/ns/net\"' 2>/dev/null)\" = \"\$(cat /run/hydra-vpn/apps/ta/ns)\" ]"
+    # ---- as a user (pkexec/sudo's caller): the program runs as them ----
+    local u; u=$(id -un 1000 2>/dev/null || echo hydra)
+    t "run as the caller (SUDO_UID=1000): uid 1000, no capabilities (no raw socket)" bash -c "SUDO_UID=1000 hydra-vpn enter --via ta --env HOME=/home/$u --env PATH=/usr/bin:/bin -- python3 -c \"import os,socket
+print(os.getuid())
+try: socket.socket(socket.AF_INET, socket.SOCK_RAW, 1); print('raw')
+except PermissionError: print('noraw')\" > $W/u.out; grep -qx 1000 $W/u.out && grep -qx noraw $W/u.out"
+    show cat $W/u.out
+    t "the user's program reaches A's server" bash -c "SUDO_UID=1000 hydra-vpn enter --via ta --env PATH=/usr/bin:/bin -- curl -fsS -m 10 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
+    t "the user cannot leave the tunnel (ip link/route refused)" bash -c "! SUDO_UID=1000 hydra-vpn enter --via ta --env PATH=/usr/bin:/sbin:/bin -- ip route add 10.0.2.0/24 dev hv-ta 2>/dev/null"
+    # ---- status: tunnels and their programs ----
+    via ta sleep 60 & local ps=$!
+    sleep 2
+    N=40 show hydra-vpn status
+    t "status shows every tunnel and the program in A" bash -c "hydra-vpn status > $W/st.out; grep -q '^tunnel ta: wg w29pa - up' $W/st.out && grep -q '^tunnel tb: wg w29pb - up' $W/st.out && grep -q '^tunnel to: openvpn w29po - up' $W/st.out && grep -q 'program: .* sleep 60' $W/st.out"
+    kill $ps 2>/dev/null
+    # ---- review 1 ----
+    local U1="setpriv --reuid=1000 --regid=1000 --clear-groups --"
+    # (2) a normal user's view: the holder and the daemons are root's
+    t "R1-2: tunnel list as uid 1000: ta, tb, to up (not broken)" bash -c "$U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn tunnel list > $W/ul.out 2>&1; grep -q '^tunnel ta: wg w29pa - up' $W/ul.out && grep -q '^tunnel tb: wg w29pb - up' $W/ul.out && grep -q '^tunnel to: openvpn w29po - up' $W/ul.out"
+    show cat $W/ul.out
+    # (4) the caller's folder
+    t "R1-4: the program starts in the caller's folder" bash -c "cd $W && [ \"\$(via ta pwd)\" = $W ]"
+    t "R1-4: as uid 1000 too (SUDO_UID)" bash -c "cd $W && [ \"\$(SUDO_UID=1000 hydra-vpn run --via ta -- pwd)\" = $W ]"
+    t "R1-4: a folder the user cannot enter: their HOME instead" bash -c "mkdir -p -m 700 $W/priv && cd $W/priv && [ \"\$(SUDO_UID=1000 hydra-vpn enter --via ta --cwd $W/priv --env HOME=/tmp --env PATH=/usr/bin:/bin -- pwd)\" = /tmp ]"
+    # (10) the system's resolv.conf changes while a tunnel's program runs: rewritten in place
+    # (Hydra's resolvconf, a plain /etc/resolv.conf: the file bind stays), and the resolvconf
+    # layout (/etc/resolv.conf -> /run/..., replaced by a rename: the folder is mounted over)
+    N=3 show bash -c "ls -l /etc/resolv.conf; readlink -f /etc/resolv.conf"
+    cp -p /etc/resolv.conf $W/resolv.sys
+    via ta bash -c 'sleep 5; cat /etc/resolv.conf' > $W/rn.out 2>&1 &
+    local prn=$!
+    sleep 2; cat $W/resolv.sys > /etc/resolv.conf; wait $prn
+    t "R1-10: the system's file rewritten in place: the tunnel's program still sees A's DNS" bash -c "grep -q 'nameserver 10.66.0.1' $W/rn.out"
+    if [ ! -L /etc/resolv.conf ]; then
+        mkdir -p /run/w29presolv; cp $W/resolv.sys /run/w29presolv/resolv.conf
+        mv /etc/resolv.conf $W/resolv.plain; ln -s /run/w29presolv/resolv.conf /etc/resolv.conf
+        via ta bash -c 'sleep 5; cat /etc/resolv.conf' > $W/rn2.out 2>&1 &
+        prn=$!
+        sleep 2; cp $W/resolv.sys /run/w29presolv/resolv.conf.new; mv -f /run/w29presolv/resolv.conf.new /run/w29presolv/resolv.conf; wait $prn
+        rm -f /etc/resolv.conf; mv $W/resolv.plain /etc/resolv.conf; rm -rf /run/w29presolv
+        t "R1-10: resolvconf's layout, replaced by a rename: the tunnel's program still sees A's DNS" bash -c "grep -q 'nameserver 10.66.0.1' $W/rn2.out && ! grep -q 'nameserver 10.0.2.3' $W/rn2.out"
+        show cat $W/rn2.out
+    fi
+    t "R1-10: the system's resolv.conf is as before" cmp -s /etc/resolv.conf $W/resolv.sys
+    # (9) a pid file that names another program: not taken for the daemon, not killed
+    sleep 300 & local sp=$!
+    cp /run/hydra-vpn/apps/tb/daemon.pid $W/tb.daemon
+    echo $sp > /run/hydra-vpn/apps/tb/daemon.pid
+    t "R1-9: a daemon.pid naming another program: tb broken" bash -c "hydra-vpn tunnel list | grep -q '^tunnel tb: .* - broken: its daemon is gone'"
+    hydra-vpn tunnel down tb >/dev/null 2>&1
+    t "R1-9: tunnel down did not kill that other program" kill -0 $sp
+    t "R1-9: ... but stopped tb's real wireguard-go" bash -c "! pgrep -fx 'wireguard-go hv-tb' >/dev/null"
+    kill $sp 2>/dev/null
+    t "R1-9: tb up again" timeout 120 hydra-vpn tunnel up tb
+    # (1) hydra-nm's copies never replace an administrator's configuration
+    local H1="# written by hydra-nm for connection 11111111-2222-3333-4444-555555555555"
+    local H2="# written by hydra-nm for connection 99999999-2222-3333-4444-555555555555"
+    { echo "$H1"; cat $W/wg-full.conf; } > $W/w29pa.hdr
+    install -m 600 -o ${SUDO_UID:-0} $W/w29pa.hdr $W/w29pa.conf
+    t "R1-1: a file with hydra-nm's header under an administrator's name (w29pa) refused" bash -c "! hydra-vpn wg import $W/w29pa.conf && ! head -n1 /etc/wireguard/w29pa.conf | grep -q hydra-nm"
+    install -m 600 -o ${SUDO_UID:-0} $W/wg-full.conf $W/nm-w29x.conf
+    t "R1-1: an nm- name without hydra-nm's header refused" bash -c "! hydra-vpn wg import $W/nm-w29x.conf && [ ! -e /etc/wireguard/nm-w29x.conf ]"
+    install -m 600 -o ${SUDO_UID:-0} $W/w29pa.hdr $W/nm-w29x.conf
+    t "R1-1: hydra-nm's copy (nm-w29x, uuid 1) imported" bash -c "hydra-vpn wg import $W/nm-w29x.conf && head -n1 /etc/wireguard/nm-w29x.conf | grep -qxF '$H1'"
+    { echo "$H2"; cat $W/wg-full.conf; } > $W/w29pa.hdr2; install -m 600 -o ${SUDO_UID:-0} $W/w29pa.hdr2 $W/nm-w29x.conf
+    t "R1-1: another connection's copy (uuid 2) does not replace it" bash -c "! hydra-vpn wg import $W/nm-w29x.conf && head -n1 /etc/wireguard/nm-w29x.conf | grep -qxF '$H1'"
+    install -m 600 -o ${SUDO_UID:-0} $W/w29pa.hdr $W/nm-w29x.conf
+    t "R1-1: the same connection's copy again: replaced" hydra-vpn wg import $W/nm-w29x.conf
+    rm -f /etc/wireguard/nm-w29x.conf
+    install -m 600 -o ${SUDO_UID:-0} $W/wg-full.conf $W/w29pa.conf
+    # (6) the polkit rule: tunnel add/remove ask an administrator
+    t "R1-6: polkit: no password for tunnel up/down/list only" bash -c "grep -qF 'tunnel (list|(up|down) ' /etc/polkit-1/rules.d/49-hydra-vpn.rules && ! grep -q 'remove) ' /etc/polkit-1/rules.d/49-hydra-vpn.rules"
+    # (nit) the per-app Tor's SOCKS port takes its own namespace only: checked with tt below
+    # (7) a single-instance program already running outside the tunnel
+    # (a stand-in named dolphin; Ubuntu's sleep is a multi-call binary that goes by its name)
+    printf '#!/bin/bash\nexec -a "$0" python3 -c "import time; time.sleep(float(\\"$1\\"))"\n' > $W/dolphin; chmod 755 $W/dolphin
+    $U1 $W/dolphin 60 & local pdl=$!
+    sleep 1
+    N=3 show bash -c "pgrep -af dolphin; cat /proc/$pdl/comm"
+    t "R1-7: dolphin running outside: run --via refused, saying why" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- $W/dolphin 1 < /dev/null > $W/si.out 2>&1 && grep -q 'already running outside tunnel ta' $W/si.out"
+    show cat $W/si.out
+    # review 2 (4, nit): an "env X=1 PROG" command; sudo's invoker; LibreOffice's soffice.bin
+    t "R2-4: run -- env X=1 dolphin: dolphin found past env, refused" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- env -u FOO X=1 $W/dolphin 1 < /dev/null > $W/si.out 2>&1 && grep -q 'dolphin is already running outside tunnel ta' $W/si.out"
+    t "R2-nit: sudo hydra-vpn run (SUDO_UID): the invoker's dolphin counts, refused" bash -c "! SUDO_UID=1000 SUDO_GID=1000 timeout -s KILL 20 hydra-vpn run --via ta -- $W/dolphin 1 < /dev/null > $W/si.out 2>&1 && grep -q 'dolphin is already running outside tunnel ta' $W/si.out"
+    show cat $W/si.out
+    kill $pdl 2>/dev/null
+    cp $W/dolphin $W/soffice.bin
+    $U1 $W/soffice.bin 60 & local pso=$!
+    sleep 1
+    t "R2-4: soffice.bin running outside: run -- libreoffice refused" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- libreoffice --writer < /dev/null > $W/si.out 2>&1 && grep -q 'libreoffice is already running outside tunnel ta' $W/si.out"
+    t "R2-4: ... and run -- lowriter too" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- env X=1 lowriter < /dev/null > $W/si.out 2>&1 && grep -q 'lowriter is already running outside tunnel ta' $W/si.out"
+    show cat $W/si.out
+    kill $pso 2>/dev/null
+    # review 2 (1): hydra-nm's forget verb checks the header's UUID
+    local fu=0b5e2a3c-1d4e-4f60-8a9b-0c1d2e3f4a5b
+    mkdir -p /etc/openvpn/client
+    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
+    printf 'u\np\n' > /etc/openvpn/client/nm-w29f.auth; chmod 600 /etc/openvpn/client/nm-w29f.*
+    t "R2-1: forget with another UUID: refused, files kept" bash -c "! hydra-vpn openvpn forget nm-w29f 11111111-2222-4333-8444-555555555555 && [ -f /etc/openvpn/client/nm-w29f.conf ] && [ -f /etc/openvpn/client/nm-w29f.auth ]"
+    t "R2-1: forget of a file without hydra-nm's name: refused" bash -c "! hydra-vpn openvpn forget w29po $fu && [ -f /etc/openvpn/client/w29po.conf ]"
+    t "R2-1: forget with its UUID: .conf and .auth gone" bash -c "hydra-vpn openvpn forget nm-w29f $fu && [ ! -e /etc/openvpn/client/nm-w29f.conf ] && [ ! -e /etc/openvpn/client/nm-w29f.auth ]"
+    t "R2-1: forget again: nothing kept, not an error" hydra-vpn openvpn forget nm-w29f $fu
+    # review 3 (2, 3): forget is no user's choice (the boot's retries and notice stay); the
+    # boot choice of a forgotten VPN becomes "blocked" with the kill switch on, never direct
+    cp /etc/hydra/vpn.conf $W/vpn.conf.save
+    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
+    printf 'KILLSWITCH=1\nALLOW_LAN=1\nCOUNTRY=any\nLAST=openvpn\\ nm-w29f\n' > /etc/hydra/vpn.conf
+    echo blocked > /run/hydra-vpn/mode
+    printf 'openvpn nm-w29f\ntest\n' > /run/hydra-vpn/boot-failed
+    local g0; g0=$(cat /run/hydra-vpn.gen 2>/dev/null || echo 0)
+    t "R3-2: forget: the generation count unchanged, boot-failed kept" bash -c "hydra-vpn openvpn forget nm-w29f $fu && [ \"\$(cat /run/hydra-vpn.gen 2>/dev/null || echo 0)\" = '$g0' ] && [ -s /run/hydra-vpn/boot-failed ]"
+    t "R3-3: the forgotten boot choice with the kill switch on: LAST=blocked" grep -qx 'LAST=blocked' /etc/hydra/vpn.conf
+    show cat /etc/hydra/vpn.conf
+    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
+    printf 'KILLSWITCH=0\nALLOW_LAN=1\nCOUNTRY=any\nLAST=openvpn\\ nm-w29f\n' > /etc/hydra/vpn.conf
+    rm -f /run/hydra-vpn/mode
+    t "R3-3: ... kill switch off, not blocked: LAST cleared" bash -c "hydra-vpn openvpn forget nm-w29f $fu && grep -Eqx \"LAST=(''|)\" /etc/hydra/vpn.conf"
+    t "R3-6: wireguard-go's log: errors only outside wgns" bash -c "[ ! -e /run/hydra-vpn-wg-verbose ] && ! grep -q DEBUG /run/hydra-vpn/apps/ta/wg.log"
+    cp $W/vpn.conf.save /etc/hydra/vpn.conf; rm -f /run/hydra-vpn/boot-failed
+    # (as a user, forget goes through sudo like every root verb: not tried here, sudo's
+    # password prompt on the console is not killed by timeout on Hydra)
+    # ---- the all-programs kill switch blocks unbound programs, not the bound ones ----
+    # (blocked as after a VPN that did not connect: no tunnel for all programs)
+    printf 'client\ndev tun\nproto udp\nremote 10.0.2.2 11999\nnobind\nconnect-retry-max 1\nverb 3\n' > $W/dead.ovpn
+    hydra-vpn openvpn import $W/dead.ovpn >/dev/null 2>&1
+    hydra-vpn killswitch on --allow-lan >/dev/null; timeout 150 hydra-vpn openvpn up dead >/dev/null 2>&1
+    show hydra-vpn status
+    show hydra-vpnctl show
+    t "blocked: an unbound program is refused (EPERM)" bash -c "[ \"\$(udp_send 1.1.1.1)\" = EPERM ]"
+    t "blocked: the programs in A and O still work (the tunnels' mark)" bash -c "via ta curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok && via to curl -fsS -m 15 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok"
+    hydra-vpn off >/dev/null; hydra-vpn killswitch off >/dev/null
+    t "off again: unbound programs direct" bash -c "[ \"\$(udp_send 1.1.1.1)\" = sent ]"
+    # ---- kill switch per tunnel: A down, then A's daemon gone ----
+    ip netns 2>/dev/null >/dev/null
+    nsenter --net=/proc/$(cat /run/hydra-vpn/apps/ta/pid)/ns/net ip link set hv-ta down
+    t "A's link down: A's program gets no network (HTTP)" bash -c "! via ta curl -fsS -m 6 -o /dev/null 'http://203.0.113.80:8088/ok?w29px$m'"
+    via ta getent hosts "w29qx$m.test" >/dev/null 2>&1
+    t "A's link down: UDP from A is refused, not sent by the card" bash -c "[ \"\$(via ta python3 $W/udp.py 1.1.1.1)\" != sent ]"
+    t "A's link down: B and the direct path still work" bash -c "via tb curl -fsS -m 10 http://203.0.113.82:8090/ok | grep -q w28v-peer-ok && curl -fsS -m 10 -o /dev/null $U/marks"
+    nsenter --net=/proc/$(cat /run/hydra-vpn/apps/ta/pid)/ns/net ip link set hv-ta up
+    nsenter --net=/proc/$(cat /run/hydra-vpn/apps/ta/pid)/ns/net ip route replace default dev hv-ta
+    t "A's link up again: A works" bash -c "via ta curl -fsS -m 10 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
+    # (no "via" until "tunnel up": it would bring the tunnel back up first)
+    N=4 show bash -c "cat /run/hydra-vpn/apps/ta/daemon.pid; pgrep -af wireguard-go"
+    local dpid; dpid=$(cat /run/hydra-vpn/apps/ta/daemon.pid)
+    kill $dpid 2>/dev/null; sleep 3
+    # (review 3: once the process stayed after its device went: shown when it does)
+    kill -0 $dpid 2>/dev/null && N=10 show bash -c "echo wireguard-go $dpid still there 3 s after SIGTERM; grep -E '^(State|Threads)' /proc/$dpid/status; ls /proc/$dpid/task | tr '\n' ' '; echo; tail -4 /run/hydra-vpn/apps/ta/wg.log"
+    t "A's wireguard-go gone: its interface is gone" bash -c "! nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/ta/pid)/ns/net ip link show hv-ta"
+    t "A's wireguard-go gone: a program started meanwhile has no network (not direct)" bash -c "! nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/ta/pid)/ns/net curl -fsS -m 6 -o /dev/null 'http://203.0.113.80:8088/ok?w29px$m' && ! nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/ta/pid)/ns/net curl -fsS -m 6 -o /dev/null $U/marks"
+    t "status says A is broken" bash -c "hydra-vpn tunnel list | grep -q '^tunnel ta: .* - broken: its daemon is gone'"
+    t "tunnel up ta again (the old namespace replaced)" hydra-vpn tunnel up ta
+    N=20 show bash -c "via ta ip route; via ta ip -br addr; wg show hv-ta; ls /run/hydra-vpn/apps/ta; pgrep -af hydra-vpn-hold"
+    t "A works again" bash -c "via ta curl -fsS -m 15 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
+    # ---- a program started while its tunnel is down brings it up ----
+    hydra-vpn tunnel down tb >/dev/null
+    t "run --via tb while tb is down: it comes up first" bash -c "via tb curl -fsS -m 40 http://203.0.113.82:8090/ok | grep -q w28v-peer-ok"
+    N=30 show bash -c "pgrep -af wireguard-go; for x in ta tb; do d=\$(cat /run/hydra-vpn/apps/\$x/daemon.pid); echo \$x daemon \$d; grep Uid /proc/\$d/status; tr '\\0' ' ' < /proc/\$d/cmdline; echo; readlink /proc/\$d/exe; done; wg show hv-tb; ls -l /var/run/wireguard"
+    # ---- the per-app list (menu entries) ----
+    mkdir -p /usr/share/applications
+    printf '[Desktop Entry]\nType=Application\nName=W29P test\nComment=x\nExec=/usr/bin/curl -fsS %%u\nDBusActivatable=true\n' > /usr/share/applications/w29ptest.desktop
+    t "apps add w29ptest.desktop ta (every user)" hydra-vpn apps add w29ptest.desktop ta
+    show cat /usr/local/share/applications/w29ptest.desktop
+    t "  its menu entry starts it through ta (Exec, no D-Bus activation)" bash -c "grep -q '^Exec=hydra-vpn run --via ta -- /usr/bin/curl -fsS %u' /usr/local/share/applications/w29ptest.desktop && ! grep -q DBusActivatable /usr/local/share/applications/w29ptest.desktop"
+    t "  the chooser's command of the entry" bash -c "[ \"\$(/usr/local/bin/hydra-vpn-run --exec-of /usr/share/applications/w29ptest.desktop | tr '\n' ' ')\" = '/usr/bin/curl -fsS ' ]"
+    t "  the list and status name it" bash -c "hydra-vpn apps list | grep -q '^w29ptest.desktop ta' && hydra-vpn status | grep -q 'app: w29ptest.desktop (system)'"
+    t "  the entry's command runs through ta" bash -c "via ta \$(/usr/local/bin/hydra-vpn-run --exec-of /usr/share/applications/w29ptest.desktop) http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
+    t "apps remove: the override is gone" bash -c "hydra-vpn apps remove w29ptest.desktop && [ ! -e /usr/local/share/applications/w29ptest.desktop ]"
+    # review 1 (3, 8, nit): own entries kept aside and put back; a hidden system binding shown
+    printf '[Desktop Entry]\nType=Application\nName=W29P admin\nExec=/usr/bin/curl -fsS --admin-own %%u\n' > /usr/local/share/applications/w29ptest.desktop
+    cp /usr/local/share/applications/w29ptest.desktop $W/admin.desktop
+    t "R1-3: apps add over the administrator's own entry: bound from it" bash -c "hydra-vpn apps add w29ptest.desktop ta && grep -q '^Exec=hydra-vpn run --via ta -- /usr/bin/curl -fsS --admin-own' /usr/local/share/applications/w29ptest.desktop"
+    t "R1-3: apps remove puts the administrator's entry back" bash -c "hydra-vpn apps remove w29ptest.desktop && cmp -s /usr/local/share/applications/w29ptest.desktop $W/admin.desktop"
+    rm -f /usr/local/share/applications/w29ptest.desktop
+    local UH=$W/uhome
+    rm -rf $UH; mkdir -p $UH/.local/share/applications; chown -R 1000:1000 $UH
+    printf '[Desktop Entry]\nType=Application\nName=W29P mine\nExec=/usr/bin/curl -fsS --mine %%u\n' > $UH/.local/share/applications/w29ptest.desktop
+    chown 1000:1000 $UH/.local/share/applications/w29ptest.desktop; cp $UH/.local/share/applications/w29ptest.desktop $W/mine.desktop
+    t "R1-3: apps add --user over the user's own entry: bound from it" bash -c "$U1 env HOME=$UH PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn apps add w29ptest.desktop ta --user && grep -q '^Exec=hydra-vpn run --via ta -- /usr/bin/curl -fsS --mine' $UH/.local/share/applications/w29ptest.desktop"
+    t "R1-3: apps remove --user puts the user's entry back" bash -c "$U1 env HOME=$UH PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn apps remove w29ptest.desktop --user && cmp -s $UH/.local/share/applications/w29ptest.desktop $W/mine.desktop"
+    t "R1 nit: a system binding under sudo with the user's HOME takes the system's entry, not theirs" bash -c "HOME=$UH hydra-vpn apps add w29ptest.desktop ta && grep -q '^Exec=hydra-vpn run --via ta -- /usr/bin/curl -fsS %u' /usr/local/share/applications/w29ptest.desktop"
+    t "R1-8: the user's own entry hides the system binding: apps list says so" bash -c "$U1 env HOME=$UH PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn apps list | grep -q '^w29ptest.desktop ta (system) - but your own menu entry'"
+    hydra-vpn apps remove w29ptest.desktop >/dev/null 2>&1
+    t "the desktop pieces are installed" bash -c "[ -x /usr/local/bin/hydra-vpn-run ] && [ -e /usr/share/applications/hydra-vpn-run.desktop ] && [ -e /usr/share/kio/servicemenus/hydra-vpn-run.desktop ] && grep -q 'hydra-vpn enter --via' /etc/polkit-1/rules.d/49-hydra-vpn.rules"
+    rm -f /usr/share/applications/w29ptest.desktop
+    # ---- Tor per app: the plumbing with a stub Tor, then the real one ----
+    t "tunnel add tt tor any" hydra-vpn tunnel add tt tor any
+    HYDRA_VPN_TOR_NOWAIT=1 hydra-vpn tunnel up tt > $W/tt.out 2>&1
+    t "tunnel up tt (veth, Tor of its own, the redirection)" bash -c "grep -q 'tunnel tt is up' $W/tt.out"
+    N=12 show cat $W/tt.out
+    local ix; ix=$(cat /run/hydra-vpn/apps/tt/torix 2>/dev/null)
+    show bash -c "nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/tt/pid)/ns/net hydra-vpnctl nsredir show"
+    t "R1 nit: tt's SOCKS port takes only its own namespace" bash -c "grep -qx 'SocksPolicy accept 10.201.$ix.0/30' /run/hydra-vpn/apps/tt/torrc && grep -qx 'SocksPolicy reject \*' /run/hydra-vpn/apps/tt/torrc"
+    t "the redirection is set in tt's namespace only" bash -c "nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/tt/pid)/ns/net hydra-vpnctl nsredir show | grep -q 'nsredir=10.201.$ix.1:9040' && hydra-vpnctl nsredir show 2>&1 | grep -qv 10.201"
+    t "nsredir as a user in the namespace is refused" bash -c "! nsenter --net=/proc/\$(cat /run/hydra-vpn/apps/tt/pid)/ns/net setpriv --reuid=1000 --regid=1000 --clear-groups hydra-vpnctl nsredir 1.2.3.4:1 2>/dev/null"
+    kill $(cat /run/hydra-vpn/apps/tt/tor.pid) 2>/dev/null; sleep 2
+    python3 $W/torstub.py 9040 53 10.201.$ix.1 > $W/ttstub.out 2>&1 &
+    local stub=$!
+    # (the stub is no Tor to hydra-vpn (review 1, 9): "via" would start the tunnel again;
+    # vian enters the namespace as "hydra-vpn enter" does, without that)
+    sleep 1
+    t "Tor tunnel: a TCP connect reaches its TransPort with SO_ORIGINAL_DST" bash -c "vian tt curl -sS -m 10 'http://198.51.100.9:1234/w29pt$m' | grep -q 'ORIG 198.51.100.9:1234'"
+    t "Tor tunnel: getpeername shows the original destination" bash -c "vian tt python3 -c \"import socket;s=socket.create_connection(('198.51.100.9',4321),timeout=5);print(s.getpeername())\" | grep -q \"198.51.100.9', 4321\""
+    t "Tor tunnel: DNS goes to its DNSPort (x.onion -> 100.64.0.7)" bash -c "vian tt getent hosts abcdefghijklmnop.onion | grep -q 100.64.0.7"
+    t "Tor tunnel: UDP elsewhere has no route" bash -c "[ \"\$(vian tt python3 $W/udp.py 8.8.8.8)\" != sent ]"
+    t "Tor tunnel: an unbound program is not redirected" bash -c "! curl -sS -m 5 http://198.51.100.9:1234/x 2>/dev/null | grep -q ORIG"
+    t "Tor tunnel and WireGuard A at once" bash -c "vian tt curl -sS -m 10 http://198.51.100.9:80/ | grep -q ORIG && via ta curl -fsS -m 10 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok"
+    kill $stub 2>/dev/null
+    sleep 1
+    local ttp; ttp=$(cat /run/hydra-vpn/apps/tt/pid)
+    t "Tor tunnel with its Tor stopped: no network (connection refused, not direct)" bash -c "! nsenter --net=/proc/$ttp/ns/net curl -fsS -m 5 -o /dev/null http://198.51.100.9:1234/ && ! nsenter --net=/proc/$ttp/ns/net curl -fsS -m 5 -o /dev/null $U/marks"
+    t "status: tt broken (its Tor is gone)" bash -c "hydra-vpn tunnel list | grep -q '^tunnel tt: .* - broken: its daemon is gone'"
+    show cat $W/ttstub.out
+    N=6 show bash -c "date; pgrep -af wireguard-go; cat /run/hydra-vpn/apps/ta/wg.log /run/hydra-vpn/apps/tb/wg.log"
+    if curl -fsS -m 20 -o /dev/null https://check.torproject.org/api/ip; then
+    N=6 show bash -c "date; pgrep -af wireguard-go; cat /run/hydra-vpn/apps/ta/wg.log /run/hydra-vpn/apps/tb/wg.log"
+        t "real Tor: tunnel up tt" timeout 300 hydra-vpn tunnel up tt
+        N=12 show cat $W/last.out
+        hydra-vpn tunnel down tt >/dev/null 2>&1
+        t "real Tor: tunnel up tt (again, clean)" timeout 300 hydra-vpn tunnel up tt
+        t "real Tor: the program in tt is seen as Tor" bash -c "via tt curl -fsS -m 60 https://check.torproject.org/api/ip | tee $W/tor1.out | grep -q '\"IsTor\":true'"
+        t "real Tor: an unbound program at the same time is not" bash -c "curl -fsS -m 30 https://check.torproject.org/api/ip | tee $W/tor2.out | grep -q '\"IsTor\":false'"
+        show cat $W/tor1.out $W/tor2.out
+        N=6 show bash -c "date; pgrep -af wireguard-go"
+        t "real Tor: an .onion site through tt" bash -c "via tt python3 $W/onion.py 2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion 120 | head -1 | grep -qE '^(200|301|302)'"
+    else
+        note "SKIP real Tor: no internet in the VM"
+    fi
+    # ---- the end ----
+    N=10 show bash -c "date; cat /run/hydra-vpn/apps/ta/wg.log /run/hydra-vpn/apps/tb/wg.log"
+    N=30 show bash -c "pgrep -af wireguard-go; for x in ta tb; do d=\$(cat /run/hydra-vpn/apps/\$x/daemon.pid); echo \$x daemon \$d; grep Uid /proc/\$d/status; tr '\\0' ' ' < /proc/\$d/cmdline; echo; readlink /proc/\$d/exe; done; wg show hv-tb; ls -l /var/run/wireguard"
+    N=40 show hydra-vpn status
+    for x in ta tb to tt; do hydra-vpn tunnel remove $x >/dev/null 2>&1; done
+    t "all tunnels removed: no holder, no daemon left" bash -c "sleep 2; ! pgrep -f '^hydra-vpn-hold-' >/dev/null && ! pgrep -x wireguard-go >/dev/null && [ -z \"\$(ls /run/hydra-vpn/apps 2>/dev/null)\" ]"
+}
+
+# w29-p: does the end of another namespace stop a per-app WireGuard tunnel? (diagnostics)
+phase_wgns() {
+    tools || return
+    fetch wg-full.conf || return
+    # (review 3: wireguard-go's verbose log for this phase only)
+    touch /run/hydra-vpn-wg-verbose
+    install -m 600 -o ${SUDO_UID:-0} $W/wg-full.conf $W/w29pa.conf
+    hydra-vpn wg import $W/w29pa.conf >/dev/null 2>&1
+    hydra-vpn tunnel add ta wg w29pa >/dev/null
+    t "tunnel up ta" timeout 120 hydra-vpn tunnel up ta
+    wgok() { pgrep -fx 'wireguard-go hv-ta' >/dev/null && via ta curl -fsS -m 10 http://203.0.113.80:8088/ok | grep -q w28v-peer-ok; }
+    export -f wgok
+    t "ta works" wgok
+    # a plain namespace with a veth pair, ended
+    unshare --net sleep 600 & local h=$!; sleep 1
+    ip link add w29v0 type veth peer name eth0 netns $h; ip link set w29v0 up
+    kill $h; sleep 3
+    N=6 show bash -c "pgrep -af wireguard-go; cat /run/hydra-vpn/apps/ta/wg.log | tail -3"
+    t "after a veth namespace ended: ta's wireguard-go runs, ta works" wgok
+    # a plain namespace without links, ended
+    unshare --net sleep 600 & h=$!; sleep 1; kill $h; sleep 3
+    t "after a plain namespace ended: ta works" wgok
+    # a Tor tunnel (no bootstrap wait) up and down
+    hydra-vpn tunnel add tq tor any >/dev/null
+    HYDRA_VPN_TOR_NOWAIT=1 timeout 120 hydra-vpn tunnel up tq >/dev/null 2>&1
+    t "with Tor tunnel tq up: ta works" wgok
+    hydra-vpn tunnel down tq >/dev/null 2>&1; sleep 3
+    N=6 show bash -c "pgrep -af wireguard-go; tail -3 /run/hydra-vpn/apps/ta/wg.log"
+    t "after tq down: ta works" wgok
+    # a second WireGuard tunnel up and down
+    hydra-vpn tunnel add tc wg w29pa >/dev/null
+    timeout 120 hydra-vpn tunnel up tc >/dev/null 2>&1
+    # (the same key: the peer follows tc's socket until ta's next keepalive, 5 s)
+    hydra-vpn tunnel down tc >/dev/null 2>&1; sleep 8
+    t "after a second WireGuard tunnel up and down: ta works" wgok
+    # a Tor tunnel that connects to the real Tor network, stopped by hand, then up again and down
+    if curl -fsS -m 20 -o /dev/null https://check.torproject.org/api/ip; then
+        timeout 300 hydra-vpn tunnel up tq >/dev/null 2>&1
+        t "real Tor tunnel tq up: ta works" wgok
+        kill $(cat /run/hydra-vpn/apps/tq/tor.pid) 2>/dev/null; sleep 3
+        t "tq's Tor killed: ta works" wgok
+        local tap; tap=$(cat /run/hydra-vpn/apps/ta/pid)
+        dgn() { N=8 show bash -c "date; pgrep -af wireguard-go; nsenter --net=/proc/$tap/ns/net ip -br link; readlink /proc/$tap/ns/net; cat /run/hydra-vpn/apps/ta/ns"; }
+        dgn
+        hydra-vpn tunnel down tq > $W/tqd.out 2>&1; sleep 3
+        dgn
+        t "broken tq down: ta works" wgok
+        # (the steps of a Tor tunnel's start, one by one)
+        unshare --net sleep 600 & local hq=$!; sleep 1
+        t "step: a new namespace: ta works" wgok
+        ip link add hvt-tq type veth peer name eth0 netns $hq; ip addr add 10.201.0.1/30 dev hvt-tq; ip link set hvt-tq up
+        nsenter --net=/proc/$hq/ns/net ip addr add 10.201.0.2/30 dev eth0; nsenter --net=/proc/$hq/ns/net ip link set eth0 up
+        t "step: its veth pair: ta works" wgok
+        nsenter --net=/proc/$hq/ns/net hydra-vpnctl nsredir 10.201.0.1:9040
+        t "step: its redirection: ta works" wgok
+        hydra-vpnctl set --mode off --mark 0x48594150 --mark 0x48595452 --tor-uid $(id -u debian-tor) >/dev/null 2>&1
+        t "step: the policy with Tor's mark: ta works" wgok
+        hydra-vpnctl off >/dev/null 2>&1
+        kill $hq; sleep 3; ip link del hvt-tq 2>/dev/null
+        t "step: that namespace ended: ta works" wgok
+        # (review 2: traced with times, and the moment ta's wireguard-go ends)
+        local wp; wp=$(pgrep -fx 'wireguard-go hv-ta' | head -1)
+        ( while kill -0 $wp 2>/dev/null; do sleep 0.02; done; echo "$EPOCHREALTIME" > $W/wgdeath ) &
+        local mon=$!
+        # (bash takes no PS4/SHELLOPTS from the environment as root: sourced, traced)
+        timeout 300 bash -c 'PS4="+ \$EPOCHREALTIME \${BASH_SOURCE##*/}:\$LINENO "; set -x; . /usr/local/bin/hydra-vpn "$@"' /usr/local/bin/hydra-vpn tunnel up tq > $W/tqu.out 2> $W/tqu.x
+        sleep 1; kill $mon 2>/dev/null
+        local wd; wd=$(cat $W/wgdeath 2>/dev/null)
+        N=3 show bash -c "echo wireguard-go $wp ended at: ${wd:-not}; wc -l < $W/tqu.x"
+        [ -n "$wd" ] && N=40 show awk -v d="$wd" '$1=="+" || $1 ~ /^\++$/ { if ($2+0 <= d+0) l[n++ % 40]=$0 } END { for (i = n; i < n + 40; i++) if ((i % 40) in l) print l[i % 40] }' $W/tqu.x
+        [ -n "$wd" ] && N=12 show awk -v d="$wd" '$1 ~ /^\++$/ && $2+0 > d+0 { print; if (++k == 12) exit }' $W/tqu.x
+        N=16 show bash -c "grep -v -E 'Routine:|Sending|Received|keepalive|handshake' /run/hydra-vpn/apps/ta/wg.log | tail -16"
+        [ -n "$wd" ] && N=14 show grep -B12 -m1 'Device closing' /run/hydra-vpn/apps/ta/wg.log
+        dgn
+        N=30 show cat $W/tqd.out $W/tqu.out
+        t "tq up again: ta works" wgok
+        N=6 show bash -c "date; pgrep -af wireguard-go"
+        hydra-vpn tunnel down tq >/dev/null 2>&1; sleep 3
+        t "real tq down: ta works" wgok
+        N=6 show bash -c "date; pgrep -af wireguard-go; tail -3 /run/hydra-vpn/apps/ta/wg.log"
+    fi
+    # time
+    sleep 120
+    t "after two minutes: ta works" wgok
+    N=6 show bash -c "pgrep -af wireguard-go; tail -5 /run/hydra-vpn/apps/ta/wg.log"
+    for x in ta tq tc; do hydra-vpn tunnel remove $x >/dev/null 2>&1; done
+}
+
 case "$P" in
     base) phase_base ;;
     tun) phase_tun ;;
@@ -381,6 +826,8 @@ case "$P" in
     switch) phase_switch ;;
     ksa) phase_ksa ;;
     ksb) phase_ksb ;;
+    apps) phase_apps ;;
+    wgns) phase_wgns ;;
     all) P=tun; phase_tun; P=wg; phase_wg; P=ovpn; phase_ovpn; P=tor; phase_tor; P=all ;;
 esac
 finish

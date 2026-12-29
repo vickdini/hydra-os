@@ -1,0 +1,13 @@
+[package]
+name = "hydra_hosttests_w29_p"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 29-P's host unit tests (wave 29): lx-net's per-app Tor tunnel redirections and original destinations (appns.rs), net-server's egress policy with the per-app tunnels' marks (egress.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false

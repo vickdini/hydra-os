@@ -1570,8 +1570,8 @@ fn connect(cx: &Cx, sock: &Arc<YLock<Sock>>, slot: u32, addr: u64, len: u64, pro
             match stack::tcp_connect_from(ns, cip, cport, if bound != 0 { Some(bound) } else { None }, cbip, if tor.is_some() { 0 } else { dev }, mark) {
                 Ok(id) => {
                     if tor.is_some() {
-                        if let Some((lport, ..)) = stack::tcp_info(id) {
-                            crate::tun::note_orig(lport, (ip, port));
+                        if let Some((lport, _, _, lip)) = stack::tcp_info(id) {
+                            crate::tun::note_orig(lip, lport, (ip, port), (cip, cport));
                         }
                     }
                     sock.lock().tcp = Some(id);
@@ -2272,7 +2272,7 @@ fn names(cx: &Cx, sock: &Arc<YLock<Sock>>, nr: u64) -> i64 {
         }
     } else {
         match (s.tcp.and_then(stack::tcp_info), s.peer) {
-            (Some((lp, rip, rp, _)), _) => crate::tun::peer_of(lp, rip, rp), // (w28-v: Tor mode)
+            (Some((lp, rip, rp, lip)), _) => crate::tun::peer_of(lip, lp, rip, rp), // (w28-v: Tor mode)
             (None, Some(p)) => p,
             _ => return ENOTCONN,
         }
@@ -2369,8 +2369,8 @@ fn getsockopt(cx: &Cx, sock: &Arc<YLock<Sock>>) -> i64 {
         let s = sock.lock();
         // w28-v: SO_ORIGINAL_DST (SOL_IP 80) of a connection Tor mode redirected
         if a[1] == 0 && a[2] == 80 && s.stream {
-            let Some((_, _, rport, _)) = s.tcp.and_then(stack::tcp_info) else { return ENOTCONN };
-            match crate::tun::orig_dst(rport) {
+            let Some((_, rip, rport, _)) = s.tcp.and_then(stack::tcp_info) else { return ENOTCONN };
+            match crate::tun::orig_dst(rip, rport) {
                 Ok(b) => b.to_vec(),
                 Err(e) => return e,
             }

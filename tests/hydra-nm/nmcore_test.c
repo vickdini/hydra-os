@@ -613,7 +613,229 @@ static void t_w25(void) {
     CHECK(!nm_instance_changed(&o, &b) && !nm_instance_changed(&b, &o));
 }
 
+/* w29-p begin: WireGuard and OpenVPN connections (nmvpn.h) */
+#define K1 "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
+#define K2 "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+#define K3 "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw="
+
+static void wg_sample(struct nmconn *c) {
+    nmc_init(c);
+    c->type = NMC_WIREGUARD;
+    snprintf(c->id, sizeof c->id, "Work WG");
+    snprintf(c->uuid, sizeof c->uuid, "0b7c8d3e-1f2a-4b5c-8d9e-0a1b2c3d4e5f");
+    snprintf(c->ifname, sizeof c->ifname, "wg0");
+    snprintf(c->ipv4_method, sizeof c->ipv4_method, "manual");
+    struct nmvpn *v = &c->vpn;
+    snprintf(v->private_key, sizeof v->private_key, K1);
+    v->listen_port = 51820;
+    v->fwmark = 0xca6c;
+    v->npeers = 1;
+    snprintf(v->peers[0].public_key, sizeof v->peers[0].public_key, K2);
+    snprintf(v->peers[0].preshared_key, sizeof v->peers[0].preshared_key, K3);
+    snprintf(v->peers[0].endpoint, sizeof v->peers[0].endpoint, "vpn.example.com:51820");
+    snprintf(v->peers[0].allowed_ips, sizeof v->peers[0].allowed_ips, "0.0.0.0/0,::/0");
+    v->peers[0].keepalive = 25;
+    snprintf(v->addresses, sizeof v->addresses, "10.8.0.2/32");
+    snprintf(v->dns, sizeof v->dns, "10.8.0.1,9.9.9.9");
+}
+
+static void ovpn_sample(struct nmconn *c) {
+    nmc_init(c);
+    c->type = NMC_VPN;
+    snprintf(c->id, sizeof c->id, "office");
+    snprintf(c->uuid, sizeof c->uuid, "1b7c8d3e-1f2a-4b5c-8d9e-0a1b2c3d4e5f");
+    struct nmvpn *v = &c->vpn;
+    snprintf(v->service_type, sizeof v->service_type, NM_OVPN_SERVICE);
+    nmv_set(v, "remote", "vpn.example.com:1194:udp, 10.0.0.1");
+    nmv_set(v, "connection-type", "password-tls");
+    nmv_set(v, "ca", "/home/alice/vpn/ca.crt");
+    nmv_set(v, "cert", "/home/alice/vpn/my cert.crt");
+    nmv_set(v, "key", "/home/alice/vpn/me.key");
+    nmv_set(v, "ta", "/home/alice/vpn/ta.key");
+    nmv_set(v, "ta-dir", "1");
+    nmv_set(v, "cipher", "AES-256-GCM");
+    nmv_set(v, "username", "alice");
+    nmv_set(v, "remote-cert-tls", "server");
+    nmv_set(v, "comp-lzo", "adaptive");
+    nmv_set(v, "password-flags", "0");
+    nmv_secret_set(v, "password", "s3cret pass");
+}
+
+static void t_w29p_vpn(void) {
+    char why[300], *t, out[8192];
+    CHECK(nm_wg_key_ok(K1) && nm_wg_key_ok(K2) && !nm_wg_key_ok("abc") && !nm_wg_key_ok("yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmj="));
+    CHECK(nm_vpn_name_ok("wg0") && nm_vpn_name_ok("a=b+c.d_e-f") && !nm_vpn_name_ok("my vpn") && !nm_vpn_name_ok("0123456789abcdef") &&
+          !nm_vpn_name_ok(".x") && !nm_vpn_name_ok("-x") && !nm_vpn_name_ok("") && !nm_vpn_name_ok("a/b"));
+    {
+        /* review 1 (29-P bug 1, 5): hydra-nm's kept names "nm-NAME" (1-12), the header */
+        static struct nmconn k;
+        char kn[16], hd[80];
+        snprintf(k.id, sizeof k.id, "work");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) == 0 && !strcmp(kn, "nm-work"));
+        snprintf(k.id, sizeof k.id, "123456789012");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) == 0 && !strcmp(kn, "nm-123456789012"));
+        snprintf(k.id, sizeof k.id, "1234567890123");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) != 0);
+        snprintf(k.id, sizeof k.id, "../../etc/x");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) != 0);
+        snprintf(k.ifname, sizeof k.ifname, "wg0");
+        CHECK(nm_vpn_kept_name(&k, kn, sizeof kn) == 0 && !strcmp(kn, "nm-wg0"));
+        snprintf(k.uuid, sizeof k.uuid, "0b7c4d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e");
+        CHECK(nm_vpn_header(&k, hd, sizeof hd) == 0 && !strcmp(hd, "# written by hydra-nm for connection 0b7c4d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0e\n"));
+        snprintf(k.uuid, sizeof k.uuid, "0b7c4d0e-1f2a-4b3c-8d4e-5f6a7b8c9d0\n");
+        CHECK(nm_vpn_header(&k, hd, sizeof hd) != 0);
+    }
+    CHECK(nm_vpn_type("wireguard") == NMC_WIREGUARD && nm_vpn_type("vpn") == NMC_VPN && !nm_vpn_type("802-3-ethernet"));
+    CHECK(nm_endpoint_ok("1.2.3.4:51820") && nm_endpoint_ok("[2001:db8::1]:51820") && nm_endpoint_ok("vpn.example.com:1") &&
+          !nm_endpoint_ok("1.2.3.4") && !nm_endpoint_ok("1.2.3.4:0") && !nm_endpoint_ok("a b:1") && !nm_endpoint_ok("x:1\nPostUp=y"));
+
+    /* WireGuard: keyfile round trip, wg-quick configuration */
+    static struct nmconn c, d;
+    wg_sample(&c);
+    CHECK(nm_vpn_check(&c, why, sizeof why) == 0);
+    t = keyfile_write(&c);
+    CHECK(t != NULL);
+    if (t) {
+        CHECK(strstr(t, "type=wireguard\n") && strstr(t, "private-key=" K1 "\n") && strstr(t, "[wireguard-peer." K2 "]\n"));
+        CHECK(strstr(t, "allowed-ips=0.0.0.0/0;::/0;\n") && strstr(t, "preshared-key=" K3 "\n") && strstr(t, "endpoint=vpn.example.com:51820\n"));
+        CHECK(strstr(t, "address1=10.8.0.2/32\n") && strstr(t, "dns=10.8.0.1;9.9.9.9;\n") && strstr(t, "method=manual\n"));
+        CHECK(nm_vpn_keyfile_type(t) == NMC_WIREGUARD);
+        CHECK(keyfile_parse(t, &d, why, sizeof why) == 0);
+        CHECK(d.type == NMC_WIREGUARD && !strcmp(d.id, "Work WG") && !strcmp(d.ifname, "wg0") && !strcmp(d.vpn.private_key, K1));
+        CHECK(d.vpn.npeers == 1 && !strcmp(d.vpn.peers[0].public_key, K2) && !strcmp(d.vpn.peers[0].allowed_ips, "0.0.0.0/0,::/0"));
+        CHECK(d.vpn.peers[0].keepalive == 25 && d.vpn.listen_port == 51820 && d.vpn.fwmark == 0xca6c && !strcmp(d.vpn.peers[0].preshared_key, K3));
+        CHECK(!strcmp(d.vpn.addresses, "10.8.0.2/32") && !strcmp(d.vpn.dns, "10.8.0.1,9.9.9.9") && !strcmp(d.ipv4_method, "manual"));
+        free(t);
+    }
+    CHECK(nm_wg_conf(&c, out, sizeof out, why, sizeof why) == 0);
+    CHECK(strstr(out, "[Interface]\nPrivateKey = " K1 "\nAddress = 10.8.0.2/32\nDNS = 10.8.0.1,9.9.9.9\nListenPort = 51820\nFwMark = 0xca6c\n") != NULL);
+    CHECK(strstr(out, "[Peer]\nPublicKey = " K2 "\nPresharedKey = " K3 "\nAllowedIPs = 0.0.0.0/0,::/0\nEndpoint = vpn.example.com:51820\nPersistentKeepalive = 25\n") !=
+          NULL);
+    CHECK(!strstr(out, "PostUp") && !strstr(out, "PreUp"));
+    /* an agent-owned private key: not in the keyfile, the configuration waits for the agent */
+    c.vpn.private_key_flags = NM_SECRET_AGENT_OWNED;
+    t = keyfile_write(&c);
+    CHECK(t && strstr(t, "private-key-flags=1\n") && !strstr(t, "private-key=" K1));
+    free(t);
+    c.vpn.private_key[0] = 0;
+    CHECK(nm_wg_conf(&c, out, sizeof out, why, sizeof why) == -2);
+    /* values that would add lines or commands are refused (they go into root's files) */
+    wg_sample(&c);
+    snprintf(c.vpn.peers[0].endpoint, sizeof c.vpn.peers[0].endpoint, "1.2.3.4:51820\nPostUp = touch /x");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0 && keyfile_write(&c) == NULL && nm_wg_conf(&c, out, sizeof out, why, sizeof why) == -1);
+    wg_sample(&c);
+    snprintf(c.vpn.peers[0].allowed_ips, sizeof c.vpn.peers[0].allowed_ips, "0.0.0.0/0\n[Interface]");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0);
+    wg_sample(&c);
+    snprintf(c.vpn.addresses, sizeof c.vpn.addresses, "10.8.0.2");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0);
+    wg_sample(&c);
+    snprintf(c.vpn.dns, sizeof c.vpn.dns, "1.1.1.1; PostUp=x");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0);
+    wg_sample(&c);
+    snprintf(c.vpn.private_key, sizeof c.vpn.private_key, "not a key");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0);
+    wg_sample(&c);
+    c.vpn.npeers = 0;
+    CHECK(nm_wg_conf(&c, out, sizeof out, why, sizeof why) == -1 && strstr(why, "peer"));
+    wg_sample(&c);
+    nmc_wipe(&c);
+    CHECK(!c.vpn.private_key[0] && !c.vpn.peers[0].preshared_key[0] && c.vpn.peers[0].public_key[0]);
+
+    /* OpenVPN */
+    ovpn_sample(&c);
+    CHECK(nm_vpn_check(&c, why, sizeof why) == 0);
+    CHECK(nm_ovpn_needs_password(&c) && !strcmp(nm_ovpn_user(&c), "alice"));
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == 0);
+    CHECK(strstr(out, "client\ndev tun\nproto udp\nremote vpn.example.com 1194 udp\nremote 10.0.0.1 1194\n") != NULL);
+    CHECK(strstr(out, "ca \"/home/alice/vpn/ca.crt\"\n") && strstr(out, "cert \"/home/alice/vpn/my cert.crt\"\n") && strstr(out, "key \"/home/alice/vpn/me.key\"\n"));
+    CHECK(strstr(out, "tls-auth \"/home/alice/vpn/ta.key\" 1\n") && strstr(out, "cipher AES-256-GCM\n") && strstr(out, "remote-cert-tls server\n"));
+    CHECK(strstr(out, "comp-lzo adaptive\n") && strstr(out, "auth-user-pass\n") && !strstr(out, "s3cret"));
+    nmv_set(&c.vpn, "proto-tcp", "yes");
+    nmv_set(&c.vpn, "port", "443");
+    nmv_set(&c.vpn, "remote", "a.example.net b.example.net:1195");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == 0 && strstr(out, "proto tcp-client\nremote a.example.net 443\nremote b.example.net 1195\n"));
+    /* keyfile: [vpn], [vpn-secrets] only for a secret the system keeps */
+    ovpn_sample(&c);
+    t = keyfile_write(&c);
+    CHECK(t && strstr(t, "type=vpn\n") && strstr(t, "service-type=" NM_OVPN_SERVICE "\n") && strstr(t, "remote=vpn.example.com:1194:udp, 10.0.0.1\n"));
+    CHECK(t && strstr(t, "cert=/home/alice/vpn/my cert.crt\n") && strstr(t, "[vpn-secrets]\npassword=s3cret pass\n"));
+    if (t) {
+        CHECK(keyfile_parse(t, &d, why, sizeof why) == 0 && d.type == NMC_VPN && !strcmp(d.id, "office"));
+        CHECK(d.vpn.ndata == c.vpn.ndata && !strcmp(nmv_get(&d.vpn, "ca"), "/home/alice/vpn/ca.crt") && !strcmp(nmv_secret(&d.vpn, "password"), "s3cret pass"));
+        CHECK(!strcmp(d.vpn.service_type, NM_OVPN_SERVICE) && !strcmp(nmv_get(&d.vpn, "remote"), "vpn.example.com:1194:udp, 10.0.0.1"));
+        free(t);
+    }
+    nmv_set(&c.vpn, "password-flags", "1");
+    t = keyfile_write(&c);
+    CHECK(t && !strstr(t, "vpn-secrets") && !strstr(t, "s3cret"));
+    free(t);
+    /* refused: other VPN services, static keys, proxies, encrypted keys, injected lines */
+    ovpn_sample(&c);
+    snprintf(c.vpn.service_type, sizeof c.vpn.service_type, "org.freedesktop.NetworkManager.vpnc");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0 && strstr(why, "not supported") && keyfile_write(&c) == NULL);
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "connection-type", "static-key");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1 && strstr(why, "static"));
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "proxy-type", "http");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1 && strstr(why, "proxy"));
+    ovpn_sample(&c);
+    nmv_secret_set(&c.vpn, "cert-pass", "x");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1 && strstr(why, "cert-pass"));
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "remote", "vpn.example.com\nscript-security 2\nup /bin/sh");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0 && nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1);
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "remote", "vpn.example.com;up");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1);
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "ca", "ca.crt");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1 && strstr(why, "full path"));
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "ca", "/x/\" up \"/bin/sh");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1);
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "cipher", "AES up /bin/sh");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1);
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "tunnel-mtu", "1400x");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1);
+    ovpn_sample(&c);
+    nmv_secret_set(&c.vpn, "password", "two\nlines");
+    CHECK(nm_vpn_check(&c, why, sizeof why) != 0);
+    ovpn_sample(&c);
+    CHECK(nmv_set(&c.vpn, "service-type", "x") == 0 && nm_vpn_check(&c, why, sizeof why) != 0);
+    ovpn_sample(&c);
+    nmv_set(&c.vpn, "connection-type", "tls");
+    nmv_set(&c.vpn, "key", "");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == -1 && strstr(why, "certificate and a key"));
+    nmv_set(&c.vpn, "connection-type", "password");
+    CHECK(nm_ovpn_conf(&c, out, sizeof out, why, sizeof why) == 0 && strstr(out, "auth-user-pass\n"));
+
+    /* hydra-vpn's status and settings */
+    char mode[16], ifc[16], kind[16], name[16];
+    CHECK(nm_vpn_status_parse("mode: wg\ninterface: wg0\nkill switch: on\n", mode, sizeof mode, ifc, sizeof ifc) == 0 && !strcmp(mode, "wg") &&
+          !strcmp(ifc, "wg0"));
+    CHECK(nm_vpn_status_parse("mode: off\nkill switch: off\n", mode, sizeof mode, ifc, sizeof ifc) == 0 && !strcmp(mode, "off") && !ifc[0]);
+    CHECK(nm_vpn_status_parse("nothing\n", mode, sizeof mode, ifc, sizeof ifc) != 0);
+    CHECK(nm_vpn_last_parse("KILLSWITCH=1\nALLOW_LAN=1\nCOUNTRY=any\nLAST=openvpn\\ office\n", kind, sizeof kind, name, sizeof name) == 0 &&
+          !strcmp(kind, "openvpn") && !strcmp(name, "office"));
+    CHECK(nm_vpn_last_parse("LAST=tor\n", kind, sizeof kind, name, sizeof name) != 0);
+    CHECK(nm_vpn_last_parse("LAST=''\n", kind, sizeof kind, name, sizeof name) != 0);
+    CHECK(nm_vpn_last_parse("LAST=wg\\ bad/name\n", kind, sizeof kind, name, sizeof name) != 0);
+    /* a Wi-Fi keyfile is still read as one */
+    CHECK(keyfile_parse("[connection]\nid=Home\nuuid=2b7c8d3e-1f2a-4b5c-8d9e-0a1b2c3d4e5f\ntype=wifi\n[wifi]\nssid=Home\n", &d, why, sizeof why) == 0 &&
+          d.type == NMC_WIFI);
+    /* a VPN keyfile with an unknown service is refused with the reason */
+    CHECK(keyfile_parse("[connection]\nid=x\nuuid=2b7c8d3e-1f2a-4b5c-8d9e-0a1b2c3d4e5f\ntype=vpn\n[vpn]\nservice-type=org.example.other\n", &d, why,
+                        sizeof why) != 0 &&
+          strstr(why, "not supported"));
+}
+/* w29-p end */
+
 int main(void) {
+    t_w29p_vpn(); /* w29-p */
     t_w25();
     t_review2_td_doubt();
     t_basics();

@@ -8,7 +8,11 @@
 # Sends tools/vpn/* and esp/bin/hydra-vpnctl.elf as one tar over tools/remote/nuc-run.sh into
 # a fresh mktemp -d folder there (review 1: no fixed /tmp name) and runs install-vpn.sh as
 # root (apt: wireguard-tools wireguard-go openvpn tor tor-geoipdb kdialog; needs the
-# machine's internet). Ends with the remote
+# machine's internet). w29-p: the same kit also installs the per-app tunnels (hydra-vpn-tunnels,
+# -hold, -exec, -appup, -run, the "Run through VPN..." menu and Dolphin entries, the polkit rule
+# for "hydra-vpn enter/tunnel", /etc/hydra/vpn-tunnels.conf + vpn-apps.conf) and unpacks the
+# NetworkManager OpenVPN plugin files hydra-nm's KDE settings need; the new lx-net and
+# hydra-nm come with the boot files (nuc-stage-bin.sh). Ends with the remote
 # "install-vpn: OK" and NUC-VPN-INSTALL-OK (exit 0), or NUC-VPN-INSTALL-FAIL.
 set -u
 KOPT=()

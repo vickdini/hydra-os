@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[Desktop Entry]
+Type=Service
+MimeType=application/x-desktop;application/x-executable;application/x-sharedlib;application/x-shellscript;
+Actions=hydravpnrun;
+X-KDE-Priority=TopLevel
+
+[Desktop Action hydravpnrun]
+Name=Run through VPN...
+Icon=network-vpn
+Exec=/usr/local/bin/hydra-vpn-run %f

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A UDP relay for the VPN tests (w28-v): takes datagrams on 0.0.0.0:PORT of the current
-network namespace and relays them to HOST:HPORT inside network namespace NSFILE (one
-client: answers go back to the last sender).  python3 udprelay.py PORT NSFILE HOST HPORT"""
+network namespace and relays them to HOST:HPORT inside network namespace NSFILE.  Like a
+NAT (w29-p review 4): one upstream socket per client address, so a client that reconnects
+from a new port is a new peer for the server.  python3 udprelay.py PORT NSFILE HOST HPORT"""
 import os
 import select
 import socket
@@ -12,20 +13,28 @@ outer = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 outer.bind(("0.0.0.0", port))
 fd = os.open(nsfile, os.O_RDONLY)
 os.setns(fd, os.CLONE_NEWNET)
-inner = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-inner.connect((host, hport))
 print("relay", port, "->", host, hport, flush=True)
-client = None
+up = {}    # client address -> upstream socket
+back = {}  # upstream socket -> client address
 n = 0
 while True:
-    r, _, _ = select.select([outer, inner], [], [])
-    if outer in r:
-        d, client = outer.recvfrom(65535)
-        inner.send(d)
-        n += 1
-        if n <= 3 or n % 500 == 0:
-            print("in", n, client, len(d), flush=True)
-    if inner in r:
-        d = inner.recv(65535)
-        if client:
-            outer.sendto(d, client)
+    r, _, _ = select.select([outer] + list(back), [], [])
+    for s in r:
+        if s is outer:
+            d, client = outer.recvfrom(65535)
+            inner = up.get(client)
+            if inner is None:
+                inner = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                inner.connect((host, hport))
+                up[client], back[inner] = inner, client
+                print("new client", client, flush=True)
+            inner.send(d)
+            n += 1
+            if n <= 3 or n % 500 == 0:
+                print("in", n, client, len(d), flush=True)
+        else:
+            try:
+                d = s.recv(65535)
+            except OSError:
+                continue
+            outer.sendto(d, back[s])

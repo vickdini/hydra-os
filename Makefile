@@ -39,7 +39,7 @@ $(SYSUSER): userland/hydra-logind/hydra-systemd-user.c userland/hydra-logind/sdu
 	gcc -O2 -Wall -Wno-format-truncation -o $@ $< -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
 	strip $@
 
-$(NMSTANDIN): userland/hydra-nm/hydra-nm.c userland/hydra-nm/nmcore.h
+$(NMSTANDIN): userland/hydra-nm/hydra-nm.c userland/hydra-nm/nmcore.h userland/hydra-nm/nmvpn.h
 	mkdir -p esp/bin
 	gcc -O2 -Wall -Wno-format-truncation -o $@ $< -I/usr/include/dbus-1.0 -I/usr/lib/x86_64-linux-gnu/dbus-1.0/include -ldbus-1
 	strip $@

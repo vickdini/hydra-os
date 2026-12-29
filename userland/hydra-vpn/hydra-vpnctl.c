@@ -12,6 +12,10 @@
  *     --allow IP[/PFX][:udp|tcp[:PORT]]     a destination that may (the VPN server), up to 16
  *     --tor-uid UID --trans-port P --dns-port P   (Tor mode)
  *     --ifname NAME --country CC            shown by `show` (the status)
+ *   hydra-vpnctl nsredir IP:PORT | off | show   (w29-p) a per-app Tor tunnel: every TCP
+ *                                           connection of the calling network namespace (not
+ *                                           the first) is made to IP:PORT (its Tor's
+ *                                           TransPort) instead; run inside it (nsenter -n)
  *
  * Root only (CAP_NET_ADMIN, the first namespace). Exit 0 on success, 1 on a usage error,
  * 2 when the system is not Hydra (the ioctl is unknown), 3 when refused. */
@@ -28,6 +32,8 @@
 
 #define HYDRA_TUNSETEGRESS 0x410054f0UL
 #define HYDRA_TUNGETEGRESS 0x810054f1UL
+#define HYDRA_TUNSETNSREDIR 0x400854f2UL /* w29-p */
+#define HYDRA_TUNGETNSREDIR 0x800854f3UL
 #define RECORD 256
 #define MAGIC 0x31474745u
 #define TOR_MARK 0x48595452u
@@ -101,12 +107,47 @@ static void set(uint8_t *r) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "usage: hydra-vpnctl show | off | set [--mode off|vpn|tor] [--killswitch] [--allow-lan] [--mark N]... [--allow IP[/PFX][:udp|tcp[:PORT]]]... [--tor-uid U --trans-port P --dns-port P] [--ifname NAME] [--country CC]\n");
+    fprintf(stderr, "usage: hydra-vpnctl nsredir IP:PORT|off|show | show | off | set [--mode off|vpn|tor] [--killswitch] [--allow-lan] [--mark N]... [--allow IP[/PFX][:udp|tcp[:PORT]]]... [--tor-uid U --trans-port P --dns-port P] [--ifname NAME] [--country CC]\n");
     return 1;
 }
 
+/* w29-p begin: a per-app Tor tunnel's redirection (lx-net/src/appns.rs) */
+static int nsredir(const char *v) {
+    uint8_t b[8] = {0};
+    int fd = dev();
+    if (!strcmp(v, "show")) {
+        if (ioctl(fd, HYDRA_TUNGETNSREDIR, b) != 0) {
+            fprintf(stderr, "hydra-vpnctl: nsredir: %s\n", strerror(errno));
+            return errno == ENOTTY || errno == EINVAL ? 2 : 3;
+        }
+        if (u16(b, 4)) printf("nsredir=%u.%u.%u.%u:%u\n", b[0], b[1], b[2], b[3], u16(b, 4));
+        else printf("nsredir=off\n");
+        return 0;
+    }
+    if (strcmp(v, "off")) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "%s", v);
+        char *port = strrchr(buf, ':');
+        struct in_addr in;
+        if (!port) return usage();
+        *port++ = 0;
+        long p = strtol(port, 0, 10);
+        if (inet_pton(AF_INET, buf, &in) != 1 || p <= 0 || p > 65535) return usage();
+        memcpy(b, &in, 4);
+        put16(b, 4, (uint16_t)p);
+    }
+    if (ioctl(fd, HYDRA_TUNSETNSREDIR, b) != 0) {
+        int e = errno;
+        fprintf(stderr, "hydra-vpnctl: nsredir: %s\n", strerror(e));
+        return e == ENOTTY ? 2 : 3;
+    }
+    return 0;
+}
+/* w29-p end */
+
 int main(int argc, char **argv) {
     if (argc < 2) return usage();
+    if (!strcmp(argv[1], "nsredir")) return argc == 3 ? nsredir(argv[2]) : usage(); /* w29-p */
     if (!strcmp(argv[1], "show")) {
         show();
         return 0;
