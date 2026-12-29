@@ -10,6 +10,10 @@
 // root is not mapped; /proc/self/status Cap* lines; capabilities of a namespace never
 // reach things the namespace does not own (the host name of the initial UTS namespace, a
 // mount namespace made outside it).
+// Review 1 (negative cases): what a namespace's root must not reach after execve: another
+// user's process's limits, its own hard limits upwards, real-time scheduling, a negative
+// nice value, memory locks past RLIMIT_MEMLOCK, RLIMIT_NPROC, UEFI variables, the host's
+// mount/UTS namespaces through a pidfd or a /proc/<pid>/ns file of a host process.
 //
 // Run as root (it makes root-owned set-ID and file-capability copies of itself, then
 // drops to an unprivileged uid for each case):  sudo ./usernsexec [uid]
@@ -29,7 +33,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -282,6 +288,108 @@ static void inner_nnp_dropped(void) {
     CHECK(status_cap("CapPrm") == 0 && status_cap("CapEff") == 0, "ns root dropped its caps, execve with no_new_privs: none (%llx/%llx)", status_cap("CapPrm"), status_cap("CapEff"));
 }
 
+// A namespace's root and the machine's resources (review 1): none of them, as Linux's
+// `capable()` checks in the initial user namespace
+static void inner_machine(void) {
+    CHECK(status_cap("CapEff") == (long long)FULL_CAPS, "ns root after execve: CapEff full (%llx)", status_cap("CapEff"));
+    // prlimit of a process of another user (the test's root process)
+    const char *rp = getenv("W29UX_ROOTPID");
+    pid_t root_pid = rp ? atoi(rp) : 1;
+    struct rlimit zero = {0, 0}, old;
+    errno = 0;
+    int r = prlimit(root_pid, RLIMIT_CORE, &zero, 0);
+    CHECK(r != 0 && errno == EPERM, "prlimit(root's process %d, RLIMIT_CORE, 0): EPERM (%s)", root_pid, r ? strerror(errno) : "set");
+    errno = 0;
+    r = prlimit(root_pid, RLIMIT_NOFILE, 0, &old);
+    CHECK(r != 0 && errno == EPERM, "prlimit(root's process, read): EPERM (%s)", r ? strerror(errno) : "read");
+    // its own hard limit: lowered, then up again
+    struct rlimit lim;
+    getrlimit(RLIMIT_NOFILE, &lim);
+    struct rlimit low = {lim.rlim_cur < 512 ? lim.rlim_cur : 512, 512};
+    CHECK(setrlimit(RLIMIT_NOFILE, &low) == 0, "lower own RLIMIT_NOFILE hard limit to 512");
+    struct rlimit up = {512, 513};
+    errno = 0;
+    r = setrlimit(RLIMIT_NOFILE, &up);
+    CHECK(r != 0 && errno == EPERM, "raise own hard limit 512 -> 513: EPERM (%s)", r ? strerror(errno) : "raised");
+    errno = 0;
+    r = prlimit(0, RLIMIT_NOFILE, &up, 0);
+    CHECK(r != 0 && errno == EPERM, "prlimit(self) raise hard limit: EPERM (%s)", r ? strerror(errno) : "raised");
+    // real-time scheduling and a negative nice value
+    struct sched_param sp = {99};
+    errno = 0;
+    r = sched_setscheduler(0, SCHED_FIFO, &sp);
+    CHECK(r != 0 && errno == EPERM, "sched_setscheduler(SCHED_FIFO 99): EPERM (%s)", r ? strerror(errno) : "granted");
+    if (r == 0) { struct sched_param z = {0}; sched_setscheduler(0, SCHED_OTHER, &z); }
+    errno = 0;
+    r = setpriority(PRIO_PROCESS, 0, -1);
+    CHECK(r != 0 && (errno == EACCES || errno == EPERM), "setpriority(nice -1): EACCES/EPERM (%s)", r ? strerror(errno) : "granted");
+    // memory locks past RLIMIT_MEMLOCK 0
+    struct rlimit nolock = {0, 0};
+    CHECK(setrlimit(RLIMIT_MEMLOCK, &nolock) == 0, "RLIMIT_MEMLOCK 0");
+    void *pg = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    errno = 0;
+    r = mlock(pg, 4096);
+    CHECK(r != 0 && (errno == EPERM || errno == ENOMEM), "mlock with RLIMIT_MEMLOCK 0: EPERM/ENOMEM (%s)", r ? strerror(errno) : "locked");
+    if (r == 0) munlock(pg, 4096);
+    // RLIMIT_NPROC 1 (this process is one): fork refused (in a child, so the limit stays there)
+    pid_t c = fork();
+    if (c == 0) {
+        struct rlimit one = {1, 1};
+        setrlimit(RLIMIT_NPROC, &one);
+        errno = 0;
+        pid_t g = fork();
+        if (g == 0) _exit(0);
+        if (g > 0) waitpid(g, 0, 0);
+        _exit(g < 0 && errno == EAGAIN ? 0 : 1);
+    }
+    int st = -1;
+    waitpid(c, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "RLIMIT_NPROC 1: fork refused with EAGAIN");
+    // UEFI variables (where the machine has them)
+    if (access("/sys/firmware/efi/efivars", F_OK) == 0) {
+        errno = 0;
+        int fd = open("/sys/firmware/efi/efivars/W29aTest-8be4df61-93ca-11d2-aa0d-00e098032b8c", O_WRONLY | O_CREAT, 0644);
+        CHECK(fd < 0, "create a UEFI variable: refused (%s)", fd < 0 ? strerror(errno) : "created");
+        if (fd >= 0) { close(fd); unlink("/sys/firmware/efi/efivars/W29aTest-8be4df61-93ca-11d2-aa0d-00e098032b8c"); }
+    } else {
+        printf("ok   (no efivars here: UEFI variable case skipped)\n");
+    }
+    // the host's namespaces through a process of the same user outside the namespace
+    const char *pp = getenv("W29UX_PEER");
+    pid_t peer = pp ? atoi(pp) : 0;
+    char hn[65] = {0};
+    gethostname(hn, 64);
+    int pfd = (int)syscall(434, peer, 0); // pidfd_open
+    CHECK(pfd >= 0, "pidfd_open(peer %d) (%s)", peer, pfd >= 0 ? "ok" : strerror(errno));
+    if (pfd >= 0) {
+        errno = 0;
+        r = setns(pfd, CLONE_NEWNS);
+        CHECK(r != 0 && (errno == EPERM || errno == EACCES), "setns(pidfd of a host process, CLONE_NEWNS): EPERM (%s)", r ? strerror(errno) : "joined");
+        errno = 0;
+        r = setns(pfd, CLONE_NEWUTS);
+        CHECK(r != 0 && (errno == EPERM || errno == EACCES), "setns(pidfd, CLONE_NEWUTS): EPERM (%s)", r ? strerror(errno) : "joined");
+        errno = 0;
+        r = setns(pfd, CLONE_NEWIPC | CLONE_NEWCGROUP);
+        CHECK(r != 0 && (errno == EPERM || errno == EACCES), "setns(pidfd, CLONE_NEWIPC|CLONE_NEWCGROUP): EPERM (%s)", r ? strerror(errno) : "joined");
+        close(pfd);
+    }
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/ns/mnt", peer);
+    int nfd = open(path, O_RDONLY);
+    if (nfd >= 0) {
+        errno = 0;
+        r = setns(nfd, CLONE_NEWNS);
+        CHECK(r != 0 && errno == EPERM, "setns(/proc/peer/ns/mnt): EPERM (%s)", r ? strerror(errno) : "joined");
+        close(nfd);
+    } else {
+        CHECK(errno == EACCES || errno == EPERM, "open /proc/peer/ns/mnt: refused (%s)", strerror(errno));
+    }
+    errno = 0;
+    r = sethostname("w29a-leak", 9);
+    CHECK(r != 0 && errno == EPERM, "sethostname (still the host's UTS namespace): EPERM (%s)", r ? strerror(errno) : "changed");
+    if (r == 0) sethostname(hn, strlen(hn));
+}
+
 static void inner_nnp_kept(void) {
     CHECK(status_cap("CapEff") == (long long)FULL_CAPS, "ns root with no_new_privs, caps not dropped: kept over execve (%llx)", status_cap("CapEff"));
 }
@@ -310,6 +418,7 @@ static int inner(const char *what) {
     else if (!strcmp(what, "regained")) inner_regained();
     else if (!strcmp(what, "nnp-dropped")) inner_nnp_dropped();
     else if (!strcmp(what, "nnp-kept")) inner_nnp_kept();
+    else if (!strcmp(what, "machine")) inner_machine();
     else {
         printf("FAIL unknown inner case %s\n", what);
         return 2;
@@ -351,6 +460,93 @@ static void c_nnp_kept(void) {
     CHECK(enter_userns(0) == 0, "map 0 -> U");
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "no_new_privs");
     exec_inner(SELF, "nnp-kept");
+}
+
+// Review 1: a namespace's root after execve and the machine's resources (inner_machine).
+// A peer (same user, outside the namespace) gives it a host process to aim at.
+static void c_machine(void) {
+    become_user();
+    pid_t peer = fork();
+    if (peer == 0) {
+        pause();
+        _exit(0);
+    }
+    char env[32];
+    snprintf(env, sizeof env, "%d", peer);
+    setenv("W29UX_PEER", env, 1);
+    CHECK(enter_userns(0) == 0, "map 0 -> U");
+    pid_t c = fork();
+    if (c == 0) exec_inner(SELF, "machine");
+    int st = -1;
+    waitpid(c, &st, 0);
+    kill(peer, SIGKILL);
+    waitpid(peer, 0, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "machine-resource cases");
+}
+
+// Review 1: rejoining namespaces the user namespace does not own. Root makes a mount
+// namespace, then the user namespace; a peer in the same user namespace (ptrace access
+// holds) stays in root's mount namespace and in the initial UTS and IPC namespaces; the
+// case process makes its own, then tries to go back through the peer's pidfd and its
+// /proc/<pid>/ns files: EPERM (Linux: CAP_SYS_ADMIN over the namespace's owner).
+static void c_rejoin(void) {
+    CHECK(unshare(CLONE_NEWNS) == 0 && mount(0, "/", 0, MS_REC | MS_PRIVATE, 0) == 0, "root: own mount namespace");
+    become_user();
+    CHECK(enter_userns(0) == 0, "map 0 -> U");
+    pid_t peer = fork();
+    if (peer == 0) {
+        pause();
+        _exit(0);
+    }
+    usleep(100000);
+    int pfd = (int)syscall(434, peer, 0); // pidfd_open
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/ns/mnt", peer);
+    int mfd = open(path, O_RDONLY);
+    snprintf(path, sizeof path, "/proc/%d/ns/uts", peer);
+    int ufd = open(path, O_RDONLY);
+    CHECK(pfd >= 0, "pidfd of the peer (same user namespace) (%s)", pfd >= 0 ? "ok" : strerror(errno));
+    // (Linux opens the peer's ns files too; Hydra refuses the open to a caller whose
+    // capabilities hold only in its namespace, stricter than Linux: then only the pidfd
+    // route is tried)
+    printf("ok   (peer's ns files: mnt %s, uts %s)\n", mfd >= 0 ? "opened" : "refused", ufd >= 0 ? "opened" : "refused");
+    CHECK(unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC) == 0, "own mount, UTS, IPC namespaces");
+    int r;
+    if (pfd >= 0) {
+        errno = 0;
+        r = setns(pfd, CLONE_NEWNS);
+        CHECK(r != 0 && errno == EPERM, "setns(peer pidfd, CLONE_NEWNS) back into root's mount namespace: EPERM (%s)", r ? strerror(errno) : "joined");
+        errno = 0;
+        r = setns(pfd, CLONE_NEWUTS);
+        CHECK(r != 0 && errno == EPERM, "setns(peer pidfd, CLONE_NEWUTS) into the initial UTS namespace: EPERM (%s)", r ? strerror(errno) : "joined");
+        errno = 0;
+        r = setns(pfd, CLONE_NEWIPC);
+        CHECK(r != 0 && errno == EPERM, "setns(peer pidfd, CLONE_NEWIPC): EPERM (%s)", r ? strerror(errno) : "joined");
+    }
+    if (mfd >= 0) {
+        errno = 0;
+        r = setns(mfd, CLONE_NEWNS);
+        CHECK(r != 0 && errno == EPERM, "setns(/proc/peer/ns/mnt): EPERM (%s)", r ? strerror(errno) : "joined");
+    }
+    if (ufd >= 0) {
+        errno = 0;
+        r = setns(ufd, CLONE_NEWUTS);
+        CHECK(r != 0 && errno == EPERM, "setns(/proc/peer/ns/uts): EPERM (%s)", r ? strerror(errno) : "joined");
+    }
+    // (a namespace it made itself it may rejoin: its own mount namespace through a child)
+    pid_t kid = fork();
+    if (kid == 0) {
+        pause();
+        _exit(0);
+    }
+    usleep(100000);
+    int kfd = (int)syscall(434, kid, 0); // pidfd_open
+    errno = 0;
+    CHECK(kfd >= 0 && unshare(CLONE_NEWNS) == 0 && setns(kfd, CLONE_NEWNS) == 0, "setns(pidfd) back into a mount namespace it made: allowed (%s)", errno ? strerror(errno) : "ok");
+    kill(kid, SIGKILL);
+    waitpid(kid, 0, 0);
+    kill(peer, SIGKILL);
+    waitpid(peer, 0, 0);
 }
 
 // Capabilities of a user namespace reach nothing it does not own (no execve needed)
@@ -413,6 +609,8 @@ int main(int argc, char **argv) {
     char env[32];
     snprintf(env, sizeof env, "%u", U);
     setenv("W29UX_UID", env, 1);
+    snprintf(env, sizeof env, "%d", getpid());
+    setenv("W29UX_ROOTPID", env, 1);
     char hn[65] = {0};
     gethostname(hn, 64);
     mkdir(DIR_, 0755);
@@ -446,6 +644,8 @@ int main(int argc, char **argv) {
     run_case("dropped caps + no_new_privs, execve", c_nnp_dropped);
     run_case("no_new_privs, caps kept, execve", c_nnp_kept);
     run_case("not owned", c_not_owned);
+    run_case("machine resources from a namespace's root", c_machine);
+    run_case("rejoining namespaces made outside", c_rejoin);
 
     char now[65] = {0};
     gethostname(now, 64);

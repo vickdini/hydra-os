@@ -1732,3 +1732,22 @@ Electron sandbox, VS Code, apps probe; `docs/apps-probe-w29.md`).
   snapshot, onedrive, rclone, JRE, Antigravity; one run boot, synced to the guest via
   `--prompt 'W29A SYNC'`). `tools/apps/install-vscode.sh`: VS Code from Microsoft's APT
   repository (needs the user's OK on the NUC).
+- Review 1 (`docs/userns-caps-audit.md`: every capability check classified, machine vs
+  namespace): lx-proc `setrlimit`/`prlimit` take CAP_SYS_RESOURCE of the initial user
+  namespace (`Task::has`); kernel `limits.rs` `cap()` (nice, real-time scheduling, mlock,
+  RLIMIT_NPROC, ioprio) and `efivars.rs` `admin()` use `Caps::has`; anonymous-inode fchown
+  ignores namespace CAP_CHOWN; `sys_setns` needs CAP_SYS_ADMIN over the owner of each
+  joined mount/UTS/IPC/cgroup/PID namespace (`may_join_owned`; `NS_OWNER` records PID
+  namespaces too) and ptrace read access for a pidfd target, also after lx-proc's
+  approval; set-ID bits in a namespace dropped unless owner and group are both mapped;
+  capget of a negative pid EINVAL.
+- Shared: `src/ipc/protocol.rs` `LX_INFO_TASK_CAPS` (word bit 61) and `LX_TASK_INFO_V1`:
+  the kernel writes `LxTaskInfo`'s `caps` tail only to callers that ask (lx-proc procfs);
+  others (lx-net `rtnl.rs`, lx-proc `fbsd.rs`, any service built before w29-a) get the old
+  size, never an overrun. Deploy kernel + lx-proc + lx-net together (one drivers build).
+  `src/lx/info.rs`: `out` replaced by `out_task`.
+- `tools/apps/install-vscode.sh`: key fingerprint pinned (BC52 8686 B50D 79E3 39D3 721C
+  EB3E 94AD BE12 29CF), keyring built in a temp dir and moved, 0644, debconf
+  `code/add-microsoft-repo false` (no second vscode.sources).
+- `usernsexec.elf` rebuilt (cases "machine resources from a namespace's root",
+  "rejoining namespaces made outside"): copy into esp/bin at merge.

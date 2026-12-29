@@ -645,7 +645,7 @@ pub fn id_mapped_current(id: u32, gid: bool) -> bool {
 /// owner is gone has no member left that could use it.
 static NS_OWNER: Mutex<alloc::collections::BTreeMap<u64, alloc::sync::Weak<UserNs>>> = Mutex::new(alloc::collections::BTreeMap::new());
 
-/// Records `owner` as the owner of the new mount, UTS, IPC and cgroup namespaces in `plan`,
+/// Records `owner` as the owner of the new mount, UTS, IPC, cgroup and PID namespaces in `plan`,
 /// for [`caps_over`].
 fn note_owners(plan: &[NsChange], owner: Option<&Arc<UserNs>>) {
     let Some(owner) = owner else { return };
@@ -654,7 +654,7 @@ fn note_owners(plan: &[NsChange], owner: Option<&Arc<UserNs>>) {
         t.retain(|_, w| w.strong_count() > 0);
     }
     for c in plan {
-        if let NsChange::Id(NsKind::Mnt | NsKind::Uts | NsKind::Ipc | NsKind::Cgroup, id) = c {
+        if let NsChange::Id(NsKind::Mnt | NsKind::Uts | NsKind::Ipc | NsKind::Cgroup | NsKind::Pid | NsKind::PidForChildren, id) = c {
             if *id != 0 {
                 t.insert(*id, Arc::downgrade(owner));
             }
@@ -695,6 +695,28 @@ pub fn caps_over(tid: u64, id: u64) -> u64 {
         Some(o) if owns(o.clone(), &me) => effective,
         _ => 0,
     }
+}
+
+/// w29-a review 1: whether the caller may join namespace `id` (mount, UTS, IPC, cgroup or
+/// PID; 0: an initial one) of a process whose namespaces are `theirs`: CAP_SYS_ADMIN over
+/// the user namespace that owns it, as Linux's `*ns_install` (`ns_capable(ns->user_ns,
+/// CAP_SYS_ADMIN)`). With `joins_user` (the same setns also enters `theirs`'s user
+/// namespace) the caller's capabilities are those of the new one: all of them, there.
+/// With `approved` lx-proc has checked that the caller holds CAP_SYS_ADMIN (in its own
+/// namespace); the owner is checked here in any case.
+fn may_join_owned(id: u64, theirs: &Ns, joins_user: bool, approved: bool) -> bool {
+    let Some((effective, in_userns)) = crate::task::with_current_task_mut(|t| (t.caps.effective, t.caps.in_userns)) else { return false };
+    let (user, effective, in_userns) = if joins_user { (theirs.user.clone(), u64::MAX, theirs.user.is_some()) } else { (current_ns().user, effective, in_userns) };
+    if effective & CAP_SYS_ADMIN == 0 && !approved {
+        return false;
+    }
+    // (capabilities of the initial user namespace hold over every one)
+    let Some(me) = user.filter(|_| in_userns) else { return true };
+    if id == 0 {
+        return false;
+    }
+    let owner = NS_OWNER.lock().get(&id).and_then(|w| w.upgrade());
+    matches!(owner, Some(o) if owns(o.clone(), &me))
 }
 // w29-a end
 
@@ -1208,6 +1230,15 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
+    // w29-a review 1: a pidfd names a process, not a namespace file: the ptrace read check
+    // a /proc/<pid>/ns open makes is made here (Linux's `validate_nsset`:
+    // PTRACE_MODE_READ_REALCREDS), also when lx-proc approved
+    if crate::task::with_current_fds_mut(|fds| super::pidfd::pid_in(fds, fd).is_some()) {
+        use crate::lx::ptrace_rules::{MODE_READ, MODE_REALCREDS};
+        if let Err(e) = crate::lx::trace::may_access_mode(target, MODE_READ | MODE_REALCREDS) {
+            return e;
+        }
+    }
     let Some(theirs) = ns_of(target) else { return ESRCH };
     let mine = current_ns();
     // wave10 G7b-1: lx-proc decided the checks below up to the PID rule for exactly this
@@ -1258,6 +1289,21 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
     // namespace's root that kept a descriptor of the host's namespace may not go back there
     if kinds & CLONE_NEWNET != 0 && theirs.net != net_id() && !may_join_net(theirs.net, &theirs, kinds & CLONE_NEWUSER != 0 && user_differs) {
         return EPERM;
+    }
+    // w29-a review 1: the other kinds likewise, by their owners (`NS_OWNER`): a user
+    // namespace's root holding a descriptor (or pidfd) of a namespace made outside it may
+    // not join it
+    let joins_user = kinds & CLONE_NEWUSER != 0 && user_differs;
+    for (flag, id, cur) in [
+        (CLONE_NEWNS, theirs.mnt, mine.mnt),
+        (CLONE_NEWIPC, theirs.ipc, mine.ipc),
+        (CLONE_NEWUTS, theirs.uts, mine.uts),
+        (CLONE_NEWCGROUP, theirs.cgroup, mine.cgroup),
+        (CLONE_NEWPID, theirs.pid, mine.pid),
+    ] {
+        if kinds & flag != 0 && id != cur && !may_join_owned(id, &theirs, joins_user, approved) {
+            return EPERM;
+        }
     }
     // A PID namespace is joined for children only, and only one at or below the caller's
     let pid_for_children = if kinds & CLONE_NEWPID != 0 {

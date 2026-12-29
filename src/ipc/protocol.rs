@@ -2803,6 +2803,13 @@ pub const LX_INFO_TASK_NOMEM: u64 = 1 << 63;
 /// the caller's (a namespace file, `IFLA_NET_NS_FD`): only `net_ns` is filled in, the
 /// network namespace it names (lx-net).
 pub const LX_INFO_TASK_NSFD: u64 = 1 << 62;
+/// w29-a review 1: [`LX_INFO_TASK`] with this bit in the word: the caller's [`LxTaskInfo`]
+/// has the `caps` tail (its size is `size_of::<LxTaskInfo>()`). Without it the kernel
+/// writes [`LX_TASK_INFO_V1`] bytes, the layout before `caps`, so a service built before
+/// it is never overrun (it simply has no capability figures).
+pub const LX_INFO_TASK_CAPS: u64 = 1 << 61;
+/// See [`LX_INFO_TASK_CAPS`]: `LxTaskInfo`'s size without `caps`.
+pub const LX_TASK_INFO_V1: usize = core::mem::size_of::<LxTaskInfo>() - 24;
 /// `SYS_LX_OBJ` operation: `(request id, pid | len << 32, buf)`: the arguments of process
 /// `pid` (0: the caller) as `/proc/<pid>/cmdline` shows them (by Linux's rules: the whole argument
 /// area, or up to the first NUL after a `setproctitle`). Answers the full length; writes at

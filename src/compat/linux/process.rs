@@ -441,10 +441,13 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
                 Ok(v) => i32::from_le_bytes(v[4..8].try_into().unwrap()),
                 Err(e) => return Some(e),
             };
+            if pid < 0 {
+                return Some(-22); // EINVAL (Linux: a negative pid)
+            }
             let caps = if pid == 0 {
                 crate::task::with_current_task_mut(|t| t.caps).unwrap_or(crate::task::tcb::Caps::for_euid(0))
             } else {
-                let sys = if pid < 0 { None } else { crate::lx::procview::ProcView::current().inward_with(|| super::proc::PROCS.lock(), pid as u64) };
+                let sys = crate::lx::procview::ProcView::current().inward_with(|| super::proc::PROCS.lock(), pid as u64);
                 match sys.and_then(|s| crate::task::SCHEDULER.lock().with_task_mut(crate::task::TaskId(s), |t| t.caps)) {
                     Some(c) => c,
                     None => return Some(-3), // ESRCH

@@ -612,3 +612,34 @@ fn user_namespace_capabilities_reach_only_owned_namespaces() {
     assert_eq!(sys_unshare(CLONE_NEWUTS), 0);
     assert_eq!(caps_over(0, ns_of(783).uts) & CAP_SYS_ADMIN, CAP_SYS_ADMIN);
 }
+
+// w29-a review 1: setns into a mount/UTS/IPC/cgroup/PID namespace needs CAP_SYS_ADMIN over
+// its owner, also when lx-proc approved
+#[test]
+fn setns_needs_capabilities_over_the_namespaces_owner() {
+    let _g = setup();
+    // 786: a process in the initial namespaces (the target)
+    user_proc(786, 1000);
+    // 785: root of a user namespace of its own, with UTS, mount and IPC namespaces it made
+    user_proc(785, 1000);
+    assert_eq!(sys_unshare(CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWNS | CLONE_NEWIPC), 0);
+    let mine = ns_of(785);
+    for (fd, kind, flag) in [(3, "uts", CLONE_NEWUTS), (4, "mnt", CLONE_NEWNS), (5, "ipc", CLONE_NEWIPC)] {
+        open_ns(fd, "786", kind);
+        assert_eq!(sys_setns(fd as u64, flag), EPERM, "the initial {kind} namespace is not its");
+        let i = crate::lx::proc::NsIds::of(&ns_of(786));
+        let key = crate::lx::proc::rules::setns_key(786, flag, &[i.user, i.pid, i.pid_for_children, i.net, i.mnt, i.ipc, i.uts, i.cgroup]);
+        crate::lx::proc::approve(785, 308, key);
+        assert_eq!(sys_setns(fd as u64, flag), EPERM, "{kind}: approved, still not over its owner");
+    }
+    assert_eq!(ns_of(785).uts, mine.uts);
+    assert_eq!(ns_of(785).mnt, mine.mnt);
+    // a namespace its user namespace owns: 787 joins 785's user namespace first, then its UTS
+    user_proc(787, 1000);
+    caps(787, CAP_SYS_ADMIN);
+    open_ns(6, "785", "user");
+    open_ns(7, "785", "uts");
+    assert_eq!(sys_setns(6, CLONE_NEWUSER), 0);
+    assert_eq!(sys_setns(7, CLONE_NEWUTS), 0, "owned by the user namespace it is now in");
+    assert_eq!(ns_of(787).uts, mine.uts);
+}

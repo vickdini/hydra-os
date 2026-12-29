@@ -637,3 +637,26 @@ fn freebsd_hostname_write_needs_cap_sys_admin() {
     }
     assert_eq!(policy::set_uts_name(&u, &m, 0x7000, 7, false), EPERM);
 }
+
+// w29-a review 1: limits are the machine's: a user namespace's root (every capability, valid
+// only inside its namespace) raises no hard limit and sets no other user's limits
+#[test]
+fn a_user_namespace_root_has_no_say_over_limits() {
+    let k = user(1000);
+    k.0.borrow_mut().add(300, 1, 0);
+    {
+        let mut st = k.0.borrow_mut();
+        let t = st.threads.get_mut(&100).unwrap();
+        t.eff = (1 << 41) - 1;
+        t.userns = true;
+    }
+    let m = Memory::with(0x2000, &pair(10, 8192));
+    assert_eq!(ret(call(&k, &m, 160, &[4, 0x2000])), EPERM, "setrlimit: raising the hard limit");
+    assert_eq!(ret(call(&k, &m, 302, &[0, 4, 0x2000, 0])), EPERM, "prlimit of itself: raising the hard limit");
+    assert_eq!(ret(call(&k, &m, 302, &[300, 4, 0, 0x3000])), EPERM, "prlimit of root's process");
+    let low = Memory::with(0x2000, &pair(0, 0));
+    assert_eq!(ret(call(&k, &low, 302, &[300, 4, 0x2000, 0])), EPERM, "prlimit setting root's limits");
+    // the same in the initial user namespace: allowed
+    k.0.borrow_mut().threads.get_mut(&100).unwrap().userns = false;
+    assert_eq!(ret(call(&k, &m, 160, &[4, 0x2000])), 0);
+}

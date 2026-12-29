@@ -71,3 +71,5 @@ Chromium shows the same, plus StorageService seccomp-filtered in its own namespa
   features off in its settings (`chat.disableAIFeatures`) rather than answering it.
 - `tools/apps/install-vscode.sh` installs VS Code from Microsoft's repository on a Hydra
   machine (the NUC needs the user's OK first).
+
+- Review 1: the capability checks a namespace root could reach after this change are audited and fixed in `docs/userns-caps-audit.md`.

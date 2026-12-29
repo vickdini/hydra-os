@@ -311,15 +311,13 @@ fn level_with(ino: u64, abs_path: &str, follow: bool, mnt_flags: u32, gen: u64) 
             file_caps = None;
         }
     }
-    // w29-a: in a user namespace a set-ID bit counts only when the file's owner (group) is
-    // mapped there (Linux's bprm_fill_uid: a set-user-ID-root program run where root is not
-    // mapped keeps the caller's ids). File capabilities (a v2 or root-id-0 v3 attribute: the
-    // initial namespace's root owns every namespace) are honoured, as capabilities of the
-    // caller's namespace.
-    if set_uid.is_some_and(|u| !super::ns::id_mapped_current(u, false)) {
+    // w29-a: in a user namespace the set-ID bits count only when the file's owner and its
+    // group are both mapped there (Linux's bprm_fill_uid: either unmapped and neither bit
+    // counts; a set-user-ID-root program run where root is not mapped keeps the caller's
+    // ids). File capabilities (a v2 or root-id-0 v3 attribute: the initial namespace's root
+    // owns every namespace) are honoured, as capabilities of the caller's namespace.
+    if (set_uid.is_some() || set_gid.is_some()) && !(super::ns::id_mapped_current(attr.uid, false) && super::ns::id_mapped_current(attr.gid, true)) {
         set_uid = None;
-    }
-    if set_gid.is_some_and(|g| !super::ns::id_mapped_current(g, true)) {
         set_gid = None;
     }
     Ok(Level { source, set_uid, set_gid, file_caps, caps_secure, ino })

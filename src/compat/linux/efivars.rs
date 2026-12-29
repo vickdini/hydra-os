@@ -199,7 +199,9 @@ pub fn refresh() {
 
 /// Whether the caller has `CAP_SYS_ADMIN` (changing variables needs it).
 fn admin() -> bool {
-    crate::task::with_current_task_mut(|t| t.caps.effective & (1u64 << 21) != 0).unwrap_or(false)
+    // (w29-a review 1: the initial user namespace's CAP_SYS_ADMIN: the firmware's variables
+    // are the machine's)
+    crate::task::with_current_task_mut(|t| t.caps.has(1u64 << 21)).unwrap_or(false)
 }
 
 /// An open variable file.

@@ -443,3 +443,18 @@ fn mlock_reads_file_pages_in() {
     crate::memory::vm::set_current_mm(None);
 }
 // wave8 GB end
+
+// w29-a review 1: priorities and real-time scheduling are the machine's: capabilities that
+// hold only inside a user namespace count for nothing here
+#[test]
+fn a_user_namespace_root_gets_no_priority() {
+    let _g = setup();
+    proc_(560, 1000);
+    fake::task(560, |t| {
+        t.caps.effective = (1 << 41) - 1;
+        t.caps.in_userns = true;
+    });
+    assert_eq!(limits::setpriority(0, 0, -1i64 as u64), EACCES, "negative nice");
+    fake::task(560, |t| t.caps.in_userns = false);
+    assert_eq!(limits::setpriority(0, 0, -1i64 as u64), 0, "with CAP_SYS_NICE of the initial namespace");
+}

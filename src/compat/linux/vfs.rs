@@ -570,7 +570,9 @@ fn fchown_anon(fd: i32, uid: u64, gid: u64) -> Option<i64> {
         return None;
     }
     const CAP_CHOWN: u64 = 1 << 0;
-    let (euid, caps) = crate::task::with_current_task_mut(|t| (t.euid, t.caps.effective)).unwrap_or((u32::MAX, 0));
+    // (w29-a review 1: CAP_CHOWN of the initial user namespace; a namespace's root has its
+    // system uid here)
+    let (euid, caps) = crate::task::with_current_task_mut(|t| (t.euid, if t.caps.in_userns { 0 } else { t.caps.effective })).unwrap_or((u32::MAX, 0));
     let keep = uid as u32 == u32::MAX && gid as u32 == u32::MAX;
     Some(if keep || euid == 0 || caps & CAP_CHOWN != 0 { 0 } else { EPERM })
 }

@@ -17,16 +17,38 @@ if [ "${1:-}" = --check ]; then
   exit 0
 fi
 export DEBIAN_FRONTEND=noninteractive
+# Microsoft's repository key (Microsoft (Release signing) <gpgsecurity@microsoft.com>): only
+# a download with exactly this fingerprint is installed
+MS_FPR=BC528686B50D79E339D3721CEB3E94ADBE1229CF
+KEYRING=/etc/apt/keyrings/packages.microsoft.gpg
 mkdir -p /etc/apt/keyrings
-if [ ! -s /etc/apt/keyrings/packages.microsoft.gpg ]; then
+fprs() { gpg --show-keys --with-colons "$1" 2>/dev/null | awk -F: '$1 == "fpr" { print $10 }'; }
+if [ ! -s $KEYRING ] || [ "$(fprs $KEYRING)" != "$MS_FPR" ]; then
   t=$(mktemp -d)
-  curl -fsS https://packages.microsoft.com/keys/microsoft.asc -o "$t/ms.asc" || { o "key download failed"; rm -rf "$t"; exit 1; }
-  gpg --dearmor < "$t/ms.asc" > /etc/apt/keyrings/packages.microsoft.gpg || { o "gpg --dearmor failed"; rm -rf "$t"; exit 1; }
+  # (built in a temporary directory and moved into place whole: a failed download or gpg
+  # leaves nothing behind)
+  if ! curl -fsS https://packages.microsoft.com/keys/microsoft.asc -o "$t/ms.asc"; then
+    o "key download failed"; rm -rf "$t"; exit 1
+  fi
+  got=$(fprs "$t/ms.asc" | tr '\n' ' ' | sed 's/ $//')
+  if [ "$got" != "$MS_FPR" ]; then
+    o "key fingerprint mismatch: got '$got', want $MS_FPR"; rm -rf "$t"; exit 1
+  fi
+  if ! gpg --dearmor < "$t/ms.asc" > "$t/ms.gpg" || [ ! -s "$t/ms.gpg" ]; then
+    o "gpg --dearmor failed"; rm -rf "$t"; exit 1
+  fi
+  chmod 644 "$t/ms.gpg"
+  mv -f "$t/ms.gpg" $KEYRING
   rm -rf "$t"
 fi
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/packages.microsoft.gpg] https://packages.microsoft.com/repos/code stable main" > /etc/apt/sources.list.d/vscode.list
-# (the package's own postinst would add the same list again under another name: it checks
-# for an existing one and keeps ours)
+chmod 644 $KEYRING
+o "key: $(fprs $KEYRING)"
+echo "deb [arch=amd64 signed-by=$KEYRING] https://packages.microsoft.com/repos/code stable main" > /etc/apt/sources.list.d/vscode.list
+chmod 644 /etc/apt/sources.list.d/vscode.list
+# The package's postinst would add Microsoft's repository a second time (as
+# vscode.sources, a deb822 file with its own key copy): told not to (debconf question
+# code/add-microsoft-repo), the list above is the only one
+echo "code code/add-microsoft-repo boolean false" | debconf-set-selections
 timeout 900 apt-get update -q > /var/log/hydra-install-vscode.log 2>&1 || o "apt-get update rc=$? (see /var/log/hydra-install-vscode.log)"
 timeout 1800 apt-get install -y -q code git >> /var/log/hydra-install-vscode.log 2>&1
 rc=$?
