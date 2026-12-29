@@ -508,6 +508,9 @@ its network back).
   previous phase's peers), ovpn 11/11; hydra-nm `run.sh` vpn 125/125. Still flaky: "run --via
   tb while tb is down" (the first connection through a WireGuard tunnel brought back up
   under the same key times out after a good handshake; the next checks through tb pass).
+  **Open (next wave)**: a per-app OpenVPN stuck reconnecting (stale resolved addresses, a
+  revoked password with `auth-retry nointeract`) counts as up until `hydra-vpn tunnel down`
+  (fails closed: its programs have no network).
   **Open (VM-proven, cause not found)**: `tests/vpn/vm-vpn.sh wgns` (namespaces ending,
   Tor tunnels up and down next to WireGuard tunnel ta): after a per-app Tor
   tunnel whose Tor was killed is taken down and brought up again with `hydra-vpn tunnel up`

@@ -3823,6 +3823,13 @@ static void vpn_forget_next(void) {
     memset(&vfj, 0, sizeof vfj);
 }
 
+/* Whether the connection with uuid (wg or OpenVPN) gives the kept name `name` now */
+static int vpn_forget_live(int wg, const char *name, const char *uuid) {
+    int ci = conn_by_uuid(uuid);
+    char k[16];
+    return ci >= 0 && conns[ci].c.type == (wg ? NMC_WIREGUARD : NMC_VPN) && nm_vpn_kept_name(&conns[ci].c, k, sizeof k) == 0 && !strcmp(k, name);
+}
+
 static void vpn_forget_done(int status) {
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     char tail[700];
@@ -3833,6 +3840,9 @@ static void vpn_forget_done(int status) {
     else if (code == 3 && nforget == MAX_FORGET)
         logmsg("hydra-vpn %s forget %s: its VPN still runs and the queue is full; %s stays until hydra-vpn %s forget %s %s",
                vfj.wg ? "wg" : "openvpn", vfj.name, vfj.name, vfj.wg ? "wg" : "openvpn", vfj.name, vfj.uuid);
+    else if (code == 3 && vpn_forget_live(vfj.wg, vfj.name, vfj.uuid))
+        /* (review 5: renamed back meanwhile: that copy is the connection's again) */
+        logmsg("hydra-vpn %s forget %s dropped: the connection names it again", vfj.wg ? "wg" : "openvpn", vfj.name);
     else if (code == 3) {
         /* (its VPN still runs: again after the next up/down job) */
         logmsg("hydra-vpn %s forget %s: its VPN still runs; again after the next VPN change", vfj.wg ? "wg" : "openvpn", vfj.name);

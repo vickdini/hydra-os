@@ -60,10 +60,10 @@ CR="chroot $R env LD_LIBRARY_PATH=$TOOLS/x/usr/lib/x86_64-linux-gnu"
 peer_down() {
     for p in $(cat $D/peer/pids 2>/dev/null); do kill $p 2>/dev/null; done
     rm -f $D/peer/pids
-    ip link del w29pwgb 2>/dev/null; ip netns pids w29ppeerb 2>/dev/null | xargs -r kill 2>/dev/null; ip netns del w29ppeerb 2>/dev/null
+    ip link del w29pwgb 2>/dev/null
     umount $R/run/netns-w28vovpn 2>/dev/null; rm -f $R/run/netns-w28vovpn
     ip link del w28vwg 2>/dev/null
-    for n in w28vpeer w28vovpn; do ip netns pids $n 2>/dev/null | xargs -r kill 2>/dev/null; done
+    for n in w28vpeer w28vovpn w29ppeerb; do ip netns pids $n 2>/dev/null | xargs -r kill 2>/dev/null; done
     # (w29-p review 4: the next phase's peer must not meet this one's: a process still in a
     # namespace keeps it, and its WireGuard interface keeps the listening port)
     for n in w28vpeer w28vovpn w29ppeerb; do

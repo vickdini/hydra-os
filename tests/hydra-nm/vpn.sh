@@ -367,7 +367,18 @@ check "R4-3: r4b renamed r4c and back while it runs" bash -c "timeout 20 '$NMCLI
 rm -f "$S/slow-forget"
 check "R4-3:   the old name's forget (nm-r4c) runs" waitfor grep -q 'args=wg forget nm-r4c ' "$S/calls"
 check "R4-3:   nm-r4b's (the live name's) was dropped, never run" bash -c "sleep 2; ! grep -q 'args=wg forget nm-r4b ' '$S/calls' && grep -q 'queued removal of nm-r4b dropped' vlog"
-for c in r3a r3sys r3priv r4b; do nm connection delete $c >/dev/null 2>&1; done
+# review 5 (1): a forget refused (its VPN runs) while the connection is renamed back to that
+# name is dropped, not queued again
+mkwg r5x
+touch "$S/slow-forget" "$S/refuse-forget"
+: >"$S/calls"
+check "R5-1: rename r5x to r5y (the forget of nm-r5x waits 6 s, then is refused once)" nm connection modify r5x connection.interface-name r5y
+check "R5-1:   its forget runs" waitfor grep -q 'args=wg forget nm-r5x ' "$S/calls"
+check "R5-1: renamed back to r5x while it runs" nm connection modify r5x connection.interface-name r5x
+check "R5-1:   refused once" waitfor grep -qx 'forget-refused nm-r5x' "$S/calls"
+rm -f "$S/slow-forget"
+check "R5-1:   dropped (log), not run again after a VPN change" bash -c "waitfor() { for i in \$(seq 60); do \"\$@\" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }; waitfor grep -q 'forget nm-r5x dropped: the connection names it again' vlog && timeout 20 '$NMCLI' connection up r3a >/dev/null && timeout 20 '$NMCLI' connection down r3a >/dev/null && sleep 2 && [ \$(grep -c 'args=wg forget nm-r5x ' '$S/calls') = 1 ]"
+for c in r3a r3sys r3priv r4b r5x; do nm connection delete $c >/dev/null 2>&1; done
 rm -f "$S/wgc/nm-r3sys.conf"
 check "hydra-nm still running (end)" kill -0 $NMPID
 stop_nm
