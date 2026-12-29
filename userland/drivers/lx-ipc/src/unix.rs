@@ -2754,7 +2754,10 @@ fn sockopt_set(cx: &Cx, sid: u64) -> i64 {
             Err(e) => return e,
         };
         let force = opt >= 32;
-        if force && cx.c.caps & CAP_NET_ADMIN == 0 {
+        // (w29-a review 2: CAP_NET_ADMIN of the initial user namespace, Linux's
+        // `sockopt_capable`: not one the kernel added through the caller's own user
+        // namespace, LX_OBJ_FLAGS_NSCAPS)
+        if force && (cx.c.caps & CAP_NET_ADMIN == 0 || cx.c.obj_flags & LX_OBJ_FLAGS_NSCAPS != 0) {
             return EPERM;
         }
         let v = if force { (v as i32).max(0) as u32 } else { v.min(WMEM_MAX) };

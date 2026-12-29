@@ -549,6 +549,91 @@ static void c_rejoin(void) {
     waitpid(peer, 0, 0);
 }
 
+// Review 2: an unprivileged process in the initial namespaces and a same-user process in a
+// mount namespace of its own (a service with User= and a private mount namespace): a
+// CLONE_NEWUSER that changes nothing (its own user namespace) is no way in: setns(pidfd,
+// CLONE_NEWUSER|CLONE_NEWNS) EINVAL (Linux's userns_install), CLONE_NEWNS alone EPERM.
+static void c_noop_newuser(void) {
+    pid_t peer = fork();
+    if (peer == 0) {
+        if (unshare(CLONE_NEWNS) || mount(0, "/", 0, MS_REC | MS_PRIVATE, 0)) _exit(3);
+        become_user();
+        pause();
+        _exit(0);
+    }
+    usleep(200000);
+    become_user();
+    char mine[64] = {0}, theirs[64] = {0}, path[64], after[64] = {0};
+    readlink("/proc/self/ns/mnt", mine, sizeof mine - 1);
+    snprintf(path, sizeof path, "/proc/%d/ns/mnt", peer);
+    readlink(path, theirs, sizeof theirs - 1);
+    CHECK(strcmp(mine, theirs) != 0, "peer in another mount namespace (%s vs %s)", mine, theirs);
+    int pfd = (int)syscall(434, peer, 0); // pidfd_open
+    CHECK(pfd >= 0, "pidfd_open(peer) (%s)", pfd >= 0 ? "ok" : strerror(errno));
+    if (pfd >= 0) {
+        errno = 0;
+        int r = setns(pfd, CLONE_NEWUSER | CLONE_NEWNS);
+        CHECK(r != 0 && errno == EINVAL, "setns(pidfd, CLONE_NEWUSER|CLONE_NEWNS) into its own user namespace: EINVAL (%s)", r ? strerror(errno) : "joined");
+        errno = 0;
+        r = setns(pfd, CLONE_NEWUSER | CLONE_NEWUTS | CLONE_NEWIPC);
+        CHECK(r != 0 && errno == EINVAL, "setns(pidfd, CLONE_NEWUSER|CLONE_NEWUTS|CLONE_NEWIPC): EINVAL (%s)", r ? strerror(errno) : "joined");
+        errno = 0;
+        r = setns(pfd, CLONE_NEWNS);
+        CHECK(r != 0 && errno == EPERM, "setns(pidfd, CLONE_NEWNS) without CAP_SYS_ADMIN: EPERM (%s)", r ? strerror(errno) : "joined");
+        close(pfd);
+    }
+    readlink("/proc/self/ns/mnt", after, sizeof after - 1);
+    CHECK(!strcmp(mine, after), "still in its own mount namespace (%s)", after);
+    kill(peer, SIGKILL);
+    waitpid(peer, 0, 0);
+}
+
+// Review 2: clone(CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNS) (bwrap, rootless containers,
+// Chromium's zygote); its maker joins all three (nsenter -t P -U -m -p), and a child it
+// forks then is PID 2 in the new PID namespace.
+static void c_nsenter_clone(void) {
+    become_user();
+    pid_t c = (pid_t)syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0);
+    if (c == 0) {
+        char buf[64];
+        write_file("/proc/self/setgroups", "deny");
+        snprintf(buf, sizeof buf, "0 %u 1\n", U);
+        write_file("/proc/self/uid_map", buf);
+        snprintf(buf, sizeof buf, "0 %u 1\n", G);
+        write_file("/proc/self/gid_map", buf);
+        pause();
+        _exit(0);
+    }
+    CHECK(c > 0, "clone(CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNS) (%s)", c > 0 ? "ok" : strerror(errno));
+    if (c <= 0) return;
+    usleep(300000);
+    int pfd = (int)syscall(434, c, 0); // pidfd_open
+    errno = 0;
+    int r = pfd >= 0 ? setns(pfd, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID) : -1;
+    CHECK(r == 0, "setns(pidfd, CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWPID) by its maker (%s)", r ? strerror(errno) : "joined");
+    if (r == 0) {
+        char a[64] = {0}, b[64] = {0}, path[64];
+        readlink("/proc/self/ns/mnt", a, sizeof a - 1);
+        snprintf(path, sizeof path, "/proc/%d/ns/mnt", c);
+        readlink(path, b, sizeof b - 1);
+        CHECK(!strcmp(a, b) || b[0] == 0, "in its mount namespace (%s)", a);
+        int p[2];
+        pipe(p);
+        pid_t g = fork();
+        if (g == 0) {
+            int me = getpid();
+            write(p[1], &me, sizeof me);
+            _exit(0);
+        }
+        int got = -1;
+        read(p[0], &got, sizeof got);
+        waitpid(g, 0, 0);
+        CHECK(got == 2, "a child forked now is PID 2 in the new PID namespace (%d)", got);
+    }
+    kill(c, SIGKILL);
+    waitpid(c, 0, 0);
+}
+
 // Capabilities of a user namespace reach nothing it does not own (no execve needed)
 static void c_not_owned(void) {
     char before[65] = {0};
@@ -646,6 +731,8 @@ int main(int argc, char **argv) {
     run_case("not owned", c_not_owned);
     run_case("machine resources from a namespace's root", c_machine);
     run_case("rejoining namespaces made outside", c_rejoin);
+    run_case("no-op CLONE_NEWUSER in setns", c_noop_newuser);
+    run_case("nsenter into clone(NEWUSER|NEWPID|NEWNS)", c_nsenter_clone);
 
     char now[65] = {0};
     gethostname(now, 64);

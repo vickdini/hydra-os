@@ -344,9 +344,11 @@ pub fn after_clone(child: u64, flags: u64) {
     if let Some(u) = user.clone() {
         plan.insert(0, NsChange::User(Some(u)));
     }
+    let mut child_pid_ns = 0;
     if let Some(p) = super::proc::PROCS.lock().get_mut(&child) {
         mech::ns_apply(&mut p.ns, &plan);
         child_mnt = p.ns.mnt;
+        child_pid_ns = p.ns.pid;
         if flags & CLONE_NEWNET != 0 {
             note_net_owner(p.ns.net, p.ns.user.clone()); // wave16 GS
         }
@@ -355,6 +357,12 @@ pub fn after_clone(child: u64, flags: u64) {
         if flags & CLONE_NEWNS != 0 {
             note_mntns(child_mnt, parent_mnt);
         }
+    }
+    // w29-a review 2: its new PID namespace (made by `on_spawn`, outside the plan) belongs to
+    // the same user namespace as the rest (`nsenter -t P -U -m -p` of bwrap, rootless
+    // containers, Chromium's zygote)
+    if flags & CLONE_NEWPID != 0 && child_pid_ns != 0 {
+        note_owners(&[NsChange::Id(NsKind::Pid, child_pid_ns)], user.as_ref().or(parent.user.as_ref()));
     }
     if flags & CLONE_NEWNS != 0 {
         // The child's own copy of the mount table
@@ -702,12 +710,11 @@ pub fn caps_over(tid: u64, id: u64) -> u64 {
 /// the user namespace that owns it, as Linux's `*ns_install` (`ns_capable(ns->user_ns,
 /// CAP_SYS_ADMIN)`). With `joins_user` (the same setns also enters `theirs`'s user
 /// namespace) the caller's capabilities are those of the new one: all of them, there.
-/// With `approved` lx-proc has checked that the caller holds CAP_SYS_ADMIN (in its own
-/// namespace); the owner is checked here in any case.
-fn may_join_owned(id: u64, theirs: &Ns, joins_user: bool, approved: bool) -> bool {
+/// Checked whatever lx-proc decided (review 2: its approval is no capability).
+fn may_join_owned(id: u64, theirs: &Ns, joins_user: bool) -> bool {
     let Some((effective, in_userns)) = crate::task::with_current_task_mut(|t| (t.caps.effective, t.caps.in_userns)) else { return false };
     let (user, effective, in_userns) = if joins_user { (theirs.user.clone(), u64::MAX, theirs.user.is_some()) } else { (current_ns().user, effective, in_userns) };
-    if effective & CAP_SYS_ADMIN == 0 && !approved {
+    if effective & CAP_SYS_ADMIN == 0 {
         return false;
     }
     // (capabilities of the initial user namespace hold over every one)
@@ -1226,14 +1233,16 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
     let (tid, me) = super::proc::current_ids();
     let mark = mech::take_approval_mark(tid, 308);
     // wave10 G7b-1: the descriptor's target, shared with lx-proc's `LXP_NS_FD`
-    let (target, kinds) = match crate::task::with_current_fds_mut(|fds| ns_fd_target(fds, fd, nstype)) {
+    // (w29-a review 2: whether it is a pidfd from the same look at the table that gave the
+    // target: a dup2 in between cannot skip the check below)
+    let (target, kinds, by_pidfd) = match crate::task::with_current_fds_mut(|fds| ns_fd_target(fds, fd, nstype).map(|(t, k)| (t, k, super::pidfd::pid_in(fds, fd).is_some()))) {
         Ok(v) => v,
         Err(e) => return e,
     };
     // w29-a review 1: a pidfd names a process, not a namespace file: the ptrace read check
     // a /proc/<pid>/ns open makes is made here (Linux's `validate_nsset`:
     // PTRACE_MODE_READ_REALCREDS), also when lx-proc approved
-    if crate::task::with_current_fds_mut(|fds| super::pidfd::pid_in(fds, fd).is_some()) {
+    if by_pidfd {
         use crate::lx::ptrace_rules::{MODE_READ, MODE_REALCREDS};
         if let Err(e) = crate::lx::trace::may_access_mode(target, MODE_READ | MODE_REALCREDS) {
             return e;
@@ -1258,6 +1267,12 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
     if approved && kinds & CLONE_NEWUSER != 0 && user_differs && super::proc::thread_ids_of(me).len() > 1 {
         return EINVAL;
     }
+    // w29-a review 2: joining the user namespace one is already in is refused (EINVAL, Linux's
+    // `userns_install`), also together with other kinds and also when lx-proc approved: a
+    // CLONE_NEWUSER that changes nothing must not stand in for CAP_SYS_ADMIN
+    if kinds & CLONE_NEWUSER != 0 && !user_differs {
+        return EINVAL;
+    }
     if kinds & CLONE_NEWUSER != 0 && !approved {
         let same = match (&theirs.user, &mine.user) {
             (None, None) => true,
@@ -1265,10 +1280,8 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
             _ => false,
         };
         if same {
-            // Joining the namespace one is already in is refused (only for user namespaces)
-            if kinds == CLONE_NEWUSER {
-                return EINVAL;
-            }
+            // Joining the namespace one is already in is refused (above)
+            return EINVAL;
         } else {
             if super::proc::thread_ids_of(me).len() > 1 {
                 return EINVAL;
@@ -1301,7 +1314,7 @@ pub fn sys_setns(fd: u64, nstype: u64) -> i64 {
         (CLONE_NEWCGROUP, theirs.cgroup, mine.cgroup),
         (CLONE_NEWPID, theirs.pid, mine.pid),
     ] {
-        if kinds & flag != 0 && id != cur && !may_join_owned(id, &theirs, joins_user, approved) {
+        if kinds & flag != 0 && id != cur && !may_join_owned(id, &theirs, joins_user) {
             return EPERM;
         }
     }

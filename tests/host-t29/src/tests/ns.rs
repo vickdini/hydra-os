@@ -385,8 +385,9 @@ fn setns_through_a_pidfd() {
     assert_eq!(sys_setns(fd, 1), EINVAL, "not a namespace flag");
     assert_eq!(sys_setns(fd, CLONE_NEWNET | CLONE_NEWUTS), 0);
     assert_eq!((ns_of(780).net, ns_of(780).uts), (theirs.net, theirs.uts));
-    // The same user namespace together with others: accepted (nothing to change there)
-    assert_eq!(sys_setns(fd, CLONE_NEWUSER | CLONE_NEWNET), 0);
+    // The same user namespace together with others: EINVAL (w29-a review 2: Linux's
+    // userns_install; nsenter leaves CLONE_NEWUSER out for a target in its own namespace)
+    assert_eq!(sys_setns(fd, CLONE_NEWUSER | CLONE_NEWNET), EINVAL);
     // A pidfd of a process that is gone
     let gone = linux::pidfd::install(4242, false) as u64;
     assert_eq!(sys_setns(gone, CLONE_NEWNET), ESRCH);
@@ -517,9 +518,16 @@ fn approved_unshare_and_setns_run_only_the_mechanism() {
     assert_eq!(sys_setns(3, 0), EPERM, "bound to another target");
     crate::lx::proc::approve(795, 308, key_of(796, CLONE_NEWNET));
     assert_eq!(sys_setns(3, 0), EPERM, "bound to other kinds");
+    // (w29-a review 2: an approval is no capability: joining needs CAP_SYS_ADMIN over the
+    // namespace's owner whatever lx-proc decided; 795 has none)
+    crate::lx::proc::approve(795, 308, key_of(796, CLONE_NEWUTS));
+    assert_eq!(sys_setns(3, 0), EPERM, "approved, but without CAP_SYS_ADMIN");
+    assert_ne!(ns_of(795).uts, ns_of(796).uts);
+    caps(795, CAP_SYS_ADMIN);
     crate::lx::proc::approve(795, 308, key_of(796, CLONE_NEWUTS));
     assert_eq!(sys_setns(3, 0), 0);
     assert_eq!(ns_of(795).uts, ns_of(796).uts);
+    caps(795, 0);
     // w26-k review 1: a network namespace needs CAP_SYS_ADMIN over its owner even when
     // approved (796's was made in the first user namespace)
     open_ns(4, "796", "net");
@@ -642,4 +650,90 @@ fn setns_needs_capabilities_over_the_namespaces_owner() {
     assert_eq!(sys_setns(6, CLONE_NEWUSER), 0);
     assert_eq!(sys_setns(7, CLONE_NEWUTS), 0, "owned by the user namespace it is now in");
     assert_eq!(ns_of(787).uts, mine.uts);
+}
+
+fn open_pidfd(fd: usize, pid: u64) {
+    with_current_fds_mut(|f| f.install(fd, FileDescriptor::PidFd(Arc::new(pid))));
+}
+
+fn setns_key_of(pid: u64, kinds: u64) -> u64 {
+    let i = crate::lx::proc::NsIds::of(&ns_of(pid));
+    crate::lx::proc::rules::setns_key(pid, kinds, &[i.user, i.pid, i.pid_for_children, i.net, i.mnt, i.ipc, i.uts, i.cgroup])
+}
+
+// w29-a review 2: CLONE_NEWUSER into the user namespace one is already in is EINVAL, also
+// combined with other kinds and also when approved: it must not stand in for CAP_SYS_ADMIN
+// (an unprivileged process could otherwise enter a same-user service's mount namespace)
+#[test]
+fn a_no_op_newuser_in_setns_is_no_capability() {
+    let _g = setup();
+    // 840: same user, a mount and UTS namespace of its own (made with CAP_SYS_ADMIN)
+    user_proc(840, 1000);
+    caps(840, CAP_SYS_ADMIN);
+    assert_eq!(sys_unshare(CLONE_NEWNS | CLONE_NEWUTS), 0);
+    caps(840, 0);
+    let theirs = ns_of(840);
+    // 841: unprivileged, the initial namespaces
+    user_proc(841, 1000);
+    open_pidfd(3, 840);
+    for kinds in [CLONE_NEWUSER | CLONE_NEWNS, CLONE_NEWUSER | CLONE_NEWUTS, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWUTS, CLONE_NEWUSER] {
+        assert_eq!(sys_setns(3, kinds), EINVAL, "{kinds:#x}");
+        crate::lx::proc::approve(841, 308, setns_key_of(840, kinds));
+        assert_eq!(sys_setns(3, kinds), EINVAL, "{kinds:#x} approved");
+    }
+    // without CLONE_NEWUSER: CAP_SYS_ADMIN, approved or not
+    crate::lx::proc::approve(841, 308, setns_key_of(840, CLONE_NEWNS));
+    assert_eq!(sys_setns(3, CLONE_NEWNS), EPERM);
+    open_ns(4, "840", "mnt");
+    crate::lx::proc::approve(841, 308, setns_key_of(840, CLONE_NEWNS));
+    assert_eq!(sys_setns(4, 0), EPERM);
+    assert_ne!(ns_of(841).mnt, theirs.mnt);
+    assert_ne!(ns_of(841).uts, theirs.uts);
+}
+
+// w29-a review 2: setns(pidfd, CLONE_NEWUSER | x): with the user namespace joined, the
+// caller's capabilities are that namespace's, over what it owns only
+#[test]
+fn setns_newuser_combined_with_other_kinds() {
+    let _g = setup();
+    // 850: a user namespace with a mount namespace it made
+    user_proc(850, 1000);
+    assert_eq!(sys_unshare(CLONE_NEWUSER | CLONE_NEWNS), 0);
+    // 851: the same user, initial namespaces, no capabilities: joins both (nsenter -U -m)
+    user_proc(851, 1000);
+    open_pidfd(3, 850);
+    assert_eq!(sys_setns(3, CLONE_NEWUSER | CLONE_NEWNS), 0);
+    assert_eq!(ns_of(851).mnt, ns_of(850).mnt);
+    assert!(Arc::ptr_eq(ns_of(851).user.as_ref().unwrap(), ns_of(850).user.as_ref().unwrap()));
+    // 853: a UTS namespace made in the initial user namespace, then a user namespace
+    user_proc(853, 1000);
+    caps(853, CAP_SYS_ADMIN);
+    assert_eq!(sys_unshare(CLONE_NEWUTS), 0);
+    assert_eq!(sys_unshare(CLONE_NEWUSER), 0);
+    // 852 may join 853's user namespace (its owner) but not that UTS namespace with it
+    user_proc(852, 1000);
+    open_pidfd(3, 853);
+    assert_eq!(sys_setns(3, CLONE_NEWUSER | CLONE_NEWUTS), EPERM);
+    assert_ne!(ns_of(852).uts, ns_of(853).uts);
+    assert!(ns_of(852).user.is_none(), "nothing joined");
+}
+
+// w29-a review 2: a PID namespace made by clone belongs to the user namespace made with it
+// (nsenter -t P -U -m -p of bwrap, rootless containers, Chromium's zygote)
+#[test]
+fn clone_records_the_owner_of_its_new_pid_namespace() {
+    let _g = setup();
+    user_proc(860, 1000);
+    spawn_as(861, 860, 1000, 1000);
+    on_spawn(861, 861, 860, CLONE_NEWPID);
+    after_clone(861, CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS);
+    let n = ns_of(861);
+    assert_ne!(n.pid, 0);
+    assert_eq!(caps_over(861, n.pid) & CAP_SYS_ADMIN, CAP_SYS_ADMIN, "its user namespace owns its PID namespace");
+    // the creating user joins all three
+    user_proc(862, 1000);
+    open_pidfd(3, 861);
+    assert_eq!(sys_setns(3, CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID), 0);
+    assert_eq!(ns_of(862).mnt, n.mnt);
+    assert_eq!(ns_of(862).pid_for_children, Some(n.pid));
 }

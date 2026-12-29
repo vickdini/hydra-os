@@ -1751,3 +1751,11 @@ Electron sandbox, VS Code, apps probe; `docs/apps-probe-w29.md`).
   `code/add-microsoft-repo false` (no second vscode.sources).
 - `usernsexec.elf` rebuilt (cases "machine resources from a namespace's root",
   "rejoining namespaces made outside"): copy into esp/bin at merge.
+- Review 2: `sys_setns` always needs CAP_SYS_ADMIN over each joined namespace's owner
+  (lx-proc's approval no longer skips it); CLONE_NEWUSER into the caller's own user
+  namespace is EINVAL with any other kinds (kernel and lx-proc `setns`); "is a pidfd" comes
+  from the same table look as the target; `after_clone` records the owner of a PID
+  namespace made by clone. lx-ipc `unix.rs` and lx-net `inet.rs`: SO_SNDBUFFORCE /
+  SO_RCVBUFFORCE refused with `LX_OBJ_FLAGS_NSCAPS`. Host tests (host-t29) updated: an
+  approval is no capability, NEWUSER into one's own namespace EINVAL. usernsexec.elf
+  rebuilt (cases "no-op CLONE_NEWUSER in setns", "nsenter into clone(NEWUSER|NEWPID|NEWNS)").

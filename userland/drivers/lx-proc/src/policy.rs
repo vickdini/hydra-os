@@ -635,10 +635,9 @@ fn setns<K: Kernel>(k: &K, fd: u64, nstype: u64) -> Out {
     if kinds & CLONE_NEWUSER != 0 {
         let same = theirs[9] & 2 != 0;
         if same {
-            // Joining the namespace one is already in is refused (only for user namespaces)
-            if kinds == CLONE_NEWUSER {
-                return Out::Ret(EINVAL);
-            }
+            // Joining the user namespace one is already in is refused, also with other kinds
+            // (w29-a review 2: Linux's `userns_install`; a no-op CLONE_NEWUSER is no capability)
+            return Out::Ret(EINVAL);
         } else {
             if t.threads > 1 {
                 return Out::Ret(EINVAL);
