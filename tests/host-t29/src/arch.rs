@@ -137,7 +137,9 @@ pub mod idt {
     }
 }
 pub mod rtc {
-    pub use crate::fake::{rtc_now as now, rtc_set_now as set_now, rtc_set_now as set_now_from_linux, wall_base_ns};
+    pub use crate::fake::{rtc_now as now, rtc_set_now as set_now, wall_base_ns};
+    /// *stub* w29-n: no battery clock on the host.
+    pub fn sync_rtc() {}
     /// *stub* w26-p: never asleep on the host; CLOCK_BOOTTIME = the boot clock.
     pub fn slept_ns() -> u64 {
         0

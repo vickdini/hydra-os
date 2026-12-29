@@ -26,7 +26,12 @@ TRIAL_PATH='\EFI\hydra\trial.efi'
 PREV_PATH='\EFI\hydra\previous.efi'
 ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
 die() { echo "hydra-trial: $*" >&2; exit 1; }
-note() { mkdir -p "$STATE"; echo "$(date -u '+%F %T') $*" >> "$LOGF"; }
+# (review 1: the history bounded: the last 500 lines kept once it passes 600)
+note() {
+    mkdir -p "$STATE"
+    echo "$(date -u '+%F %T') $*" >> "$LOGF"
+    if [ "$(wc -l < "$LOGF")" -gt 600 ]; then tail -n 500 "$LOGF" > "$LOGF.tmp" && mv "$LOGF.tmp" "$LOGF"; fi
+}
 [ "$(id -u)" = 0 ] || die "root only (sudo hydra-trial ...)"
 for c in efibootmgr mcopy mdir sfdisk python3; do command -v $c >/dev/null || die "$c is missing (install-remote.sh)"; done
 
@@ -219,13 +224,15 @@ last_trial_log() {
     return 1
 }
 
-# w29-n: one record per boot in the history (hydra-remote-start calls it at every start):
-# the boot ID, what the firmware says (BootCurrent, and BootNext after the start: the firmware
-# clears it when it uses it) and what the kernel says (its image file, trial or not, its
-# stamp). The status judges the last trial from these records. Before, it took "a trial up
-# line after the last reboot line": on 2026-12-29 a trial armed with nuc-push.sh -n (install
-# only: no "reboot into the trial" line) and a cold start ran the old kernel (BootCurrent
-# 0002), and the status still said REACHED: the earlier trial's lines.
+# w29-n: one record per boot in the history (hydra-remote-start calls it at every start, after
+# sshd, under a timeout): the boot ID, when the boot began (Unix time: boots that began before
+# an arming are not its result, review 1), what the firmware says (BootCurrent, and BootNext
+# after the start: the firmware clears it when it uses it), what the kernel says (its image
+# file, trial or not, its stamp) and whether the chipset watchdog caused the restart before
+# it. The status judges the last trial from these records. Before, it took "a trial up line
+# after the last reboot line": on 2026-12-29 a trial armed with nuc-push.sh -n (install only:
+# no "reboot into the trial" line) and a cold start ran the old kernel (BootCurrent 0002), and
+# the status still said REACHED: the earlier trial's lines.
 cmd_note_boot() {
     local id last
     id=$(boot_id)
@@ -234,34 +241,62 @@ cmd_note_boot() {
     [ "$id" = "$last" ] && return 0
     mkdir -p "$STATE"
     echo "$id" > "$STATE/last-boot"
-    local img cur nxt
+    local img cur nxt start lr
     img=$(running_image); cur=$(boot_current); nxt=$(boot_next)
-    note "boot id=$id current=${cur:-?} next=${nxt:-none} trial=$(is_trial_boot && echo 1 || echo 0) image=${img:-unknown} kernel=$(kernel_ident | tr ' ' '_')"
+    start=$(( $(date -u +%s) - $(cut -d. -f1 /proc/uptime) ))
+    lr=$(sed -n 's/^last_reset=//p' /run/hydra/watchdog 2>/dev/null)
+    note "boot id=$id current=${cur:-?} next=${nxt:-none} trial=$(is_trial_boot && echo 1 || echo 0) image=${img:-unknown} start=$start lastreset=${lr:-unknown} kernel=$(kernel_ident | tr ' ' '_')"
 }
 
-# w29-n: the last trial, judged from the history: the last "install" line is the arming; the
-# first boot record after it says whether the firmware started the trial (trial=1) or not.
+# w29-n: the last trial, judged from the history. The arming is the last "install" or "reboot
+# into the trial" line after the last install (review 1: a second `hydra-trial reboot` arms
+# again; its result is not the first one's); the trial's sha and entry are the last install's.
+# A "cancel" after the arming disarms it. Boot records of boots that began before the arming
+# are skipped. The first boot record after the arming says whether the trial ran: a trial
+# boot (REACHED only with a "trial up" line of the same boot ID); a normal boot with BootNext
+# still the trial entry = the firmware did not use it; a normal boot with BootNext gone =
+# the trial ran and stopped before recording itself (hydra-remote-start), or BootNext was
+# cleared without it: the watchdog's last-reset flag tells them apart where it can.
 # (Arguments: the history, this boot's ID, this boot is a trial (1/0), BootNext now, the
 # trial entry now.)
 LAST_TRIAL_PY='
-import re, sys
+import calendar, re, sys, time
 logf, cur_boot, is_trial, next_now, entry_now = sys.argv[1:6]
 try:
     lines = open(logf, errors="replace").read().splitlines()
 except OSError:
     sys.exit(0)
-arm = max((i for i, l in enumerate(lines) if " install " in l), default=None)
-if arm is None:
+def what(l):
+    return l[20:] if len(l) > 20 else ""
+def when(l):
+    try:
+        return calendar.timegm(time.strptime(l[:19], "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return None
+inst = max((i for i, l in enumerate(lines) if what(l).startswith("install ")), default=None)
+if inst is None:
     sys.exit(0)
-m = re.search(r" install (\S+) entry Boot(\S+)", lines[arm])
+m = re.search(r"^install (\S+) entry Boot(\S+)", what(lines[inst]))
 sha, entry = (m.group(1), m.group(2)) if m else ("?", "?")
-when = lines[arm][:19]
+arm = max(i for i, l in enumerate(lines) if i >= inst and (what(l).startswith("install ") or what(l).startswith("reboot into the trial")))
+arm_t = when(lines[arm])
+print("armed trial: %s..., entry Boot%s, armed at %s UTC (%s)" % (sha, entry, lines[arm][:19], "installed" if arm == inst else "hydra-trial reboot"))
 after = lines[arm + 1:]
+cancel = next((l for l in after if what(l).startswith("cancel")), None)
+if cancel:
+    print("last trial: CANCELLED at %s UTC (%s): disarmed" % (cancel[:19], what(cancel)))
+    sys.exit(0)
 def kv(l):
     return dict(re.findall(r"(\w+)=(\S+)", l))
-boots = [(l[:19], kv(l)) for l in after if " boot id=" in l]
+boots = []
+for l in after:
+    if what(l).startswith("boot id="):
+        b = kv(l)
+        st = b.get("start", "")
+        if st.isdigit() and arm_t is not None and int(st) < arm_t:
+            continue  # (a boot that began before the arming, recorded late)
+        boots.append((l[:19], b))
 ups = [l for l in after if " trial up " in l]
-print("armed trial: %s..., entry Boot%s, at %s UTC" % (sha, entry, when))
 armed_now = entry_now == entry and next_now == entry
 if not boots:
     # (a history from before w29-n: no boot records)
@@ -272,19 +307,10 @@ if not boots:
     elif armed_now:
         print("last trial: not started yet (BootNext=%s points at it: the next restart starts it)" % entry)
     else:
-        print("last trial: did NOT come up, or was never started (no boot records: from before w29-n)")
+        print("last trial: did NOT come up, or was never started (no boot records since the arming)")
     sys.exit(0)
 w, b = boots[0]
-if b.get("trial") != "1":
-    print("last trial: NOT STARTED: the first boot after the arming (%s UTC, boot %s) was a normal boot: BootCurrent %s, image %s, %s" % (
-        w, b.get("id", "?")[:8], b.get("current", "?"), b.get("image", "?"), b.get("kernel", "?").replace("_", " ")))
-    if b.get("next") == entry:
-        print("  BootNext was still Boot%s after that start: the firmware did not use it (it started BootOrder instead)" % entry)
-    else:
-        print("  BootNext was %s after that start: it was used or cleared, but the trial entry did not run" % b.get("next", "?"))
-trial_boots = [(w, b) for w, b in boots if b.get("trial") == "1"]
-if trial_boots:
-    w, b = trial_boots[0]
+if b.get("trial") == "1":
     bid = b.get("id", "")
     u = next((x for x in ups if "boot=" + bid in x), None)
     if u is None and ups and not any("boot=" in x for x in ups):
@@ -295,10 +321,22 @@ if trial_boots:
         print("last trial: this boot (not up yet)")
     else:
         print("last trial: did NOT come up: its boot %s at %s UTC never reached sshd or the login screen" % (bid[:8], w))
-elif armed_now:
-    print("  the trial is still armed (BootNext=%s): hydra-trial reboot starts it" % entry)
+    sys.exit(0)
+desc = "%s UTC, boot %s: BootCurrent %s, image %s, %s" % (w, b.get("id", "?")[:8], b.get("current", "?"), b.get("image", "?"), b.get("kernel", "?").replace("_", " "))
+if b.get("next") == entry:
+    print("last trial: NOT STARTED: the first boot after the arming was a normal boot (%s)" % desc)
+    print("  BootNext was still Boot%s after that start: the firmware did not use it (it started BootOrder instead)" % entry)
 else:
-    print("  no trial boot since the arming")
+    print("last trial: did NOT come up (it left no record), or BootNext was cleared without it running: the first recorded boot after the arming was a normal boot (%s), BootNext %s" % (desc, b.get("next", "?")))
+    lr = b.get("lastreset")
+    if lr == "watchdog":
+        print("  the chipset watchdog caused the restart before that boot: the trial most likely ran and hung or did not come up in time")
+    elif lr == "other":
+        print("  the restart before that boot was not the watchdog\x27s (a crash with a restart, the power button, or no trial at all): see hydra-trial log")
+    else:
+        print("  (no watchdog information in that record: see hydra-trial log)")
+if armed_now:
+    print("  the trial is still armed (BootNext=%s): hydra-trial reboot starts it" % entry)
 '
 
 cmd_status() {

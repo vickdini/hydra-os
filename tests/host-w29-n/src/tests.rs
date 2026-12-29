@@ -1,4 +1,4 @@
-use crate::acpi_s5::{civil_from_unix, rtc_needs_write};
+use crate::acpi_s5::{adjtime_says_local, civil_from_unix, fadt_century, rtc_hour_decode, rtc_hour_encode, rtc_needs_write};
 use crate::rxwatch::{Action, Replug, RxWatch, HZ, MIN_TX, SILENT_TICKS};
 
 #[test]
@@ -76,4 +76,37 @@ fn rtc_written_only_when_off() {
     assert!(!rtc_needs_write(998, 1000));
     assert!(rtc_needs_write(1000 + 3600, 1000)); // local time CET read as UTC
     assert!(rtc_needs_write(1000, 1004));
+}
+
+#[test]
+fn adjtime_local_or_utc() {
+    assert!(adjtime_says_local(b"0.0 0 0.0\n0\nLOCAL\n"));
+    assert!(adjtime_says_local(b"0.0 0 0.0\n0\nLOCAL"));
+    assert!(!adjtime_says_local(b"0.0 0 0.0\n0\nUTC\n"));
+    assert!(!adjtime_says_local(b"0.0 0 0.0\n0\n"));
+    assert!(!adjtime_says_local(b""));
+}
+
+#[test]
+fn fadt_century_field() {
+    let mut t = [0u8; 120];
+    t[..4].copy_from_slice(b"FACP");
+    assert_eq!(fadt_century(&t), 0);
+    t[108] = 0x32;
+    assert_eq!(fadt_century(&t), 0x32);
+    assert_eq!(fadt_century(&t[..100]), 0);
+    t[..4].copy_from_slice(b"APIC");
+    assert_eq!(fadt_century(&t), 0);
+}
+
+#[test]
+fn twelve_hour_mode_round_trip() {
+    // 12 AM is hour 0, 12 PM hour 12 (review 1: the read paths used to give 12 for 12 AM)
+    for h in 0..24u8 {
+        for bcd in [false, true] {
+            assert_eq!(rtc_hour_decode(rtc_hour_encode(h, bcd, false), bcd, false), h, "h {} bcd {}", h, bcd);
+        }
+    }
+    assert_eq!(rtc_hour_decode(0x12, true, false), 0); // 12 AM, BCD
+    assert_eq!(rtc_hour_decode(0x92, true, false), 12); // 12 PM, BCD
 }

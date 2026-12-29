@@ -98,6 +98,56 @@ class LastTrial(unittest.TestCase):
         # the old rule's false REACHED: an arming after the up line no longer reuses it
         self.assertNotIn("REACHED", judge(h + ARM2))
 
+    def test_trial_crashed_before_its_record(self):
+        # review 1: the trial stopped before hydra-remote-start (no boot record of its own);
+        # the next record is the fallback boot with BootNext gone: not "firmware ignored"
+        h = (ARM1
+             + "2026-12-29 08:01:05 reboot into the trial (Boot0003)\n"
+             + "2026-12-29 08:05:00 boot id=%s current=0002 next=none trial=0 image=\\EFI\\hydra\\hydra.efi start=1798531400 lastreset=watchdog kernel=x\n" % B2)
+        out = judge(h, cur=B2)
+        self.assertIn("did NOT come up (it left no record)", out)
+        self.assertIn("watchdog caused the restart", out)
+        self.assertNotIn("NOT STARTED", out)
+        self.assertNotIn("firmware did not use it", out)
+        out = judge(h.replace("lastreset=watchdog", "lastreset=other"), cur=B2)
+        self.assertIn("did NOT come up (it left no record)", out)
+        self.assertIn("not the watchdog", out)
+
+    def test_second_reboot_rearms(self):
+        # review 1: install, reboot, trial up, then hydra-trial reboot again and the second
+        # trial boot crashes: not REACHED from the first
+        h = (ARM1
+             + "2026-12-29 08:01:05 reboot into the trial (Boot0003)\n"
+             + "2026-12-29 08:02:00 boot id=%s current=0003 next=none trial=1 image=\\EFI\\hydra\\trial.efi kernel=x\n" % B1
+             + "2026-12-29 08:02:20 trial up (sshd) \\EFI\\hydra\\trial.efi boot=%s\n" % B1
+             + "2026-12-29 08:10:00 reboot into the trial (Boot0003)\n"
+             + "2026-12-29 08:15:00 boot id=%s current=0002 next=none trial=0 image=\\EFI\\hydra\\hydra.efi lastreset=watchdog kernel=x\n" % B2)
+        out = judge(h, cur=B2)
+        self.assertNotIn("REACHED", out)
+        self.assertIn("did NOT come up", out)
+        self.assertIn("0123456789abcdef", out)  # the sha of the last install
+        self.assertIn("hydra-trial reboot", out)
+
+    def test_cancel_disarms(self):
+        h = ARM1 + "2026-12-29 08:01:30 cancel\n"
+        out = judge(h)
+        self.assertIn("CANCELLED", out)
+
+    def test_boot_that_began_before_the_arming_is_skipped(self):
+        # review 1: a late note-boot (after the install line) of the boot that armed: its
+        # start is before the arming, so it is not the trial's result
+        t_arm = 1798531260  # 2026-12-29 08:01:00 UTC
+        h = (ARM1
+             + "2026-12-29 08:01:30 boot id=%s current=0002 next=0003 trial=0 image=\\EFI\\hydra\\hydra.efi start=%d lastreset=other kernel=x\n" % (B1, t_arm - 3600))
+        out = judge(h, cur=B1, next_now="0003", entry_now="0003")
+        self.assertNotIn("NOT STARTED", out)
+        self.assertIn("not started yet", out)
+        # a boot that began after the arming with BootNext still set: the firmware ignored it
+        h2 = h + "2026-12-29 08:10:00 boot id=%s current=0002 next=0003 trial=0 image=\\EFI\\hydra\\hydra.efi start=%d lastreset=other kernel=x\n" % (B2, t_arm + 500)
+        out = judge(h2, cur=B2, next_now="0003", entry_now="0003")
+        self.assertIn("NOT STARTED", out)
+        self.assertIn("firmware did not use it", out)
+
     def test_no_arming(self):
         self.assertEqual(judge("2026-12-29 08:00:00 cancel\n"), "")
 

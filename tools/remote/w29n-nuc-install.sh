@@ -23,7 +23,8 @@ T=$H/tools
 [ "$(id -u)" = 0 ] || { echo "W29N-INSTALL-FAIL: run as root"; exit 1; }
 put() { # $1 source, $2 target
     [ -f "$1" ] || { echo "W29N-INSTALL-FAIL: no $1"; exit 1; }
-    [ -e "$2" ] && cp -p "$2" "$2.w29n-old"
+    # (review 1: the first run's backup is the original; a second run keeps it)
+    [ -e "$2" ] && [ ! -e "$2.w29n-old" ] && cp -p "$2" "$2.w29n-old"
     install -D -m 755 "$1" "$2" || { echo "W29N-INSTALL-FAIL: $2"; exit 1; }
     echo "installed $2 ($(sha256sum "$2" | cut -c1-12))"
 }

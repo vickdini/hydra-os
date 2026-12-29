@@ -936,6 +936,18 @@ pub fn civil_from_unix(secs: u64) -> (i64, u8, u8, u8, u8, u8, u8) {
 pub fn rtc_needs_write(rtc_secs: u64, set_secs: u64) -> bool {
     rtc_secs.abs_diff(set_secs) > 2
 }
+
+/// w29-n review 1: whether `/etc/adjtime`'s text says the battery clock keeps local time (its
+/// third line `LOCAL`; `UTC` or no third line: UTC).
+pub fn adjtime_says_local(text: &[u8]) -> bool {
+    text.split(|&c| c == b'\n').nth(2).is_some_and(|l| l.trim_ascii() == b"LOCAL")
+}
+
+/// w29-n review 1: the FADT's CENTURY field (offset 108): the CMOS register holding the
+/// century, 0 when the firmware names none (or the table is too short).
+pub fn fadt_century(t: &[u8]) -> u8 {
+    if t.len() < 109 || &t[..4] != b"FACP" { 0 } else { t[108] }
+}
 // w29-n end
 
 /// The display driver's answer to `MSG_POWER_DISPLAY` 0.

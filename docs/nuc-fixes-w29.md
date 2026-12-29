@@ -54,23 +54,39 @@ recorded nothing per boot). The new records answer it next time (below).
 
 ### Fix (8ed43dfd)
 
-- `hydra-trial note-boot` (run by hydra-remote-start at every start, before sshd): once per
-  boot ID (`/proc/sys/kernel/random/boot_id`) a history line `boot id=... current=BootNNNN
-  next=BootNNNN|none trial=0|1 image=\EFI\hydra\... kernel=...`: BootCurrent and BootNext as
-  the firmware left them, and the kernel's own identity (`/run/hydra/boot-image`, the
-  watchdog's trial flag, `/run/hydra/kernel-stamp` checked against boot-image: a stamp more
-  than 2 s older than boot-image is a previous boot's).
+- `hydra-trial note-boot` (run by hydra-remote-start at every start, after sshd has been
+  started and under `timeout 10`, so a hanging efibootmgr cannot lock a headless machine
+  out): once per boot ID (`/proc/sys/kernel/random/boot_id`) a history line `boot id=...
+  current=BootNNNN next=BootNNNN|none trial=0|1 image=\EFI\hydra\... start=UNIXTIME
+  lastreset=watchdog|other kernel=...`: BootCurrent and BootNext as the firmware left them,
+  when the boot began, whether the chipset watchdog caused the restart before it, and the
+  kernel's own identity (`/run/hydra/boot-image`, the watchdog's trial flag,
+  `/run/hydra/kernel-stamp` checked against boot-image: a stamp more than 2 s older than
+  boot-image is a previous boot's).
 - The `trial up` line carries `boot=<boot ID>`.
-- `status`: the last `install` line is the arming; the first boot record after it decides:
-  a normal boot = `NOT STARTED`, with "BootNext was still BootNNNN after that start: the
-  firmware did not use it" when BootNext survived the start; a trial boot = REACHED only if a
-  `trial up` line has the same boot ID, else "did NOT come up" (or "this boot (not up yet)").
+- `status` (review 1 corrections included): the arming is the last `install` or `reboot into
+  the trial` line after the last install (a second `hydra-trial reboot` arms again; the sha
+  and entry are the last install's); a `cancel` after it disarms (`CANCELLED`). Boot records
+  of boots that began before the arming (a late note-boot) are skipped. The first boot record
+  after the arming decides:
+  - a trial boot: REACHED only if a `trial up` line has the same boot ID, else "did NOT come
+    up" (or "this boot (not up yet)");
+  - a normal boot with BootNext still the trial entry: `NOT STARTED`, "the firmware did not
+    use it";
+  - a normal boot with BootNext gone: "did NOT come up (it left no record), or BootNext was
+    cleared without it running": a trial that stops before hydra-remote-start leaves no
+    record of its own. `lastreset=watchdog` in that record adds "the chipset watchdog caused
+    the restart before that boot: the trial most likely ran and hung"; otherwise
+    `hydra-trial log` shows the trial's boot log, if it wrote one.
   The running kernel line is the kernel's own (`running kernel: IMG, a TRIAL/normal boot,
   stamp ...`), then `firmware: BootCurrent N ("label")`, with a WARNING when the two
   disagree. Histories from before w29-n still get the old answer (no records to judge by).
-- Test: `tools/remote/test/test_hydra_trial.py` (8 cases, among them the 2026-12-29 NUC
-  scenario: arming 1 good, arming 2 with `-n`, a cold start into Boot0002 -> NOT STARTED,
-  "the firmware did not use it").
+- The history keeps its last 500 lines once it passes 600.
+- Test: `tools/remote/test/test_hydra_trial.py` (12 cases: the 2026-12-29 NUC scenario
+  (arming 1 good, arming 2 with `-n`, a cold start into Boot0002 -> NOT STARTED, "the
+  firmware did not use it"), a trial that crashed before its record (watchdog or not), a
+  second `hydra-trial reboot` whose trial crashed (not REACHED from the first), cancel, a
+  late record of the boot that armed).
 
 ## 2. e1000 after S3: hardening (a526e3ae)
 
@@ -80,20 +96,47 @@ a second card.
 
 ### The resume sequence for the PCH LAN (I217/I218)
 
-Written from Intel's I217/I218 datasheets and specification updates (the order of the
-documented steps; no GPL-2 code). On every wake and every re-init of a PCH part
-(`pch_resume()`):
+**Source (corrected in review 1).** The first version said "written from the datasheets".
+That was not true: I wrote the sequence from memory, and that memory is of Intel's e1000
+code as it appears in Linux's e1000e (GPL-2) and in Intel's BSD-licensed shared code (the
+two share register names, values and step order), so it could not count as clean. The
+sequence is now a port of Intel's BSD-3-Clause shared code as FreeBSD carries it
+(`sys/dev/e1000/e1000_ich8lan.c` and `.h`, `e1000_regs.h`, `e1000_hw.h`, `e1000_defines.h`:
+`e1000_resume_workarounds_pchlan`, `e1000_init_phy_workarounds_pchlan`,
+`e1000_disable_ulp_lpt_lp`, `e1000_post_phy_reset_ich8lan`, `e1000_oem_bits_config_ich8lan`),
+with Intel's copyright and licence notice kept in `userland/drivers/e1000-driver/src/main.rs`
+above the constants. Ported: on every wake, and on watchdog re-inits that ask for the PHY
+power cycle (`rxwatch::PHY_CYCLE_TO`; the others no longer run it), `pch_resume()` does:
 
-- Management firmware running (FWSM FW_VALID): only the MAC's SMBus bit is cleared; the PHY
-  belongs to the firmware.
-- Otherwise: a LANPHYPC toggle (unless the PHY reset is blocked), SMBus mode off in the PHY
-  (CV_SMB_CTRL, page 769) and the MAC (CTRL_EXT), K1 on (HV_PM_CTRL), ULP's set-up cleared
-  and its START bit written (I218_ULP_CONFIG1), FEXTNVM7 cleared, the I217 leftovers of an Sx
-  entry undone (LPI_GPIO, MEMPWR, CGFREG, page 772), a PHY reset (CTRL.PHY_RST) unless
-  blocked or the NVM's SW_CONFIG bit says so, and the host-wake bit cleared
-  (BM_PORT_GEN_CFG). After the init: the PHY's OEM bits (GBE disable, LPLU) from PHY_CTRL,
-  only when they differ (with an autonegotiation restart).
-- Paged PHY access: pages from 768 at MDIO address 1, page select in register 0x1F.
+1. ULP off (`e1000_disable_ulp_lpt_lp(force)`), skipped as there for I217-LM/V and
+   I218-LM2/V2 (0x153A, 0x153B, 0x15A0, 0x15A1; the NUC's I218-V is 0x1559): with management
+   firmware (FWSM.FW_VALID) ME is asked through H2ME to undo ULP and its ULP_CFG_DONE awaited;
+   without, LANPHYPC toggled, SMBus mode off in the PHY (CV_SMB_CTRL, forcing the MAC to
+   SMBus for 50 ms if the PHY does not answer) and the MAC, K1 on (HV_PM_CTRL), the ULP set-up
+   cleared and committed (I218_ULP_CONFIG1, START), FEXTNVM7's DISABLE_SMB_PERST cleared, a
+   PHY reset and 50 ms.
+2. The PHY made reachable: MAC to SMBus and 50 ms, then a LANPHYPC toggle unless PHY resets
+   are blocked, then the MAC out of SMBus.
+3. Unless blocked: a PHY reset, then 10 ms and the host wake-up bit cleared
+   (BM_PORT_GEN_CFG).
+4. I217/I218 (the shared code's `e1000_phy_i217`): automatic LPI off; without management
+   firmware the SMBus release kept off (I217_MEMPWR); the multicast table's reset bit
+   cleared (I217_CGFREG).
+
+After the init, `pch_oem_bits()` (`e1000_oem_bits_config_ich8lan` for D0) writes the PHY's
+GBE-disable and LPLU bits from PHY_CTRL only when FEXTNVM.SW_CONFIG says the PHY's
+configuration is software's, and (review 1) never with management firmware running or PHY
+resets blocked.
+
+Not ported: the automatic PHY configuration gate, the MDIO retry switch, the slow-MDIO path
+(pre-Lynx Point only) and the I217_PROXY_CTRL write on page 800 (it needs the wake-up
+register access path, which this driver does not have). The PHY-reachable check is a
+simplified `e1000_phy_is_accessible_pchlan` (the PHY ID registers read back).
+
+Older parts of the driver (wave 11 and 28-F: `toggle_lanphypc`, the PHY wake-up at start,
+the K1 workaround, the "hardware bits") say in their comments that they do "what Linux
+e1000e does". They are not w29-n's work and were not reviewed here; their provenance should
+be checked the same way.
 
 The VM's e1000 (82540EM) is not a PCH part: these steps run only on the NUC. **Whether they
 fix the NUC's dead receive path only the NUC can show.**
@@ -154,11 +197,26 @@ the RTC's frame. hydra-update logged with `gmtime` of the system clock, so `10:1
 - `/var/log/hydra-update.log`: each line in local time with its offset
   (`2026-12-29 10:14:16+0100`), like syslog; the state file keeps UTC. Test: LogClock in
   tools/updater/test/test_hydra_update.py.
-- The kernel writes the RTC in UTC when the Linux side sets the clock (clock_settime,
-  settimeofday, adjtimex ADJ_SETOFFSET) more than 2 s away from it: `[rtc] the battery clock
-  was N s ahead of the time set: written in UTC` (3 times per boot at most). After the first
-  NTP sync on the NUC the RTC holds UTC, so later boots start with the right time.
-  Tests: tests/host-w29-n (civil date from Unix time, the 2 s rule).
+- The kernel writes the RTC in UTC (review 1 rules):
+  - only while the time is synchronised: adjtimex's status without STA_UNSYNC, as NTP
+    clients (chrony, systemd-timesyncd) set it once they are in sync. Then a clock step
+    (clock_settime, settimeofday, ADJ_SETOFFSET) or that status change writes the RTC when it
+    is more than 2 s off. This is the rule of Linux's 11-minute mode. A plain `date -s` with
+    no NTP client in sync is not written. Limitation: Hydra cannot tell an NTP client's
+    `clock_settime` from another program's while the status says synchronised;
+  - not when the installed system's `/etc/adjtime` says `LOCAL` (`timedatectl set-local-rtc
+    1`): Hydra reads the RTC as UTC, so a local-time RTC is left alone (logged:
+    `[rtc] the battery clock is N s off, but /etc/adjtime says LOCAL: not written`), and
+    boots start off by the zone's offset until NTP answers, as before;
+  - never with the boot word `rtcwrite=off`;
+  - the century register only if the FADT names one (its CENTURY field), not by guessing
+    from a non-zero CMOS byte 0x32.
+  Log: `[rtc] the battery clock was N s ahead of the synchronised time: written in UTC` (3
+  times per boot at most). After the first NTP sync on the NUC the RTC holds UTC, so later
+  boots start with the right time.
+  Also fixed: in 12-hour mode the RTC's 12 AM was read as hour 12 (now 0).
+  Tests: tests/host-w29-n (civil date from Unix time, the 2 s rule, /etc/adjtime, the FADT
+  century field, the 12-hour round trip).
 
 ## 4. Small items
 
@@ -252,7 +310,8 @@ hydra-update; it records the current boot and prints `hydra-trial status`; ends 
    BootNext on a cold start) or "it was used or cleared". `tail /var/lib/hydra-trial/history`
    shows the `boot id=... current=... next=...` records.
 2. Clock: after the first NTP sync, `dmesg | grep '\[rtc\]'` shows `the battery clock was
-   3600 s ahead of the time set: written in UTC` once; the next boot's SDDM times match the
+   3600 s ahead of the synchronised time: written in UTC` once (nothing if `/etc/adjtime`
+   says LOCAL, or with `rtcwrite=off`); the next boot's SDDM times match the
    local time from the start; new `/var/log/hydra-update.log` lines end in `+0100`.
 3. Sleep (the user watches the screen: 3 cycles, `hydra-sleep-test 20 --check 30`; then 2
    idle cycles of 3 minutes each, nothing sent): after each wake in `dmesg`:

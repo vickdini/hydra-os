@@ -87,14 +87,15 @@ updater() {
 }
 
 # w29-n: this boot's record in the trial history (boot ID, BootCurrent, BootNext, the kernel's
-# own image path and trial flag): hydra-trial status judges the last trial from it
+# own image path and trial flag): hydra-trial status judges the last trial from it. (Review
+# 1: after sshd, so a hanging efibootmgr cannot lock a headless machine out; 10 s at most.)
 note_boot() {
     [ -x /usr/local/sbin/hydra-trial ] || return 0
-    /usr/local/sbin/hydra-trial note-boot </dev/null >/dev/null 2>&1
+    timeout 10 /usr/local/sbin/hydra-trial note-boot </dev/null >/dev/null 2>&1
 }
 
-note_boot
 start_sshd
+note_boot
 trial_watch
 updater
 exit 0

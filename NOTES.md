@@ -1704,19 +1704,26 @@ Shared-file changes (small):
 Wave 29 group N (docs/nuc-fixes-w29.md): NUC follow-ups. Shared files changed:
 
 - `src/arch/rtc.rs`: `write_utc(secs)` (the CMOS clock written in UTC: SET bit, BCD or
-  binary, 12/24 h, weekday, century register only if non-zero) and
-  `set_now_from_linux(secs, nanos)` (set_now, then the RTC written when it is more than 2 s
-  off: the NUC's RTC held local time). `src/arch/acpi_s5.rs`: `civil_from_unix`,
-  `rtc_needs_write`.
-- `src/compat/linux/extra.rs`: clock_settime, settimeofday and adjtimex's ADJ_SETOFFSET call
-  `rtc::set_now_from_linux`. `tests/host-t29/src/arch.rs`: the fake's
-  `set_now_from_linux`.
-- e1000-driver: the PCH (I217/I218) resume sequence on every wake and re-init, the receive
-  registers logged at the wake and 10 s later, a replug after a wake re-inits
-  (`rxwatch::Replug`), stalled transmits count for the watchdog. net-server: unchanged.
-- tools/remote: hydra-trial (per-boot records, `note-boot`, status from them),
-  hydra-remote-start (boot ID on the trial-up line, `note-boot` before sshd);
-  tools/updater: hydra-update's log lines in local time with the offset.
+  binary, 12/24 h, weekday, the century register only when the FADT names one) and
+  `sync_rtc()` (the RTC brought to the wall clock when more than 2 s off; not with the boot
+  word `rtcwrite=off`, not when `/ubuntu/etc/adjtime` says LOCAL); `boot_words`,
+  `set_century_reg`; the 12-hour read of 12 AM fixed. `src/arch/acpi_s5.rs`:
+  `civil_from_unix`, `rtc_needs_write`, `adjtime_says_local`, `fadt_century`.
+  `src/arch/power.rs`: the FADT's CENTURY field passed on. `src/lx/mod.rs`: the boot words
+  to `rtc::boot_words`.
+- `src/compat/linux/extra.rs`: clock_settime, settimeofday and adjtimex (ADJ_SETOFFSET, or
+  ADJ_STATUS) call `rtc::sync_rtc` only while the NTP status lacks STA_UNSYNC (Linux's
+  11-minute-mode rule). `tests/host-t29/src/arch.rs`: the fake's `sync_rtc`.
+- e1000-driver: the PCH (I217/I218) resume sequence ported from Intel's BSD-3-Clause shared
+  code (FreeBSD's e1000_ich8lan.c; the notice is in main.rs), run on every wake and on
+  watchdog re-inits with the PHY power cycle; OEM bits only with SW_CONFIG, never with
+  management firmware or blocked PHY resets; the receive registers logged at the wake and
+  10 s later; a replug after a wake re-inits (`rxwatch::Replug`); stalled transmits count
+  for the watchdog. net-server: unchanged.
+- tools/remote: hydra-trial (per-boot records with start time and the watchdog's last
+  reset, `note-boot`, status from them, the history bounded to 500 lines),
+  hydra-remote-start (boot ID on the trial-up line, `note-boot` after sshd under
+  `timeout 10`); tools/updater: hydra-update's log lines in local time with the offset.
 - Tests: tests/host-w29-n (new crate), tools/remote/test/test_hydra_trial.py, LogClock in
   tools/updater/test/test_hydra_update.py, vm-sleep mode `w29net` (a second card, replug,
   lsusb behind a hub), tools/lxbench/greeter.sh + greeter.py (the login screen's start).
