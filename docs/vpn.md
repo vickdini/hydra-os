@@ -478,6 +478,18 @@ hydra-vpn) and `nmcore_test.c`.
   running VPN's Delete refused to nobody). (As a user `forget` goes through sudo like every
   root verb; not run in the VM: sudo's password prompt on Hydra's console outlived
   `timeout -s KILL`.)
+  Review 3 (2026-12-29, same VM): apps 109/109 guest + 32/32 capture checks (adds R3-2/3:
+  `forget` keeps the generation count and boot-failed, saves `LAST=blocked` with the kill
+  switch on and clears it otherwise; R3-6 errors-only wg.log), switch 31/31, wgns 18/18;
+  hydra-nm `run.sh` vpn 113/113 (R3-1: a forget held 6 s holds up neither a down nor an up;
+  R3-4: the connected VPN's rename refused; R3-5: owner and every-user rules, nobody not
+  told a private connection's name). One earlier review-3 run (same code but the two
+  tunnel changes below) failed 4 apps checks and 3 switch checks, all WireGuard through
+  peer A: in apps ta's wireguard-go was still there after its SIGTERM though hv-ta was gone,
+  so `tunnel up ta` saw it as up; in switch the all-programs WireGuard (wg-quick) got no
+  answer three times. Since then a tunnel counts as up (as root) only while its device is in
+  its namespace, and `tunnel_stop` sends SIGKILL to a daemon still there 5 s after SIGTERM;
+  the next run passed everything.
   **Open (VM-proven, cause not found)**: `tests/vpn/vm-vpn.sh wgns` (namespaces ending,
   Tor tunnels up and down next to WireGuard tunnel ta): after a per-app Tor
   tunnel whose Tor was killed is taken down and brought up again with `hydra-vpn tunnel up`
