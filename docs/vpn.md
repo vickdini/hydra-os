@@ -376,7 +376,10 @@ the VPN running; the `.auth` file goes with it), so the keys do not stay on disk
 connection of the same name can be activated. Review 3: forgets run in a slot of their own,
 one at a time and only while no up/down job runs, so a forget waiting for hydra-vpn's lock
 (a boot retry, a tunnel starting) never holds up a VPN's down or up; one refused because its
-VPN still runs (exit 3) is tried again after the next VPN change. `forget` is no user's
+VPN still runs (exit 3) is tried again after the next VPN change (review 4: counted from
+the forget's start, so a change during it counts). A queued removal is dropped when the same
+connection gives that name again (renamed back, activated); an activation waits ("try again
+in a moment") while such a removal runs. `forget` is no user's
 choice for hydra-vpn: it takes the lock only, so the boot unit's retries go on and its
 "boot-failed" notice stays; when it removes the boot choice (`LAST`) with the kill switch on
 or the card blocked, `LAST` becomes `blocked` (the next boot blocks, never the direct path).
@@ -489,7 +492,13 @@ hydra-vpn) and `nmcore_test.c`.
   so `tunnel up ta` saw it as up; in switch the all-programs WireGuard (wg-quick) got no
   answer three times. Since then a tunnel counts as up (as root) only while its device is in
   its namespace, and `tunnel_stop` sends SIGKILL to a daemon still there 5 s after SIGTERM;
-  the next run passed everything.
+  the next run passed everything. Review 4: that device check is WireGuard's only. A per-app
+OpenVPN runs with `--persist-tun`: on a reconnect (ping-restart, SIGUSR1) hv-NAME stays in
+the namespace (hydra-vpn-appup runs again: the device is not in the host namespace, so it
+is not moved; address and route are set again), and an OpenVPN that is restarting counts as
+up, so `run --via` does not tear down the tunnel its programs use (VM check R4-1: SIGUSR1,
+then `run --via to` works with the same openvpn and holder, and a program already in O gets
+its network back).
   **Open (VM-proven, cause not found)**: `tests/vpn/vm-vpn.sh wgns` (namespaces ending,
   Tor tunnels up and down next to WireGuard tunnel ta): after a per-app Tor
   tunnel whose Tor was killed is taken down and brought up again with `hydra-vpn tunnel up`

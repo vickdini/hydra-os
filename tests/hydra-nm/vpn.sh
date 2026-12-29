@@ -55,6 +55,8 @@ wg | openvpn)
     forget)
         # (review 3: a forget that waits, as one would on hydra-vpn's lock)
         [ -e "\$D/slow-forget" ] && sleep 6
+        # (review 4: one refusal "its VPN runs now", as hydra-vpn's exit 3)
+        [ -e "\$D/refuse-forget" ] && { rm -f "\$D/refuse-forget"; echo "forget-refused \$3" >>\$D/calls; echo "hydra-vpn: \$3 is the VPN running now: not removed"; exit 3; }
         echo "forget-end \$3" >>\$D/calls ;;
     up)
         [ -e "\$D/slow" ] && sleep 3
@@ -336,11 +338,36 @@ OUT=$(setpriv --reuid=65534 --regid=65534 --clear-groups -- busctl --system call
 check "R3-5: nobody activating r3sys: refused, root's private connection not named" bash -c "grep -q 'another connection already names the VPN nm-r3sys' <<<\"\$1\" && ! grep -q r3priv <<<\"\$1\"" _ "$OUT"
 stop_nm
 start_nm
+# review 4 (4): the copy's owner counts only while it still gives that name
+check "R4-4: r3priv renamed (r3p2): its old copy no longer blocks r3sys" bash -c "timeout 60 '$NMCLI' connection modify r3priv connection.interface-name r3p2 && timeout 60 '$NMCLI' connection up r3sys"
+nm connection down r3sys >/dev/null 2>&1
+check "R4-4:   r3priv named r3sys again" nm connection modify r3priv connection.interface-name r3sys
 echo "# written by hydra-nm for connection $SYSU" >"$S/wgc/nm-r3sys.conf"
 check "R3-5: the copy is r3sys's: r3sys activates" nm connection up r3sys
 nm connection down r3sys >/dev/null 2>&1
 check "R3-5:   and r3priv gives way" bash -c "! timeout 60 '$NMCLI' connection up r3priv >/dev/null 2>&1"
-for c in r3a r3sys r3priv; do nm connection delete $c >/dev/null 2>&1; done
+# review 4 (2): a forget refused (its VPN runs) while a VPN change ends is retried at once
+mkwg r4d
+touch "$S/slow-forget" "$S/refuse-forget"
+: >"$S/calls"
+check "R4-2: delete r4d (its forget waits 6 s, then is refused once)" nm connection delete r4d
+check "R4-2:   its forget runs" waitfor grep -q 'args=wg forget nm-r4d ' "$S/calls"
+check "R4-2: r3a up and down while it runs" bash -c "timeout 20 '$NMCLI' connection up r3a >/dev/null && timeout 20 '$NMCLI' connection down r3a >/dev/null"
+check "R4-2:   refused once" waitfor grep -qx 'forget-refused nm-r4d' "$S/calls"
+rm -f "$S/slow-forget"
+check "R4-2:   tried again without another VPN change" waitfor bash -c "[ \$(grep -c 'args=wg forget nm-r4d ' '$S/calls') = 2 ] && grep -qx 'forget-end nm-r4d' '$S/calls'"
+# review 4 (3): a queued removal is dropped when the connection gives that name again
+mkwg r4z
+mkwg r4b
+touch "$S/slow-forget"
+: >"$S/calls"
+check "R4-3: delete r4z (its forget waits 6 s: the next ones queue)" nm connection delete r4z
+check "R4-3:   its forget runs" waitfor grep -q 'args=wg forget nm-r4z ' "$S/calls"
+check "R4-3: r4b renamed r4c and back while it runs" bash -c "timeout 20 '$NMCLI' connection modify r4b connection.interface-name r4c && timeout 20 '$NMCLI' connection modify r4b connection.interface-name r4b"
+rm -f "$S/slow-forget"
+check "R4-3:   the old name's forget (nm-r4c) runs" waitfor grep -q 'args=wg forget nm-r4c ' "$S/calls"
+check "R4-3:   nm-r4b's (the live name's) was dropped, never run" bash -c "sleep 2; ! grep -q 'args=wg forget nm-r4b ' '$S/calls' && grep -q 'queued removal of nm-r4b dropped' vlog"
+for c in r3a r3sys r3priv r4b; do nm connection delete $c >/dev/null 2>&1; done
 rm -f "$S/wgc/nm-r3sys.conf"
 check "hydra-nm still running (end)" kill -0 $NMPID
 stop_nm

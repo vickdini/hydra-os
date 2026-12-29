@@ -81,9 +81,11 @@ tunnel_up_p() {
         *) d=$(tstate "$1" daemon.pid) ;;
     esac
     [ -n "$d" ] && pid_is "$d" $(tunnel_daemon "$1") || return 1
-    # (review 3: a WireGuard/OpenVPN daemon whose device is gone counts as gone, also when
-    # the process stays (seen once on Hydra after a SIGTERM); root looks into the namespace)
-    case "$(tstate "$1" kind)" in tor) return 0 ;; esac
+    # (review 3: a WireGuard daemon whose device is gone counts as gone, also when the
+    # process stays (seen once on Hydra after a SIGTERM); root looks into the namespace.
+    # Review 4: not OpenVPN's: it keeps its device (--persist-tun), and while it restarts
+    # it is alive and coming back, not gone)
+    [ "$(tstate "$1" kind)" = wg ] || return 0
     [ "$(id -u)" != 0 ] || in_ns "$1" ip link show "$(tstate "$1" iface)" >/dev/null 2>&1
 }
 in_ns() { local t=$1; shift; nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- "$@"; }
@@ -247,7 +249,9 @@ tunnel_start_openvpn() {
       awk -v auth="$auth" '$1=="remote"||$1=="remote-random-hostname"||$1=="dev"||$1=="dev-type"||$1=="dev-node"{next} auth!="" && $1=="auth-user-pass" && NF==1 {print "auth-user-pass " auth; next} {print}' "$conf" ) > "$rt"
     log=$APPDIR/$t/openvpn.log
     : > "$log"
-    if ! openvpn --config "$rt" --dev "$dev" --dev-type tun --daemon "hydra-vpn-app-$t" --writepid "$APPDIR/$t/daemon.pid" --log "$log" \
+    # (review 4: --persist-tun: a reconnect (ping-restart, SIGUSR1) keeps hv-NAME in the
+    # namespace; hydra-vpn-appup runs again and sets its address and route there)
+    if ! openvpn --config "$rt" --dev "$dev" --dev-type tun --persist-tun --daemon "hydra-vpn-app-$t" --writepid "$APPDIR/$t/daemon.pid" --log "$log" \
         --disable-dco --dns-updown disable --ifconfig-noexec --route-noexec --mark "$((APP_MARK))" \
         --script-security 2 --setenv HYDRA_APP_TUNNEL "$t" --setenv HYDRA_APP_PID "$(tstate "$t" pid)" --up "$APPUP" --up-restart 9>&-; then
         tail -6 "$log" | sed 's/^/hydra-vpn: openvpn: /'

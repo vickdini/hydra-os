@@ -1741,3 +1741,7 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   VPN's kept name cannot change; same kept name: the copy's UUID owner wins, else every user's
   connection, other connections named only to callers who may see them (test option
   `--vpn-copies WGDIR OVDIR`); wireguard-go LOG_LEVEL=error unless /run/hydra-vpn-wg-verbose.
+- Review 4: per-app OpenVPN `--persist-tun`, the device check in tunnel_up_p WireGuard's only;
+  vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
+  rename back and at activation (activation refused while a matching forget runs); the copy's
+  owner in vpn_name_blocker only with the same type and kept name.

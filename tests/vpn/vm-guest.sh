@@ -452,6 +452,27 @@ phase_apps() {
     t "DNS in B: B's server (vpnb.test -> 203.0.113.82)" bash -c "via tb getent hosts vpnb.test | grep -q 203.0.113.82"
     t "DNS in O: the pushed server (ovpn.test -> 203.0.113.81)" bash -c "via to getent hosts ovpn.test | grep -q 203.0.113.81"
     t "B's DNS does not know A's name (no shared resolver)" bash -c "! via tb getent hosts vpn.test"
+    # review 4 (1): OpenVPN's soft restart (SIGUSR1, as a ping-restart) keeps tunnel O and its
+    # programs: one running in O gets its network back, a new start finds O up
+    cat > $W/ovloop.py <<'PY'
+import sys, time, urllib.request
+for i in range(120):
+    try:
+        urllib.request.urlopen("http://203.0.113.81:8089/ok", timeout=3).read()
+        print(f"{time.time():.1f} ok", flush=True)
+    except Exception as e:
+        print(f"{time.time():.1f} fail {e}", flush=True)
+    time.sleep(1)
+PY
+    via to python3 -u $W/ovloop.py > $W/ovloop.out 2>&1 & local plo=$!
+    sleep 6
+    local ohold odm tusr; ohold=$(cat /run/hydra-vpn/apps/to/pid); odm=$(cat /run/hydra-vpn/apps/to/daemon.pid)
+    t "R4-1: a program in O works before the restart" grep -q ' ok$' $W/ovloop.out
+    tusr=$(date +%s); kill -USR1 $odm; sleep 1
+    t "R4-1: run --via to just after SIGUSR1: works, the same openvpn and holder" bash -c "via to curl -fsS -m 40 http://203.0.113.81:8089/ok | grep -q w28v-peer-ok && [ \"\$(cat /run/hydra-vpn/apps/to/pid)\" = $ohold ] && [ \"\$(cat /run/hydra-vpn/apps/to/daemon.pid)\" = $odm ] && kill -0 $odm"
+    t "R4-1: the program already in O gets its network back" bash -c "for i in \$(seq 40); do awk -v t=$tusr '\$1 > t + 2 && \$2 == \"ok\"' $W/ovloop.out | grep -q . && exit 0; sleep 1; done; exit 1"
+    N=8 show bash -c "grep -c ' ok\$' $W/ovloop.out; grep -m3 fail $W/ovloop.out; grep -E 'SIGUSR1|Restart|Preserving|Initialization' /run/hydra-vpn/apps/to/openvpn.log | tail -4"
+    kill $plo 2>/dev/null; pkill -u ${SUDO_UID:-1000} -f "$W/ovloop.py" 2>/dev/null
     via ta getent hosts "w29qa$m.test" >/dev/null 2>&1; via tb getent hosts "w29qb$m.test" >/dev/null 2>&1
     t "the resolv.conf a tunnel's program sees" bash -c "via ta cat /etc/resolv.conf | grep -q 'nameserver 10.66.0.1' && via tb cat /etc/resolv.conf | grep -q 'nameserver 10.68.0.1'"
     t "unbound programs keep the system's resolv.conf" bash -c "! grep -q 'nameserver 10.6[68].0.1' /etc/resolv.conf"

@@ -3141,6 +3141,7 @@ static struct {
     char name[16], uuid[40];
     char dir[128], out[160];
 } vfj;
+static int vpn_forget_cancel(const struct nmconn *c);
 #define VJ_STEPS 3
 static struct {
     int kind, act_id, step, nsteps, input_step, cancel;
@@ -3653,7 +3654,9 @@ static int vpn_name_blocker(int ci, const char *kept) {
     int owner = vpn_copy_owner(c->type, kept);
     if (owner == ci)
         return -1;
-    if (owner >= 0)
+    /* (review 4: the owner only while it still has this type and kept name) */
+    char kw[16];
+    if (owner >= 0 && conns[owner].c.type == c->type && nm_vpn_kept_name(&conns[owner].c, kw, sizeof kw) == 0 && !strcmp(kw, kept))
         return owner;
     /* (no owner yet: every user's connection first; among equals the first to start takes it) */
     return c->perm_user[0] && other_sys >= 0 ? other_sys : -1;
@@ -3686,6 +3689,11 @@ static int vpn_activate(int ci, uid_t uid, char *err, size_t el) {
     for (int a = 0; a < MAX_ACT; a++)
         if (acts[a].used && acts[a].vpn && acts[a].conn == ci && acts[a].state <= NM_AC_STATE_ACTIVATED)
             return a;
+    /* (review 4: an old removal of this copy is dropped; one running now is waited for) */
+    if (vpn_forget_cancel(c)) {
+        snprintf(err, el, "hydra-vpn is still removing an old copy of %s; try again in a moment", kept);
+        return -1;
+    }
     if (vj.kind != VJ_NONE) {
         snprintf(err, el, "hydra-vpn is still busy with the last VPN change; try again in a moment");
         return -1;
@@ -3742,6 +3750,23 @@ static void vpn_deactivate(int a) {
 }
 
 /* Connection ci is being deleted: its VPN goes down and its activation ends now. */
+/* Review 4 (3): connection c gives its kept name again (renamed back, activated): a queued
+ * removal of that copy (same name and UUID) is dropped. 1 while one of them runs now. */
+static int vpn_forget_cancel(const struct nmconn *c) {
+    char kept[16];
+    if (!nm_is_vpn(c->type) || nm_vpn_kept_name(c, kept, sizeof kept) != 0)
+        return 0;
+    int wg = c->type == NMC_WIREGUARD;
+    for (int i = 0; i < nforget;)
+        if (vforget[i].wg == wg && !strcmp(vforget[i].name, kept) && !strcmp(vforget[i].uuid, c->uuid)) {
+            logmsg("%s: the queued removal of %s dropped (the connection names it again)", c->id, kept);
+            memmove(&vforget[i], &vforget[i + 1], sizeof vforget[0] * (size_t)(nforget - i - 1));
+            nforget--;
+        } else
+            i++;
+    return vfj.pid > 0 && vfj.wg == wg && !strcmp(vfj.name, kept) && !strcmp(vfj.uuid, c->uuid);
+}
+
 /* Queues the removal of hydra-nm's copy of connection c (as it is named now) */
 static void vpn_forget_add(const struct nmconn *c) {
     char kept[16];
@@ -3778,6 +3803,7 @@ static void vpn_forget_next(void) {
     snprintf(vfj.uuid, sizeof vfj.uuid, "%s", vforget[k].uuid);
     memmove(&vforget[k], &vforget[k + 1], sizeof vforget[0] * (size_t)(nforget - k - 1));
     nforget--;
+    vfj.wait_gen = vj_gen; /* review 4 (2): a VPN change from now on counts for a retry */
     char args[4][96];
     snprintf(args[0], 96, "%s", vfj.wg ? "wg" : "openvpn");
     snprintf(args[1], 96, "forget");
@@ -3804,12 +3830,15 @@ static void vpn_forget_done(int status) {
     vpn_dir_remove(vfj.dir);
     if (code == 0)
         logmsg("hydra-vpn: %s", tail);
-    else if (code == 3 && nforget < MAX_FORGET) {
+    else if (code == 3 && nforget == MAX_FORGET)
+        logmsg("hydra-vpn %s forget %s: its VPN still runs and the queue is full; %s stays until hydra-vpn %s forget %s %s",
+               vfj.wg ? "wg" : "openvpn", vfj.name, vfj.name, vfj.wg ? "wg" : "openvpn", vfj.name, vfj.uuid);
+    else if (code == 3) {
         /* (its VPN still runs: again after the next up/down job) */
         logmsg("hydra-vpn %s forget %s: its VPN still runs; again after the next VPN change", vfj.wg ? "wg" : "openvpn", vfj.name);
         vforget[nforget].wg = vfj.wg;
         vforget[nforget].waiting = 1;
-        vforget[nforget].wait_gen = vj_gen;
+        vforget[nforget].wait_gen = vfj.wait_gen;
         snprintf(vforget[nforget].name, sizeof vforget[nforget].name, "%s", vfj.name);
         snprintf(vforget[nforget].uuid, sizeof vforget[nforget].uuid, "%s", vfj.uuid);
         nforget++;
@@ -4925,6 +4954,7 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
                     break;
                 }
                 vpn_forget_add(&conns[oci].c);
+                vpn_forget_cancel(&tmp); /* review 4: renamed back to a name queued for removal */
             }
         }
         /* w29-p end */
