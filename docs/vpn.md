@@ -273,8 +273,10 @@ How each kind is built (`tools/vpn/hydra-vpn-tunnels`, state in `/run/hydra-vpn/
   the tunnel's programs then have no network (the namespace has only the /30) until
   `hydra-vpn tunnel up NAME` again.
 - **Running a program**: `hydra-vpn run --via NAME -- PROG` asks for root (pkexec in a
-  desktop session, else sudo; the polkit rule lets the active desktop user enter a defined
-  tunnel and bring tunnels up and down without a password; adding or removing a tunnel, which
+  desktop session, else sudo; the polkit rule lets the active local desktop user of group
+  `sudo` enter a defined tunnel and bring tunnels up and down without a password; any other
+  user gets an administrator's prompt at each bound start (review 2: polkit's
+  `auth_admin_keep` keeps it a few minutes); adding or removing a tunnel, which
   changes every user's bound programs, asks for an administrator's password), brings the
   tunnel up if it is defined and down, then `nsenter --net` + `unshare --mount` +
   `hydra-vpn-exec`: the tunnel's DNS (below), then `setpriv` to the caller (pkexec's/sudo's
@@ -283,7 +285,9 @@ How each kind is built (`tools/vpn/hydra-vpn-tunnels`, state in `/run/hydra-vpn/
   if they cannot enter it). Path sockets (Wayland, X11's `/tmp/.X11-unix`, the session bus,
   PipeWire) work across namespaces.
 - **The tunnel's DNS** (`/run/hydra-vpn/apps/NAME/dns/resolv.conf`): when `/etc/resolv.conf`
-  points into a folder of its own (`/run/resolvconf`), the tunnel's `dns` folder is mounted
+  points into a folder of its own (`/run/resolvconf`; systemd-resolved's
+  `/run/systemd/resolve/stub-resolv.conf`, for which the file is first copied into the `dns`
+  folder under that name too), the tunnel's `dns` folder is mounted
   over that folder in the program's mount namespace, so resolvconf replacing the system's
   file by a rename does not undo it (review 1: a bind mount of the file itself would go with
   the rename: seen in the VM); a plain `/etc/resolv.conf` file (Hydra's own layout, which
@@ -298,12 +302,17 @@ How each kind is built (`tools/vpn/hydra-vpn-tunnels`, state in `/run/hydra-vpn/
 
 Limits: a program that hands its work to an instance already running outside the tunnel
 (a KDE app's single-instance D-Bus hand-off, an app started by D-Bus activation) would run
-outside. `hydra-vpn run` therefore gives Firefox (`--no-remote --profile
-~/.mozilla/hydra-vpn/NAME`) and Chromium/Chrome/Brave (`--user-data-dir`) a profile of
+outside. `hydra-vpn run` therefore gives Firefox (`--profile ~/.mozilla/hydra-vpn/NAME`;
+review 2: no `--no-remote`, Firefox's remoting is keyed by profile, so a second start
+through the same tunnel opens a window in the tunnel's instance and a start outside goes to
+the normal one) and Chromium/Chrome/Brave (`--user-data-dir`) a profile of
 their own per tunnel, and refuses known single-instance programs (KDE's Dolphin, Kate,
-Okular, ..., Thunderbird, LibreOffice, chat apps, Steam: the list in hydra-vpn-tunnels)
-while one runs outside the tunnel (the message in the terminal and in "Run through VPN..."'s
-dialog); for other programs it prints a note when one already runs elsewhere; `.local` names are
+Okular, ..., Thunderbird, LibreOffice (its programs all run as `soffice.bin`), chat apps,
+Steam: the list in hydra-vpn-tunnels) while one runs outside the tunnel (the message in the
+terminal and in "Run through VPN..."'s dialog); for other programs it prints a note when one
+already runs elsewhere. The program is found past `env`, its options and `VAR=val` words
+(`Exec=env X=1 app` entries), and under `sudo hydra-vpn run` the checks and the browser
+profile are the invoking user's (`SUDO_UID`/`PKEXEC_UID`); `.local` names are
 still answered by Avahi (a path socket) from the LAN. The program's mount namespace is
 private: drives mounted after its start are not seen by it. Root inside a tunnel can leave it
 (as anywhere); the user's programs cannot (no `CAP_NET_ADMIN`, `ip route add` refused).
@@ -360,7 +369,14 @@ keeps hydra-nm's copies as `nm-NAME`, with `# written by hydra-nm for connection
 first line, and refuses to replace a kept file that does not carry that same line, so a
 connection a user makes cannot overwrite the administrator's configurations (their per-app
 tunnels, the boot choice) or another connection's; other imports never take an `nm-` name.
-Activating a VPN connection changes every user's path, so it needs polkit's
+Review 2: when a connection is deleted, or its kept name changes (interface name or name
+edited), hydra-nm removes its old copy with `hydra-vpn wg|openvpn forget nm-NAME UUID`
+(under hydra-vpn's lock; removed only when the first line names that UUID, never while it is
+the VPN running; the `.auth` file goes with it), so the keys do not stay on disk and a new
+connection of the same name can be activated. Two connections of one type whose names give
+the same kept name are refused at activation ("rename one"). Activating a VPN connection,
+deactivating it, and deleting the connection of the VPN running all change every user's
+path, so they need polkit's
 `org.freedesktop.NetworkManager.settings.modify.system` (not `network-control`). Hydra's
 defaults (`userland/hydra-nm/org.freedesktop.NetworkManager.policy`,
 `60-hydra-nm.rules`): `network-control` yes for local sessions; `settings.modify.system`

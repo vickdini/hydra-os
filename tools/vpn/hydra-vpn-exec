@@ -8,9 +8,9 @@
 #
 # Review 1 (10): resolvconf replaces the system's file by a rename; a bind mount on that file
 # would go with it (the program would see the system's servers again). When /etc/resolv.conf
-# points into a folder of its own (/run/resolvconf, /run/systemd/resolve), the tunnel's
-# folder (RESOLV's) is mounted over that folder instead; only a plain /etc/resolv.conf gets
-# a file bind.
+# points into a folder of its own (/run/resolvconf, /run/systemd/resolve; there also as
+# stub-resolv.conf), the tunnel's folder (RESOLV's) is mounted over that folder instead; only
+# a plain /etc/resolv.conf gets a file bind.
 set -u
 resolv=$1 uid=$2 gid=$3 t=$4 cwd=$5; shift 5
 envs=()
@@ -19,8 +19,16 @@ while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
 [ $# -gt 0 ] || { echo "hydra-vpn-exec: no program" >&2; exit 2; }
 target=$(readlink -f /etc/resolv.conf)
 tdir=${target%/*}
+# (systemd-resolved: the link names stub-resolv.conf; the tunnel's folder then gets a copy
+# under that name too, made fresh at each start, so the folder bind serves either name)
+rdir=${resolv%/*}
+if [ -n "$tdir" ] && [ "$tdir" != /etc ] && [ "$tdir" != / ] && [ -d "$tdir" ] && [ "${target##*/}" != "${resolv##*/}" ]; then
+    case ${target##*/} in
+        *resolv.conf) cp -f -- "$resolv" "$rdir/${target##*/}" 2>/dev/null && resolv=$rdir/${target##*/} ;;
+    esac
+fi
 if [ "${target##*/}" = "${resolv##*/}" ] && [ -n "$tdir" ] && [ "$tdir" != /etc ] && [ "$tdir" != / ] && [ -d "$tdir" ]; then
-    mount --bind "${resolv%/*}" "$tdir"
+    mount --bind "$rdir" "$tdir"
 else
     mount --bind "$resolv" "$target"
 fi || { echo "hydra-vpn: the tunnel's DNS could not be set; not started" >&2; exit 1; }

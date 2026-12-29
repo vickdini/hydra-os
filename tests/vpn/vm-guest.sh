@@ -547,7 +547,33 @@ except PermissionError: print('noraw')\" > $W/u.out; grep -qx 1000 $W/u.out && g
     N=3 show bash -c "pgrep -af dolphin; cat /proc/$pdl/comm"
     t "R1-7: dolphin running outside: run --via refused, saying why" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- $W/dolphin 1 < /dev/null > $W/si.out 2>&1 && grep -q 'already running outside tunnel ta' $W/si.out"
     show cat $W/si.out
+    # review 2 (4, nit): an "env X=1 PROG" command; sudo's invoker; LibreOffice's soffice.bin
+    t "R2-4: run -- env X=1 dolphin: dolphin found past env, refused" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- env -u FOO X=1 $W/dolphin 1 < /dev/null > $W/si.out 2>&1 && grep -q 'dolphin is already running outside tunnel ta' $W/si.out"
+    t "R2-nit: sudo hydra-vpn run (SUDO_UID): the invoker's dolphin counts, refused" bash -c "! SUDO_UID=1000 SUDO_GID=1000 timeout -s KILL 20 hydra-vpn run --via ta -- $W/dolphin 1 < /dev/null > $W/si.out 2>&1 && grep -q 'dolphin is already running outside tunnel ta' $W/si.out"
+    show cat $W/si.out
     kill $pdl 2>/dev/null
+    cp $W/dolphin $W/soffice.bin
+    $U1 $W/soffice.bin 60 & local pso=$!
+    sleep 1
+    t "R2-4: soffice.bin running outside: run -- libreoffice refused" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- libreoffice --writer < /dev/null > $W/si.out 2>&1 && grep -q 'libreoffice is already running outside tunnel ta' $W/si.out"
+    t "R2-4: ... and run -- lowriter too" bash -c "! timeout -s KILL 20 $U1 env HOME=/tmp PATH=/usr/local/bin:/usr/bin:/bin hydra-vpn run --via ta -- env X=1 lowriter < /dev/null > $W/si.out 2>&1 && grep -q 'lowriter is already running outside tunnel ta' $W/si.out"
+    show cat $W/si.out
+    kill $pso 2>/dev/null
+    # review 2 (1): hydra-nm's forget verb checks the header's UUID
+    local fu=0b5e2a3c-1d4e-4f60-8a9b-0c1d2e3f4a5b
+    mkdir -p /etc/openvpn/client
+    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
+    printf 'u\np\n' > /etc/openvpn/client/nm-w29f.auth; chmod 600 /etc/openvpn/client/nm-w29f.*
+    t "R2-1: forget with another UUID: refused, files kept" bash -c "! hydra-vpn openvpn forget nm-w29f 11111111-2222-4333-8444-555555555555 && [ -f /etc/openvpn/client/nm-w29f.conf ] && [ -f /etc/openvpn/client/nm-w29f.auth ]"
+    t "R2-1: forget of a file without hydra-nm's name: refused" bash -c "! hydra-vpn openvpn forget w29po $fu && [ -f /etc/openvpn/client/w29po.conf ]"
+    t "R2-1: forget with its UUID: .conf and .auth gone" bash -c "hydra-vpn openvpn forget nm-w29f $fu && [ ! -e /etc/openvpn/client/nm-w29f.conf ] && [ ! -e /etc/openvpn/client/nm-w29f.auth ]"
+    t "R2-1: forget again: nothing kept, not an error" hydra-vpn openvpn forget nm-w29f $fu
+    # (as a user: hydra-vpn asks sudo for root; a sudo that refuses stands in, so no
+    # password prompt on the console can hold the test)
+    mkdir -p $W/nosudo; printf '#!/bin/sh\nexit 1\n' > $W/nosudo/sudo; chmod 755 $W/nosudo/sudo
+    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
+    t "R2-1: forget as a user (no root): the copy stays" bash -c "! timeout -s KILL 20 $U1 env -i HOME=/tmp PATH=$W/nosudo:/usr/local/bin:/usr/bin:/bin hydra-vpn openvpn forget nm-w29f $fu < /dev/null > $W/si.out 2>&1; [ -f /etc/openvpn/client/nm-w29f.conf ]"
+    rm -f /etc/openvpn/client/nm-w29f.conf
     # ---- the all-programs kill switch blocks unbound programs, not the bound ones ----
     # (blocked as after a VPN that did not connect: no tunnel for all programs)
     printf 'client\ndev tun\nproto udp\nremote 10.0.2.2 11999\nnobind\nconnect-retry-max 1\nverb 3\n' > $W/dead.ovpn

@@ -3119,13 +3119,22 @@ static const char *vpn_tool = VPN_TOOL, *vpn_settings = VPN_SETTINGS, *vpn_run =
 static const char *const vpn_tool = VPN_TOOL, *const vpn_settings = VPN_SETTINGS, *const vpn_run = VPN_RUN;
 #endif
 
-enum { VJ_NONE, VJ_UP, VJ_DOWN };
+enum { VJ_NONE, VJ_UP, VJ_DOWN, VJ_FORGET };
+/* review 2 (29-P bug 1): hydra-nm's copies of deleted or renamed connections, removed by
+ * `hydra-vpn wg|openvpn forget nm-NAME UUID` (hydra-vpn checks the header) once hydra-vpn is
+ * free */
+#define MAX_FORGET 8
+static struct {
+    int wg;
+    char name[16], uuid[40];
+} vforget[MAX_FORGET];
+static int nforget;
 #define VJ_STEPS 3
 static struct {
     int kind, act_id, step, nsteps, input_step, cancel;
     pid_t pid;
     uid_t uid;                 /* PKEXEC_UID */
-    char args[VJ_STEPS][3][96]; /* each step's arguments ("" ends) */
+    char args[VJ_STEPS][4][96]; /* each step's arguments ("" ends) */
     char input[NMV_VAL * 2 + 8]; /* the credentials for input_step (wiped once written) */
     char dir[128], out[160];
 } vj;
@@ -3210,7 +3219,7 @@ static void vpn_tail(const char *path, char *out, size_t n, int lines) {
 /* Runs `vpn_tool args...` (args: up to 3, "" ends) as a child with a clean environment and
  * PKEXEC_UID=uid; `input` on its stdin (else /dev/null), stdout and stderr appended to
  * `out`. The pid, or -1. */
-static pid_t vpn_spawn(char args[3][96], uid_t uid, const char *input, const char *out) {
+static pid_t vpn_spawn(char args[4][96], uid_t uid, const char *input, const char *out) {
     int pfd[2] = {-1, -1};
     if (input && pipe2(pfd, O_CLOEXEC) != 0)
         return -1;
@@ -3225,8 +3234,8 @@ static pid_t vpn_spawn(char args[3][96], uid_t uid, const char *input, const cha
     char envu[40];
     snprintf(envu, sizeof envu, "PKEXEC_UID=%u", (unsigned)uid);
     char *envp[] = {"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", envu, NULL};
-    char *argv[5] = {(char *)vpn_tool, NULL, NULL, NULL, NULL};
-    for (int i = 0; i < 3 && args[i][0]; i++)
+    char *argv[6] = {(char *)vpn_tool, NULL, NULL, NULL, NULL, NULL};
+    for (int i = 0; i < 4 && args[i][0]; i++)
         argv[i + 1] = args[i];
     pid_t pid = fork();
     if (pid == 0) {
@@ -3302,7 +3311,7 @@ static int vpn_step_run(void) {
     if (pid < 0)
         return -1;
     vj.pid = pid;
-    logmsg("running %s %s %s %s (PKEXEC_UID=%u)", vpn_tool, vj.args[vj.step][0], vj.args[vj.step][1], vj.args[vj.step][2], (unsigned)vj.uid);
+    logmsg("running %s %s %s %s %s(PKEXEC_UID=%u)", vpn_tool, vj.args[vj.step][0], vj.args[vj.step][1], vj.args[vj.step][2], vj.args[vj.step][3][0] ? vj.args[vj.step][3] : "", (unsigned)vj.uid);
     return 0;
 }
 
@@ -3367,6 +3376,12 @@ static void vpn_step_done(int status) {
             vpn_set_state(a, NM_VPN_STATE_ACTIVATED, NM_AC_REASON_NONE);
             logmsg("%s: VPN %s is up (hydra-vpn: %s)", conns[acts[a].conn].c.id, nm_vpn_name(&conns[acts[a].conn].c), tail);
         }
+    } else if (vj.kind == VJ_FORGET) {
+        if (code != 0)
+            logmsg("hydra-vpn %s forget %s failed (exit %d): %s", vj.args[0][0], vj.args[0][2], code, tail);
+        else
+            logmsg("hydra-vpn: %s", tail);
+        vpn_job_clear();
     } else {
         if (code != 0)
             logmsg("hydra-vpn down failed (exit %d): %s", code, tail);
@@ -3599,6 +3614,14 @@ static int vpn_activate(int ci, uid_t uid, char *err, size_t el) {
                  name);
         return -1;
     }
+    /* (review 2: two connections of one name would share hydra-vpn's copy) */
+    for (int i = 0; i < MAX_CONN; i++) {
+        char ko[16];
+        if (i != ci && conns[i].used && conns[i].c.type == c->type && nm_vpn_kept_name(&conns[i].c, ko, sizeof ko) == 0 && !strcmp(ko, kept)) {
+            snprintf(err, el, "'%s' and the connection '%s' both name the VPN %s; rename one (connection.interface-name)", c->id, conns[i].c.id, kept);
+            return -1;
+        }
+    }
     for (int a = 0; a < MAX_ACT; a++)
         if (acts[a].used && acts[a].vpn && acts[a].conn == ci && acts[a].state <= NM_AC_STATE_ACTIVATED)
             return a;
@@ -3658,6 +3681,50 @@ static void vpn_deactivate(int a) {
 }
 
 /* Connection ci is being deleted: its VPN goes down and its activation ends now. */
+/* Queues the removal of hydra-nm's copy of connection c (as it is named now) */
+static void vpn_forget_add(const struct nmconn *c) {
+    char kept[16];
+    if (!nm_is_vpn(c->type) || nm_vpn_kept_name(c, kept, sizeof kept) != 0 || strlen(c->uuid) != 36)
+        return;
+    int wg = c->type == NMC_WIREGUARD;
+    for (int i = 0; i < nforget; i++)
+        if (vforget[i].wg == wg && !strcmp(vforget[i].name, kept) && !strcmp(vforget[i].uuid, c->uuid))
+            return;
+    if (nforget == MAX_FORGET) {
+        logmsg("too many VPN copies to remove; %s stays until hydra-vpn %s forget %s %s", kept, wg ? "wg" : "openvpn", kept, c->uuid);
+        return;
+    }
+    vforget[nforget].wg = wg;
+    snprintf(vforget[nforget].name, sizeof vforget[nforget].name, "%s", kept);
+    snprintf(vforget[nforget].uuid, sizeof vforget[nforget].uuid, "%s", c->uuid);
+    nforget++;
+}
+
+/* from vpn_poll: the next queued removal, when hydra-vpn is free */
+static void vpn_forget_next(void) {
+    if (!nforget || vj.kind != VJ_NONE || vprobe.pid > 0)
+        return;
+    memset(&vj, 0, sizeof vj);
+    vj_gen++;
+    vj.kind = VJ_FORGET;
+    vj.nsteps = 1;
+    vj.input_step = -1;
+    snprintf(vj.args[0][0], 96, "%s", vforget[0].wg ? "wg" : "openvpn");
+    snprintf(vj.args[0][1], 96, "forget");
+    snprintf(vj.args[0][2], 96, "%s", vforget[0].name);
+    snprintf(vj.args[0][3], 96, "%s", vforget[0].uuid);
+    memmove(&vforget[0], &vforget[1], sizeof vforget[0] * (size_t)(nforget - 1));
+    nforget--;
+    if (vpn_dir_new(vj.dir, sizeof vj.dir) == 0) {
+        snprintf(vj.out, sizeof vj.out, "%s/out", vj.dir);
+        if (vpn_step_run() == 0)
+            return;
+    } else
+        vj.dir[0] = 0;
+    logmsg("hydra-vpn forget could not be started: %s", strerror(errno));
+    vpn_job_clear();
+}
+
 static void vpn_conn_removed(int ci) {
     for (int a = 0; a < MAX_ACT; a++) {
         if (!acts[a].used || !acts[a].vpn || acts[a].conn != ci)
@@ -3672,6 +3739,7 @@ static void vpn_conn_removed(int ci) {
             vj.act_id = 0;
         vpn_end(a, NM_AC_REASON_CONNECTION_REMOVED, NM_VPN_STATE_DISCONNECTED);
     }
+    vpn_forget_add(&conns[ci].c); /* review 2: hydra-vpn's copy goes too */
 }
 
 static int vpn_any_conn(void) {
@@ -3688,7 +3756,7 @@ static void vpn_probe_start(void) {
         return;
     }
     snprintf(vprobe.out, sizeof vprobe.out, "%s/out", vprobe.dir);
-    char args[3][96] = {"status", "", ""};
+    char args[4][96] = {"status", "", "", ""};
     vprobe.gen = vj_gen;
     vprobe.pid = vpn_spawn(args, 0, NULL, vprobe.out);
     if (vprobe.pid < 0) {
@@ -3762,6 +3830,7 @@ static void vpn_poll(void) {
         vprobe.pid = 0;
         vpn_probe_done(r < 0 ? 127 << 8 : st);
     }
+    vpn_forget_next(); /* review 2 */
     if (!vprobe.pid && vj.kind == VJ_NONE && now_ms() >= vprobe.due && vpn_any_conn())
         vpn_probe_start();
 }
@@ -4736,6 +4805,14 @@ static void op_decided(DBusMessage *m, int ok, void *data) {
         }
         if (tmp.psk_flags)
             nm_wipe(tmp.psk, sizeof tmp.psk);
+        /* w29-p begin (review 2, 1): a VPN renamed: hydra-vpn's copy under the old name goes */
+        {
+            char ko[16], kn[16];
+            if (nm_is_vpn(tmp.type) && nm_vpn_kept_name(&conns[oci].c, ko, sizeof ko) == 0 &&
+                (nm_vpn_kept_name(&tmp, kn, sizeof kn) != 0 || strcmp(ko, kn)))
+                vpn_forget_add(&conns[oci].c);
+        }
+        /* w29-p end */
         conns[oci].c = tmp;
         nmc_wipe(&tmp);
         conns[oci].flags &= ~(uint32_t)(CF_GENERATED | CF_EXTERNAL);
@@ -5094,7 +5171,8 @@ static DBusMessage *handle_manager(DBusMessage *m, const char *member) {
         if (!o)
             return no_memory(m);
         o->act_id = acts[a].id;
-        pk_check(m, "org.freedesktop.NetworkManager.network-control", op_decided, o);
+        /* w29-p (review 2, 2): a VPN's end changes every user's path, as its start does */
+        pk_check(m, acts[a].vpn ? "org.freedesktop.NetworkManager.settings.modify.system" : "org.freedesktop.NetworkManager.network-control", op_decided, o);
         return NULL;
     }
     if (!strcmp(member, "GetPermissions")) {
@@ -5221,7 +5299,11 @@ static DBusMessage *handle_conn(DBusMessage *m, int ci, const char *member) {
         if (!o)
             return no_memory(m);
         o->conn_id = conns[ci].id;
-        pk_check(m, modify_action(conn_owned_by_caller(ci, m)), op_decided, o);
+        /* w29-p (review 2, 2): deleting a VPN that runs ends it for every user */
+        int vpn_on = 0;
+        for (int a = 0; kind == P_DELETE && a < MAX_ACT; a++)
+            vpn_on |= acts[a].used && acts[a].vpn && acts[a].conn == ci;
+        pk_check(m, vpn_on ? "org.freedesktop.NetworkManager.settings.modify.system" : modify_action(conn_owned_by_caller(ci, m)), op_decided, o);
         return NULL;
     }
     if (!strcmp(member, "Update") || !strcmp(member, "UpdateUnsaved") || !strcmp(member, "Update2")) {

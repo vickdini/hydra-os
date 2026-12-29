@@ -292,6 +292,26 @@ cmd_import() {
     echo "$name"
 }
 
+# w29-p (review 2, 1): hydra-nm's copy nm-NAME of a connection deleted or renamed in KDE's
+# settings goes (and its saved credentials), only if its header names that connection
+# (uuid $3) and it is not the VPN running now; the boot choice forgets it too.
+cmd_forget() {
+    local kind=$1 name=${2:-} uuid=${3:-} dir f
+    [[ $name == nm-* ]] && valid_name "$name" && [[ $uuid =~ ^[0-9a-fA-F-]{36}$ ]] ||
+        die "usage: hydra-vpn wg|openvpn forget nm-NAME UUID (hydra-nm's copies only)"
+    [ "$kind" = wg ] && dir=$WGDIR || dir=$OVDIR
+    f=$dir/$name.conf
+    [ -f "$f" ] || { say "$name: no copy kept"; return 0; }
+    [ "$(head -n 1 "$f")" = "# written by hydra-nm for connection $uuid" ] || die "$name is not that connection's copy: not removed"
+    if [ "$(state mode)" = "$kind" ] && { [ "$(state iface)" = "$name" ] || [ "$LAST" = "$kind $name" ]; }; then
+        die "$name is the VPN running now: not removed (hydra-vpn down first)"
+    fi
+    rm -f "$f" "$dir/$name.auth"
+    [ "$LAST" = "$kind $name" ] && { LAST=; save_settings; }
+    local t; t=$(awk -v k="$kind" -v n="$name" '$2==k && $3==n {print $1}' "$TUNNELS" 2>/dev/null | tr '\n' ' ')
+    say "forgot $name${t:+ (per-app tunnels that used it: $t)}"
+}
+
 # A NAME, or a FILE (with a "/") to import first: prints the kept name.
 kept_name() {
     local kind=$1 a=${2:-} dir
@@ -664,6 +684,8 @@ case "${1:-status} ${2:-}" in
     "wg import") shift 2; cmd_import wg "$@" >/dev/null ;;
     "openvpn import"|"ovpn import") shift 2; cmd_import openvpn "$@" >/dev/null ;;
     "openvpn credentials"|"ovpn credentials") shift 2; cmd_credentials "$@" ;;
+    "wg forget") shift 2; cmd_forget wg "$@" ;;
+    "openvpn forget"|"ovpn forget") shift 2; cmd_forget openvpn "$@" ;;
     "wg up") shift 2; cmd_wg_up "$@" ;;
     "openvpn up"|"ovpn up") shift 2; cmd_openvpn_up "$@" ;;
     "down "*)

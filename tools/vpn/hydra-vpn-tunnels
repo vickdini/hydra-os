@@ -184,7 +184,7 @@ tunnel_start_wg() {
     tsetstate "$t" "$dev" iface
     # (it starts itself again in the background; no WG_PROCESS_FOREGROUND in its environment:
     # a "0" there comes before the "1" it adds for the second start, which Go then ignores)
-    env -u WG_PROCESS_FOREGROUND LOG_LEVEL=error wireguard-go "$dev" 9>&- >"$APPDIR/$t/wg.log" 2>&1 || { say "wireguard-go did not start"; return 1; }
+    setsid env -u WG_PROCESS_FOREGROUND LOG_LEVEL=verbose wireguard-go "$dev" 9>&- >"$APPDIR/$t/wg.log" 2>&1 || { say "wireguard-go did not start"; return 1; }
     for _ in $(seq 1 30); do [ -S "/var/run/wireguard/$dev.sock" ] && break; sleep 0.1; done
     tsetstate "$t" "$(pgrep -u 0 -fx "wireguard-go $dev" | tail -1)" daemon.pid
     # (a time limit: wg waits for wireguard-go's answer)
@@ -455,27 +455,36 @@ cmd_run() {
         esac
     done
     valid_tunnel "$t" && [ $# -gt 0 ] || die "usage: hydra-vpn run --via TUNNEL [--] PROGRAM [ARGS]"
-    [ "$(id -u)" = 0 ] || single_instance "$t" "$@" || exit 1
+    # (review 2: for the user who asked, also under sudo/pkexec)
+    local u home args=("$@") pi prog
+    u=$(invoker_or_me)
+    pi=$(prog_index "$@"); prog=${args[pi]##*/}
+    if [ "$u" != 0 ]; then
+        single_instance "$t" "$u" "$prog" || exit 1
+        home=$(getent passwd "$u" | cut -d: -f6)
+    fi
     # (review 1, 7: browsers get a profile of their own per tunnel, so a window of theirs
-    # already open outside the tunnel does not take the start over)
-    local prog=${1##*/}
-    if [ "$(id -u)" != 0 ] && [ -n "${HOME:-}" ]; then
+    # already open outside the tunnel does not take the start over; review 2: remoting is
+    # by profile, so a second start through the same tunnel opens in the tunnel's window)
+    local extra=() pd=
+    if [ -n "${home:-}" ]; then
         case $prog in
             firefox|firefox-esr|firefox-bin)
-                if ! printf '%s\n' "$@" | grep -qE '^(-P|--?profile|-no-remote|--no-remote)$'; then
-                    local pd=$HOME/.mozilla/hydra-vpn/$t
-                    mkdir -p "$pd" && chmod 700 "$HOME/.mozilla/hydra-vpn" "$pd"
-                    set -- "$1" --no-remote --profile "$pd" "${@:2}"
+                if ! printf '%s\n' "${args[@]:pi+1}" | grep -qE '^(-P|--?profile|-no-remote|--no-remote)$'; then
+                    pd=$home/.mozilla/hydra-vpn/$t
+                    as_user "$u" mkdir -p "$pd" && as_user "$u" chmod 700 "$home/.mozilla/hydra-vpn" "$pd"
+                    extra=(--profile "$pd")
                     say "Firefox through tunnel $t uses a profile of its own ($pd)" >&2
                 fi ;;
             chromium|chromium-browser|google-chrome|google-chrome-stable|brave-browser)
-                if ! printf '%s\n' "$@" | grep -q '^--user-data-dir'; then
-                    local pd=$HOME/.config/hydra-vpn/$prog-$t
-                    mkdir -p "$pd" && chmod 700 "$pd"
-                    set -- "$1" "--user-data-dir=$pd" "${@:2}"
+                if ! printf '%s\n' "${args[@]:pi+1}" | grep -q '^--user-data-dir'; then
+                    pd=$home/.config/hydra-vpn/$prog-$t
+                    as_user "$u" mkdir -p "$pd" && as_user "$u" chmod 700 "$pd"
+                    extra=("--user-data-dir=$pd")
                 fi ;;
         esac
     fi
+    set -- "${args[@]:0:pi+1}" "${extra[@]}" "${args[@]:pi+1}"
     local e=(); mapfile -t e < <(env_args)
     # (review 1, 4: the program starts in the caller's folder, not root's)
     e+=(--cwd "$PWD")
@@ -493,12 +502,35 @@ cmd_run() {
 # second start to the instance already running: if that one runs outside tunnel $1, the
 # start would not go through the tunnel. Refused for them (with a message, stderr and a
 # dialog in hydra-vpn-run); a warning for other programs already running elsewhere.
-SINGLE_INSTANCE="dolphin kate kwrite okular gwenview spectacle elisa ark konversation kmail kontact korganizer akregator systemsettings plasma-discover thunderbird libreoffice soffice evolution telegram-desktop signal-desktop discord slack spotify steam code"
+SINGLE_INSTANCE="dolphin kate kwrite okular gwenview spectacle elisa ark konversation kmail kontact korganizer akregator systemsettings plasma-discover thunderbird libreoffice soffice soffice.bin lowriter localc loimpress lodraw lomath lobase evolution telegram-desktop signal-desktop discord slack spotify steam code"
+# Review 2 (4): where in an argument list the program is: past `env`, its options and
+# VAR=value words (menu entries' "Exec=env X=1 app")
+prog_index() {
+    local i=0 w envs=0 skip=0
+    for w in "$@"; do
+        if [ $skip = 1 ]; then skip=0
+        elif { [ $i = 0 ] || [ $envs = 1 ]; } && [ "${w##*/}" = env ] && [ $envs = 0 ]; then envs=1
+        elif [ $envs = 1 ] && [[ $w =~ ^(-u|--unset|-C|--chdir|-S|--split-string)$ ]]; then skip=1
+        elif [ $envs = 1 ] && [[ $w == -* || $w =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then :
+        else echo $i; return; fi
+        i=$((i + 1))
+    done
+    echo 0
+}
+# a command as user $1 (root: setpriv to them)
+as_user() {
+    local u=$1; shift
+    if [ "$(id -u)" = "$u" ]; then "$@"; else setpriv --reuid="$u" --regid="$(id -g "$u")" --init-groups -- "$@"; fi
+}
 single_instance() {
-    local t=$1 prog=${2##*/} ns p list=
+    local t=$1 uid=$2 prog=${3##*/} ns p list= names re n
     ns=$(tstate "$t" ns)
-    local re; re=$(printf '%s' "$prog" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
-    for p in $(pgrep -u "$(id -u)" -f "^([^ ]*/)?$re( |\$)" 2>/dev/null); do
+    # (LibreOffice's programs all run as soffice.bin)
+    names=$prog
+    case $prog in libreoffice|soffice|soffice.bin|lowriter|localc|loimpress|lodraw|lomath|lobase) names="$prog soffice soffice.bin" ;; esac
+    re=
+    for n in $names; do re="$re${re:+|}$(printf '%s' "$n" | sed 's/[][\\.^$*+?(){}|]/\\&/g')"; done
+    for p in $(pgrep -u "$uid" -f "^([^ ]*/)?($re)( |\$)" 2>/dev/null); do
         [ -n "$ns" ] && [ "$(readlink "/proc/$p/ns/net" 2>/dev/null)" = "$ns" ] && continue
         list="$list $p"
     done

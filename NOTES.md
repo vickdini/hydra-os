@@ -1730,3 +1730,8 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   `tunnel list` (pid_is: /proc status+cmdline, exe as root); kept-aside menu entries;
   `--cwd`; the tunnel's DNS folder `/run/hydra-vpn/apps/NAME/dns`; single-instance checks and
   per-tunnel browser profiles; Tor SocksPolicy; SPDX lines on the new files.
+- Review 2: `hydra-vpn wg|openvpn forget nm-NAME UUID` (hydra-nm queues it on Delete and on a
+  kept-name change: VJ_FORGET jobs); same kept name refused at activation; VPN deactivation and
+  deleting the running VPN need modify.system; `run` finds the program past `env` (prog_index),
+  matches soffice.bin, checks the invoker under sudo, Firefox without `--no-remote`;
+  hydra-vpn-exec handles stub-resolv.conf; wireguard-go started with `setsid`, LOG_LEVEL=verbose.

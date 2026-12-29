@@ -240,6 +240,13 @@ stop_nm
 start_nm
 OVP=$(busctl --system call $NM $SET $NM.Settings GetConnectionByUuid s "$OVU" | opath)
 WGP=$(busctl --system call $NM $SET $NM.Settings GetConnectionByUuid s "$WGU" | opath)
+# review 2 (2): a running VPN's end changes every user's path too
+AP=$(busctl --system call $NM /org/freedesktop/NetworkManager $NM ActivateConnection ooo "$OVP" / / | opath)
+check "root: ovtest active again" waitfor active ovtest
+check "nobody: DeactivateConnection of the VPN refused (modify.system)" denied /org/freedesktop/NetworkManager $NM DeactivateConnection o "$AP"
+check "nobody: Delete of the running VPN refused" denied "$OVP" $NM.Settings.Connection Delete
+check "still active" active ovtest
+nm connection down ovtest >/dev/null 2>&1
 check "nobody: AddConnection refused" denied $SET $NM.Settings AddConnection 'a{sa{sv}}' 2 connection 3 id s x type s wireguard interface-name s wgx wireguard 1 private-key s "$(key)"
 check "a vpn service other than openvpn refused" bash -c "busctl --system call $NM $SET $NM.Settings AddConnection 'a{sa{sv}}' 2 connection 2 id s pptp type s vpn vpn 1 service-type s org.freedesktop.NetworkManager.pptp 2>&1 | grep -qi openvpn"
 check "a vpn.data line break refused" bash -c "! busctl --system call $NM $SET $NM.Settings AddConnection 'a{sa{sv}}' 2 connection 2 id s inj type s vpn vpn 2 service-type s org.freedesktop.NetworkManager.openvpn data 'a{ss}' 2 remote 'h.example.org' cipher \"\$(printf 'AES\nscript-security 2')\""
@@ -251,11 +258,29 @@ start_nm
 check "restart: wgtest shown as active (hydra-vpn status)" waitfor active wgtest
 check "log: shown as active" grep -q 'wgtest: hydra-vpn runs nm-wgtest (wg): shown as active' vlog
 
-# --- deleting: the keyfile goes
+# --- deleting: the keyfile goes, and hydra-vpn's copy (review 2, 1)
+: >"$S/calls"
 check "nmcli connection delete wgtest" nm connection delete wgtest
 check "the wireguard keyfile removed" bash -c "[ ! -e '$KF' ]"
+check "hydra-vpn wg forget nm-wgtest UUID (after its down)" waitfor bash -c "grep -n 'args=down' '$S/calls' | head -1 | cut -d: -f1 | { read d; f=\$(grep -nx 'uid=0 args=wg forget nm-wgtest $WGU' '$S/calls' | cut -d: -f1); [ -n \"\$f\" ] && [ \"\$f\" -gt \"\${d:-0}\" ]; }"
 check "nmcli connection delete ovtest" nm connection delete ovtest
 check "the openvpn keyfile removed" bash -c "[ ! -e '$KO' ]"
+check "hydra-vpn openvpn forget nm-ovtest UUID" waitfor grep -qx "uid=0 args=openvpn forget nm-ovtest $OVU" "$S/calls"
+# the same name again, a new connection: it activates (its own header)
+printf '[Interface]\nPrivateKey = %s\nAddress = 10.66.0.2/24\n\n[Peer]\nPublicKey = %s\nAllowedIPs = 0.0.0.0/0\nEndpoint = vpn.example.org:51820\n' "$(key)" "$(key)" >wgtest.conf
+check "import wgtest again (a new connection of the same name)" nm connection import type wireguard file wgtest.conf
+rm -f wgtest.conf
+WGU2=$(nm -g connection.uuid connection show wgtest)
+: >"$S/calls"
+check "the new wgtest activates" nm connection up wgtest
+check "  hydra-vpn wg up nm-wgtest, the header of the new uuid" bash -c "grep -qx 'uid=0 args=wg up nm-wgtest' '$S/calls' && [ \"\$(head -n 1 '$S/got-nm-wgtest.conf')\" = '# written by hydra-nm for connection $WGU2' ] && [ '$WGU2' != '$WGU' ]"
+# a rename: the copy under the old name goes
+: >"$S/calls"
+nm connection down wgtest >/dev/null 2>&1
+check "rename wgtest's interface to wgren" nm connection modify wgtest connection.interface-name wgren
+check "hydra-vpn wg forget nm-wgtest (the old name) after the rename" waitfor grep -qx "uid=0 args=wg forget nm-wgtest $WGU2" "$S/calls"
+check "nmcli connection delete (renamed)" nm connection delete wgtest
+check "hydra-vpn wg forget nm-wgren" waitfor grep -qx "uid=0 args=wg forget nm-wgren $WGU2" "$S/calls"
 check "hydra-nm still running (end)" kill -0 $NMPID
 stop_nm
 echo "vpn: $pass passed, $fail failed"
