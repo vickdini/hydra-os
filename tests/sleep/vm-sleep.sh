@@ -151,7 +151,7 @@ wake_after_sleep() { # $1 ms when the suspend was asked
 
 shell_boot() { # $1 name, $2 more hydra_run arguments
     start_vm $1 "$2"
-    wait_log '\[\*\] Hydra shell \(|Logged in as' 300 0 || { W "$1: no shell"; return 1; }
+    wait_log '\[\*\] Hydra shell \(|Logged in as' 300 0 || { W "$1: no shell"; cp $D/harness-$1.txt $OUT/ 2>/dev/null; return 1; }
     wait_log 'Logged in as' 90 0
     sleep 5
 }
@@ -430,13 +430,14 @@ for mode in "$@"; do
     w29net)
         # A second network card next to the e1000, as the NUC's Wi-Fi (up, DHCP, no lease):
         # QEMU's usb-net on a hub port with nothing behind it (usb0: up after each wake, DHCP,
-        # never a lease); a USB hub with a keyboard and a mouse behind it (lsusb, item 3)
-        EXTRA="$EXTRA -device usb-hub,bus=xhci.0,port=5 -device usb-kbd,bus=xhci.0,port=5.1 -device usb-mouse,bus=xhci.0,port=5.2 -netdev hubport,id=deadnet,hubid=7 -device usb-net,bus=xhci.0,port=6,netdev=deadnet"
+        # never a lease), behind a USB hub on the last free root port with a keyboard and a mouse
+        # (lsusb, item 3; qemu-xhci has 4 USB 2 root ports, the harness uses 3)
+        EXTRA="$EXTRA -device usb-hub,bus=xhci.0,port=4 -device usb-kbd,bus=xhci.0,port=4.1 -device usb-mouse,bus=xhci.0,port=4.2 -netdev hubport,id=deadnet,hubid=7 -device usb-net,bus=xhci.0,port=4.3,netdev=deadnet"
         shell_boot w29net "--nic ${NIC:-e1000}" || continue
         sleep 20
         m=$(size)
         step "linux chroot /ubuntu /usr/bin/bash -c 'echo LSUSB-BEGIN; lsusb; ls /dev/bus/usb/*/ | tr \"\\n\" \" \"; echo; ip -o link | cut -d: -f2 | tr \"\\n\" \" \"; echo; echo LSUSB-END'" >/dev/null
-        wait_log 'LSUSB-END' 30 $m
+        wait_log '^LSUSB-END' 30 $m
         since $m | sed -n '/^LSUSB-BEGIN/,/^LSUSB-END/p' | grep -av 'LSUSB' | sed 's/^/W26P   /' | tee -a $SUMMARY
         n=$(since $m | sed -n '/^LSUSB-BEGIN/,/^LSUSB-END/p' | grep -ac '^Bus ')
         since $m | grep -aq 'ID 0627:0001\|QEMU USB Keyboard\|QEMU USB Mouse' && W "w29net lsusb: $n devices, the HID devices behind the hub listed" || W "w29net lsusb: $n devices, FAIL (no HID device listed)"
