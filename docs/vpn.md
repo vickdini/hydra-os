@@ -457,13 +457,32 @@ hydra-vpn) and `nmcore_test.c`.
   failure: check.torproject.org's TLS through the real Tor network cut off, "unexpected
   eof"; other runs pass), nsrestart 2+7. hydra-nm `run.sh`: vpn 80/80 (activation needs
   settings.modify.system; `nm-` names and the header; 13-character names refused), nmcore 679.
+  Review 2 (2026-12-29, same VM): apps 105/105 guest + 32/32 capture checks (one other run
+  104/105: the first connection through tb just after `run --via` brought it back up timed
+  out after a good handshake; tb worked in the checks after it). Apps adds `run -- env -u FOO X=1 dolphin` and
+  `SUDO_UID=1000 hydra-vpn run` refused while dolphin runs outside, a running `soffice.bin`
+  refusing `run -- libreoffice` and `run -- env X=1 lowriter`, `openvpn forget` (another
+  UUID refused, a non-`nm-` name refused, the right UUID removes `.conf` and `.auth`, a
+  second forget is no error); switch 31/31; hydra-nm `run.sh` vpn 93/93 (forget on delete
+  and rename, the same name re-created and activated, a VPN's DeactivateConnection and the
+  running VPN's Delete refused to nobody). (As a user `forget` goes through sudo like every
+  root verb; not run in the VM: sudo's password prompt on Hydra's console outlived
+  `timeout -s KILL`.)
   **Open (VM-proven, cause not found)**: `tests/vpn/vm-vpn.sh wgns` (namespaces ending,
-  Tor tunnels up and down next to WireGuard tunnel ta) passes 15 of 18: after a per-app Tor
+  Tor tunnels up and down next to WireGuard tunnel ta): after a per-app Tor
   tunnel whose Tor was killed is taken down and brought up again with `hydra-vpn tunnel up`
-  (Tor's cached consensus: bootstrapped within a second), ta's wireguard-go is gone and its
+  (Tor's cached consensus: bootstrapped within a second), ta's wireguard-go can be gone and its
   hv-ta with it; the same steps done by hand (new namespace, veth, nsredir, the policy with
-  Tor's mark, the namespace ended) leave ta working. Fails closed: ta shows as broken, its
-  programs have no network, the next `run --via ta` brings it up again.
+  Tor's mark, the namespace ended) leave ta working. Review 2: wireguard-go now starts with
+  `setsid` (no signal through the caller's group or session) and `LOG_LEVEL=verbose`
+  (`/run/hydra-vpn/apps/NAME/wg.log`). Runs since: 1 of 5 wgns runs failed (15/18, the
+  first, untraced); its wg.log ends with an orderly "Device closed", "Shutting down"
+  (wireguard-go ended itself: a SIGTERM/SIGINT, its UAPI listener failing or its TUN
+  device's read failing; not a SIGKILL); the 4 later runs (3 with `tunnel up tq` traced
+  with times and a watcher on the daemon) and the review-2 apps runs kept ta alive. Fails
+  closed: ta shows as broken, its programs have no network, the next `run --via ta` brings
+  it up again. The wgns phase now prints the trace lines before the moment the daemon ends
+  and the wg.log lines before "Device closing", for the next run that catches it.
 
 ## NUC test (over SSH)
 
@@ -478,13 +497,21 @@ ssh NUC hydra-vpn run --via t1 -- curl -s https://check.torproject.org/api/ip   
 ssh NUC curl -s https://check.torproject.org/api/ip                              # "IsTor":false
 ssh NUC hydra-vpn status                           # "tunnel t1: tor any - up", its programs
 ssh NUC sudo hydra-vpn tunnel remove t1            # no hydra-vpn-hold-t1 process left
+# review 2: a KDE/nmcli VPN connection deleted leaves no copy behind
+ssh NUC 'sudo nmcli connection import type wireguard file ~/w.conf'   # the user's own file, on the NUC
+ssh NUC 'sudo nmcli connection delete w; ls /etc/wireguard/nm-w.conf' # "No such file"; hydra-nm log:
+                                                   # "running ... wg forget nm-w <uuid>", then "forgot nm-w"
+ssh NUC grep -c 'Shutting down' /run/hydra-vpn/apps/*/wg.log   # 0 while WireGuard tunnels are up
 ```
 
 At the screen (a person needed): "Run through VPN..." in the menu (and Dolphin's context
 menu) shows the tunnel chooser and starts the program; Network Privacy → Per-app tunnels
 lists tunnels and bound programs; `hydra-vpn apps add firefox.desktop t1 --user` makes the
 menu's Firefox open through t1 (check.torproject.org says "Congratulations" there while a
-Firefox started as `firefox --new-instance -P other` outside says not); KDE System Settings →
+Firefox started as `firefox --new-instance -P other` outside says not); review 2: with that
+tunnel Firefox open, a second "Run through VPN..." Firefox start opens a new window of the
+tunnel's instance (check.torproject.org: "Congratulations"), and the normal Firefox started
+from the menu after it opens outside the tunnel (not a window of the tunnel's one); KDE System Settings →
 Connections → "+" shows WireGuard and OpenVPN, importing the user's own provider file there
 starts it (`hydra-vpn status` shows it). Provider files and keys stay on the NUC, never in the
 repository.

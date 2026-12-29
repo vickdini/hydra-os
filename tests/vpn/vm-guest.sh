@@ -568,12 +568,8 @@ except PermissionError: print('noraw')\" > $W/u.out; grep -qx 1000 $W/u.out && g
     t "R2-1: forget of a file without hydra-nm's name: refused" bash -c "! hydra-vpn openvpn forget w29po $fu && [ -f /etc/openvpn/client/w29po.conf ]"
     t "R2-1: forget with its UUID: .conf and .auth gone" bash -c "hydra-vpn openvpn forget nm-w29f $fu && [ ! -e /etc/openvpn/client/nm-w29f.conf ] && [ ! -e /etc/openvpn/client/nm-w29f.auth ]"
     t "R2-1: forget again: nothing kept, not an error" hydra-vpn openvpn forget nm-w29f $fu
-    # (as a user: hydra-vpn asks sudo for root; a sudo that refuses stands in, so no
-    # password prompt on the console can hold the test)
-    mkdir -p $W/nosudo; printf '#!/bin/sh\nexit 1\n' > $W/nosudo/sudo; chmod 755 $W/nosudo/sudo
-    { echo "# written by hydra-nm for connection $fu"; cat $W/client.ovpn; } > /etc/openvpn/client/nm-w29f.conf
-    t "R2-1: forget as a user (no root): the copy stays" bash -c "! timeout -s KILL 20 $U1 env -i HOME=/tmp PATH=$W/nosudo:/usr/local/bin:/usr/bin:/bin hydra-vpn openvpn forget nm-w29f $fu < /dev/null > $W/si.out 2>&1; [ -f /etc/openvpn/client/nm-w29f.conf ]"
-    rm -f /etc/openvpn/client/nm-w29f.conf
+    # (as a user, forget goes through sudo like every root verb: not tried here, sudo's
+    # password prompt on the console is not killed by timeout on Hydra)
     # ---- the all-programs kill switch blocks unbound programs, not the bound ones ----
     # (blocked as after a VPN that did not connect: no tunnel for all programs)
     printf 'client\ndev tun\nproto udp\nremote 10.0.2.2 11999\nnobind\nconnect-retry-max 1\nverb 3\n' > $W/dead.ovpn
@@ -744,7 +740,19 @@ phase_wgns() {
         hydra-vpnctl off >/dev/null 2>&1
         kill $hq; sleep 3; ip link del hvt-tq 2>/dev/null
         t "step: that namespace ended: ta works" wgok
-        timeout 300 hydra-vpn tunnel up tq > $W/tqu.out 2>&1
+        # (review 2: traced with times, and the moment ta's wireguard-go ends)
+        local wp; wp=$(pgrep -fx 'wireguard-go hv-ta' | head -1)
+        ( while kill -0 $wp 2>/dev/null; do sleep 0.02; done; echo "$EPOCHREALTIME" > $W/wgdeath ) &
+        local mon=$!
+        # (bash takes no PS4/SHELLOPTS from the environment as root: sourced, traced)
+        timeout 300 bash -c 'PS4="+ \$EPOCHREALTIME \${BASH_SOURCE##*/}:\$LINENO "; set -x; . /usr/local/bin/hydra-vpn "$@"' /usr/local/bin/hydra-vpn tunnel up tq > $W/tqu.out 2> $W/tqu.x
+        sleep 1; kill $mon 2>/dev/null
+        local wd; wd=$(cat $W/wgdeath 2>/dev/null)
+        N=3 show bash -c "echo wireguard-go $wp ended at: ${wd:-not}; wc -l < $W/tqu.x"
+        [ -n "$wd" ] && N=40 show awk -v d="$wd" '$1=="+" || $1 ~ /^\++$/ { if ($2+0 <= d+0) l[n++ % 40]=$0 } END { for (i = n; i < n + 40; i++) if ((i % 40) in l) print l[i % 40] }' $W/tqu.x
+        [ -n "$wd" ] && N=12 show awk -v d="$wd" '$1 ~ /^\++$/ && $2+0 > d+0 { print; if (++k == 12) exit }' $W/tqu.x
+        N=16 show bash -c "grep -v -E 'Routine:|Sending|Received|keepalive|handshake' /run/hydra-vpn/apps/ta/wg.log | tail -16"
+        [ -n "$wd" ] && N=14 show grep -B12 -m1 'Device closing' /run/hydra-vpn/apps/ta/wg.log
         dgn
         N=30 show cat $W/tqd.out $W/tqu.out
         t "tq up again: ta works" wgok
