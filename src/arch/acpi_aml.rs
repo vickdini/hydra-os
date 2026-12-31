@@ -412,10 +412,11 @@ fn load() -> Option<()> {
 /// The power button to watch.
 enum Watch {
     None,
-    /// PM1 status port.
-    Fixed(u16),
-    /// A control-method button on a GPE: its status port and bit, the GPE number.
-    Gpe(u16, u8, u8),
+    /// PM1 status port, PM1 enable port.
+    Fixed(u16, u16),
+    /// A control-method button on a GPE: its status port and bit, the GPE number, its
+    /// enable port.
+    Gpe(u16, u8, u8, u16),
 }
 
 fn button_watch() -> Watch {
@@ -423,9 +424,9 @@ fn button_watch() -> Watch {
     let Some((_, fadt)) = tables.iter().find(|(s, _)| s == b"FACP") else { return Watch::None };
     let Some((_, _, regs, _)) = super::power::sleep_acpi() else { return Watch::None };
     if policy::fixed_power_button(fadt) {
-        if let Some((sts, _)) = super::acpi_s5::pm1_status_enable(regs.pm1a_evt, regs.pm1_evt_len) {
+        if let Some((sts, en)) = super::acpi_s5::pm1_status_enable(regs.pm1a_evt, regs.pm1_evt_len) {
             crate::kprintln!("[aml] power button: fixed feature (PM1 status {:#x}), looked at every 200 ms", sts);
-            return Watch::Fixed(sts);
+            return Watch::Fixed(sts, en);
         }
     }
     let mut g = AML.lock();
@@ -439,7 +440,7 @@ fn button_watch() -> Watch {
         if let Some(n) = gpe {
             if let Some((port, bit)) = policy::gpe_status_bit(regs.gpe0, regs.gpe0_len, n as u8) {
                 crate::kprintln!("[aml] power button: {} on GPE {:#x} (status {:#x} bit {:#x}), looked at every 200 ms", st.aml.ns.path(d), n, port, bit);
-                return Watch::Gpe(port, bit, n as u8);
+                return Watch::Gpe(port, bit, n as u8, policy::gpe_enable_port(port, regs.gpe0_len));
             }
         }
     }
@@ -518,8 +519,27 @@ fn acpi_task() {
     // SAFETY: the status bit of the watched button; write-1-to-clear
     unsafe {
         match watch {
-            Watch::Fixed(sts) => Port::<u16>::new(sts).write(super::acpi_s5::PM1_PWRBTN),
-            Watch::Gpe(port, bit, _) => Port::<u8>::new(port).write(bit),
+            Watch::Fixed(sts, _) => Port::<u16>::new(sts).write(super::acpi_s5::PM1_PWRBTN),
+            Watch::Gpe(port, bit, _, _) => Port::<u8>::new(port).write(bit),
+            Watch::None => {}
+        }
+    }
+    // The button's event enabled (PWRBTN_EN, or the GPE's enable bit): some chipsets, and
+    // QEMU, latch the status only when it is. The SCI's interrupt line stays masked (no
+    // AML answers it), so this raises no interrupt: the status is polled.
+    // SAFETY: the FADT's PM1a enable register / the GPE0 enable byte of this GPE
+    unsafe {
+        match watch {
+            Watch::Fixed(_, en) => {
+                let mut p = Port::<u16>::new(en);
+                let e = p.read();
+                p.write(e | super::acpi_s5::PM1_PWRBTN);
+            }
+            Watch::Gpe(_, bit, _, en) => {
+                let mut p = Port::<u8>::new(en);
+                let e = p.read();
+                p.write(e | bit);
+            }
             Watch::None => {}
         }
     }
@@ -531,7 +551,7 @@ fn acpi_task() {
             continue;
         }
         match watch {
-            Watch::Fixed(sts) => {
+            Watch::Fixed(sts, _) => {
                 // SAFETY: the FADT's PM1a status register; PWRBTN_STS is write-1-to-clear
                 let s = unsafe { Port::<u16>::new(sts).read() };
                 if s & super::acpi_s5::PM1_PWRBTN != 0 {
@@ -541,7 +561,7 @@ fn acpi_task() {
                     }
                 }
             }
-            Watch::Gpe(port, bit, n) => {
+            Watch::Gpe(port, bit, n, _) => {
                 // SAFETY: the FADT's GPE0 status byte of this GPE; write-1-to-clear
                 let s = unsafe { Port::<u8>::new(port).read() };
                 if s & bit != 0 {

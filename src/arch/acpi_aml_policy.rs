@@ -441,6 +441,12 @@ pub fn gpe_status_bit(gpe0: u16, len: u8, n: u8) -> Option<(u16, u8)> {
     Some((gpe0 + n as u16 / 8, 1 << (n % 8)))
 }
 
+/// The enable port of a GPE whose status port is `status` (GPE0's enable half follows its
+/// status half: GPE0_BLK + GPE0_BLK_LEN / 2).
+pub fn gpe_enable_port(status: u16, gpe0_len: u8) -> u16 {
+    status.wrapping_add(gpe0_len as u16 / 2)
+}
+
 /// The power button watch: a press is passed on unless a suspend is running or ended
 /// less than [`QUIET_MS`] ago (the press that woke the machine), and at most once per
 /// [`REPEAT_MS`] (a held button sets the status again).

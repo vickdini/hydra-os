@@ -1530,6 +1530,7 @@ mod policy {
         assert_eq!(gpe_status_bit(0x1820, 16, 0x1D), Some((0x1823, 0x20)));
         assert_eq!(gpe_status_bit(0x1820, 16, 64), None);
         assert_eq!(gpe_status_bit(0, 16, 1), None);
+        assert_eq!(gpe_enable_port(0x1823, 16), 0x182B);
     }
 
     #[test]

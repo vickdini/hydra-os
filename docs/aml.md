@@ -244,7 +244,7 @@ refusals are logged:
 | at boot | `_REG(space, 1)` for SystemMemory, SystemIO, PCI_Config, then EmbeddedControl; `\_SB._INI`; each device's `_INI` when its `_STA` says present (children of a device neither present nor functioning are skipped) | `aml.ini` (and `aml.pts`) |
 | before S3 (sleep path, before SLP_TYP) | `\_TTS(3)`, `\_PTS(3)`, `\_SST(3)` | `aml.pts`, **default off** until the NUC test |
 | after the wake (after the PCI restore) | `\_SST(2)`, `\_WAK(3)`, `\_SST(1)`, `\_TTS(0)` (only after a `_PTS`) | `aml.pts` |
-| the power button | fixed-feature PM1 PWRBTN_STS, or PNP0C0C's `_PRW` GPE (its `_Lxx`/`_Exx`, then the `Notify(…, 0x80)`); the status bit is cleared once before the first poll, and a firmware still in legacy mode (SCI_EN clear in PM1a_CNT) is not polled (`[aml] the firmware is in legacy mode (SCI_EN clear in PM1a control …): power button not watched`) | default on (`aml.button=off`) |
+| the power button | fixed-feature PM1 PWRBTN_STS, or PNP0C0C's `_PRW` GPE (its `_Lxx`/`_Exx`, then the `Notify(…, 0x80)`); the status bit is cleared once before the first poll and the event enabled (PWRBTN_EN or the GPE's enable bit: QEMU, and some chipsets, latch the status only then; the SCI's line stays masked, so no interrupt comes of it), and a firmware still in legacy mode (SCI_EN clear in PM1a_CNT) is not polled (`[aml] the firmware is in legacy mode (SCI_EN clear in PM1a control …): power button not watched`) | default on (`aml.button=off`) |
 
 Sleep: in the acpi task `Sleep` is `task::sleep_ms`; only on the sleep path (other
 processors stopped) does it spin. After the wake no `kprintln` runs before the display is
