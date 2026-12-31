@@ -1034,10 +1034,14 @@ fn hup_orphaned_stopped_groups(procs: &mut BTreeMap<u64, alloc::boxed::Box<Proce
             for t in p.threads.values_mut() {
                 t.pending &= !STOP_MASK;
             }
+            // (from the kernel, as Linux's SEND_SIG_PRIV: si_code SI_KERNEL, no sender; one
+            // already pending keeps its own sender, as Linux keeps the first)
+            for sig in [SIGHUP, SIGCONT] {
+                if p.pending & bit(sig) == 0 {
+                    p.senders[sig as usize] = SigSender { code: 0x80, ..SigSender::default() };
+                }
+            }
             p.pending |= bit(SIGHUP) | bit(SIGCONT);
-            // (from the kernel, as Linux's SEND_SIG_PRIV: si_code SI_KERNEL, no sender)
-            p.senders[SIGHUP as usize] = SigSender { code: 0x80, ..SigSender::default() };
-            p.senders[SIGCONT as usize] = SigSender { code: 0x80, ..SigSender::default() };
             if p.stopped {
                 p.stopped = false;
                 p.continued = true;

@@ -1884,7 +1884,8 @@ terminal reads, SIGTERM of threaded programs, host-t26 flake). Shared files touc
   never waits for the BKL. Device IRQs, MSIs and #DB are handled; other local APIC vectors
   are acknowledged and dropped (spurious: nothing); a fault (#PF, #GP, #UD...) prints
   `[lockorder] FATAL: kernel fault V (error E) on cpu N under the scheduler lock: rip cr2
-  rsp; cpu stopped` and stops that CPU (before, it deadlocked silently). Each such trap is
+  rsp; cpu stopped` (serial, boot log, and on screen: the console is shown and only
+  tried; the log is marked F_PANIC) and stops that CPU (before, it deadlocked silently). Each such trap is
   reported as `[lockorder] ...` with a short stack on the serial port, boot log and kernel
   log (`dmesg`); the first 16 are printed, `LOCKORDER_SEEN` counts all. 29-A's hang had the
   ABBA shape this prevents, but which trap it took is not known: a repeat now leaves a line.

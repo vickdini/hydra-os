@@ -1537,6 +1537,8 @@ fn sched_held_trap(ctx: &mut ExceptionContext) -> bool {
             crate::arch::smp::lapic_eoi();
             true
         }
+        // Every other vector below 32 is a fault in this code: fatal (a kernel int3, #BP,
+        // too: the kernel sets none)
         _ => {
             // (always printed: the reports above stop after LOCKORDER_SHOWN)
             let mut b = crate::console::FixedBuf::new();
@@ -1553,6 +1555,15 @@ fn sched_held_trap(ctx: &mut ExceptionContext) -> bool {
                 ),
             );
             crate::console::serial_write(b.as_str());
+            // Then the registers and the stack's code addresses (serial only), and the same
+            // line on screen (the NUC has no serial port): nothing below waits for a lock
+            // this CPU may hold (the screen and the log header are only tried)
+            kernel_fault_stack(ctx);
+            crate::video::splash::panic_reveal();
+            let _ = crate::video::console::try_write_str("\n");
+            let _ = crate::video::console::try_write_str(b.as_str());
+            let _ = crate::video::console::try_write_str("[!] Take a photo of this screen, then switch the computer off (hold the power button).\n");
+            crate::arch::bootlog::mark_panic();
             x86_64::instructions::interrupts::disable();
             loop {
                 x86_64::instructions::hlt();

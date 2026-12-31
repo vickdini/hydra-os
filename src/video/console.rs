@@ -578,6 +578,22 @@ pub fn write_str(s: &str) {
     }
 }
 
+/// w30-k: [`write_str`] for a fatal report from code that may hold any lock: the console's
+/// lock is only tried for a while (as [`panic_reclaim`] does); `false`: not written.
+pub fn try_write_str(s: &str) -> bool {
+    for _ in 0..1_000_000 {
+        if let Some(mut guard) = VIDEO_CONSOLE.try_lock() {
+            if let Some(ref mut console) = *guard {
+                console.write_str(s);
+                return true;
+            }
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// Sets the current foreground and background colors for the autonomous video console.
 ///
 /// # Arguments
