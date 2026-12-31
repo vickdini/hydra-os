@@ -109,12 +109,23 @@ static BKL_SERVING: AtomicU32 = AtomicU32::new(0);
 static BKL_OWNER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Takes the kernel lock for the calling CPU (nothing if it holds it).
+///
+/// Lock order (w30-k): the kernel lock before the scheduler lock
+/// (`task::scheduler::SchedLock`); a wait here under the scheduler lock is reported
+/// (`[lockorder]`), as it can deadlock with a holder that wants the scheduler lock.
 pub fn bkl_enter() {
     // With interrupts off: an interrupt in between would take a ticket of its own
     x86_64::instructions::interrupts::without_interrupts(|| {
         let me = super::percpu::cpu();
         if BKL_OWNER.load(Ordering::Acquire) == me {
             return;
+        }
+        // w30-k: the debug lock-order check (one load of the scheduler lock's owner)
+        if crate::task::SCHEDULER.held_here() {
+            let rsp: u64;
+            // SAFETY: reads the stack pointer
+            unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
+            crate::arch::idt::lockorder_report("bkl_enter under the scheduler lock", 0, bkl_enter as *const () as u64, rsp);
         }
         let ticket = BKL_NEXT.fetch_add(1, Ordering::Relaxed);
         while BKL_SERVING.load(Ordering::Acquire) != ticket {

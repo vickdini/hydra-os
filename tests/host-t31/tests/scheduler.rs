@@ -1112,6 +1112,29 @@ fn kernel_code_waits_while_another_task_holds_a_service_window() {
     let _ = a;
 }
 
+/// w30-k: two kernel-mode tasks, each holding another service's window, both ready: each
+/// runs (before, each was held back by the other's window and every CPU stayed idle for
+/// good: the reusestorm hang, vfs-server's worker with zfs-server's window and net-sysfs
+/// with net-server's).
+#[test]
+fn two_window_holders_do_not_hold_each_other_back() {
+    let _w = booted();
+    let a = spawn("vfs-worker", TaskPriority::Normal);
+    let b = spawn("net-sysfs", TaskPriority::Normal);
+    fake::WINDOW_HELD.store(true, Ordering::SeqCst);
+    fake::WINDOW_HOLDERS.lock().unwrap().push((0x20, a));
+    fake::WINDOW_HOLDERS.lock().unwrap().push((0x28, b));
+    let first = yield_on(0);
+    assert!(first == a || first == b, "a holder runs, not the idle task: {first}");
+    let second = yield_on(0);
+    assert!((second == a || second == b) && second != first, "then the other: {second}");
+    // A task holding none still waits
+    let c = spawn("other", TaskPriority::Normal);
+    for _ in 0..4 {
+        assert_ne!(yield_on(0), c, "a kernel-mode task without a window waits for the holders");
+    }
+}
+
 #[test]
 fn wait_out_handoff_returns_at_once_without_a_call_and_waits_one_out() {
     let _w = booted();

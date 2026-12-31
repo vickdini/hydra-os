@@ -208,22 +208,76 @@ pub static SCHEDULER: SchedLock<Scheduler> = SchedLock::new(Scheduler::new());
 /// would never take the flush interrupt. Before, a thread making an identity call
 /// (getpid, without the kernel lock, interrupts off) while another thread of its process
 /// forked froze the system.
-pub struct SchedLock<T>(Mutex<T>);
+///
+/// # Lock order (w30-k)
+///
+/// The kernel lock (BKL, [`crate::arch::smp::bkl_enter`]) comes first, then this lock: code
+/// holding the BKL may take SCHEDULER (every system call's `reap_retired` does), and code
+/// holding SCHEDULER must never wait for the BKL. Paths that run without the BKL (the
+/// lock-free forwarding path's direct switch, identity calls, tick accounting) may hold
+/// SCHEDULER, so neither they nor anything that interrupts them (a trap taken while it is
+/// held) may then take the BKL: that is the ABBA deadlock group 29-A saw once (CPU 1 in
+/// `reap_retired` holding the BKL and spinning here, CPU 0 in a trap from
+/// `Scheduler::direct_call` holding this lock and spinning for the BKL).
+///
+/// The lock records the CPU holding it ([`Self::held_here`]): the trap handler uses that to
+/// not wait for the BKL under it, and `bkl_enter` reports a wait under it
+/// (`[lockorder]` on the serial port).
+pub struct SchedLock<T> {
+    inner: Mutex<T>,
+    /// The CPU holding the lock (`usize::MAX`: none).
+    owner: core::sync::atomic::AtomicUsize,
+}
+
+/// A held [`SchedLock`]: the lock and its owner mark go together.
+pub struct SchedGuard<'a, T> {
+    guard: spin::MutexGuard<'a, T>,
+    owner: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T> core::ops::Deref for SchedGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for SchedGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for SchedGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // (before the lock itself is released, as the field drops after this)
+        self.owner.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl<T> SchedLock<T> {
     /// A lock holding `v`.
     pub const fn new(v: T) -> Self {
-        Self(Mutex::new(v))
+        Self { inner: Mutex::new(v), owner: core::sync::atomic::AtomicUsize::new(usize::MAX) }
+    }
+
+    #[inline]
+    fn mark<'a>(&'a self, guard: spin::MutexGuard<'a, T>) -> SchedGuard<'a, T> {
+        self.owner.store(crate::arch::percpu::cpu(), core::sync::atomic::Ordering::Relaxed);
+        SchedGuard { guard, owner: &self.owner }
     }
 
     /// Takes the lock, serving TLB flush requests while waiting.
     #[inline]
-    pub fn lock(&self) -> spin::MutexGuard<'_, T> {
+    pub fn lock(&self) -> SchedGuard<'_, T> {
         loop {
-            if let Some(g) = self.0.try_lock() {
-                return g;
+            if let Some(g) = self.inner.try_lock() {
+                return self.mark(g);
             }
-            while self.0.is_locked() {
+            while self.inner.is_locked() {
                 crate::arch::smp::serve_tlb();
                 core::hint::spin_loop();
             }
@@ -232,13 +286,20 @@ impl<T> SchedLock<T> {
 
     /// Takes the lock if it is free.
     #[inline]
-    pub fn try_lock(&self) -> Option<spin::MutexGuard<'_, T>> {
-        self.0.try_lock()
+    pub fn try_lock(&self) -> Option<SchedGuard<'_, T>> {
+        self.inner.try_lock().map(|g| self.mark(g))
     }
 
     /// Whether some CPU holds the lock.
     pub fn is_locked(&self) -> bool {
-        self.0.is_locked()
+        self.inner.is_locked()
+    }
+
+    /// Whether the calling CPU holds the lock (w30-k: see the lock order above). Only the
+    /// holder writes the mark, so the answer is exact for the calling CPU.
+    #[inline]
+    pub fn held_here(&self) -> bool {
+        self.inner.is_locked() && self.owner.load(core::sync::atomic::Ordering::Relaxed) == crate::arch::percpu::cpu()
     }
 }
 
@@ -2594,6 +2655,12 @@ impl Scheduler {
     /// Whether task `idx` may run on CPU `me` now: ready, not another CPU's idle task, and
     /// its address space not loaded on another CPU (one CPU per address space).
     fn can_run(&self, idx: usize, me: usize) -> bool {
+        self.can_run_as(idx, me, true)
+    }
+
+    /// [`can_run`](Self::can_run); `note` false: without its side effects (the held-back
+    /// marks `call_ended` reads), for the task dump.
+    fn can_run_as(&self, idx: usize, me: usize, note: bool) -> bool {
         let t = &self.tasks[idx];
         if t.state != TaskState::Ready {
             return false;
@@ -2630,8 +2697,14 @@ impl Scheduler {
             // The console shell runs on the boot processor: it waits for keys and ticks with
             // `hlt`, for that CPU's interrupts
             return false;
+        // w30-k: a task that holds a window itself is not held back by another's: it is in
+        // its own call (writing the request or reading the reply), as `wait_out_handoff`
+        // lets it in. Held back, two holders of two windows each waited for the other: every
+        // CPU idle with both Ready, nothing ran again (the reusestorm hang: vfs-server's
+        // worker holding zfs-server's window 0x20 and the kernel's net-sysfs task holding
+        // 0x28's, NMI dump of 2026-12-31)
         } else if ((self.handoff_top().is_some() && (t.regs.cs & 3 == 0 || !t.personality.is_posix()))
-            || (t.regs.cs & 3 == 0 && crate::ipc::service::window_held_by_other(t.id.0)))
+            || (t.regs.cs & 3 == 0 && crate::ipc::service::window_held_by_other(t.id.0) && !crate::ipc::service::holds_window(t.id.0)))
             // (the participant check last: it searches the queued requests, and most of the
             // time no call is in progress)
             && !self.handoff_participant(idx)
@@ -2645,10 +2718,12 @@ impl Scheduler {
             // kernel locks and make no driver calls without entering the kernel: they run
             // meanwhile (entering it, they wait: `wait_out_handoff`); Hydra's driver and
             // service tasks do not (their calls rely on the server running alone)
-            CALL_DEFERRED.store(true, core::sync::atomic::Ordering::Relaxed);
-            // w17-e: an urgent one gets its turn when the exclusion ends (`call_ended`)
-            if is_urgent(t.priority, t.personality.is_posix()) {
-                note_urgent_deferred(t.priority as u8);
+            if note {
+                CALL_DEFERRED.store(true, core::sync::atomic::Ordering::Relaxed);
+                // w17-e: an urgent one gets its turn when the exclusion ends (`call_ended`)
+                if is_urgent(t.priority, t.personality.is_posix()) {
+                    note_urgent_deferred(t.priority as u8);
+                }
             }
             return false;
         }
@@ -3488,6 +3563,17 @@ impl Scheduler {
         for (e, t) in crate::ipc::service::window_holders() {
             crate::console::serial_write(&alloc::format!("[window] endpoint {:#x} held by task {}\n", e, t));
         }
+        // w30-k: the ready tasks no CPU may run now ("w": it holds a service window), and
+        // how many lock-order reports there were
+        let mut b = crate::console::FixedBuf::new();
+        let _ = core::fmt::Write::write_str(&mut b, "[sched] ready, held back:");
+        for (i, task) in self.tasks.iter().enumerate() {
+            if task.state == TaskState::Ready && !(0..crate::arch::smp::MAX_CPUS).any(|c| self.idle_of[c].is_some() && self.can_run_as(i, c, false)) {
+                let _ = core::fmt::Write::write_fmt(&mut b, format_args!(" {}{}", task.id.0, if crate::ipc::service::holds_window(task.id.0) { "w" } else { "" }));
+            }
+        }
+        let _ = core::fmt::Write::write_fmt(&mut b, format_args!(" (lock-order reports {})\n", crate::arch::idt::LOCKORDER_SEEN.load(core::sync::atomic::Ordering::Relaxed)));
+        crate::console::serial_write(b.as_str());
         crate::console::serial_write("[tasks] id state tgid syscall rip ticks exe\n");
         for (i, task) in self.tasks.iter().enumerate() {
             if task.state == TaskState::Dead {

@@ -63,6 +63,7 @@ pub mod bootlog {
         true
     }
     pub fn after_panic() {}
+    pub fn mark_panic() {}
 }
 /// The boot words and the start menu.
 pub mod bootopts;

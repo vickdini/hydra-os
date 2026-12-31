@@ -1991,3 +1991,48 @@ ACPI AML interpreter (wave 30, group 30-A; design `docs/aml.md`).
   that holds a reference to itself (Index self-reference) is an Rc cycle and leaks.
 - Boot words: `aml=off`, `aml.ini`, `aml.pts` (implies `aml.ini`; default off), `aml.log`,
   `aml.button=off`.
+## w30-k
+
+Kernel fixes of wave 30 group 30-K (reusestorm hang, SCHEDULER/BKL lock order, SIGKILL on
+terminal reads, SIGTERM of threaded programs, host-t26 flake). Shared files touched:
+
+- `src/task/scheduler.rs`: `SchedLock` records the CPU holding it (`held_here`, `owner`;
+  the guard is `SchedGuard`). Lock order documented there: the BKL before SCHEDULER; code
+  holding SCHEDULER never waits for the BKL. `can_run` no longer holds a service-window
+  holder back because another task holds a window (two holders held each other back: the
+  reusestorm hang). `dump_tasks` prints the ready tasks held back and the lock-order count.
+- `src/arch/idt.rs`: a kernel-mode trap taken while this CPU holds SCHEDULER without the BKL
+  never waits for the BKL. Device IRQs, MSIs and #DB are handled; other local APIC vectors
+  are acknowledged and dropped (spurious: nothing); a fault (#PF, #GP, #UD...) prints
+  `[lockorder] FATAL: kernel fault V (error E) on cpu N under the scheduler lock: rip cr2
+  rsp; cpu stopped` (serial, boot log, and on screen: the console is shown and only
+  tried; the log is marked F_PANIC) and stops that CPU (before, it deadlocked silently). Each such trap is
+  reported as `[lockorder] ...` with a short stack on the serial port, boot log and kernel
+  log (`dmesg`); the first 16 are printed, `LOCKORDER_SEEN` counts all. 29-A's hang had the
+  ABBA shape this prevents, but which trap it took is not known: a repeat now leaves a line.
+- `src/arch/smp.rs`: `bkl_enter` with SCHEDULER held reports `[lockorder] bkl_enter under the
+  scheduler lock`.
+- `src/compat/linux/proc.rs`: Linux's kill_orphaned_pgrp at a process exit: a group the exit
+  orphans that has a stopped member gets SIGHUP and SIGCONT from the kernel (si_code
+  SI_KERNEL; `groups_this_exit_may_orphan`, `hup_orphaned_stopped_groups`); with `linux trace
+  on` a `[signal] group N orphaned ...` line. One orphaned-group rule, `group_orphaned_in`
+  (init does not count, as on Linux), also behind `lx::proc::pgrp_orphaned` (the terminals'
+  background-read EIO).
+- `src/lx/console.rs`: a background read of the console from an orphaned group gives EIO
+  (as tty-server's pseudo-terminals since w27-f), no SIGTTIN.
+- `tools/hydra_run.py`: `--stall-dump` also sends the QEMU `nmi` (the kernel's task dump;
+  `HYDRA_STALL_NMI=0` turns it off); the per-CPU register split no longer shifts CPUs.
+- Host test fakes: host-t31 `window_held_by_other` as the kernel's (any other holder), an
+  `idt::LOCKORDER_SEEN` mirror; host-t32 stub `Scheduler::held_here`.
+- New test programs: `tests/linux/ttykill_test.c` (esp/bin/ttykill.elf; SIGKILL/EINTR/stop
+  on console and pty reads, sudo's prompt under `timeout -s KILL`), `tests/linux/sigthreads_test.c`
+  (esp/bin/sigthreads.elf; SIGTERM/SIGKILL of a process whose threads block in read, futex,
+  nanosleep, poll, epoll_wait, recv, accept, sigtimedwait, TUN read).
+- Note: Ubuntu 26.04's `timeout` is uutils 0.8, which (unlike GNU) leaves SIGTTIN at its
+  default: `timeout CMD` (no `--foreground`) around a command that prompts on the terminal
+  stops with it and never times out, on Linux too. Use `timeout --foreground` or `sudo -n`.
+- Known, not changed by w30-k: the NMI task dump needs the BKL, so a BKL deadlock gives no
+  dump (the `[lockorder]` lines and `--stall-dump`'s register dump remain); a call handoff
+  can still hold back a window holder (only the window rule was the reusestorm hang);
+  default-action SIGTSTP/SIGTTIN/SIGTTOU sent to an already orphaned group are not
+  discarded (Linux drops them).

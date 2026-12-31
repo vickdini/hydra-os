@@ -472,6 +472,74 @@ fn sigcont_continues_a_stopped_process() {
     assert!(!post_process(4242, SIGUSR1));
 }
 
+/// w30-k: Linux's kill_orphaned_pgrp. sudo, stopped by SIGTTIN in the group of the
+/// `timeout` that started it, stayed stopped for ever once timeout was killed.
+#[test]
+fn an_exit_that_orphans_a_stopped_group_hangs_it_up() {
+    let _g = setup();
+    const SIGHUP: u32 = 1;
+    let grp = |pid: u64, pgid: u64, sid: u64| with_proc(pid, |p| {
+        p.pgid = pgid;
+        p.sid = sid;
+    });
+    let hup = |pid: u64| with_proc(pid, |p| p.pending & (bit(SIGHUP) | bit(SIGCONT)) == bit(SIGHUP) | bit(SIGCONT));
+    // The shell (session 3180), timeout in its own group, sudo in timeout's, stopped
+    spawn(3180, 0);
+    grp(3180, 3180, 3180);
+    spawn(3181, 3180);
+    grp(3181, 3181, 3180);
+    spawn(3182, 3181);
+    grp(3182, 3181, 3180);
+    with_proc(3182, |p| {
+        p.stopped = true;
+        p.stop_sig = SIGTTIN;
+        p.pending |= bit(SIGTSTP);
+    });
+    thread_exited(3181, 3181, 0, 0, (0, 0));
+    assert!(hup(3182), "SIGHUP and SIGCONT to the orphaned stopped group");
+    assert!(!is_stopped(3182));
+    assert_eq!(with_proc(3182, |p| p.pending) & bit(SIGTSTP), 0, "the pending stop is dropped");
+    // No stopped member: nothing
+    spawn(3183, 3180);
+    grp(3183, 3183, 3180);
+    spawn(3184, 3183);
+    grp(3184, 3183, 3180);
+    thread_exited(3183, 3183, 0, 0, (0, 0));
+    assert!(!hup(3184));
+    // Still linked to the session by another member's parent: nothing
+    spawn(3185, 3180);
+    grp(3185, 3185, 3180);
+    spawn(3186, 3185);
+    grp(3186, 3185, 3180);
+    spawn(3187, 3180);
+    grp(3187, 3185, 3180);
+    with_proc(3186, |p| p.stopped = true);
+    thread_exited(3185, 3185, 0, 0, (0, 0));
+    assert!(!hup(3186) && is_stopped(3186));
+    // A child in a group of its own that the exit orphans (reparent_leader)
+    spawn(3188, 3180);
+    spawn(3189, 3188);
+    grp(3189, 3189, 3180);
+    with_proc(3189, |p| p.stopped = true);
+    thread_exited(3188, 3188, 0, 0, (0, 0));
+    assert!(hup(3189) && !is_stopped(3189));
+    // A child in another session: nothing
+    spawn(3190, 3180);
+    spawn(3191, 3190);
+    grp(3191, 3191, 3191);
+    with_proc(3191, |p| p.stopped = true);
+    thread_exited(3190, 3190, 0, 0, (0, 0));
+    assert!(!hup(3191) && is_stopped(3191));
+    // The one orphaned-group rule (also the terminals' background-read EIO): a parent in
+    // another group of the session links the group; init (pid 1) does not, as on Linux
+    spawn(3192, 3180);
+    grp(3192, 3192, 3180);
+    assert!(!group_orphaned_in(&PROCS.lock(), 3192, 0));
+    assert!(group_orphaned_in(&PROCS.lock(), 3192, 3180), "left out: its parent's exit");
+    with_proc(3192, |p| p.ppid = 1);
+    assert!(group_orphaned_in(&PROCS.lock(), 3192, 0), "a reader adopted by init is orphaned");
+}
+
 // ------------------------------------------------------------- dispositions
 
 #[test]

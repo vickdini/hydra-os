@@ -516,6 +516,48 @@ fn device_interrupts() {
     task::ACTIVE.set(false);
 }
 
+/// w30-k: the lock order (the kernel lock before the scheduler lock). A trap from kernel
+/// code that holds the scheduler lock but not the kernel lock, while another CPU holds the
+/// kernel lock (and may be waiting for the scheduler lock: 29-A's ABBA deadlock), must not
+/// wait for the kernel lock: a device interrupt and a kernel #DB are handled without it and
+/// reported (`[lockorder]`). Before, the handler spun in `bkl_enter` for good.
+#[test]
+fn traps_under_the_scheduler_lock_never_wait_for_the_kernel_lock() {
+    let _g = serial();
+    // CPU 1 holds the kernel lock (as `reap_retired` does)
+    host::set_cpu(1);
+    smp::bkl_enter();
+    host::set_cpu(0);
+    let before = idt::LOCKORDER_SEEN.load(SeqCst);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        host::set_cpu(0);
+        host::MMIO.with_borrow_mut(|m| *m = Some(Box::new(|_, _| 0)));
+        task::ACTIVE.set(true);
+        stubs::answer("svc::irq_raised", 1);
+        // CPU 0 in the lock-free direct switch: the scheduler lock, no kernel lock
+        let held = task::SCHEDULER.lock();
+        for v in [43u64, idt::MSI_VECTOR_BASE + 3, 1, 0xFF, 0x70] {
+            let mut c = ctx(v, false);
+            let mut fpu = FpuState::new();
+            unsafe { hydra_exception_handler(&mut c, &mut fpu) };
+            assert!(!smp::bkl_held(), "vector {v}: took the kernel lock");
+        }
+        let k = calls();
+        drop(held);
+        task::ACTIVE.set(false);
+        tx.send(k).unwrap();
+    });
+    let k = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a trap under the scheduler lock waited for the kernel lock");
+    t.join().unwrap();
+    assert!(has(&k, "svc::irq_raised 11") && has(&k, "svc::irq_raised 19"), "{k:?}");
+    assert!(!has(&k, "sched::schedule_now"), "{k:?}");
+    assert_eq!(idt::LOCKORDER_SEEN.load(SeqCst), before + 5);
+    host::set_cpu(1);
+    smp::bkl_exit();
+    host::set_cpu(0);
+}
+
 #[test]
 fn tlb_ipi_and_nmi() {
     let _g = serial();

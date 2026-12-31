@@ -692,6 +692,12 @@ fn wait_s(s: u64) {
     }
 }
 
+/// w30-k: marks the log as ended by a panic (its header's F_PANIC) and nothing else: no
+/// waiting, no restart, no console lock (a fatal fault under the scheduler lock, `arch::idt`).
+pub fn mark_panic() {
+    set_flags(logring::F_PANIC);
+}
+
 /// After a kernel panic was shown: when the log goes to a file, says on screen that the
 /// machine restarts to save it, waits [`PANIC_WAIT_S`] and restarts (warm: the memory and
 /// the log in it stay). Returns otherwise (the panic stays on screen).

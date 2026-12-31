@@ -660,6 +660,16 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
         }
         crate::arch::thermal::on_tick(ctx.vector == 32); // wave15 GE: this CPU's temperature, once a second
     }
+    // w30-k: the lock order (task::scheduler::SchedLock): the kernel lock comes before the
+    // scheduler lock. A trap from kernel code that holds the scheduler lock without the
+    // kernel lock (the lock-free forwarding path's direct switch) must not wait for the
+    // kernel lock: its holder may be waiting for the scheduler lock (`reap_retired`), an
+    // ABBA deadlock (29-A's hang had this shape; which trap it took is not known). What
+    // such a trap can do without the kernel lock, it does here; a fault stops the CPU with
+    // a `[lockorder] FATAL` line instead of hanging the machine silently.
+    if (ctx.cs & 3) == 0 && ctx.vector != 32 && ctx.vector != LAPIC_TIMER_VECTOR && crate::task::SCHEDULER.held_here() && !crate::arch::smp::bkl_held() && sched_held_trap(ctx) {
+        return;
+    }
     // The kernel runs on one CPU at a time (see arch::smp); kept when returning to kernel
     // code (this CPU then runs it), released when returning to user mode. A timer tick
     // never waits for it: when another CPU holds it, this tick schedules nothing (waiting
@@ -1436,6 +1446,132 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
         }
     }
 }
+
+// w30-k begin: lock-order reports
+/// Lock-order violations seen (`[lockorder]` reports; the first [`LOCKORDER_SHOWN`] are
+/// printed): a trap taken while this CPU held the scheduler lock without the kernel lock,
+/// or `bkl_enter` called under the scheduler lock.
+pub static LOCKORDER_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// How many lock-order reports are printed.
+pub const LOCKORDER_SHOWN: u64 = 16;
+
+/// Reports a lock-order violation on the serial port: nothing here locks or allocates (the
+/// caller holds the scheduler lock). `rsp`: where the kernel code addresses of the stack
+/// are looked for (to the end of its page), for tools/symbolize.py with `anchor`.
+pub fn lockorder_report(what: &str, vector: u64, rip: u64, rsp: u64) {
+    let n = LOCKORDER_SEEN.fetch_add(1, Ordering::Relaxed);
+    if n >= LOCKORDER_SHOWN {
+        return;
+    }
+    let anchor = crate::arch::syscall::hydra_syscall_dispatcher as *const () as u64;
+    let mut b = crate::console::FixedBuf::new();
+    let _ = core::fmt::Write::write_fmt(
+        &mut b,
+        format_args!(
+            "[lockorder] {} (vector {}) on cpu {}: rip {:#x} cr2 {:#x} bkl owner {} anchor {:#x}\n",
+            what,
+            vector,
+            crate::arch::percpu::cpu(),
+            rip,
+            Cr2::read_raw(),
+            crate::arch::smp::bkl_owner() as i64,
+            anchor
+        ),
+    );
+    crate::console::serial_write(b.as_str());
+    // (also to the kernel log, `dmesg`: a fixed ring, only tried)
+    crate::compat::linux::admin::klog(format_args!("{}", b.as_str()));
+    if rsp > 0x1000 && rsp >> 47 != 0 {
+        let mut b = crate::console::FixedBuf::new();
+        let _ = core::fmt::Write::write_str(&mut b, "[lockorder]   stack:");
+        let words = (0x1000 - (rsp & 0xfff)) / 8;
+        let mut shown = 0;
+        for i in 0..words {
+            // SAFETY: the stack pointer's own page
+            let v = unsafe { core::ptr::read_volatile((rsp + i * 8) as *const u64) };
+            if v > anchor.saturating_sub(0x10_0000) && v < anchor + 0x20_0000 && shown < 10 {
+                let _ = core::fmt::Write::write_fmt(&mut b, format_args!(" {:#x}", v));
+                shown += 1;
+            }
+        }
+        let _ = core::fmt::Write::write_str(&mut b, "\n");
+        crate::console::serial_write(b.as_str());
+        crate::compat::linux::admin::klog(format_args!("{}", b.as_str()));
+    }
+}
+
+/// A trap from kernel code on a CPU that holds the scheduler lock but not the kernel lock
+/// (see [`exception_handler`]). Reported; it never waits for the kernel lock.
+///
+/// Code holding the scheduler lock mostly runs with interrupts off, so what arrives here is
+/// mostly a synchronous fault (#PF, #GP, #UD...) in that code: fatal. Waiting for the kernel
+/// lock would deadlock (its holder may wait for the scheduler lock), and so would the fault
+/// path after it (it takes the scheduler lock itself): the fault is printed on the serial
+/// port and boot log (vector, error code, rip, cr2, the stack's code addresses) and this CPU
+/// stops, interrupts off, its scheduler lock held: the others stop at it, the message stays.
+///
+/// # Returns
+/// `true`: the trap is done (an interrupt or #DB); a fault does not return.
+fn sched_held_trap(ctx: &mut ExceptionContext) -> bool {
+    lockorder_report("trap under the scheduler lock without the kernel lock", ctx.vector, ctx.rip, ctx.rsp);
+    match ctx.vector {
+        // #DB in the kernel (a user watchpoint the kernel touched): cleared, as below
+        1 => {
+            crate::arch::debugregs::take_dr6();
+            true
+        }
+        // A device interrupt: its arms below take no kernel lock and only try the
+        // scheduler lock (the wakeups are queued, `task::wait`); the driver runs later
+        33..=47 => {
+            dispatch_exception(ctx);
+            true
+        }
+        v if (MSI_VECTOR_BASE..MSI_VECTOR_BASE + 16).contains(&v) => {
+            dispatch_exception(ctx);
+            true
+        }
+        // The APIC's spurious vector needs no acknowledgement; any other local APIC vector
+        // is acknowledged and dropped (a lost wakeup IPI costs one tick; waiting, the machine)
+        0xFF => true,
+        v if v >= 48 => {
+            crate::arch::smp::lapic_eoi();
+            true
+        }
+        // Every other vector below 32 is a fault in this code: fatal (a kernel int3, #BP,
+        // too: the kernel sets none)
+        _ => {
+            // (always printed: the reports above stop after LOCKORDER_SHOWN)
+            let mut b = crate::console::FixedBuf::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut b,
+                format_args!(
+                    "[lockorder] FATAL: kernel fault {} (error {:#x}) on cpu {} under the scheduler lock: rip {:#x} cr2 {:#x} rsp {:#x}; cpu stopped\n",
+                    ctx.vector,
+                    ctx.error_code,
+                    crate::arch::percpu::cpu(),
+                    ctx.rip,
+                    Cr2::read_raw(),
+                    ctx.rsp
+                ),
+            );
+            crate::console::serial_write(b.as_str());
+            // Then the registers and the stack's code addresses (serial only), and the same
+            // line on screen (the NUC has no serial port): nothing below waits for a lock
+            // this CPU may hold (the screen and the log header are only tried)
+            kernel_fault_stack(ctx);
+            crate::video::splash::panic_reveal();
+            let _ = crate::video::console::try_write_str("\n");
+            let _ = crate::video::console::try_write_str(b.as_str());
+            let _ = crate::video::console::try_write_str("[!] Take a photo of this screen, then switch the computer off (hold the power button).\n");
+            crate::arch::bootlog::mark_panic();
+            x86_64::instructions::interrupts::disable();
+            loop {
+                x86_64::instructions::hlt();
+            }
+        }
+    }
+}
+// w30-k end
 
 /// Dumps general-purpose CPU register states to standard output.
 ///

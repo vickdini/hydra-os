@@ -541,6 +541,10 @@ pub mod task {
         pub fn is_locked(&self) -> bool {
             HELD.get()
         }
+        /// w30-k: whether this (thread's) CPU holds it.
+        pub fn held_here(&self) -> bool {
+            HELD.get()
+        }
     }
     impl Drop for SchedulerGuard {
         fn drop(&mut self) {
@@ -1162,6 +1166,11 @@ pub mod video {
     /// *stub* wave15 GQ: the screen lent to a desktop session for `console::released`
     /// more calls.
     pub mod console {
+        /// *stub* w30-k: the fatal report's screen line.
+        pub fn try_write_str(s: &str) -> bool {
+            rec!("console::try_write_str {}", s.trim_end());
+            true
+        }
         pub fn display_released() -> bool {
             let n = crate::stubs::ans("console::released", 0);
             if n > 0 {
