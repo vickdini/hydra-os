@@ -276,6 +276,10 @@ def main():
     # driver taken away before the first look; the retry must find it), noretry, none
     ap.add_argument("--gop", default=None, choices=["disconnect", "noretry", "none", "late"],
                     help="w18-c: take the firmware's GOP away (disconnect: the kernel's ConnectController retry finds it again; none: a start without a screen; w19-c late: the first connect does not count, a reconnect round must find it)")
+    # w30-d: the late screen's test (fw_cfg opt/hydra/latescreen): with --gop none, QEMU's
+    # standard VGA comes up as a screen SECS seconds after the start (src/video/late.rs)
+    ap.add_argument("--late-screen", type=int, default=None, metavar="SECS",
+                    help="w30-d: on a start without a screen (--gop none), the standard VGA becomes a late screen after SECS s (console, display-server, desktop)")
     ap.add_argument("commands", nargs="*")
     a = ap.parse_args()
     if a.iommu:
@@ -353,6 +357,8 @@ def main():
         args += ["-fw_cfg", "name=opt/hydra/ahci,string=" + a.ahci_test]
     if a.gop:
         args += ["-fw_cfg", "name=opt/hydra/gop,string=" + a.gop]
+    if a.late_screen is not None:
+        args += ["-fw_cfg", "name=opt/hydra/latescreen,string=%d" % a.late_screen]
     if a.global_off:
         args += ["-fw_cfg", "name=opt/hydra/pge,string=off"]
     if a.lx_kernel:

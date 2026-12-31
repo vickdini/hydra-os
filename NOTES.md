@@ -1869,3 +1869,35 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
   rename back and at activation (activation refused while a matching forget runs); the copy's
   owner in vpn_name_blocker only with the same type and kept name.
+
+## w30-d (30-D, display: the late monitor; the lock screen's background)
+
+Docs: `docs/late-screen.md` (the late monitor: cause, design, VM tests, NUC plan),
+`docs/login-background-w30.md` (the lock screen's background: measurements, fix, NUC plan).
+Own area: `userland/drivers/intel-gpu/src/dark.rs` (new), `src/video/late.rs` (new), host crate
+`tests/host-w30-d` (new), `tools/remote/w30d-login-background.sh` (new). Shared files changed
+(small, marked `w30-d`):
+
+- `src/ipc/protocol.rs`: `SYS_SCREEN` operations `SCREEN_LATE_FB` (7) and `SCREEN_LATE_SHOW`
+  (8), the Intel display driver's (ENDPOINT_GPU_DEV), after `SCREEN_KICK`.
+- `src/ipc/screen.rs` (`sys_screen`): the two operations go to `video::late` before the
+  display-service check.
+- `src/video/mod.rs` (`pub mod late`, uefi only), `src/video/gop.rs` (`install_late`).
+- `src/arch/igfx.rs`: `wanted()` no longer refuses a start without a GOP framebuffer; args
+  `gmadr=` (BAR 2) and `noscreen`; `gmadr()`, `resave_planes()`. With the driver running on a
+  headless start, `igfx_probe::start`'s automatic probe is skipped (the driver logs the
+  evidence itself: `[intel-gpu] dark start: ...`).
+- `src/arch/boot_services.rs`: `screen_came()` (clears HEADLESS).
+- `src/admin/boot.rs`: `HELD_FOR_SCREEN`, `late_display_pending`, `after_late_screen`,
+  `wait_late_display` (the desktop held back only for the missing screen starts when it
+  comes).
+- `src/task/supervisor.rs`: `ALL_STARTED` (end of `start_all`), `wait_all_started`,
+  `start_late(name)`.
+- `src/main.rs`: `video::late::start_test()` before `admin::boot::run()`.
+- `userland/drivers/intel-gpu/src/main.rs`: the dark start (`dark_start`, `dark_try`,
+  `GopFb`), `aux_of`/`gmbus_pin`/`hdmi_limit` moved into `dark.rs`, the registration skipped
+  when the dark start registered.
+- `tools/hydra_run.py`: `--late-screen SECS` (fw_cfg `opt/hydra/latescreen`).
+- `tools/lxbench/greeter.sh`: `BG=lock-fast`, `BG=lock-color`, `GWAIT`.
+- Deploy/NUC: the kernel (boot files, `nuc-stage-bin.sh`); the lock screen's pictures by
+  `tools/remote/w30d-login-background.sh install` (pool side, as root).

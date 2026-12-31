@@ -209,11 +209,8 @@ mod machine {
         if !crate::arch::igfx_probe::present() {
             return None;
         }
-        // w18-c: a start without a screen (no GOP framebuffer): display-server does not run,
-        // so neither does its GPU driver (it takes over the firmware's picture, and there is none)
-        if crate::video::gop::framebuffer_phys().is_none() {
-            return None;
-        }
+        // (w18-c: a start without a screen (no GOP framebuffer) did not start the driver; since
+        // w30-d it does: `noscreen`, it lights the monitor itself once one answers)
         let dev = pci::find_all_class(0x03, 0x00).into_iter().find(|d| d.bus == 0 && d.device == 2 && d.function == 0 && d.vendor_id == 0x8086)?;
         if !haswell_display(dev.device_id) {
             crate::kprintln!("[igfx] display {:04x} is not a Haswell display: the driver does not start", dev.device_id);
@@ -266,6 +263,15 @@ mod machine {
         }
         MMIO.store(virt, Ordering::Release);
         let mut a = alloc::vec![alloc::format!("mmio={:#x}", mmio), String::from("dev=00:02.0")];
+        // w30-d: the graphics aperture (where GOP's framebuffer is, and the one the driver
+        // lights a late monitor with), and a start without a screen
+        let gm = pci::bar_address(&dev, 2);
+        if gm != 0 && gm < 4 << 30 {
+            a.push(alloc::format!("gmadr={:#x}", gm));
+        }
+        if crate::video::gop::framebuffer_phys().is_none() {
+            a.push(String::from("noscreen"));
+        }
         // wave14 GR: the device id and revision (Mesa picks crocus and its tables by them)
         a.push(alloc::format!("pciid={:#x}:{:#x}", dev.device_id, pci::pci_read_u8(dev.bus, dev.device, dev.function, pci::PCI_REG_REVISION)));
         // The firmware's plane (what the console shows), for a restarted driver too: it finds
@@ -312,6 +318,37 @@ mod machine {
         render_words(|w| words.has(w)).0 && wanted().is_some()
     }
 
+    // w30-d begin
+    /// The graphics aperture (BAR 2) when the driver runs this boot: the late screen's
+    /// framebuffer is its first bytes (graphics address 0).
+    pub fn gmadr() -> Option<u64> {
+        if !super::active() {
+            return None;
+        }
+        let dev = wanted()?;
+        let gm = pci::bar_address(&dev, 2);
+        (gm != 0 && gm < 4 << 30).then_some(gm)
+    }
+
+    /// The planes as they are now saved for the console (the driver lit a monitor the
+    /// firmware had not: its plane shows the console's framebuffer, `video::late`).
+    pub fn resave_planes() {
+        let virt = MMIO.load(Ordering::Acquire);
+        if virt == 0 {
+            return;
+        }
+        for (p, regs) in SAVED.iter().enumerate() {
+            for (i, off) in PLANE_REGS.iter().enumerate() {
+                // SAFETY: inside the MMIO window
+                let v = unsafe { ((virt + (off + 0x1000 * p as u32) as u64) as *const u32).read_volatile() };
+                regs[i].store(v, Ordering::Relaxed);
+            }
+        }
+        HAVE_SAVED.store(true, Ordering::Release);
+        crate::kprintln!("[igfx] planes saved again for the console (the driver lit the monitor): A ctl {:#x} surface {:#x} stride {}", SAVED[0][0].load(Ordering::Relaxed), SAVED[0][3].load(Ordering::Relaxed), SAVED[0][2].load(Ordering::Relaxed));
+    }
+    // w30-d end
+
     /// The driver's grant: the whole MMIO window (4 MiB: registers and global GTT).
     pub fn grants() -> Vec<(u64, u64)> {
         match wanted() {
@@ -322,4 +359,4 @@ mod machine {
 }
 
 #[cfg(target_os = "uefi")]
-pub use machine::{args, grants, render_offered, wanted};
+pub use machine::{args, gmadr, grants, render_offered, resave_planes, wanted};

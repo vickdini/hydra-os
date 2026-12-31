@@ -226,6 +226,11 @@ pub fn headless() -> bool {
     HEADLESS.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// w30-d: a screen came after the start (`video::late`): it counts as a start with one.
+pub fn screen_came() {
+    HEADLESS.store(false, core::sync::atomic::Ordering::Release);
+}
+
 /// The first half of the takeover (steps 1 to 3): the console on the framebuffer, the
 /// ACPI tables read, and `ExitBootServices`. Runs on the firmware's stack: firmware code
 /// must never run on a higher-half stack (the NUC's firmware stopped there, wave 11);

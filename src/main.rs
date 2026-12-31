@@ -626,5 +626,7 @@ fn boot_after_firmware() -> ! {
     // Hand over execution to the interactive microkernel shell
     arch::boottime::mark("shell");
     arch::boottime::report();
+    #[cfg(target_os = "uefi")]
+    video::late::start_test(); // w30-d: QEMU's late screen (fw_cfg opt/hydra/latescreen)
     admin::boot::run();
 }

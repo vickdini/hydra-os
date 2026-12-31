@@ -127,7 +127,18 @@ fn start_desktop(emergency: bool) {
         crate::println!("[*] Hydra shell (the desktop was not started; type 'linux plasma' to start it)");
         set_color(Color::White, Color::Black);
         start_remote(); // wave16 GR
+        // w30-d: held back only for the missing screen: it starts when one comes
+        if headless && !(key || asked || emergency) {
+            crate::kprintln!("[boot] the desktop starts when a monitor is lit (the Intel display driver watches for one)");
+            HELD_FOR_SCREEN.store(true, Ordering::Release);
+            // (the screen came, and display-server's start ended, since the look above)
+            if !crate::arch::boot_services::headless() && !LATE_DISPLAY.load(Ordering::Acquire) {
+                after_late_screen();
+            }
+        }
     } else {
+        // w30-d: the screen came late but before this point: display-server first
+        wait_late_display();
         set_color(Color::LightCyan, Color::Black);
         crate::println!("[*] Starting KDE Plasma (the Hydra shell is on Ctrl+Alt+F1)");
         set_color(Color::White, Color::Black);
@@ -138,6 +149,40 @@ fn start_desktop(emergency: bool) {
         }
     }
 }
+
+// w30-d begin: the screen that comes after the start (`video::late`)
+/// The desktop was held back only because the start had no screen.
+static HELD_FOR_SCREEN: AtomicBool = AtomicBool::new(false);
+/// A late screen came and display-server's start for it has not ended yet.
+static LATE_DISPLAY: AtomicBool = AtomicBool::new(false);
+
+/// `video::late`: display-server's late start begins (`true`) or ended (`false`).
+pub fn late_display_pending(on: bool) {
+    LATE_DISPLAY.store(on, Ordering::Release);
+}
+
+/// Waits (at most 20 s) for display-server's late start to end.
+fn wait_late_display() {
+    let mut n = 0;
+    while LATE_DISPLAY.load(Ordering::Acquire) && n < 200 {
+        crate::task::sleep_ms(100);
+        n += 1;
+    }
+}
+
+/// `video::late`, once display-server runs on the late screen (and the boot, if it decides
+/// after that): the desktop the start held back for the missing screen (once).
+pub fn after_late_screen() {
+    if !HELD_FOR_SCREEN.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    crate::kprintln!("[boot] the screen came after the start: starting the desktop held back for it");
+    set_color(Color::LightCyan, Color::Black);
+    crate::println!("[*] Starting KDE Plasma (the screen came after the start; the Hydra shell is on Ctrl+Alt+F1)");
+    set_color(Color::White, Color::Black);
+    super::linux::plasma("/ubuntu", false);
+}
+// w30-d end
 
 // wave16 GR begin: remote access on a boot without the desktop (hydra-session runs it otherwise)
 /// Starts `/usr/local/libexec/hydra-remote-start` (the SSH server when remote access was

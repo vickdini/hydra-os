@@ -74,6 +74,8 @@ mod wrpll;
 mod resume;
 #[allow(dead_code)] // w27-a: also the host tests' library
 mod watch;
+#[allow(dead_code)] // w30-d: also the host tests' library
+mod dark;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -99,6 +101,7 @@ const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
 const ENOSPC: i64 = -28;
 const ETIMEDOUT: i64 = -110;
+const ENODEV: i64 = -19; // w30-d
 
 /// The largest buffer display-server may ask for (a 4K picture is 32 MiB).
 const MAX_BUF: u64 = 64 << 20;
@@ -341,23 +344,8 @@ struct PlaneExtra {
     linoff: u32,
 }
 
-/// The AUX channel of DDI port `port` (A in the CPU, B-D in the PCH).
-fn aux_of(port: usize, lcpll: u32) -> Option<modeset::Aux> {
-    probe::AUX_CHANNELS.iter().find(|(l, _)| (*l as u8 - b'A') as usize == port).map(|(_, ctl)| modeset::Aux {
-        ctl: *ctl,
-        div: if port == 0 { probe::aux_div_port_a(lcpll) } else { probe::AUX_DIV_PCH },
-    })
-}
-
-/// The GMBUS pin pair of DDI port `port` (B 5, C 4, D 6).
-fn gmbus_pin(port: usize) -> Option<u32> {
-    match port {
-        1 => Some(5),
-        2 => Some(4),
-        3 => Some(6),
-        _ => None,
-    }
-}
+// w30-d: `aux_of` and `gmbus_pin` moved to `dark` (its cold bring-up uses them too)
+use dark::{aux_of, gmbus_pin};
 
 impl Drv {
     fn lcpll(&mut self) -> u32 {
@@ -752,16 +740,7 @@ impl Drv {
     /// whose HDMI mode goes through a dual-mode adapter (its registers at I2C 0x40 tell
     /// type 2's limit; type 1: 165 MHz).
     fn hdmi_limit(&mut self, port: usize) -> (u32, alloc::string::String) {
-        if port == 1 {
-            return (300_000, alloc::string::String::from("HDMI socket"));
-        }
-        let Some(pin) = gmbus_pin(port) else {
-            return (165_000, alloc::string::String::from("unknown socket"));
-        };
-        let mut id = [0u8; 32];
-        let got = probe::gmbus_read(&mut self.hw, pin, 0x40, 0, &mut id).is_ok();
-        let a = dp::dual_mode(got.then_some(&id[..]));
-        (a.max_tmds_khz, alloc::format!("DP++ socket in HDMI mode, {} adapter{}", if a.type2 { "type 2" } else { "type 1" }, if got { "" } else { " (no adapter ID: passive)" }))
+        dark::hdmi_limit(&mut self.hw, port) // w30-d: shared with the cold bring-up
     }
 
     /// The link on `port` for the log (and the HDMI clock limit): a DisplayPort sink by its
@@ -1095,13 +1074,25 @@ fn main(args: &[&str]) {
         }
     };
     let mut hw = Mmio { base, dma: BTreeMap::new(), irq: None };
-    if !modeset::power_well_on(&mut hw) {
-        println!("[intel-gpu] the display power well did not come on: leaving the firmware's picture");
-        return;
-    }
-    let Some(live) = modeset::read_state(&mut hw) else {
-        println!("[intel-gpu] no pipeline running (the firmware showed nothing): leaving it to the firmware framebuffer");
-        return;
+    // w30-d: a power well that does not come on matters only to a running picture (the
+    // dark start's cold bring-up asks for it again, after the LCPLL)
+    let well = modeset::power_well_on(&mut hw);
+    let mut registered = false;
+    let live = match modeset::read_state(&mut hw) {
+        Some(l) if !well => {
+            let _ = l;
+            println!("[intel-gpu] the display power well did not come on: leaving the firmware's picture");
+            return;
+        }
+        Some(l) => l,
+        // w30-d: no pipeline runs (the firmware lit no monitor): wait for one and light it
+        None => match dark_start(&mut hw, args, well) {
+            Some(l) => {
+                registered = true;
+                l
+            }
+            None => return,
+        },
     };
     // The firmware's plane as the kernel saved it before our first start (a restarted
     // driver finds its predecessor's picture on the screen instead)
@@ -1222,7 +1213,7 @@ fn main(args: &[&str]) {
     let m0 = d.modes[0];
     println!(
         "[intel-gpu] {}: port {} ({:?}), transcoder {}, pipe {}, {}x{} ({} kHz, firmware's), surface {:#x} stride {}; EDID {} bytes ({}), {} modes; monitors on ports {:03b} (D C B); {}",
-        if restart { "restarted, keeping the picture on the screen" } else { "taking over" },
+        if restart { "restarted, keeping the picture on the screen" } else if registered { "lit the monitor itself (w30-d), now serving" } else { "taking over" },
         (b'A' + fw.port as u8) as char,
         fw.kind,
         fw.trans,
@@ -1249,9 +1240,11 @@ fn main(args: &[&str]) {
     }
     // wave14 GR end
     let endpoint = ENDPOINT_GPU_DEV;
-    if let Err(e) = sys::svc_register(endpoint) {
-        println!("[intel-gpu] cannot register on endpoint {:#x}: error {}", endpoint, e);
-        return;
+    if !registered {
+        if let Err(e) = sys::svc_register(endpoint) {
+            println!("[intel-gpu] cannot register on endpoint {:#x}: error {}", endpoint, e);
+            return;
+        }
     }
     let mut asleep = false; // w26-p
     loop {
@@ -1381,6 +1374,217 @@ fn power_wake(d: &mut Drv, asleep: &mut bool) -> i64 {
     0
 }
 // w26-p end
+
+// w30-d begin: the dark start (`dark.rs`): no pipeline ran at our start
+/// The firmware framebuffer the kernel named (`fb=phys:bytes:w:h:stride`) as the plane sees
+/// it: its graphics address (its offset in the aperture `gmadr=`), width, height, stride in
+/// bytes.
+#[derive(Clone, Copy, Debug)]
+struct GopFb {
+    surface: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+fn gop_fb(args: &[&str]) -> Option<GopFb> {
+    let f: Vec<u64> = arg(args, "fb")?.split(':').filter_map(num).collect();
+    let gmadr = arg(args, "gmadr").and_then(num)?;
+    if f.len() != 5 || f[0] < gmadr || f[0] - gmadr + f[1] > 256 << 20 || f[2] == 0 || f[3] == 0 {
+        return None;
+    }
+    Some(GopFb { surface: (f[0] - gmadr) as u32, width: f[2] as u32, height: f[3] as u32, stride: f[4] as u32 * 4 })
+}
+
+/// No pipeline runs: the firmware lit no monitor (it found none at the start). With
+/// `noscreen` (the kernel started without a screen) or a firmware framebuffer in the
+/// aperture the driver registers at once (requests other than the supervisor's and the
+/// sleep's are refused with `ENODEV`: display-server, if it runs, keeps copying to the
+/// firmware framebuffer), watches the hot plug lines and probes DDC, and lights the first
+/// monitor that answers (`dark.rs`). The pipeline then, for the takeover as if the firmware
+/// had set it (`None`: no way to light anything: the driver ends as before wave 30).
+fn dark_start(hw: &mut Mmio, args: &[&str], well: bool) -> Option<Current> {
+    use hydra_rt::protocol::{MSG_POWER_DISPLAY, MSG_POWER_REPLY, MSG_POWER_RESUME, MSG_POWER_SUSPEND, SCREEN_LATE_SHOW};
+    let noscreen = args.iter().any(|a| *a == "noscreen");
+    let gop = if noscreen { None } else { gop_fb(args) };
+    if !noscreen && gop.is_none() {
+        println!("[intel-gpu] no pipeline running (the firmware showed nothing) and its framebuffer is not in the aperture: leaving it to the firmware framebuffer");
+        return None;
+    }
+    let endpoint = ENDPOINT_GPU_DEV;
+    if let Err(e) = sys::svc_register(endpoint) {
+        println!("[intel-gpu] cannot register on endpoint {:#x}: error {}", endpoint, e);
+        return None;
+    }
+    let ports = dark::ports(hw.mmio_r32(SFUSE_STRAP));
+    let mut log = Vec::new();
+    resume::hot_plug(hw, &mut log);
+    let mut base = resume::snapshot(hw, false);
+    let pci_id = arg(args, "pciid").and_then(|v| v.split(':').next().and_then(num)).unwrap_or(0) as u16;
+    base.no_ddi_e = !resume::ddi_e_present(pci_id, hw.mmio_r32(SFUSE_STRAP));
+    println!(
+        "[intel-gpu] dark start: no picture (the firmware lit no monitor{}); power well {}; waiting for a monitor on ports {}; {}",
+        if noscreen { " and gave no framebuffer: Hydra started without a screen" } else { "" },
+        if well { "on" } else { "NOT on yet" },
+        ports.iter().map(|p| dark::letter(*p)).collect::<alloc::string::String>(),
+        dark::evidence(hw, &ports)
+    );
+    let t0 = hw.now_us();
+    let mut plan = dark::Plan::new(t0, dark::plugged(hw));
+    let gen = sys::getpid() << 40 ^ sys::uptime_ticks() << 8;
+    let mut asleep = false;
+    let mut last_lines = 0u32;
+    loop {
+        let (id, req) = match sys::svc_recv_notify(endpoint, 50) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if id != 0 {
+            let preply = |s: i64| Message::new(MSG_POWER_REPLY as u64, [s as u64, 0, 0, 0]);
+            let rep = match req.label as u32 {
+                _ if req.label == MSG_SUPERVISOR_PING as u64 => Message::new(MSG_SUPERVISOR_PONG as u64, [req.args[0], 1, 0, 0]),
+                MSG_POWER_SUSPEND if req.args[0] == 1 => preply(-16),
+                MSG_POWER_SUSPEND => {
+                    asleep = true;
+                    println!("[intel-gpu] dark: suspended (nothing lit)");
+                    preply(0)
+                }
+                MSG_POWER_RESUME | MSG_POWER_DISPLAY => {
+                    if asleep {
+                        if req.label as u32 == MSG_POWER_DISPLAY {
+                            sys::power_wait();
+                        }
+                        asleep = false;
+                        // (S3 lost the hot plug detect set-up)
+                        let mut l = Vec::new();
+                        resume::hot_plug(hw, &mut l);
+                        plan = dark::Plan::new(hw.now_us(), dark::plugged(hw));
+                        println!("[intel-gpu] dark: resumed; still waiting for a monitor ({})", l.join("; "));
+                    }
+                    if req.label as u32 == MSG_POWER_DISPLAY && req.args[0] == 0 {
+                        Message::new(MSG_POWER_REPLY as u64, [watch::Verdict::NoMonitor.code() as u64, 0, 0, 0])
+                    } else {
+                        preply(0)
+                    }
+                }
+                _ => reply([ENODEV as u64, 0, 0, gen]),
+            };
+            let _ = sys::svc_reply(endpoint, id, &rep);
+            continue;
+        }
+        if asleep {
+            continue;
+        }
+        let now = hw.now_us();
+        let lines = dark::plugged(hw);
+        if lines != last_lines {
+            println!("[intel-gpu] dark: hot plug lines {:03b} -> {:03b} (bits D C B)", last_lines >> 1, lines >> 1);
+            last_lines = lines;
+        }
+        for (port, why) in plan.tick(now, lines, &ports) {
+            match dark_try(hw, port, why, noscreen, gop, &base) {
+                Some(mut c) => {
+                    if noscreen {
+                        let (stride, _) = dark::fb_layout(&c.mode);
+                        let r = sys::screen(SCREEN_LATE_SHOW, dark::show_arg(&c.mode, stride), 0);
+                        if r == 0 {
+                            println!("[intel-gpu] dark: the kernel's console is on the new screen; the boot goes on (display-server, then the desktop) after {} s dark", (hw.now_us() - t0) / 1_000_000);
+                        } else {
+                            println!("[intel-gpu] dark: the kernel refused the new screen ({}): the picture stays lit, the console stays off it", r);
+                        }
+                    } else {
+                        let r = sys::screen(SCREEN_LATE_SHOW, 0, 0);
+                        println!("[intel-gpu] dark: lit on the firmware's framebuffer (planes saved for the console: {})", r);
+                    }
+                    c.surface &= !0xFFF;
+                    return Some(c);
+                }
+                None => plan.failed(hw.now_us(), port, why),
+            }
+        }
+    }
+}
+
+/// One try to light the monitor on `port`: its kind and EDID, a mode, the framebuffer (the
+/// kernel's, mapped at graphics address 0; or the firmware's), the cold bring-up. The
+/// pipeline when it runs.
+fn dark_try(hw: &mut Mmio, port: usize, why: dark::Why, noscreen: bool, gop: Option<GopFb>, base: &resume::Snapshot) -> Option<Current> {
+    use hydra_rt::protocol::SCREEN_LATE_FB;
+    let l = dark::letter(port);
+    let (kind, dpcd) = dark::detect(hw, port);
+    let e = dark::read_edid(hw, port, kind);
+    if e.is_empty() {
+        if why == dark::Why::HotPlug {
+            println!("[intel-gpu] dark: port {}: hot plug line up, but no EDID answers ({:?}): tried again later", l, kind);
+        }
+        return None;
+    }
+    let (hmax, link) = match kind {
+        Kind::Hdmi => {
+            let (m, w) = dark::hdmi_limit(hw, port);
+            (m, alloc::format!("HDMI signalling, {}, up to {} MHz", w, m / 1000))
+        }
+        Kind::Dp => (300_000, alloc::format!("DisplayPort: {}", dp::describe(&dpcd))),
+    };
+    let Some(m) = dark::choose(&e, kind, &dpcd, hmax, gop.map(|g| (g.width, g.height))) else {
+        println!("[intel-gpu] dark: port {}: EDID {} bytes ({}), but no mode to use{}", l, e.len(), edid::name(&e).unwrap_or("no name"), if gop.is_some() { " inside the firmware's framebuffer" } else { "" });
+        return None;
+    };
+    println!(
+        "[intel-gpu] dark: monitor on port {} ({}): {} ({} EDID bytes), {}; lighting it with {}x{}@{}.{:03} Hz ({} kHz)",
+        l,
+        if why == dark::Why::HotPlug { "hot plug" } else { "EDID probe, hot plug line down" },
+        edid::name(&e).unwrap_or("no name"),
+        e.len(),
+        link,
+        m.hdisplay,
+        m.vdisplay,
+        m.refresh_mhz() / 1000,
+        m.refresh_mhz() % 1000,
+        m.clock
+    );
+    let (surface, stride) = match gop {
+        Some(g) => (g.surface, g.stride),
+        None if noscreen => {
+            let (stride, bytes) = dark::fb_layout(&m);
+            if bytes > dark::MAX_FB {
+                println!("[intel-gpu] dark: a {}x{} framebuffer ({} bytes) is too large", m.hdisplay, m.vdisplay, bytes);
+                return None;
+            }
+            let phys = sys::screen(SCREEN_LATE_FB, bytes, 0);
+            if phys <= 0 {
+                println!("[intel-gpu] dark: the kernel gave no framebuffer memory ({})", phys);
+                return None;
+            }
+            dark::map_at_zero(hw, phys as u64, bytes);
+            println!("[intel-gpu] dark: framebuffer {} bytes at {:#x} (the kernel's), mapped at graphics address 0, stride {}", bytes, phys, stride);
+            (0, stride)
+        }
+        None => return None,
+    };
+    let mut snap = base.clone();
+    let lcpll = hw.mmio_r32(LCPLL_CTL);
+    let filled = dark::fill_snapshot(&mut snap, &m, lcpll);
+    if !filled.is_empty() {
+        println!("[intel-gpu] dark: the firmware left pipe A's watermarks at 0: {}", filled.join(" "));
+    }
+    let t = dark::target(hw, port, kind, dpcd, m, surface, stride);
+    let t1 = hw.now_us();
+    let out = dark::light(hw, &snap, t, "monitor on", &mut |x| println!("[intel-gpu] {}", x), &mut |ms| sys::sleep_ms(ms));
+    if !out.pipeline {
+        println!("[intel-gpu] dark: lighting port {} FAILED after {} tries ({:?}): tried again later", l, out.tries, out);
+        // (nothing half-lit stays on: the next try starts from off)
+        if let Some(c) = modeset::read_state(hw) {
+            let _ = modeset::disable(hw, &c);
+        }
+        return None;
+    }
+    let mut c = modeset::read_state(hw)?;
+    c.mode = m;
+    println!("[intel-gpu] dark: port {} lit in {} ms ({} tries{}): {}x{} on transcoder {}, pipe {}", l, (hw.now_us() - t1) / 1000, out.tries, if out.buf_trans_bad { ", buffer translations read back wrong" } else { "" }, m.hdisplay, m.vdisplay, c.trans, c.pipe);
+    Some(c)
+}
+// w30-d end
 
 // wave14 GR begin
 /// The staging memory (1 MiB, shared with display-server): `[handle there, device address]`.
