@@ -675,6 +675,18 @@ its network back).
   it up again. The wgns phase now prints the trace lines before the moment the daemon ends
   and the wg.log lines before "Device closing", for the next run that catches it.
 
+  Wave 30 (2026-12-31, KVM VM): `w30rep` 12/12 (bug 4: 10 of 10 first connections through
+  a WireGuard tunnel just brought back up, time_connect 0.77-0.91 s; bug 3: 8 of 8 real-Tor
+  cycles next to ta with ta's wireguard-go alive; two ring losses logged, every inotify
+  instance spared); `w30` 49/49 (start-menu entry and how entries are read, new connections
+  made, used, removed, kept, refused for a key in use, fails closed, OpenVPN stuck then
+  revived in the same holder, WireGuard daemon revived, two new Tor connections at once with
+  different exits and no copied guards, NEWNYM); host `tests/host-w30-p` 4/4,
+  `tests/host-w9-n` 21/21; hydra-nm `run.sh` vpn 130/130 (integration 50, security 125, wpa3 67, restart 15, wired
+  10); regression with the fixes: tun 1/1, sec 25/25, wg 30/30, ovpn 11/11, tor 21/21, switch
+  31/31, nsrestart 2/2 + 7/7, apps 113/113, wgns 18/18. Before the fixes (same loop):
+  bug 4 failed 2-5 of 10, bug 3 1 of 8 in each of three runs.
+
 ## NUC test (over SSH)
 
 Per-app tunnels (wave 29): after `nuc-stage-bin.sh` (lx-net, hydra-nm, hydra-vpnctl) and
@@ -719,3 +731,33 @@ At the screen: Network Privacy (VPN / Tor) from the menu, Tor, a country; Firefo
 check.torproject.org ("Congratulations") and an .onion site. A WireGuard or OpenVPN file of
 the user's own provider is copied by the user to the NUC (never into the repository) and
 started with `sudo hydra-vpn wg up FILE` / `openvpn up FILE`.
+
+Wave 30 (start menu, new connections, NEWNYM, the bug fixes). Needs: this branch's kernel on
+the NUC (vfs-server and net-server are built into `BOOTX64.EFI`: the inotify and TCP fixes),
+then `nuc-install-vpn.sh` (tools, kickeraction, polkit rule; ends NUC-VPN-INSTALL-OK, and
+prints `NUC-VPN-NOTE: the start menu's "Run through VPN..." shows after the user's next login`
+when the kickeractions folder is new):
+
+```
+ssh NUC hydra-vpn-run --exec-of /usr/share/applications/firefox.desktop   # name=, then "--", firefox
+ssh NUC cat /usr/share/plasma/kickeractions/hydra-vpn-run.desktop       # Exec=/usr/local/bin/hydra-vpn-run %f
+ssh NUC 'hydra-vpn run --new tor:any -- curl -s https://check.torproject.org/api/ip'
+     # (asks for an administrator's password through pkexec on the screen; over SSH run it
+     #  with sudo -u hydra ... or as root) "hydra-vpn: new connection: tor-any-1", "IsTor":true
+ssh NUC tail -3 /run/hydra-vpn/apps.log          # "new connection tor-any-1 removed: its last program ended"
+ssh NUC ls /var/lib/hydra-vpn-tor                # no tor-any-1 left
+ssh NUC sudo hydra-vpn tunnel add t1 tor any; ssh NUC sudo hydra-vpn tunnel up t1
+ssh NUC hydra-vpn tunnel newnym t1               # "a new Tor identity ..." (no password)
+ssh NUC sudo hydra-vpn tunnel remove t1
+ssh NUC 'dmesg | grep "kernel records lost"'      # if present: "0 inotify instances get an overflow event"
+ssh NUC grep -c 'Shutting down' /run/hydra-vpn/apps/*/wg.log   # 0 (per-app WireGuard tunnels kept)
+```
+
+At the screen (a person needed, after logging out and in once): right-click any program in
+the start menu (Kickoff; also a search result) → **Run through VPN...**: the chooser lists
+the tunnels, **New Tor connection** (a country), **New VPN connection** (a kept
+WireGuard/OpenVPN), then once/keep; Firefox started through a new Tor connection shows
+"Congratulations" at check.torproject.org, and the connection is gone from Network Privacy
+→ Per-app tunnels after Firefox is closed (unless kept). A `Terminal=true` program (e.g. htop)
+opens in a Konsole window of its own. Network Privacy: a per-app Tor tunnel's menu and the Tor
+mode's menu have **New Tor identity**. Task manager and KRunner do not offer it (open item).
