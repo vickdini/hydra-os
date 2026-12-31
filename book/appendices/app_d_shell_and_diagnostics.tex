@@ -1,197 +1,204 @@
 \chapter{Hydra Interactive Shell and Kernel Diagnostics Reference}
 \label{app:shell_diagnostics}
 
-When booting bare-metal or debugging within hypervisor environments, systems software engineers require immediate, low-level introspection into the CPU, page tables, capability tokens, storage pools, and network sockets without relying on high-level graphical compositors or network daemons.
-
-Hydra features a rich, built-in interactive microkernel shell implemented in \texttt{src/shell/}. The shell provides an extensive suite of commands for inspectability, testing, and runtime diagnostics. This appendix serves as a comprehensive reference guide to the Hydra shell environment and debugging facilities.
+When the desktop is not running, or when it cannot start, Hydra's console shows its own shell. It is the first tool for looking at a machine from the inside: the pool, the services, the network, the processors and memory.
 
 % ==============================================================================
 \section{Shell Architecture and Execution Pipeline}
 \label{sec:shell_architecture}
 % ==============================================================================
 
-The Hydra microkernel interactive shell operates either directly on the UEFI GOP console, over an 8250/16550 UART serial port (\texttt{COM1}, \texttt{0x3F8}), or within a Linux-compatible pseudo-terminal (\texttt{/dev/pts/}).
+The shell is a ring-3 program, \texttt{hydra-shell} (\texttt{userland/drivers/hydra-shell}). The kernel starts it as the console after boot and starts it again whenever it ends. It asks the kernel for what it needs through the \emph{admin interface}, the native system call \texttt{SYS\_ADMIN} (\texttt{src/admin}, \texttt{docs/shell-admin-interface.md}), and reads files through the native \texttt{open} and \texttt{read} calls. The kernel keeps only a tiny emergency prompt (\texttt{src/shell}) for when this program cannot run.
 
-The shell pipeline (\texttt{src/shell/pipeline.rs}) supports:
+The shell offers:
 \begin{itemize}
-    \item Standard command execution with whitespace tokenization and quoted arguments.
-    \item I/O redirection: standard output redirection (\texttt{>}, \texttt{>>}) to OpenZFS files or synthetic devices.
-    \item UNIX pipelines: chaining stdout of one process into stdin of another (\texttt{|}) via in-kernel circular pipe buffers.
-    \item Environment variables: dynamic expansion of variables (e.g., \texttt{\$PATH}, \texttt{\$HOME}, \texttt{\$TERM}).
-    \item Command history and line editing: ANSI escape sequence handling for cursor navigation, word-skipping, and history recall (\texttt{Up}/\texttt{Down} arrows).
+    \item a console login for administrators (the kernel applies the rules), \texttt{su} and \texttt{sudo}, and the prompt \texttt{hydra:<cwd>\$} (\texttt{\#} for root);
+    \item a line editor with history, cursor keys and Tab completion (\texttt{editor.rs}, \texttt{history.rs});
+    \item pipes (\texttt{|}), output redirection (\texttt{>}, \texttt{>>}), \texttt{!!}, and scripts (\texttt{sh});
+    \item programs of the pool, and the commands below.
 \end{itemize}
+\texttt{exit}, \texttt{logout} and Ctrl+D on an empty line end the session and bring the login prompt back.
 
 % ==============================================================================
-\section{Core System Inspection Commands}
-\label{sec:shell_core_cmds}
+\section{Command Reference}
+\label{sec:shell_commands}
 % ==============================================================================
 
-\begin{table}[htbp]
-\centering
-\small
-\begin{tabularx}{\textwidth}{llX}
+The table below is generated from the shell's command table (\texttt{COMMANDS} in \texttt{hydra-shell/src/main.rs}), grouped as the source groups it; the file in brackets is the module that implements each command. \texttt{help <command>} shows a command's usage on the console.
+
+{\small
+\subsection*{The shell itself}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
 \toprule
-\textbf{Command} & \textbf{Source File} & \textbf{Description and Architectural Diagnostics} \\
+\textbf{Usage} & \textbf{What it does} \\
 \midrule
-\texttt{help} & \texttt{commands/help.rs} & Lists all available shell commands with syntax summaries. \\
-\texttt{info} & \texttt{commands/info.rs} & Displays microkernel version, compiler commit, CPU architecture, and uptime. \\
-\texttt{cpu} & \texttt{commands/cpu.rs} & Queries CPUID feature flags (APIC, SSE, AVX, FPU, VMX, SMAP, SMEP). \\
-\texttt{mem} & \texttt{commands/mem.rs} & Reports physical frame allocation metrics, total/free RAM, and heap pools. \\
-\texttt{status} & \texttt{commands/status.rs} & Comprehensive subsystem status report (IPC, scheduler, drivers, ZFS). \\
-\texttt{time} & \texttt{commands/time.rs} & Reads CMOS Real-Time Clock (RTC) and PIT/HPET tick counters. \\
-\texttt{power} & \texttt{commands/power.rs} & ACPI power management: \texttt{power off} (shutdown) or \texttt{power reboot}. \\
+\texttt{help [command]} & List the commands, or show one command's usage (also: \texttt{?}) [\texttt{main.rs}] \\
+\texttt{info} & Display Hydra OS version, kernel architecture, and features (also: \texttt{version}, \texttt{about}) [\texttt{system.rs}] \\
+\texttt{status} & Inspect operational health of the microkernel subsystems [\texttt{system.rs}] \\
+\texttt{history [-c]} & Show (or clear) the command history (also: \texttt{hist}) [\texttt{main.rs}] \\
+\texttt{clear} & Clear the screen and the scrollback (also: \texttt{cls}) [\texttt{system.rs}] \\
+\texttt{color \textless{}cyan\textbar{}green\textbar{}yellow\textbar{}red\textbar{}white\textbar{}magenta\textbar{}blue\textgreater{}} & Change the console text colour [\texttt{system.rs}] \\
+\texttt{echo \textless{}text...\textgreater{}} & Print the arguments [\texttt{text.rs}] \\
+\texttt{cursor [on\textbar{}off\textbar{}underline\textbar{}block\textbar{}bar]} & Configure the console cursor [\texttt{system.rs}] \\
+\texttt{scroll [on\textbar{}off]} & Scroll lock: browse the scrollback (PgUp, PgDn, arrows) (also: \texttt{scrolllock}, \texttt{slock}) [\texttt{system.rs}] \\
+\texttt{sh \textless{}script.sh\textgreater{} [args...]} & Run a script of shell commands (also: \texttt{source}, \texttt{.}) [\texttt{main.rs}] \\
+\texttt{exit} & End the session (back to the login prompt) (also: \texttt{logout}) [\texttt{main.rs}] \\
 \bottomrule
 \end{tabularx}
-\caption{Core System Diagnostics and Inspection Commands.}
-\label{tab:shell_core_cmds}
-\end{table}
 
-\subsection{Physical Memory Diagnostics (\texttt{mem})}
-The \texttt{mem} command queries the microkernel's physical frame allocator and active heap:
-\begin{lstlisting}[language=bash]
-hydra# mem
-======================================================================
-Hydra Physical Frame Allocator & Memory Metrics
-======================================================================
-  Physical Architecture:   x86_64 Long Mode (48-bit Canonical Addressing)
-  Total Memory Regions:    12 (from UEFI GetMemoryMap)
-  Total Physical Frames:   1,048,576 (4,096 MiB)
-  Allocated Frames:        48,320 (188 MiB)
-  Free Physical Frames:    1,000,256 (3,907 MiB)
-  Intrusive Free List:     0x0000_0001_8a40_0000 (Active)
-----------------------------------------------------------------------
-Kernel Heap (Ring 0):
-  Heap Base Virtual:       0xFFFF_8000_4000_0000
-  Total Heap Capacity:     64 MiB
-  Allocated Chunks:        1,842 (8.4 MiB used)
-  Available Heap Space:    55.6 MiB
-======================================================================
-\end{lstlisting}
-
-% ==============================================================================
-\section{Process and Task Inspection Commands}
-\label{sec:shell_task_cmds}
-% ==============================================================================
-
-\begin{table}[htbp]
-\centering
-\small
-\begin{tabularx}{\textwidth}{llX}
+\subsection*{Files}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
 \toprule
-\textbf{Command} & \textbf{Source File} & \textbf{Description and Functionality} \\
+\textbf{Usage} & \textbf{What it does} \\
 \midrule
-\texttt{ps} & \texttt{commands/task\_cmds.rs} & Lists all active Task Control Blocks (PID, PPID, state, cycles, name). \\
-\texttt{kill} & \texttt{commands/task\_cmds.rs} & Sends a signal or IPC termination request to a specified Task ID. \\
-\texttt{nice} & \texttt{commands/task\_cmds.rs} & Modifies task scheduling priority or stride ticket weight. \\
-\texttt{ipc} & \texttt{commands/ipc.rs} & Inspects registered microkernel IPC endpoints, queues, and message stats. \\
-\texttt{caps} & \texttt{commands/caps.rs} & Dumps active capability tokens and rights tables for a specific task. \\
-\texttt{service} & \texttt{commands/service\_cmd.rs} & Queries the Ring 3 isolated driver supervisor and restarts failed daemons. \\
+\texttt{pwd} & Print the working directory [\texttt{fs.rs}] \\
+\texttt{cd [dir]} & Change the working directory (also: \texttt{chdir}) [\texttt{fs.rs}] \\
+\texttt{ls [-l] [-a] [dir]} & List a ZFS directory (also: \texttt{dir}) [\texttt{fs.rs}] \\
+\texttt{cat \textless{}file\textgreater{}} & Print a file (or the standard input) (also: \texttt{type}) [\texttt{fs.rs}] \\
+\texttt{write \textless{}file\textgreater{} [content...]} & Create or replace a file with the given text (also: \texttt{append}) [\texttt{fs.rs}] \\
+\texttt{touch \textless{}file...\textgreater{}} & Create files (or update them) [\texttt{fs.rs}] \\
+\texttt{mkdir [-p] \textless{}dir...\textgreater{}} & Create directories [\texttt{fs.rs}] \\
+\texttt{rmdir \textless{}dir...\textgreater{}} & Remove empty directories [\texttt{fs.rs}] \\
+\texttt{rm [-r] [-f] \textless{}path...\textgreater{}} & Remove files (and directories with -r) (also: \texttt{unlink}) [\texttt{fs.rs}] \\
+\texttt{cp [-r] \textless{}source\textgreater{} \textless{}dest\textgreater{}} & Copy files in ZFS (also: \texttt{copy}) [\texttt{fs.rs}] \\
+\texttt{mv \textless{}source\textgreater{} \textless{}dest\textgreater{}} & Move or rename files/directories in ZFS (also: \texttt{rename}) [\texttt{fs.rs}] \\
+\texttt{stat \textless{}path\textgreater{}} & Show a file's ZFS metadata [\texttt{fs.rs}] \\
+\texttt{df [-h]} & Show the pool's space [\texttt{fs.rs}] \\
+\texttt{du [-h] [-s] [path]} & Show space used under a path [\texttt{fs.rs}] \\
+\texttt{sync [--all]} & Commit the pool; --all also shows endpoints and task states (also: \texttt{locks}, \texttt{waiters}) [\texttt{system.rs}] \\
 \bottomrule
 \end{tabularx}
-\caption{Task, Scheduler, and IPC Diagnostic Commands.}
-\label{tab:shell_task_cmds}
-\end{table}
 
-\subsection{Process Table Inspection (\texttt{ps})}
-The \texttt{ps} command iterates over the scheduler's Task Control Block list:
-\begin{lstlisting}[language=bash]
-hydra# ps
-  PID  PPID  RING  STATE     CYCLES (M)   SWITCHES  NAME
-    0     0     0  Ready     14,290.41      12,840  [idle_thread]
-    1     0     0  Running    4,812.30       8,190  [supervisor]
-    2     1     3  Blocked      410.12         942  ata-driver (0x21)
-    3     1     3  Blocked    1,824.50       3,410  zfs-server (0x20)
-    4     1     3  Blocked      620.80       1,280  net_driver (0x22)
-    6     1     3  Ready        912.40       2,100  hydra-logind
-    7     6     3  Blocked    6,120.90      18,420  kwin_wayland
-    8     7     3  Ready     12,840.10      41,200  firefox-bin
-\end{lstlisting}
-
-% ==============================================================================
-\section{Storage and OpenZFS File System Commands}
-\label{sec:shell_zfs_cmds}
-% ==============================================================================
-
-\begin{table}[htbp]
-\centering
-\small
-\begin{tabularx}{\textwidth}{llX}
+\subsection*{Text}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
 \toprule
-\textbf{Command} & \textbf{Source File} & \textbf{Description and Operational Details} \\
+\textbf{Usage} & \textbf{What it does} \\
 \midrule
-\texttt{zpool} & \texttt{commands/zfs\_cmds.rs} & Storage pool administration: \texttt{status}, \texttt{list}, \texttt{scrub}, \texttt{import}, \texttt{export}. \\
-\texttt{zfs} & \texttt{commands/zfs\_cmds.rs} & Dataset management: dataset creation, mounting, snapshots, clone. \\
-\texttt{ls} & \texttt{commands/fs\_cmds.rs} & Lists directory contents using ZAP directory leaf walks. \\
-\texttt{cat} & \texttt{commands/fs\_cmds.rs} & Reads and streams file data blocks from OpenZFS dnodes to stdout. \\
-\texttt{mkdir} & \texttt{commands/fs\_cmds.rs} & Allocates a new directory dnode and binds it to parent directory ZAP. \\
-\texttt{rm} & \texttt{commands/fs\_cmds.rs} & Unlinks a directory entry and decrements dnode reference counter. \\
-\texttt{df} & \texttt{commands/fs\_cmds.rs} & Reports total and available storage pool space from space maps. \\
+\texttt{head [-n lines] \textless{}file...\textgreater{}} & Print the first lines [\texttt{text.rs}] \\
+\texttt{tail [-n lines] \textless{}file...\textgreater{}} & Print the last lines [\texttt{text.rs}] \\
+\texttt{wc [-l] [-w] [-c] \textless{}file...\textgreater{}} & Count lines, words and bytes [\texttt{text.rs}] \\
+\texttt{grep [-i] [-n] [-v] [-c] \textless{}pattern\textgreater{} [file...]} & Print lines that contain a pattern [\texttt{text.rs}] \\
+\texttt{more \textless{}file\textgreater{}} & Show a file page by page (also: \texttt{less}, \texttt{page}) [\texttt{text.rs}] \\
+\texttt{basename \textless{}path\textgreater{} [suffix]} & Strip the directory (and a suffix) [\texttt{text.rs}] \\
+\texttt{dirname \textless{}path\textgreater{}} & Strip the last component [\texttt{text.rs}] \\
+\texttt{seq [FIRST [INCREMENT]] LAST} & Print a sequence of numbers [\texttt{text.rs}] \\
+\texttt{yes [string]} & Print a string until Ctrl+C [\texttt{text.rs}] \\
+\texttt{true} & Succeed [\texttt{text.rs}] \\
+\texttt{false} & Fail [\texttt{text.rs}] \\
+\texttt{sleep \textless{}seconds\textgreater{}} & Wait (Ctrl+C stops) [\texttt{text.rs}] \\
 \bottomrule
 \end{tabularx}
-\caption{Storage and OpenZFS File System Commands.}
-\label{tab:shell_storage_cmds}
-\end{table}
 
-\subsection{Storage Pool Scrubbing and Health Status (\texttt{zpool status})}
-The \texttt{zpool status} command verifies Merkle tree checksums across the entire active storage pool:
-\begin{lstlisting}[language=bash]
-hydra# zpool status
-  pool: hydrapool
- state: ONLINE
-  scan: scrub repaired 0B in 00:00:04 with 0 errors on Thu Nov  5 14:48:26 2026
-config:
-
-        NAME                  STATE     READ WRITE CKSUM
-        hydrapool             ONLINE       0     0     0
-          ata-0 (16384 MiB)   ONLINE       0     0     0
-
-errors: No known data errors
-\end{lstlisting}
-
-% ==============================================================================
-\section{Networking and Connectivity Commands}
-\label{sec:shell_net_cmds}
-% ==============================================================================
-
-\begin{table}[htbp]
-\centering
-\small
-\begin{tabularx}{\textwidth}{llX}
+\subsection*{Users}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
 \toprule
-\textbf{Command} & \textbf{Source File} & \textbf{Description and Diagnostic Scope} \\
+\textbf{Usage} & \textbf{What it does} \\
 \midrule
-\texttt{ifconfig} & \texttt{commands/net\_cmds.rs} & Reports network adapter MAC, assigned IPv4, subnet mask, gateway. \\
-\texttt{ping} & \texttt{commands/net\_cmds.rs} & Transmits ICMP Echo Requests and measures round-trip time (RTT). \\
-\texttt{arp} & \texttt{commands/net\_cmds.rs} & Displays and manipulates the in-memory ARP translation table. \\
-\texttt{dhcp} & \texttt{commands/net\_cmds.rs} & Triggers manual DHCP DORA lease acquisition and renews lease timers. \\
-\texttt{netstat} & \texttt{commands/net\_cmds.rs} & Lists active TCP/UDP sockets, foreign endpoints, and connection states. \\
-\texttt{http} & \texttt{commands/net\_cmds.rs} & Simple HTTP/1.1 client for fetching web resources and testing TCP streams. \\
+\texttt{uname [-a] [-s] [-n] [-r] [-v] [-m]} & Print system information [\texttt{system.rs}] \\
+\texttt{whoami [-u] [-g]} & Print the console's user (also: \texttt{id}) [\texttt{login.rs}] \\
+\texttt{su [user]} & Switch the console's user (e.g. 'su root') [\texttt{login.rs}] \\
+\texttt{sudo \textless{}command\textgreater{} [args...] \textbar{} sudo -s} & Run a command as root (or become root) [\texttt{login.rs}] \\
+\texttt{uptime} & Time since boot [\texttt{system.rs}] \\
 \bottomrule
 \end{tabularx}
-\caption{Network Subsystem Diagnostic Commands.}
-\label{tab:shell_net_cmds}
-\end{table}
 
-% ==============================================================================
-\section{Graphics, Wayland, and Desktop Commands}
-\label{sec:shell_desktop_cmds}
-% ==============================================================================
-
-\begin{table}[htbp]
-\centering
-\small
-\begin{tabularx}{\textwidth}{llX}
+\subsection*{Tasks and programs}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
 \toprule
-\textbf{Command} & \textbf{Source File} & \textbf{Description and Functionality} \\
+\textbf{Usage} & \textbf{What it does} \\
 \midrule
-\texttt{linux plasma} & \texttt{commands/linux\_cmd.rs} & Starts the KDE Plasma 6 desktop (SDDM, then Plasma) via \texttt{hydra-session}. \\
-\texttt{linux} & \texttt{commands/linux\_cmd.rs} & Executes unmodified Linux 64-bit ELF executable under compatibility ABI. \\
-\texttt{elf} & \texttt{commands/elf\_cmd.rs} & Dumps ELF headers, program segments, dynamic symbols, and interpreter tags. \\
+\texttt{ps} & List tasks (also: \texttt{tasks}, \texttt{threads}) [\texttt{system.rs}] \\
+\texttt{kill \textless{}pid\textgreater{}} & End a task [\texttt{system.rs}] \\
+\texttt{syscalls} & System call MSRs and counters (also: \texttt{sys}, \texttt{syscall}) [\texttt{system.rs}] \\
+\texttt{elf [-i\textbar{}--info] \textless{}file.elf\textgreater{} [--bg]} & Inspect or run an ELF program of the pool (also: \texttt{elf64}, \texttt{runelf}) [\texttt{system.rs}] \\
 \bottomrule
 \end{tabularx}
-\caption{Graphics, Video, and Desktop Execution Commands.}
-\label{tab:shell_desktop_cmds}
-\end{table}
+
+\subsection*{Memory and the CPU}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
+\toprule
+\textbf{Usage} & \textbf{What it does} \\
+\midrule
+\texttt{mem} & Physical memory and kernel heap statistics (also: \texttt{memory}) [\texttt{system.rs}] \\
+\texttt{heap [stats \textbar{} test]} & Kernel heap statistics, or its self-test [\texttt{system.rs}] \\
+\texttt{cpu} & CPU control registers (CR0, CR2, CR3, CR4) [\texttt{system.rs}] \\
+\texttt{translate \textless{}virtual\_address\_hex\textgreater{}} & Walk the page tables for an address (this shell's address space) (also: \texttt{v2p}) [\texttt{system.rs}] \\
+\texttt{time} & The hardware clock (UTC) (also: \texttt{date}) [\texttt{system.rs}] \\
+\bottomrule
+\end{tabularx}
+
+\subsection*{Services}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
+\toprule
+\textbf{Usage} & \textbf{What it does} \\
+\midrule
+\texttt{service [status\textbar{}list\textbar{}restart \textless{}name\textgreater{}\textbar{}kill \textless{}name\textgreater{}\textbar{}start \textless{}name\textgreater{}\textbar{}tick]} & Supervised drivers and servers (also: \texttt{rs}, \texttt{daemon}, \texttt{daemons}) [\texttt{system.rs}] \\
+\texttt{iommu [status\textbar{}faults\textbar{}dmatest]} & The IOMMU (Intel VT-d) [\texttt{system.rs}] \\
+\bottomrule
+\end{tabularx}
+
+\subsection*{Storage}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
+\toprule
+\textbf{Usage} & \textbf{What it does} \\
+\midrule
+\texttt{zpool \textless{}status\textbar{}list\textgreater{}} & Pool status [\texttt{storage.rs}] \\
+\texttt{zfs \textless{}list \textbar{} snap \textless{}id\textgreater{} \textbar{} cat \textless{}path\textgreater{} \textbar{} write \textless{}name\textgreater{} \textless{}text...\textgreater{} \textbar{} selftest \textbar{} verify \textbar{} fsck [dir] [repair]\textgreater{}} & Datasets, snapshots and file server checks [\texttt{storage.rs}] \\
+\texttt{disks} & The pool's disk (also: \texttt{storage}, \texttt{lsblk}, \texttt{fdisk}) [\texttt{storage.rs}] \\
+\texttt{usbdisk [list \textbar{} test \textless{}n\textgreater{} [blocks] \textbar{} speed \textless{}n\textbar{}ahci\textgreater{} [MiB] [write]]} & List and test USB disks [\texttt{storage.rs}] \\
+\bottomrule
+\end{tabularx}
+
+\subsection*{Network}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
+\toprule
+\textbf{Usage} & \textbf{What it does} \\
+\midrule
+\texttt{ifconfig} & The network interface (also: \texttt{ip}, \texttt{netstat}) [\texttt{net.rs}] \\
+\texttt{dhcp} & Ask DHCP for an address (also: \texttt{dhclient}, \texttt{renew}) [\texttt{net.rs}] \\
+\texttt{wifi [status\textbar{}scan\textbar{}connect SSID\textbar{}disconnect]} & The Wi-Fi adapter: its state, the networks in range, joining an open network (also: \texttt{iw}, \texttt{iwlist}) [\texttt{net.rs}] \\
+\texttt{dns \textless{}domain\_or\_url\textgreater{}} & Resolve a name (also: \texttt{nslookup}, \texttt{host}, \texttt{resolve}) [\texttt{net.rs}] \\
+\texttt{ping \textless{}ip\_or\_url\textgreater{}} & Ping a host [\texttt{net.rs}] \\
+\texttt{wget \textless{}server\_ip\_or\_url\textgreater{} \textless{}port\textgreater{} \textless{}remote\_path\textgreater{} \textless{}dest\_zfs\_path\textgreater{}} & Download a file over HTTP into the pool (also: \texttt{fetch}, \texttt{curl}) [\texttt{net.rs}] \\
+\bottomrule
+\end{tabularx}
+
+\subsection*{The Linux root}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
+\toprule
+\textbf{Usage} & \textbf{What it does} \\
+\midrule
+\texttt{linux [status\textbar{}test\textbar{}run \textless{}path\textgreater{} [args]\textbar{}chroot \textless{}dir\textgreater{} \textless{}program\textgreater{} [args]\textbar{}plasma [dir] [nologin]\textbar{}trace on [name]\textbar{}off\textbar{}prof ...]} & The Linux layer: programs, diagnostics, the desktop (also: \texttt{linux64}, \texttt{lx}) [\texttt{linux.rs}] \\
+\texttt{freebsd [program [args]]} & Run a FreeBSD program in the FreeBSD root (/freebsd or /ubuntu/freebsd; a bare name is looked up in its bin directories; none: /bin/sh) (also: \texttt{fbsd}) [\texttt{linux.rs}] \\
+\texttt{macos \textless{}program\textgreater{} [args]} & Run a macOS program in the macOS root (/ubuntu/macos, through its macos wrapper; a bare name is looked up in its bin directories) (also: \texttt{mac}) [\texttt{linux.rs}] \\
+\bottomrule
+\end{tabularx}
+
+\subsection*{Power and fault tests}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.42\textwidth}X}
+\toprule
+\textbf{Usage} & \textbf{What it does} \\
+\midrule
+\texttt{shutdown} & Power off (also: \texttt{poweroff}) [\texttt{system.rs}] \\
+\texttt{reboot} & Restart the computer (also: \texttt{restart}) [\texttt{system.rs}] \\
+\texttt{halt} & Stop the CPU [\texttt{system.rs}] \\
+\texttt{suspend [fail=DRIVER] [nos3]} & Suspend to RAM (ACPI S3); the power button or QEMU's system\_wakeup wakes it [\texttt{system.rs}] \\
+\texttt{panic [seconds]} & Kernel panic on purpose (after N seconds: from a kernel task) [\texttt{system.rs}] \\
+\texttt{trap} & A breakpoint exception in the kernel (it resumes) (also: \texttt{int3}, \texttt{breakpoint}) [\texttt{system.rs}] \\
+\bottomrule
+\end{tabularx}
+}
+
+\subsection{Commands for the subsystems of this book}
+Some commands are entry points to the subsystems described in the chapters:
+\begin{itemize}
+    \item \texttt{service status}, \texttt{service restart NAME}: the supervised drivers and services and their restart classes (Section~\ref{sec:service_restart_architecture}).
+    \item \texttt{wifi scan}, \texttt{wifi connect SSID}: the Wi-Fi driver directly, without the desktop (Section~\ref{sec:wifi}); secured networks are joined through \texttt{/etc/hydra/wifi.conf} or the desktop.
+    \item \texttt{suspend [fail=DRIVER] [nos3]}: a sleep through the admin interface; \texttt{fail=} makes a driver refuse, \texttt{nos3} runs the whole sequence without entering S3 (Section~\ref{sec:s3}).
+    \item \texttt{linux plasma}: starts the desktop; \texttt{linux trace} and \texttt{linux prof} are the Linux layer's tracing and profiling switches.
+    \item \texttt{freebsd} and \texttt{macos}: run programs under those personalities (Section~\ref{sec:personalities}).
+    \item \texttt{iommu faults}: DMA faults the IOMMU recorded.
+\end{itemize}
 
 % ==============================================================================
 \section{Kernel Panic and Exception Triage Workflow}

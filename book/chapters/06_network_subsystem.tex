@@ -55,6 +55,8 @@ Upon arrival at the destination machine, the hardware and driver perform the rev
 
 Hydra targets the industry-standard **Intel 82540EM Gigabit Ethernet Controller**, supported natively on physical hardware and standard virtual machine hypervisors (VirtualBox, QEMU, VMware).
 
+The same driver, \texttt{e1000-driver}, also covers the 82574 and the Intel network controllers built into recent chipsets (I217--I219); the latter need extra steps described in Section~\ref{sec:e1000_pch}. The kernel only finds the adapter on the PCI bus (\texttt{src/net/e1000.rs}); the driver is a ring-3 process whose only client is \texttt{net-server}.
+
 The e1000 controller connects to the processor via the PCI / PCI Express bus. It acts as an autonomous bus-master device capable of streaming data directly to and from physical RAM without CPU intervention.
 
 \subsection{PCI Discovery and MMIO Register Aperture}
@@ -109,7 +111,7 @@ To sustain high-speed packet processing without interrupting the CPU on every in
 \subsection{The Receive (Rx) Descriptor Structure}
 Hydra pre-allocates a circular array of 128 Receive Descriptors in non-swappable physical memory. Each descriptor is 16 bytes:
 
-\begin{lstlisting}[language=Rust, caption={Intel E1000 Receive Descriptor (\texttt{src/net/e1000.rs})}]
+\begin{lstlisting}[language=Rust, caption={Intel E1000 Receive Descriptor (simplified; the driver's own is \texttt{Desc} in \texttt{userland/drivers/e1000-driver/src/main.rs})}]
 #[repr(C)]
 pub struct RxDescriptor {
     pub buffer_addr: u64, // Physical address of 2048-byte receive buffer
@@ -137,7 +139,7 @@ Because packets are streamed directly into physical RAM mapped into the driver p
 \label{sec:protocol_pipeline_deep}
 % ==============================================================================
 
-Once a packet is harvested from the Rx descriptor ring, it enters Hydra's layered protocol pipeline (\texttt{src/net/stack.rs}):
+Once a packet is harvested from the Rx descriptor ring, it enters Hydra's layered protocol pipeline (\texttt{userland/drivers/net-server/src/stack.rs} and \texttt{net/}):
 
 \subsection{Ethernet Framing and the Address Resolution Protocol (ARP)}
 At the link layer, packets are addressed via 48-bit Media Access Control (MAC) addresses (e.g., \texttt{08:00:27:41:47:51}). However, internet applications communicate using 32-bit IPv4 addresses (e.g., \texttt{10.0.2.15}).
@@ -175,7 +177,7 @@ In Hydra, UDP powers domain name resolution:
 \subsection{The Transmission Control Protocol (TCP) State Machine}
 TCP provides a reliable, connection-oriented, full-duplex byte stream. It guarantees that bytes are delivered in order, without duplicates or loss, despite an unreliable underlying packet-switched network.
 
-Hydra's TCP implementation (\texttt{src/net/tcp.rs}) tracks the standardized TCP state machine:
+Hydra's TCP implementation (\texttt{userland/drivers/net-server/src/net/tcp.rs}) tracks the standardized TCP state machine:
 \begin{enumerate}
     \item \textbf{Three-Way Handshake (Connection Establishment):}
     \begin{equation}
@@ -246,7 +248,7 @@ To achieve true $O(1)$ scalability, Hydra implements complete Linux-compatible *
 
 While the transport layer routes datagrams using 32-bit numerical IPv4 addresses (such as \texttt{142.250.190.46}), human users and graphical web browsers address network resources via domain names (e.g., \texttt{google.com} or \texttt{msn.com}).
 
-Hydra implements an RFC~1035 compliant Domain Name System (DNS) resolver directly within \texttt{src/net/dns.rs}. The client translates hostnames into 32-bit IPv4 addresses over User Datagram Protocol (UDP) destination port 53.
+Hydra implements an RFC~1035 compliant Domain Name System (DNS) resolver in \texttt{net-server} (\texttt{userland/drivers/net-server/src/net/dns.rs}). The client translates hostnames into 32-bit IPv4 addresses over User Datagram Protocol (UDP) destination port 53.
 
 \subsection{RFC 1035 Packet Layout and Label Encoding}
 
@@ -273,7 +275,7 @@ Domain names are encoded as sequences of length-prefixed labels. The string \tex
 \end{equation}
 The trailing null byte (\texttt{0x00}) signals the root domain.
 
-\begin{lstlisting}[language=Rust, caption={DNS Query Construction and Answer Parsing (\texttt{src/net/dns.rs})}]
+\begin{lstlisting}[language=Rust, caption={DNS Query Construction and Answer Parsing (\texttt{net-server/src/net/dns.rs})}]
 pub const DNS_PORT: u16        = 53;
 pub const DNS_CLIENT_PORT: u16 = 53535;
 
@@ -347,6 +349,87 @@ When running full modern desktop web browsers (such as Firefox), DNS failures ty
 \end{enumerate}
 
 % ==============================================================================
+\section{Several Network Cards and the Routing Table}
+\label{sec:net_routing}
+% ==============================================================================
+
+The pipeline above describes one card. A desktop has several: the built-in Ethernet port, a USB tethering link from a phone, a Wi-Fi stick. In Hydra the TCP/IP stack is the ring-3 service \texttt{net-server}; Linux programs reach it through \texttt{lx-net}, the service that serves Linux sockets and netlink and relays them to the stack. Each card is a separate driver process speaking the same \texttt{MSG\_NET\_*} protocol, so the stack does not care what the card is: \texttt{eth0} is \texttt{e1000-driver}, \texttt{usb0} is \texttt{usbnet-driver} (CDC-ECM, CDC-NCM or RNDIS over USB), and \texttt{wlan0} is \texttt{wifi-rtw88}. Every card has its own DHCP client, ARP cache and counters.
+
+From each lease the stack derives two routes, as NetworkManager would on Ubuntu: the subnet as a link route and a default route through the lease's gateway. The metrics are NetworkManager's (eth0 100, usb0 101, wlan0 600), so wired beats tethered beats Wi-Fi. A lookup takes the longest matching prefix, then the lowest metric (\texttt{net-server/src/rtable.rs}). A route through a card whose link is down is marked \texttt{linkdown} and used only as a last resort; pulling the Ethernet cable therefore moves the default route to Wi-Fi without any program acting.
+
+User routes come in through routing netlink (\texttt{ip route add}, \texttt{replace}, \texttt{del}, \texttt{get}) with Linux's rules and error numbers. \texttt{lx-net} keeps a journal of them and replays it after a \texttt{net-server} restart. \texttt{SO\_BINDTODEVICE} and \texttt{IP\_UNICAST\_IF} confine a socket's lookups to one card. Policy routing (\texttt{ip rule}, numbered tables and packet marks) was added for the VPN (Section~\ref{sec:vpn}). \texttt{/proc/net/dev}, \texttt{route} and \texttt{arp} are generated from the same tables (\texttt{docs/net-routing.md}).
+
+\textbf{Limits.} There is no multipath routing and no IPv6 routing table; neighbours are read-only.
+
+% ==============================================================================
+\section{The Intel I218 on the PCH: Real Hardware}
+\label{sec:e1000_pch}
+% ==============================================================================
+
+Virtual machines emulate the 82540EM described in Section~\ref{sec:e1000_hardware}. Real Intel desktops since about 2013 instead have a MAC inside the chipset (the PCH) and a separate PHY chip (I217, I218, I219) on a slow side bus. \texttt{e1000-driver} drives the 8254x family, the 82574 and these PCH parts. The PCH parts need extra steps that a datasheet alone does not tell: workarounds for the PHY's K1 power state, the ULP (ultra-low-power) exit, making the PHY reachable after power-up, and a PHY reset with its post-reset steps. Hydra's code for these is a port of Intel's BSD-3-Clause shared code as FreeBSD carries it (\texttt{e1000\_ich8lan.c} and its neighbours); the notice is in the source and in \texttt{userland/drivers/e1000-driver/THIRD-PARTY.md}. No Linux e1000e code is used.
+
+After a wake from S3, the NUC's controller sometimes sent but no longer received. Two defences exist (\texttt{userland/drivers/e1000-driver/src/rxwatch.rs}, \texttt{pchseq.rs}):
+\begin{itemize}
+    \item \textbf{The PCH resume sequence} runs on every wake: ULP off, the PHY made reachable, PHY reset, the I217/I218 settings.
+    \item \textbf{A receive watchdog} declares the receive path dead when the link is up, at least 12 frames went out and nothing came in for 15~s, or when the receiver was found switched off. It then logs the registers and re-initialises the adapter, with growing pauses (30~s, 2~min, 10~min, 30~min), power-cycling the PHY on some tries, and gives up after six until a frame arrives. So that it has frames to judge by, \texttt{net-server} sends ARP requests to the gateway after each wake for up to 90~minutes.
+\end{itemize}
+This is a typical lesson of real hardware: the fix cannot be tested in a VM, whose emulated card has no PCH, and only repeated sleep tests on the machine itself can show whether it holds.
+
+% ==============================================================================
+\section{Wi-Fi: A Native 802.11 Station}
+\label{sec:wifi}
+% ==============================================================================
+
+Linux splits Wi-Fi into a chip driver, the kernel's 802.11 layer (mac80211, cfg80211, nl80211), and the user-space supplicant \texttt{wpa\_supplicant} that runs the key handshakes. Hydra has one Wi-Fi driver, \texttt{wifi-rtw88}, for the Realtek RTL8821CU USB stick, and puts the station logic and the supplicant into that ring-3 process. The chip-specific parts are ported from the rtw88 driver's BSD-3-Clause-licensed code, with register tables produced by a generator that checks the licence lines (\texttt{tools/wifi/rtw88\_gen.py}). The driver is started by the supervisor when \texttt{usb-driver} reports a matching device.
+
+\textbf{Firmware.} The chip needs Realtek's firmware, which is not built into Hydra. The driver asks the kernel for it with \texttt{SYS\_FIRMWARE}, which reads the file from the pool's \texttt{/usr/lib/firmware} (from Ubuntu's \texttt{linux-firmware} package) and accepts only a file whose SHA-256 is on an allow list.
+
+\textbf{Station and security.} The driver associates with open networks (HT20 with WMM, A-MPDU receive reordering, A-MSDU), WPA2-Personal and WPA3-Personal:
+\begin{itemize}
+    \item WPA2: PBKDF2 and the 4-way and group-key handshakes in the driver, keys installed once per handshake (the KRACK defence), the chip's CCMP engine for data (or software CCMP with the boot word \texttt{rtwswcrypto});
+    \item WPA3: SAE with group 19, both hunting-and-pecking and hash-to-element, anti-clogging tokens, and Protected Management Frames (BIP-CMAC-128 in software, SA Query). In transition mode SAE is tried first; a fall-back to WPA2 is allowed only in narrow cases and never for networks that demand WPA3;
+    \item a PMKSA cache, roaming between access points of one network (from $-70$~dBm, to a candidate at least 8~dB stronger, with a gateway check afterwards), and regulatory domains from \texttt{country=} or the system's setting.
+\end{itemize}
+Until a regulatory domain is known the driver transmits only on channels allowed everywhere. The WPA3 code was cross-checked against hostapd~2.11, which found and fixed two interoperability bugs (\texttt{docs/wifi-plan.md} \S16).
+
+\textbf{The desktop.} KDE's network applet talks to NetworkManager over D-Bus. Hydra does not run NetworkManager; \texttt{hydra-nm} (\texttt{userland/hydra-nm}, C with libdbus) owns the name \texttt{org.freedesktop.NetworkManager} and answers the parts of its API that plasma-nm and \texttt{nmcli} use: devices, access points, saved connections as keyfiles, active connections, secret agents, and polkit checks with NetworkManager's action names. It reaches the driver through a control device, \texttt{/dev/hydra-wifi}. A root-only \texttt{/etc/hydra/wifi.conf} can also name a network to join at boot, and the console shell has \texttt{wifi scan}, \texttt{connect} and \texttt{status}.
+
+\textbf{Limits.} One chip only; no WPA-Enterprise, no 40~MHz or VHT, no transmit aggregation, no fast transition (802.11r), no hotspot mode and no static addresses in \texttt{hydra-nm}.
+
+% ==============================================================================
+\section{Multicast and Network Discovery}
+\label{sec:net_discovery}
+% ==============================================================================
+
+Finding printers and \texttt{.local} names needs multicast: mDNS and DNS-SD (avahi) send to \texttt{224.0.0.251} and \texttt{ff02::fb}. \texttt{net-server} keeps group memberships per namespace, card and group, speaks IGMPv3 and MLDv2 (with the older versions for compatibility), and delivers multicast UDP with Linux's rules for shared ports. IPv6 is link-local only: addresses from the card's MAC, neighbour discovery, and UDP, which is enough for mDNS. With avahi and nss-mdns installed (\texttt{tools/printing/install-printing.sh}), \texttt{.local} names resolve both ways, \texttt{avahi-browse} lists services, and CUPS finds IPP Everywhere printers (\texttt{docs/net-discovery.md}). After a \texttt{net-server} restart, listening, bound and UDP sockets are made again and rejoin their groups; TCP connections are reset.
+
+% ==============================================================================
+\section{Network Namespaces and the Packet Filter}
+\label{sec:netns_nft}
+% ==============================================================================
+
+A Linux network namespace is a separate network stack: its own interfaces, addresses, routes and firewall. Container tools and browser sandboxes rely on it. Since every stack is state inside \texttt{net-server}, Hydra gives each network namespace its own stack instance there (at most 256), freed with its namespace. Between stacks, \texttt{veth} pairs and bridges carry packets.
+
+Docker needs a firewall for its NAT. Hydra implements nf\_tables in \texttt{net-server} (\texttt{net-server/src/nft/}): \texttt{lx-net} relays \texttt{NETLINK\_NETFILTER} messages, and tables, chains, rules, sets and verdict maps are kept per namespace, with connection tracking for TCP, UDP and ICMP echo, and source NAT, destination NAT and masquerading. Expressions it does not know give \texttt{EOPNOTSUPP} instead of being ignored. With this, \texttt{docker run hello-world} and a container fetching a web page through NAT work (\texttt{docs/containers-step1.md}). There is no legacy iptables kernel interface, no IPv6 container networking and no reassembly of fragments.
+
+% ==============================================================================
+\section{VPNs and Per-Application Tunnels}
+\label{sec:vpn}
+% ==============================================================================
+
+A VPN client on Linux needs three kernel facilities: a virtual interface whose packets go to a program (\texttt{/dev/net/tun}), policy routing so that the VPN's own encrypted packets still leave through the real card, and a way to stop everything else from leaking when the tunnel is down (a \emph{kill switch}). Hydra adds all three (\texttt{docs/vpn.md}):
+\begin{itemize}
+    \item \texttt{/dev/net/tun} is served by \texttt{lx-net}; \texttt{net-server} runs the TUN and TAP links;
+    \item \texttt{ip rule}, numbered tables and \texttt{SO\_MARK} make WireGuard's usual full-tunnel set-up work;
+    \item an \emph{egress policy} in \texttt{net-server} lets only the tunnel and the VPN's own marked packets out; other packets fail with \texttt{EPERM}, DNS to the local network is never allowed, and the policy stays in force across restarts of \texttt{net-server} and \texttt{lx-net} (fail closed).
+\end{itemize}
+WireGuard runs as \texttt{wireguard-go} over a TUN device, since there is no kernel WireGuard; OpenVPN is Ubuntu's package; a Tor mode redirects TCP connections to Tor's transparent port and lets the user choose the exit country. The command \texttt{hydra-vpn} imports configurations (with a directive allow list, read with the caller's rights), brings tunnels up and down, and a desktop switch and notifier show the state. \texttt{hydra-nm} also offers WireGuard and OpenVPN connections to KDE's network settings; for each it keeps a \emph{kept copy} named \texttt{nm-NAME}, marked with the connection's UUID, and forgets it when the connection is deleted or renamed.
+
+\textbf{Per-application tunnels.} A system-wide VPN routes everything. Often only one program should use it. Each per-app tunnel lives in a network namespace of its own, held open by a small process (\texttt{hydra-vpn-hold}). The namespace has no route to any real card, only the tunnel; a WireGuard interface is moved into it, OpenVPN sets it up from its \texttt{--up} script, and Tor gets its own Tor instance behind a \texttt{veth} link. A program started with \texttt{hydra-vpn run --via NAME} is entered into that namespace with its own DNS settings and then runs with the caller's identity. Because the namespace has no other way out, it is its own kill switch: when the tunnel is down, the program's traffic goes nowhere. On the desktop a \emph{Run through VPN\dots} action starts a program through a chosen tunnel, and \texttt{hydra-vpn apps add} makes an application always start through one.
+
+\textbf{Limits.} No IPv6 through TUN, no multi-queue TUN; single-instance programs that are already running (or D-Bus-activated ones) would run outside the tunnel, so known ones are refused; the seconds of boot before the VPN unit starts are not covered.
+
+% ==============================================================================
 \section{Summary}
 \label{sec:summary_chap6}
 % ==============================================================================
@@ -357,6 +440,9 @@ Modern operating systems require high-performance, fault-isolated networking. Hy
     \item The protocol pipeline cleanly encapsulates ARP resolution, IPv4 routing, ICMP diagnostics, UDP datagrams, and full TCP state machines.
     \item Automated DHCP negotiation establishes dynamic network identity, gateway routing, and DNS configuration on boot.
     \item Linux-compatible \texttt{epoll} event multiplexing delivers scalable, non-blocking I/O for modern web browsers and desktop applications.
+    \item Several cards (Ethernet, USB tethering, Wi-Fi) share one routing table with NetworkManager's metrics; each network namespace has its own stack in \texttt{net-server}, with an nf\_tables packet filter.
+    \item Wi-Fi with WPA2 and WPA3 runs in one ring-3 driver that includes the supplicant; \texttt{hydra-nm} stands in for NetworkManager on the desktop.
+    \item VPNs use TUN devices, policy routing and a fail-closed egress policy; per-application tunnels put a program into a namespace whose only way out is the tunnel.
 \end{itemize}
 
 % ==============================================================================

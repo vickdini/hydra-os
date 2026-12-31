@@ -1,0 +1,184 @@
+\chapter{Power Management, Boot Robustness, and Updates}
+\label{chap:power_updates}
+
+A desktop operating system is judged as much by what happens around a session as by what happens inside it: whether the machine can sleep and wake, whether it starts the same way every time, whether a restart really restarts, and whether a new kernel can be tried without the risk of a machine that no longer boots. On Linux these jobs are spread over ACPI code in the kernel, systemd, the boot loader and the distribution's package tools. Hydra has no systemd as process 1 and no separate boot loader: the kernel is itself the UEFI application. This chapter describes how Hydra does these jobs instead: suspend to RAM (ACPI S3), restart and power-off, the quiet boot screen, the boot files on the EFI system partition, trial boots with a hardware watchdog, the package-based updater, and the live USB stick that can copy itself into RAM.
+
+The design notes behind this chapter are \texttt{docs/sleep-power.md}, \texttt{docs/restart-screen.md}, \texttt{docs/boot-files.md}, \texttt{docs/updater.md}, \texttt{docs/remote-access.md} and \texttt{docs/live-toram.md}.
+
+% ==============================================================================
+\section{Suspend to RAM (ACPI S3)}
+\label{sec:s3}
+% ==============================================================================
+
+In the ACPI sleep state S3 the processors lose all their state and most devices lose power, but RAM is kept refreshed. Waking is therefore close to a cold start: the firmware runs again, then jumps to a \emph{waking vector} that the operating system left in the ACPI FACS table. Everything else---processor registers, interrupt controllers, PCI configuration, device state---is the operating system's job to save before and restore after.
+
+\subsection{Who asks for sleep}
+A desktop user picks \emph{Sleep} in KDE, or runs \texttt{systemctl suspend}. Both reach \texttt{hydra-logind}, Hydra's stand-in for systemd-logind (Section~\ref{sec:systemd_standins}). It sends the D-Bus signal \texttt{PrepareForSleep(true)}, gives the screen locker up to 5~s to lock (the delay inhibitor of logind's API), syncs, and then asks the kernel through a Hydra-only \texttt{reboot(2)} command. Programs can hold logind's \emph{inhibitor} locks, as on Linux; Hydra caps them at 64 in all and 8 per user, with reserved room for root and the active session's user. Only one sleep runs at a time, with a 2~s guard after a wake. \texttt{CanSuspend} answers \texttt{na} when the kernel reports that it cannot sleep, and otherwise asks polkit.
+
+\subsection{The kernel's sleep sequence}
+The sleep itself runs in a real-time kernel task pinned to CPU~0 (\texttt{src/arch/sleep.rs}). In order, it:
+\begin{enumerate}
+    \item holds the service supervisor's watchdog, so a driver that is busy suspending is not taken for a hung one;
+    \item commits the ZFS pool (at most 30~s, else the sleep fails with \texttt{EIO});
+    \item asks the ring-3 drivers to suspend: USB function drivers first, then network, sound and display, the USB host controller, and the disks last;
+    \item parks the other processors: their local APIC timers are masked, caches written back (\texttt{wbinvd}), and they halt; if one does not park within 2~s the sleep is abandoned;
+    \item saves the platform state: the PIC, local APIC, MTRRs, the configuration space of every PCI function, and the boot processor's registers;
+    \item turns bus mastering off, writes the waking vector into the FACS, and writes \texttt{SLP\_TYP} (from \texttt{\textbackslash\_S3}) and \texttt{SLP\_EN} into the PM1 control registers.
+\end{enumerate}
+No process is frozen. Linux stops user tasks before it suspends; Hydra leaves them in RAM, where they simply cannot run while the processors are parked.
+
+\subsection{The driver power protocol}
+A ring-3 driver is just a process, so the kernel cannot reach into it and save its device's state. Instead every driver speaks a small power protocol (\texttt{src/ipc/protocol.rs}): \texttt{MSG\_POWER\_SUSPEND}, \texttt{MSG\_POWER\_RESUME} and the answer \texttt{MSG\_POWER\_REPLY}. Programs see the sleep state through the system call \texttt{SYS\_POWER} (number 88). Each driver gets a time budget: 25~s for AHCI, 27~s for NVMe, 15~s for the others. A refusal or a missing answer abandons the whole sleep and the system stays up; this is safer than sleeping with a disk whose cache was never flushed.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{lXX}
+\toprule
+\textbf{Driver} & \textbf{Suspend} & \textbf{Resume} \\
+\midrule
+\texttt{ahci-driver} & flush caches, \texttt{STANDBY IMMEDIATE}, stop the ports & wait for each link, then serve again \\
+\texttt{nvme-driver} & flush, normal controller shutdown & enable again with new queues \\
+\texttt{e1000-driver} & interrupts masked, receiver and transmitter off & full initialisation, PCH resume steps (Section~\ref{sec:e1000_pch}) \\
+\texttt{usb-driver} (xHCI) & controller halted & started afresh, devices enumerated again \\
+\texttt{wifi-rtw88}, \texttt{bt-hci}, \texttt{usbnet-driver} & wait for the wake & started afresh \\
+\texttt{hda-driver} & controller held in reset & started afresh \\
+\texttt{intel-gpu} & pipe off & the full display bring-up below \\
+\bottomrule
+\end{tabularx}
+\caption{What the drivers do around a sleep (\texttt{docs/sleep-power.md} \S3).}
+\label{tab:s3_drivers}
+\end{table}
+
+\subsection{Waking up}
+The waking vector points at the same real-mode trampoline that starts application processors at boot. It brings CPU~0 to long mode and calls the restore code, which reloads the local APIC, the MTRRs, the clocks, the PIC and PIT, and the IOMMU \emph{before} PCI, so that bus mastering only comes back with DMA translation on. The other processors are started again with INIT--SIPI, and their time-stamp counters are brought back in line with CPU~0's through \texttt{IA32\_TSC\_ADJUST} when they drifted. Drivers resume in the reverse order of their suspend; a driver that fails its resume is restarted as a fresh process.
+
+\subsection{Clocks across a sleep}
+Linux programs expect three clocks to behave differently across a sleep, and Hydra follows them: \texttt{CLOCK\_MONOTONIC} does not count the time asleep; \texttt{CLOCK\_BOOTTIME} does (it is the monotonic clock plus the measured sleep, also in \texttt{/proc/uptime} and \texttt{sysinfo}); and \texttt{CLOCK\_REALTIME} jumps forward by the difference of the real-time clock, in whole seconds. When the wall clock jumps, timers armed on it are re-armed, as Linux's \texttt{clock\_was\_set} does, and a \texttt{timerfd} armed with \texttt{TFD\_TIMER\_CANCEL\_ON\_SET} returns \texttt{ECANCELED}.
+
+\subsection{The display and the network after a wake}
+Two devices needed more than a restart of their driver on the development machine, an Intel NUC with a Haswell processor and an I218 network controller.
+
+\textbf{The Haswell display} woke with no picture: the firmware had set up power wells, buffer translations and watermarks at boot, and nobody set them up again. \texttt{intel-gpu} now saves the firmware's set-up at its first start and replays a nine-step bring-up after every wake (from the PCH handshake and the LCPLL to a full mode set and a check), with one retry. If the kernel's display check still finds no picture, it restarts the driver, and as a last safety net the machine.
+
+\textbf{The network controller} sometimes woke with a dead receive path. Section~\ref{sec:e1000_pch} describes the receive watchdog and the PCH resume steps added for it.
+
+\subsection{What is not done}
+\begin{itemize}
+    \item There is no AML interpreter, so the firmware's \texttt{\_PTS}, \texttt{\_WAK} and GPE methods are never run. On machines whose firmware relies on them, devices may not wake correctly.
+    \item The power button and the lid are not handled while the system runs (the power button does wake it from S3). There is no s2idle, no hibernation, no backlight control and no CPU frequency scaling.
+    \item Sleep can be turned off per machine with a local polkit rule. On 2026-12-30 the development machine ran the wave~29 kernel through five of five S3 cycles (three of 20~s, two idle ones of 3~minutes); each time the picture came back in about 2~s and the wired network received frames within the first 10~s without a re-init. Sleep nevertheless stays off in that machine's menu, through the polkit rule, by its owner's choice rather than because of a failing test. In QEMU, S3 is off unless the VM is started with it.
+\end{itemize}
+
+% ==============================================================================
+\section{Restart, Power-Off, and the Quiet Boot Screen}
+\label{sec:restart_poweroff}
+% ==============================================================================
+
+Without systemd, the commands \texttt{reboot}, \texttt{poweroff}, \texttt{halt}, \texttt{shutdown} and the power verbs of \texttt{systemctl} are served by a small shell program, \texttt{hydra-power}, which asks \texttt{hydra-logind} (so polkit decides who may) and handles timed shutdowns.
+
+\textbf{Power-off} shows the shutdown screen, commits the pool, writes the boot log, prompts to remove the live stick if one was used, stops the watchdog, and enters ACPI S5. The \texttt{\textbackslash\_S5} sleep type is found by searching the DSDT for its package (\texttt{src/arch/acpi\_s5.rs}); the firmware's \texttt{ResetSystem} is the fallback.
+
+\textbf{Restart} is harder than it looks, because firmware differs in which reset it honours and in what it leaves behind. Hydra first stops the other processors and quiesces DMA, turns the Haswell display fully off (planes, pipes, the DDI ports and their clocks, as Linux's i915 does at shutdown) so that the firmware finds it in a state it can light again, and then tries several resets in turn: the chipset's full reset through port \texttt{0xCF9}, the reset register of the FADT, the keyboard controller, a warm \texttt{0xCF9} reset, and a triple fault as the last resort. A test file \texttt{/run/hydra/restart-test} and the boot words \texttt{reset=} and \texttt{display=} pick another order for tests.
+
+\textbf{The quiet boot screen} (\texttt{src/video/splash.rs}) shows the Hydra logo with a ring of moving dots on a black screen, like other desktop systems. The text console is still written to the serial port, the scrollback and the boot log. The text view comes back when the user presses Esc, on a kernel panic or CPU exception, when the pool disk or the desktop is missing, or when the desktop has not drawn its first picture within 150~s. Shutdown and restart show the logo with a line of text. The boot words \texttt{debug}, \texttt{verbose} and \texttt{nosplash} keep the text view.
+
+% ==============================================================================
+\section{Boot Files on the EFI System Partition}
+\label{sec:boot_files}
+% ==============================================================================
+
+Hydra's kernel is a UEFI application, \texttt{\textbackslash EFI\textbackslash BOOT\textbackslash BOOTX64.EFI} or \texttt{\textbackslash EFI\textbackslash hydra\textbackslash hydra.efi} on the EFI system partition (ESP). Some programs and data that the system needs before the pool is usable, or that must match the kernel exactly, are \emph{boot files}: they live in the directory \texttt{\textbackslash bin} of the ESP, and the kernel imports them into the pool's \texttt{/bin} at every start.
+
+The kernel reads them through the firmware's file protocol, before \texttt{ExitBootServices}. On the NUC this listing stopped at the first long file name, so only 55 of 257 files arrived. Two changes made the import robust (\texttt{src/fs/bootlist.rs}, \texttt{docs/boot-files.md}):
+\begin{itemize}
+    \item The kernel reads the directory itself, leniently, with retries and larger buffers, and logs every failure.
+    \item The build writes \texttt{\textbackslash bin\textbackslash FILES.TXT}, one line per file (\texttt{CRC32 SIZE NAME}). The kernel opens every listed name directly, accepts the 8.3 alias of a name only when its size and checksum match, and never lets a file that is shorter than the list says replace the pool's copy.
+\end{itemize}
+Anything that writes \texttt{\textbackslash bin} must therefore rewrite \texttt{FILES.TXT}; the staging script \texttt{tools/remote/nuc-stage-bin.sh} does both, with a backup and a space check.
+
+\textbf{Per-kernel boot files.} Each kernel built for the updater carries an 80-byte \emph{kernel stamp}, \texttt{HYDRA-KSTAMP-01:} followed by an identifier and a version, written into the binary by \texttt{tools/updater/kstamp.py}. The identifier is a short SHA-256 over the kernel, its version and its boot files. A stamped kernel imports its boot files from \texttt{\textbackslash hydra\textbackslash kbin\textbackslash ID} when that directory holds a \texttt{FILES.TXT}; an unstamped kernel keeps using \texttt{\textbackslash bin}. Two kernels on one ESP thus never mix their boot files. The running kernel's stamp is in \texttt{/run/hydra/kernel-stamp}.
+
+% ==============================================================================
+\section{Trial Boots and the Hardware Watchdog}
+\label{sec:trial_boots}
+% ==============================================================================
+
+A new kernel that hangs early is the classic way to lose a remote machine. Hydra tries a new kernel once and falls back by itself if it does not prove healthy. The mechanism combines two firmware features with a kernel watchdog.
+
+\textbf{BootNext.} \texttt{hydra-trial install} copies the new kernel to \texttt{\textbackslash EFI\textbackslash hydra\textbackslash trial.efi} and creates a UEFI boot entry \emph{Hydra trial} that is not in \texttt{BootOrder}. It then sets the UEFI variable \texttt{BootNext} to that entry. The firmware clears \texttt{BootNext} as soon as it uses it, so whatever happens next---a panic, a hang, a watchdog reset, the power button---the following start uses \texttt{BootOrder} and with it the known good kernel.
+
+\textbf{The TCO watchdog.} A hang does not restart a machine by itself. Hydra drives the Intel chipset's TCO timer (ICH7--ICH10 and the 5- to 9-series PCH) from the kernel (\texttt{src/arch/tco.rs}); it is in the kernel on purpose, because a watchdog that depends on a scheduled ring-3 driver adds a failure mode of its own. On a trial boot it is armed, and a kernel task feeds it every 2~s while the core services are healthy, but only for the trial's waiting time (600~s by default) unless the file \texttt{/run/hydra/trial-ok} appears. After three watchdog resets in a row the kernel turns the watchdog off, so a machine cannot loop forever.
+
+\textbf{When a trial counts as good.} \texttt{trial-ok} is written when sshd listens, the login screen or Plasma runs, \emph{and} the network is proven: an inbound SSH connection or an answered ping to the default gateway. A kernel that draws a desktop but has lost its network would otherwise be promoted and leave a remote machine unreachable. Every boot leaves a record (by boot ID, with \texttt{BootCurrent}, \texttt{BootNext} and the reason of the last reset), so \texttt{hydra-trial status} can tell a trial that never started from one that crashed.
+
+\textbf{Promotion.} A trial kernel never becomes the default by itself through \texttt{hydra-trial}: a trial installed by hand stays a trial until an administrator runs \texttt{hydra-trial promote} on that trial boot. The only automatic promotion is the updater's: \texttt{hydra-update boot} promotes a kernel that the updater itself staged (Section~\ref{sec:updater}), after \texttt{trial-ok} and 120~s more of good health. Either way, promotion makes the trial kernel the default: the old kernel becomes \texttt{previous.efi} (entry \emph{Hydra previous}), the new files are written as \texttt{.NEW}, read back and renamed, and \texttt{BOOTX64.EFI} is replaced last.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[node distance=1.4cm, every node/.style={font=\small}]
+    \node[draw=hydrablue, fill=hydralight, rounded corners, minimum width=3.2cm] (inst) {install: entry + BootNext};
+    \node[draw=hydrablue, fill=hydralight, rounded corners, minimum width=3.2cm, below of=inst] (boot) {trial boot, watchdog armed};
+    \node[draw=ruststring, fill=white, rounded corners, minimum width=3.2cm, below left=1.0cm and 0.3cm of boot] (ok) {\begin{tabular}{c}trial-ok: stays a trial;\\promoted by hand, or by\\the updater after 120 s\end{tabular}};
+    \node[draw=rustred, fill=white, rounded corners, minimum width=3.2cm, below right=1.0cm and 0.3cm of boot] (bad) {hang/panic: reset};
+    \node[draw=hydragray, fill=white, rounded corners, minimum width=3.2cm, below of=bad] (old) {BootOrder: old kernel};
+    \draw[->, >=Stealth] (inst) -- (boot);
+    \draw[->, >=Stealth] (boot) -- (ok);
+    \draw[->, >=Stealth] (boot) -- (bad);
+    \draw[->, >=Stealth] (bad) -- (old);
+\end{tikzpicture}
+\caption{A trial boot: the firmware's one-shot \texttt{BootNext} plus the TCO watchdog make every failure fall back to the old kernel.}
+\label{fig:trial_boot}
+\end{figure}
+
+\textbf{Limits.} A bad trial kernel can still damage the pool, since there are no pool snapshots or boot environments to roll back to. The firmware may lock the TCO timer, and 100-series and later chipsets are not driven, so there the watchdog is missing. Sleep should not be used during a trial.
+
+% ==============================================================================
+\section{The Updater}
+\label{sec:updater}
+% ==============================================================================
+
+Hydra is updated with Ubuntu's own tools. Its parts are four Debian packages (\texttt{docs/updater.md}): \texttt{hydra-kernel} (the stamped kernel with its boot files), \texttt{hydra-tools}, \texttt{hydra-desktop-config} and \texttt{hydra-system}. They are published in a static APT repository with a signed \texttt{InRelease} file (\texttt{tools/updater/make-repo.sh}); \texttt{hydra-update setup} installs the repository's key with \texttt{Signed-By}, and fails closed if a fingerprint is given and does not match.
+
+A kernel package never makes the new kernel the default by itself. Its install script stages the boot files under \texttt{\textbackslash hydra\textbackslash kbin\textbackslash ID} (with a space check, \texttt{FILES.TXT} written last) and arms a trial boot. At the next start, \texttt{hydra-update boot} waits for the trial to be judged good and promotes it, or records the automatic fallback and tells the user through a desktop notification. A failed trial is not retried by itself.
+
+\texttt{hydra-update rollback} reinstalls the previous package versions and pins the versions it rolled back from, so the next upgrade does not bring them back. Automatic installation is off by default; checking for updates is on. Key rotation, hosting of the public repository, and KDE Discover integration are open.
+
+% ==============================================================================
+\section{The Live Stick and Copy-to-RAM}
+\label{sec:live_toram}
+% ==============================================================================
+
+Hydra boots from a USB stick as a live system with the installer on its desktop. The installer (\texttt{userland/hydra-install}) is a PyQt6 window: language, keyboard, time zone, the target disk (which is always erased whole), and the first account. A root helper started through polkit writes a GPT disk with a 512~MiB ESP and a pool copied from the stick's clean image, and adds a \emph{Hydra} UEFI boot entry; the first start of the new system applies the settings.
+
+A live stick is slow, and a user may want it back. In \emph{copy-to-RAM} mode, zfs-server copies the stick's pool into a RAM disk and then works from RAM (\texttt{userland/drivers/zfs-server/src/zfs/toram.rs}). The mode is chosen from the usable RAM (the RAM minus the kernel's 1~GiB heap): a full copy when it holds the pool's used space plus about 3.5~GiB; otherwise the smaller installer set, which is tried only with at least 4~GiB of usable RAM and taken only if the set fits with 2304~MiB left over (so a machine with 6~GiB does not copy); otherwise none. The start menu's entries and the boot word \texttt{toram=full|install|off|auto} override the choice. A full copy runs in the background with progress, checks every block against its ZFS checksum or a second read, and then shows ``You can now remove the USB stick''. If the stick is pulled during the copy, the copy pauses and resumes only when the \emph{same} stick comes back (same partition GUID, size and serial, and the same pool identity). Changes made in RAM are lost at power-off.
+
+A diagnostics variant of the stick adds a Hiren's-like tool set (\texttt{docs/diagnostics-d3.md}): a \emph{Diagnostics \& Rescue} menu of 108 launchers, Memtest86+ as a start-menu entry, and safety prompts that refuse to write to Hydra's own disk.
+
+% ==============================================================================
+\section{Summary}
+\label{sec:summary_power}
+% ==============================================================================
+
+\begin{itemize}
+    \item Suspend to RAM is a kernel sequence (commit, ask the drivers, park the processors, save the platform, enter S3) plus a power protocol that every ring-3 driver speaks; any driver can refuse, and then the system stays up.
+    \item Restart tries several reset methods and leaves the display in a state the firmware can light again; the quiet boot screen hides the text but never hides a fatal error.
+    \item Boot files are imported from the ESP with a checksum list, per kernel when the kernel is stamped.
+    \item A new kernel is tried once through \texttt{BootNext} under a hardware watchdog and becomes the default only after it proves healthy, network included.
+    \item The updater uses signed APT packages and never installs a kernel as the default directly.
+\end{itemize}
+
+% ==============================================================================
+\section{Exercises and Review Problems}
+\label{sec:exercises_power}
+% ==============================================================================
+
+\begin{enumerate}
+    \item \textbf{Freezing:} Linux freezes user tasks before it suspends; Hydra does not. What makes this safe in Hydra, and which kind of program could still notice the sleep?
+    \item \textbf{Refusals:} Why is it better to abandon a sleep when one driver does not answer than to sleep anyway? Give an example with a disk.
+    \item \textbf{IOMMU order:} Explain why the IOMMU must be restored before PCI bus mastering is enabled again after a wake.
+    \item \textbf{Clocks:} A program sleeps with \texttt{clock\_nanosleep} on \texttt{CLOCK\_MONOTONIC} for 10 minutes; the machine sleeps for an hour in between. When does the program wake up? What if it used \texttt{CLOCK\_BOOTTIME}?
+    \item \textbf{BootNext:} Why does the one-shot nature of \texttt{BootNext} make the fallback independent of the trial kernel's behaviour? Which failure would still need the watchdog?
+    \item \textbf{Health proof:} Why does a trial need proof of a working network, and not only a running desktop, before it is promoted?
+    \item \textbf{Design Problem:} Design the missing piece that would let a bad trial kernel not damage user data: describe how pool snapshots or boot environments could be taken before a trial and restored after a fallback.
+\end{enumerate}

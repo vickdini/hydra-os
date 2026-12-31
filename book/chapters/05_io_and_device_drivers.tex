@@ -261,14 +261,23 @@ During boot, Hydra queries the UEFI firmware's Graphics Output Protocol (GOP). G
     \item Pixel format (typically \texttt{PixelBlueGreenRedReserved8BitPerColor}).
 \end{itemize}
 
-The kernel itself draws on this framebuffer only for the boot splash and a minimal emergency text console (early boot messages, kernel panics, and the console login when no desktop runs). Desktop graphics go through the DRM device described below. An earlier Ring~3 \texttt{display\_server} and an in-kernel Wayland compositor were removed in the first microkernel wave (2026).
+The kernel itself draws on this framebuffer only for the boot splash and a minimal emergency text console (early boot messages, kernel panics, and the console login when no desktop runs). Desktop graphics go through the DRM device described below.
+
+\subsection{The Display Service and the GPU Drivers}
+\texttt{/dev/dri/card0} is served by a ring-3 service, \texttt{display-server} (\texttt{userland/drivers/display-server}). The kernel routes every open, \texttt{ioctl}, \texttt{read} and \texttt{mmap} of the DRM character major (226) to it. It has two layers: a native core that holds the screen the kernel lends it, and the Linux DRM/KMS layer (\texttt{kms.rs}). Below it sits one of three back ends:
+\begin{itemize}
+    \item \textbf{The firmware framebuffer}, on any machine: \texttt{display-server} copies finished frames into the GOP framebuffer and emulates a 60~Hz vertical blank. Only the firmware's mode is offered.
+    \item \textbf{\texttt{intel-gpu}}, a ring-3 driver for Intel Haswell (Gen~7.5) graphics, on by default on such machines (boot word \texttt{nointelgpu} turns it off). It takes over the pipeline the firmware left running, scans \texttt{display-server}'s framebuffers out directly with page flips on the real vertical blank, uses the hardware cursor, reads the monitor's EDID, and sets modes on HDMI and DisplayPort. An optional render engine (boot word \texttt{intelrender}) gives Mesa's \texttt{crocus} driver an i915-style render node, with a per-file GPU address space and a command checker; KDE's compositor uses it only after a GL self test passes.
+    \item \textbf{\texttt{virtio-gpu}}, for virtual machines: 2D mode setting and a virgl render node (\texttt{/dev/dri/renderD128}).
+\end{itemize}
+If \texttt{intel-gpu} fails before it registers, the firmware's picture stays and \texttt{display-server} falls back to copying. If \texttt{display-server} itself crashes, the kernel takes the screen back at once and the desktop session ends; the supervisor restarts the service and the login screen returns.
 
 \subsection{Linux DRM/KMS Emulation and Double-Buffering}
-To allow unmodified modern graphical desktop environments (such as the **KWin Wayland compositor** and **KDE Plasma 6**) to run on Hydra, the kernel exposes a Linux-compatible **Direct Rendering Manager (DRM)** and **Kernel Mode Setting (KMS)** character device node at \texttt{/dev/dri/card0}:
+To allow unmodified modern graphical desktop environments (such as the \textbf{KWin Wayland compositor} and \textbf{KDE Plasma 6}) to run on Hydra, \texttt{display-server} exposes a Linux-compatible \textbf{Direct Rendering Manager (DRM)} and \textbf{Kernel Mode Setting (KMS)} interface at \texttt{/dev/dri/card0}:
 \begin{itemize}
-    \item \texttt{DRM\_IOCTL\_MODE\_GETRESOURCES}: Reports connected connectors, encoders, and CRTCs.
+    \item \texttt{DRM\_IOCTL\_MODE\_GETRESOURCES}: Reports connected connectors, encoders, and CRTCs (one of each today).
     \item \texttt{DRM\_IOCTL\_MODE\_CREATE\_DUMB}: Allocates a linear off-screen drawing surface in shared memory.
-    \item \textbf{Atomic Page Flipping (\texttt{DRM\_IOCTL\_MODE\_PAGE\_FLIP}):} KWin renders desktop windows into an off-screen surface. When the frame is complete, it issues an atomic page-flip ioctl. The kernel copies the finished frame to the framebuffer during the vertical blanking interval (VBLANK), delivering tear-free, 60~FPS graphics.
+    \item \textbf{Page Flipping (\texttt{DRM\_IOCTL\_MODE\_PAGE\_FLIP}):} KWin renders desktop windows into an off-screen surface. When the frame is complete, it issues a page-flip ioctl. With \texttt{intel-gpu} the new buffer is scanned out at the next vertical blank; with the firmware framebuffer the frame is copied. Either way the flip completes once the new picture is on the screen, giving tear-free output. Atomic mode setting is refused.
 \end{itemize}
 
 % ==============================================================================
@@ -308,13 +317,82 @@ To ensure that Linux user authentication tokens, encryption keys, and seccomp-bp
 Session keyrings and compiled BPF bytecode are maintained in compact, checksummed kept-state buffers. Even if the network driver or file system service restarts, authenticated user sessions remain valid, eliminating unexpected desktop logout events.
 
 % ==============================================================================
+\section{The Drivers Hydra Has}
+\label{sec:driver_inventory}
+% ==============================================================================
+
+Every driver below is a separate ring-3 program in \texttt{userland/drivers}, started by the kernel's supervisor when it finds the device (on the PCI bus, or announced by \texttt{usb-driver}) and restarted when it crashes. A driver gets only the register windows, interrupts and DMA memory of its device; on machines with an IOMMU, its device can reach only memory the driver was given. The one exception is the integrated Intel GPU, whose remapping unit Hydra leaves untranslated.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\textwidth}{lX}
+\toprule
+\textbf{Program} & \textbf{What it drives} \\
+\midrule
+\texttt{ahci-driver} & a SATA disk behind an AHCI controller (NCQ for reads and writes) \\
+\texttt{ata-driver} & the primary IDE/ATA disk (PIO and bus-master DMA), mostly for VMs \\
+\texttt{nvme-driver} & one NVMe controller (one I/O queue pair; SMART and error logs) \\
+\texttt{usb-driver} & the xHCI controller: hubs, keyboards and mice, USB disks, and device access for the drivers below \\
+\texttt{usbnet-driver} & USB network adapters and phone tethering (CDC-ECM, CDC-NCM, RNDIS) \\
+\texttt{usb-printer} & USB printers (printer class) \\
+\texttt{wifi-rtw88} & the Realtek RTL8821CU Wi-Fi stick (Chapter~\ref{chap:networking}) \\
+\texttt{bt-hci} & the Bluetooth half of the same stick, with the Bluetooth host stack \\
+\texttt{e1000-driver} & Intel 8254x, 82574 and chipset (I217--I219) Ethernet \\
+\texttt{hda-driver} & Intel High Definition Audio controllers and codecs \\
+\texttt{intel-gpu} & Haswell display (and an optional render engine) \\
+\texttt{virtio-gpu} & the virtio GPU of virtual machines (2D and virgl) \\
+\bottomrule
+\end{tabularx}
+\caption{Hydra's ring-3 device drivers (wave 29).}
+\label{tab:driver_inventory}
+\end{table}
+
+Services that present devices to Linux programs are separate again: \texttt{display-server} (\texttt{/dev/dri}), \texttt{input-server} (\texttt{/dev/input/event*}), \texttt{sound-server} (\texttt{/dev/snd}) and \texttt{tty-server} (terminals). The kernel itself keeps a few drivers on purpose: the interrupt controllers and timers, the IOMMU, the PCI scan, and the chipset watchdog (Section~\ref{sec:trial_boots}). Hydra's drivers are native Rust; where a hardware sequence was taken from another system, the source is BSD-licensed code with its notice kept (\texttt{THIRD-PARTY.md} in the driver's directory), never GPL-2 Linux code.
+
+% ==============================================================================
+\section{USB: One Host Driver, Many Clients}
+\label{sec:usb}
+% ==============================================================================
+
+\texttt{usb-driver} drives the xHCI controller from ring~3. Older EHCI controllers are not driven: at boot the kernel takes them from the firmware and halts them, and the chipset routes their ports to xHCI. Since the controller found on the NUC sent no port-change events, the driver also checks its root ports once a second; it resets ports whose USB~3 link is stuck, and tries three times to set up a new device.
+
+The driver itself handles hubs, HID keyboards and mice, and USB mass storage. Every other device is offered to other drivers through a device protocol (\texttt{MSG\_USBDEV\_*}): a client lists devices, \emph{claims} an interface (exclusively), and runs control, bulk, interrupt and isochronous transfers on it. All DMA goes to buffers that \texttt{usb-driver} owns; clients see copies. One physical device can thus serve several drivers: on the RTL8821CU combo stick, interface~2 belongs to \texttt{wifi-rtw88} and interfaces~0--1 to \texttt{bt-hci}.
+
+\textbf{USB disks.} Disks come and go, so requests carry a generation number, and a pulled disk's open files fail with \texttt{EIO} instead of reaching a new disk under the old name. Small writes to removable disks are gathered in the kernel (runs of up to 1~MiB, 4~MiB per disk) and written at \texttt{fsync}, at close, or within one second; this took formatting a stick with \texttt{mkfs.fat} from 129~s to under a second. \emph{Eject} flushes the gathered writes and powers the stick off. On the desktop a plugged-in stick is mounted and opened in Dolphin, and an encrypted one asks for its password (\texttt{docs/usb-drives.md}, \texttt{docs/usb-plug-in.md}).
+
+\textbf{usbfs.} Programs that talk to USB devices themselves through libusb (CUPS, scanners, firmware tools) use Linux's usbfs: \texttt{/dev/bus/usb/BBB/DDD}. The kernel implements its ioctls (\texttt{src/compat/linux/usbdevfs.rs}) on top of the device protocol, including isochronous transfers, with a memory budget of 16~MiB for transfers in flight. Every device without a native driver gets a node (\texttt{docs/usbfs.md}).
+
+\textbf{Limits.} No UAS, one LUN per stick, no webcams (UVC) yet, no game controllers.
+
+% ==============================================================================
+\section{Disks, NVMe, and Encrypted Drives}
+\label{sec:storage_drivers}
+% ==============================================================================
+
+\texttt{ahci-driver} queues reads and writes with NCQ. When a queued command fails, it resets the link (COMRESET) and redoes the batch one command at a time; a kind of command that keeps failing is no longer queued. It never resets the whole controller, because on Intel chipsets that clears bits the driver cannot set again. \texttt{nvme-driver} uses one admin queue and one I/O queue pair. Both pass ATA or NVMe admin commands from tools such as \texttt{smartctl} only through an allow list.
+
+\textbf{The device mapper and BitLocker.} Encrypted external drives need Linux's device mapper, which \texttt{cryptsetup} and \texttt{udisks2} use. Hydra implements it in the kernel (\texttt{src/compat/linux/dm/}): \texttt{/dev/mapper/control} with the device-mapper ioctl interface, \texttt{dm-N} block devices, and the targets \texttt{crypt}, \texttt{linear}, \texttt{zero} and \texttt{error}. The crypt target supports AES in XTS, CBC and ECB modes, including the IV schemes and the Elephant diffuser of BitLocker. A probe marks BitLocker volumes, so Ubuntu's unmodified \texttt{cryptsetup} (with its \texttt{BITLK} format), \texttt{udisks2} and KDE's unlock dialog work on top. AES is in software, about 20~MB/s; there is no TRIM through the mapper, and LUKS volumes that keep their key in the kernel keyring are refused (\texttt{docs/bitlocker.md}).
+
+% ==============================================================================
+\section{Sound, Bluetooth, and Printers}
+\label{sec:sound_bt_print}
+% ==============================================================================
+
+\textbf{Sound.} \texttt{sound-server} serves ALSA's \texttt{/dev/snd} nodes; PipeWire opens them as on Linux. For the built-in HDA controller, \texttt{hda-driver} finds the codecs and sets up one output and one input path, but the audio never passes through the driver: the kernel owns the sample rings, the driver points the controller's stream descriptors at them, and positions are read from the DMA position buffer. A USB headset or DAC becomes card~1: \texttt{sound-server} drives it itself through the USB device protocol with isochronous transfers (USB Audio Class 1 and 2, 16-bit stereo playback at 44.1 or 48~kHz). Card~1 has no mixer controls and no capture yet, and HDMI audio is not driven.
+
+\textbf{Bluetooth.} \texttt{bt-hci} loads Realtek's firmware into the combo stick (checked against a SHA-256 list) and contains the host stack: HCI, L2CAP, the management interface that BlueZ's \texttt{bluetoothd} uses, RFCOMM, LE with the Security Manager (legacy and Secure Connections pairing), and Linux-equivalent security checks (encryption key size, refused debug keys, bounded resources). \texttt{AF\_BLUETOOTH} sockets are served by \texttt{lx-net}. On top, Ubuntu's unmodified BlueZ and KDE's Bluetooth settings run; A2DP audio goes through PipeWire, file transfer through \texttt{obexd}, and LE keyboards and mice through \texttt{/dev/uhid}. There is no SCO, so no headset microphone (HFP/HSP), and no LE peripheral role (\texttt{docs/bluetooth-plan.md}).
+
+\textbf{Printers.} \texttt{usb-printer} claims printer-class interfaces and offers \texttt{/dev/usb/lpN}; CUPS's USB backend reaches the same driver through usbfs and libusb. Only one holder at a time may use a printer. Network printers that announce themselves through mDNS are found by \texttt{cups-browsed} (Section~\ref{sec:net_discovery}). CUPS and avahi are installed by \texttt{tools/printing/install-printing.sh} (\texttt{docs/printing.md}).
+
+% ==============================================================================
 \section{Summary}
 \label{sec:summary_chap5}
 % ==============================================================================
 
 Input/Output systems connect computational hardware to external reality through Port I/O (PMIO), Memory-Mapped I/O (MMIO), and high-speed Bus-Master DMA. Traditional monolithic operating systems suffer from catastrophic instability because device drivers execute in Ring~0 with full supervisor authority.
 
-Hydra solves this reliability crisis by isolating device drivers inside Ring~3 user-space processes. Hardware port access is confined through the x86 I/O Permission Bitmap (IOPB), while hardware interrupt requests are converted into non-blocking IPC notifications. Finally, high-performance display architectures leverage UEFI GOP linear buffers and DRM/KMS double-buffering to host modern Wayland and KDE Plasma desktops.
+Hydra solves this reliability crisis by isolating device drivers inside Ring~3 user-space processes. Hardware port access is confined through the x86 I/O Permission Bitmap (IOPB), while hardware interrupt requests are converted into non-blocking IPC notifications. The DRM device is a ring-3 service in front of either the firmware framebuffer or a native GPU driver. A single USB host driver serves disks, input devices and a device protocol that other drivers (Wi-Fi, Bluetooth, USB networking, printers, USB audio) and usbfs build on, and an in-kernel device mapper lets unmodified Linux tools open BitLocker drives.
 
 % ==============================================================================
 \section{Exercises and Review Problems}
