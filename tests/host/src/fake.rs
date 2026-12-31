@@ -255,6 +255,10 @@ impl SchedulerGuard {
     pub fn process_cpu(&self, _tgid: u64) -> (u64, u64) {
         (0, 0)
     }
+    /// w30-n: page faults `[all, major]` of process `tgid`'s live threads (none on the host).
+    pub fn process_faults(&self, _tgid: u64) -> [u64; 2] {
+        [0; 2]
+    }
     /// Lets the threads of `tgid` blocked in a stop run again (nothing blocks on the host).
     pub fn unblock_group(&mut self, _tgid: u64) {}
     /// The executable of process `pid` (none on the host).

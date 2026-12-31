@@ -34,13 +34,18 @@ pub fn stat(i: &LxTaskInfo) -> Vec<u8> {
     let mut t = String::new();
     let _ = write!(
         t,
-        "{} ({}) {} {} {} {} 0 -1 4194304 0 0 0 0 {} {} {} {} {} {} {} 0 {}",
+        "{} ({}) {} {} {} {} 0 -1 4194304 {} {} {} {} {} {} {} {} {} {} {} 0 {}",
         i.pid,
         comm_str(i),
         i.state as u8 as char,
         i.ppid,
         i.pgid,
         i.sid,
+        // w30-n: minflt cminflt majflt cmajflt (fields 10-13)
+        i.faults[0],
+        i.faults[2],
+        i.faults[1],
+        i.faults[3],
         i.utime,
         i.stime,
         i.cutime,

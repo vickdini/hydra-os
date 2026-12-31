@@ -421,7 +421,7 @@ pub mod glue {
         let Some(fds) = crate::task::SCHEDULER.lock().with_task_mut(TaskId(client), |t| t.fds.clone()) else { return ESRCH };
         let net = crate::compat::linux::ns::net_of_fd(&fds.lock(), fd);
         match net {
-            Ok(n) => out_task(ptr, &LxTaskInfo { net_ns: n as u32, ..Default::default() }, false),
+            Ok(n) => out_task(ptr, &LxTaskInfo { net_ns: n as u32, ..Default::default() }, 0),
             Err(e) => e,
         }
     }
@@ -433,8 +433,9 @@ pub mod glue {
             Err(e) => return e,
         };
         let ctgid = c.tgid;
-        let tail = who & crate::ipc::protocol::LX_INFO_TASK_CAPS != 0;
-        let (p, t) = split_who(who & !(LX_INFO_TASK_NOMEM | crate::ipc::protocol::LX_INFO_TASK_CAPS));
+        use crate::ipc::protocol::{LX_INFO_TASK_CAPS, LX_INFO_TASK_FAULTS};
+        let tail = who & (LX_INFO_TASK_CAPS | LX_INFO_TASK_FAULTS);
+        let (p, t) = split_who(who & !(LX_INFO_TASK_NOMEM | LX_INFO_TASK_CAPS | LX_INFO_TASK_FAULTS));
         // wave11 GP, wave17 G17-A: a process outside the caller's view is not there
         let (pid, tid) = match (target(&c, p), if t == 0 { Ok(0) } else { target(&c, t) }) {
             (Ok(pid), Ok(0)) => (pid, pid),
@@ -457,10 +458,18 @@ pub mod glue {
         }
     }
 
-    /// w29-a review 1: an `LxTaskInfo` answer: whole with `tail` (`LX_INFO_TASK_CAPS`: the
-    /// caller's struct has `caps`), else its first `LX_TASK_INFO_V1` bytes.
-    fn out_task(ptr: u64, v: &LxTaskInfo, tail: bool) -> i64 {
-        let n = if tail { core::mem::size_of::<LxTaskInfo>() } else { crate::ipc::protocol::LX_TASK_INFO_V1 };
+    /// w29-a review 1: an `LxTaskInfo` answer: whole with `LX_INFO_TASK_FAULTS` in `tail`
+    /// (w30-n: the caller's struct has `faults`), its first `LX_TASK_INFO_V2` bytes with
+    /// `LX_INFO_TASK_CAPS` alone (it has `caps`), else its first `LX_TASK_INFO_V1` bytes.
+    fn out_task(ptr: u64, v: &LxTaskInfo, tail: u64) -> i64 {
+        use crate::ipc::protocol::{LX_INFO_TASK_CAPS, LX_INFO_TASK_FAULTS, LX_TASK_INFO_V1, LX_TASK_INFO_V2};
+        let n = if tail & LX_INFO_TASK_FAULTS != 0 {
+            core::mem::size_of::<LxTaskInfo>()
+        } else if tail & LX_INFO_TASK_CAPS != 0 {
+            LX_TASK_INFO_V2
+        } else {
+            LX_TASK_INFO_V1
+        };
         // SAFETY: `LxTaskInfo` is a repr(C) struct of plain integers, `n` at most its size
         let raw = unsafe { core::slice::from_raw_parts(v as *const LxTaskInfo as *const u8, n) };
         match lx::vfs::copy_out(ptr, raw) {
@@ -475,6 +484,11 @@ pub mod glue {
     /// process's (top -H showed every thread of a process with the process's whole time
     /// and running while any thread ran).
     fn thread_view(mut i: LxTaskInfo, tid: u64) -> LxTaskInfo {
+        // w30-n: the thread's own page faults (the lock not held across the block below)
+        let f = crate::task::SCHEDULER.lock().thread_faults(tid);
+        if let Some(f) = f {
+            i.faults = [f[0] - f[1].min(f[0]), f[1], 0, 0];
+        }
         if let Some((run, sys, runnable)) = crate::task::SCHEDULER.lock().thread_cpu(tid) {
             let ct = lx::proc::to_clock_ticks;
             (i.utime, i.stime, i.cutime, i.cstime) = (ct(run - sys.min(run)), ct(sys), 0, 0);
@@ -524,6 +538,7 @@ pub mod glue {
         let ct = lx::proc::to_clock_ticks;
         let cpu = lx::proc::cpu_times(pid);
         (i.utime, i.stime, i.cutime, i.cstime) = (ct(cpu.0), ct(cpu.1), ct(cpu.2), ct(cpu.3));
+        i.faults = lx::proc::fault_counts(pid); // w30-n
         i.nice = lx::extra::sched_of(tid).1 as i64;
         let (vm, anon, file) = mm.filter(|_| mem).map_or((0, 0, 0), |m| m.lock().memory_usage());
         (i.vsize, i.rss_anon, i.rss_file) = (vm, anon, file);

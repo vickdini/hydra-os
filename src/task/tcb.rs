@@ -380,6 +380,9 @@ pub struct Task {
     pub ticks_run: u64,
     /// Of those, ticks that interrupted it in kernel mode (system time).
     pub ticks_sys: u64,
+    /// w30-n: page faults resolved for it: all, and of those the major ones (counted per
+    /// CPU, added at each switch away from it: `task::CURRENT_FAULTS`).
+    pub faults: [u64; 2],
     /// Remaining PIT timer ticks in the current scheduling quantum.
     pub timeslice_remaining: u32,
     /// Per-task capability table governing object access rights.
@@ -504,6 +507,7 @@ impl Task {
             interp_image: None,
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             timeslice_remaining: 5,
             cspace: Box::new(CapabilityTable::new()),
             fds: crate::fs::FdTable::new_default().into_shared(),

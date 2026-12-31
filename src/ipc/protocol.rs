@@ -1213,6 +1213,12 @@ pub const LX_SND_NOW: u64 = 4;
 /// checking the sizes); the stream's position slot. The service never names a physical
 /// address.
 pub const LX_SND_SETUP: u64 = 5;
+/// w30-n: [`LX_OBJ_SND`]: `(LX_SND_USB_RATES, handle, mask)`: the sound service read the
+/// rates of USB audio device `handle`'s UAC2 stream (`uac::rate_mask`: a bit per rate it
+/// plays, bit 63 = looked at; no rate bit = it skips the device; 0 = forget): the kernel
+/// announces as card 1 the device the service plays on (the kernel does not ask UAC2
+/// devices their rates itself).
+pub const LX_SND_USB_RATES: u64 = 6;
 /// Kind of the sound service's control device objects (`controlC0`).
 pub const LX_OBJ_KIND_SND_CTL: u32 = 66;
 /// Kind of the sound service's PCM device objects (`pcmC0D0p`, `pcmC0D0c`).
@@ -2808,8 +2814,15 @@ pub const LX_INFO_TASK_NSFD: u64 = 1 << 62;
 /// writes [`LX_TASK_INFO_V1`] bytes, the layout before `caps`, so a service built before
 /// it is never overrun (it simply has no capability figures).
 pub const LX_INFO_TASK_CAPS: u64 = 1 << 61;
-/// See [`LX_INFO_TASK_CAPS`]: `LxTaskInfo`'s size without `caps`.
-pub const LX_TASK_INFO_V1: usize = core::mem::size_of::<LxTaskInfo>() - 24;
+/// See [`LX_INFO_TASK_CAPS`]: `LxTaskInfo`'s size without `caps` (and `faults`).
+pub const LX_TASK_INFO_V1: usize = core::mem::size_of::<LxTaskInfo>() - 24 - 32;
+/// w30-n: [`LX_INFO_TASK`] with this bit in the word: the caller's [`LxTaskInfo`] has the
+/// `faults` tail too (its size is `size_of::<LxTaskInfo>()`; give it with
+/// [`LX_INFO_TASK_CAPS`]). Without it the kernel writes at most [`LX_TASK_INFO_V2`] bytes,
+/// the layout before `faults` (w29-a callers are never overrun).
+pub const LX_INFO_TASK_FAULTS: u64 = 1 << 60;
+/// See [`LX_INFO_TASK_FAULTS`]: `LxTaskInfo`'s size without `faults` (w29-a's layout).
+pub const LX_TASK_INFO_V2: usize = core::mem::size_of::<LxTaskInfo>() - 32;
 /// `SYS_LX_OBJ` operation: `(request id, pid | len << 32, buf)`: the arguments of process
 /// `pid` (0: the caller) as `/proc/<pid>/cmdline` shows them (by Linux's rules: the whole argument
 /// area, or up to the first NUL after a `setproctitle`). Answers the full length; writes at
@@ -2908,6 +2921,13 @@ pub struct LxTaskInfo {
     /// the thread's user namespace are shown as they are, as Linux does.
     pub caps: [u64; 3],
     // w29-a end
+    // w30-n begin
+    /// Page faults (`/proc/<pid>/stat` fields 10-13, `getrusage`): minor and major of the
+    /// process (its live and exited threads; one thread's for a thread query), then those of
+    /// its waited-for children (and theirs). Major = the fault read a file page from its
+    /// object (not in the page cache). Only with [`LX_INFO_TASK_FAULTS`].
+    pub faults: [u64; 4],
+    // w30-n end
 }
 
 /// What [`LX_INFO_SYS`] tells about the system.

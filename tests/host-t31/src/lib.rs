@@ -828,6 +828,8 @@ pub mod compat {
             pub fn register_thread(pid: u64, tid: u64, creator: u64) {
                 crate::fake::REG_THREADS.lock().unwrap().push((pid, tid, creator));
             }
+            /// *stub* w30-n: an exiting thread's page faults stay its process's.
+            pub fn thread_faults_exited(_pid: u64, _faults: [u64; 2]) {}
             pub fn thread_exited(pid: u64, tid: u64, _run: u64, _sys: u64, _cred: (u32, u32)) {
                 crate::fake::EXITED.lock().unwrap().push((pid, tid));
             }

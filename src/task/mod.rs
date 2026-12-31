@@ -93,6 +93,33 @@ pub fn leave_retired() -> ! {
 /// fast path; 0 before the scheduler starts).
 pub static CURRENT_TID: crate::arch::percpu::PerCpuU64 = crate::arch::percpu::PerCpuU64::new(0);
 
+/// w30-n: page faults this CPU resolved for the task it runs since its last switch: all of
+/// them, and of those the major ones (a file page read). The switch adds them to the task
+/// leaving (`Tcb::faults`): one per-CPU add per fault, no lock in the fault path.
+pub static CURRENT_FAULTS: [crate::arch::percpu::PerCpuU64; 2] = [crate::arch::percpu::PerCpuU64::new(0), crate::arch::percpu::PerCpuU64::new(0)];
+
+/// w30-n: `n` page faults of the running task (`n` > 1: pages mapped ahead of a fault,
+/// counted as the faults they took the place of).
+pub fn note_faults(n: u64) {
+    CURRENT_FAULTS[0].fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// w30-n: the fault being handled read a file page (a major fault).
+pub fn note_major_fault() {
+    CURRENT_FAULTS[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// w30-n: this CPU's fault counts not yet added to the task it runs (`getrusage` of the
+/// caller itself).
+pub fn pending_faults() -> [u64; 2] {
+    [CURRENT_FAULTS[0].load(core::sync::atomic::Ordering::Relaxed), CURRENT_FAULTS[1].load(core::sync::atomic::Ordering::Relaxed)]
+}
+
+/// w30-n: takes this CPU's fault counts (for the task leaving it, or dying on it).
+pub fn take_faults() -> [u64; 2] {
+    [CURRENT_FAULTS[0].swap(0, core::sync::atomic::Ordering::Relaxed), CURRENT_FAULTS[1].swap(0, core::sync::atomic::Ordering::Relaxed)]
+}
+
 /// Linux system call the running task is executing (`u64::MAX` when none), for
 /// [`scheduler::Scheduler::dump_tasks`].
 pub static CURRENT_SYSCALL: crate::arch::percpu::PerCpuU64 = crate::arch::percpu::PerCpuU64::new(u64::MAX);

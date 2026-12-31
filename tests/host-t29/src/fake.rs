@@ -308,6 +308,8 @@ pub struct Task {
     pub seccomp: crate::compat::linux::seccomp::State,
     pub ticks_run: u64,
     pub ticks_sys: u64,
+    /// w30-n: page faults `[all, major]` (`src/task/tcb.rs`)
+    pub faults: [u64; 2],
     pub fds: crate::fs::SharedFdTable,
     pub mm: Option<Arc<crate::sync::YieldLock<crate::memory::vm::Mm>>>,
     pub exe: Option<Arc<str>>,
@@ -348,6 +350,7 @@ impl Task {
             seccomp: Default::default(),
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             fds: Arc::new(crate::sync::YieldLock::new(FdTable::default())),
             mm: None,
             exe: None,
@@ -481,6 +484,10 @@ impl SchedulerGuard {
         TASKS.with_borrow(|v| {
             v.iter().filter(|t| t.tgid == tgid).fold((0, 0), |a, t| (a.0 + t.ticks_run, a.1 + t.ticks_sys))
         })
+    }
+    /// w30-n: page faults `[all, major]` of process `tgid`'s live threads.
+    pub fn process_faults(&self, tgid: u64) -> [u64; 2] {
+        TASKS.with_borrow(|v| v.iter().filter(|t| t.tgid == tgid).fold([0; 2], |a, t| [a[0] + t.faults[0], a[1] + t.faults[1]]))
     }
     pub fn unblock_group(&mut self, tgid: u64) {
         UNBLOCKED.with_borrow_mut(|v| v.push(tgid));

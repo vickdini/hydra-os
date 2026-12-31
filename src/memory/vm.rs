@@ -1626,6 +1626,7 @@ impl Mm {
         {
             crate::compat::linux::cgroup::note_populated(added);
             crate::compat::linux::perf::faults_ahead(added);
+            crate::task::note_faults(added); // w30-n: as perf counts them
         }
     }
 
@@ -2060,6 +2061,11 @@ fn read_ahead_unlocked(mm: &crate::sync::YieldLock<Mm>, addr: u64, len: u64) -> 
         // (a page an earlier read brought in with its read-ahead window is not read again)
         if !obj.page_cached(index) {
             UNLOCKED_READS.fetch_add(1, Ordering::Relaxed);
+            // w30-n: a fault that reads its file page is a major fault (`majflt`)
+            #[cfg(target_os = "uefi")]
+            if len == 0 {
+                crate::task::note_major_fault();
+            }
             all &= obj.get_page(index).is_some();
         }
     }
