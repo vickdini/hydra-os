@@ -563,6 +563,14 @@ fn e1000_args() -> Option<Vec<String>> {
         // QEMU's opt/hydra/iommu=test: the driver accepts the rogue-DMA test request
         args.push(String::from("dma_test=1"));
     }
+    // w30-n: a PCH adapter's flash registers (BAR1: the NVM), and the boot word that lets the
+    // driver load the PHY's NVM configuration after a PHY reset (docs/nuc-fixes-w30.md)
+    if let Some(b1) = e1000_flash_bar(&a) {
+        args.push(alloc::format!("bar1={:#x}", b1));
+        if crate::arch::bootopts::say(&[b"e1000lcd=on"]) {
+            args.push(String::from("lcdcfg=1"));
+        }
+    }
     let msi = if a.model == "82540" { None } else { service::msi_line(&a.dev) };
     let irq = msi.unwrap_or(a.dev.irq_line);
     if msi.is_some() || (irq != 0 && irq < 16 && irq != 2) {
@@ -684,7 +692,30 @@ fn tty_server_args() -> Option<Vec<String>> {
 ///
 /// A vector of physical memory ranges `(base, length)` granted to the network driver.
 fn e1000_grants() -> Vec<(u64, u64)> {
-    crate::net::e1000::find_adapter().map_or_else(Vec::new, |a| alloc::vec![(a.bar0, 128 * 1024)])
+    crate::net::e1000::find_adapter().map_or_else(Vec::new, |a| {
+        let mut g = alloc::vec![(a.bar0, 128 * 1024)];
+        // w30-n: the PCH's flash register page
+        if let Some(b1) = e1000_flash_bar(&a) {
+            g.push((b1, 4096));
+        }
+        g
+    })
+}
+
+/// w30-n: a PCH (Lynx Point) adapter's flash registers: BAR1, a memory BAR, when BAR0 is a
+/// 32-bit one (else BAR1 would be BAR0's upper half). Its first page is the register set
+/// (GFPREG, HSFSTS, HSFCTL, FADDR, FDATA0).
+fn e1000_flash_bar(a: &crate::net::e1000::Adapter) -> Option<u64> {
+    if a.model != "pch" {
+        return None;
+    }
+    let d = &a.dev;
+    let bar0 = crate::arch::pci::pci_read_u32(d.bus, d.device, d.function, 0x10);
+    if (bar0 >> 1) & 3 == 2 {
+        return None;
+    }
+    let b1 = crate::arch::pci::bar_address(d, 1);
+    (b1 != 0 && b1 & 0xFFF == 0).then_some(b1)
 }
 
 /// The first xHCI USB host controller (PCI class 0C:03, programming interface 30) with

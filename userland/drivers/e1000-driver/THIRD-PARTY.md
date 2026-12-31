@@ -75,7 +75,17 @@ POSSIBILITY OF SUCH DAMAGE.
 | `Nic::kmrn` | `e1000_read_kmrn_reg_locked`, `e1000_write_kmrn_reg_locked` |
 | `Nic::link_check` (K1 part), `K1_WORKAROUND_IDS` | `e1000_k1_workaround_lpt_lp`, its call in `e1000_check_for_copper_link_ich8lan` |
 | `Nic::reset` (PCH part) | `e1000_reset_hw_ich8lan`, `e1000_disable_pcie_master_generic` |
+| `Nic::wuc_phy`, `hv_phy_sc` (w30-n) | `e1000_enable_phy_wakeup_reg_access_bm`, `e1000_disable_phy_wakeup_reg_access_bm`, `e1000_access_phy_wakeup_reg_bm`, `__e1000_read_phy_reg_hv` / `__e1000_write_phy_reg_hv` (the page 800 case) |
+| `Nic::pch_resume`'s proxy step (w30-n) | `e1000_resume_workarounds_pchlan` ("Disable Proxy": `I217_PROXY_CTRL` = 0 without firmware) |
+| `Nic::sw_lcd_config`, `write_smbus_addr`, `lcd_region` (w30-n) | `e1000_sw_lcd_config_ich8lan`, `e1000_write_smbus_addr` |
+
+| `src/pchnvm.rs` (w30-n) | From the shared code |
+|---|---|
+| `Nvm::init` | `e1000_init_nvm_params_ich8lan` (the flash region from GFPREG) |
+| `Nvm::bank` | `e1000_valid_nvm_bank_detect_ich8lan` (the signature byte case) |
+| `Nvm::read_word`, `read_data`, `cycle_init`, `cycle` | `e1000_read_nvm_ich8lan`, `e1000_read_flash_word_ich8lan`, `e1000_read_flash_data_ich8lan`, `e1000_flash_cycle_init_ich8lan`, `e1000_flash_cycle_ich8lan` |
+| `lcd_entries` | the extended configuration walk of `e1000_sw_lcd_config_ich8lan` |
 
 What is not ported, and where the driver differs, is listed in `docs/nuc-fixes-w29.md`
-(section 2). Hydra's own: the 8254x/82574 code, the rings, the request loop, `src/rxwatch.rs`
+(section 2) and `docs/nuc-fixes-w30.md` (section 2). Hydra's own: the 8254x/82574 code, the rings, the request loop, `src/rxwatch.rs`
 (the receive-path watchdog and the replug logic) and the logging.
