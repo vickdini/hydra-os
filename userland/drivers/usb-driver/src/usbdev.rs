@@ -141,7 +141,7 @@ impl DmaPool {
 
     /// Keeps a block (beyond [`POOL_MAX`] blocks it is left unused: a pool that grew that far
     /// is not what replugs need).
-    fn give(&mut self, d: Dma, pages: usize) {
+    pub(crate) fn give(&mut self, d: Dma, pages: usize) {
         if self.0.len() < POOL_MAX {
             self.0.push((d, pages));
         }

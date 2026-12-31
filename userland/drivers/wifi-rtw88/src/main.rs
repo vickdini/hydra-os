@@ -549,7 +549,7 @@ impl St {
         BUSY_TEXT.set("state: setting up the adapter (firmware, MAC, BB and RF tables)\n");
         // the configuration with the vendor interface
         let n = call(MSG_USBDEV_DESCRIPTOR, [h as u64, 2 << 8, 0, 0]).map_err(|e| (format!("configuration descriptor not readable (error {})", -e), false))?;
-        let desc = usb_win()[..(n[0] as usize).min(4096)].to_vec();
+        let desc = usb_win()[..(n[0] as usize).min(USBDEV_REGION)].to_vec(); // w30-u review 3: whole configurations
         let f = usb::find(&desc).ok_or((String::from("no vendor-specific Wi-Fi interface with 2 to 4 bulk OUT endpoints"), true))?;
         call(MSG_USBDEV_CLAIM, [h as u64, f.config_value as u64, f.iface as u64, 0]).map_err(|e| (format!("cannot claim interface {} (error {})", f.iface, -e), false))?;
         // the firmware: the pool's Ubuntu copy, if its hash is known

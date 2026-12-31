@@ -98,6 +98,9 @@ pub const EXT_CTRL_LEN: usize = 20;
 pub const VERSION: u32 = 0x0006_0800;
 /// Most buffers of a queue.
 pub const MAX_BUFFERS: usize = 16;
+/// Review 3: the most memory all buffers take (frames of up to `uvc::FRAME_MAX`, 64 MiB:
+/// at least two buffers still fit).
+pub const BUFFERS_MAX_BYTES: usize = 256 << 20;
 pub const PAGE: usize = 4096;
 /// The `v4l2_buffer` record's size.
 pub const BUFFER_LEN: usize = 88;
@@ -670,8 +673,9 @@ impl Dev {
         if self.gone {
             return Err(ENODEV);
         }
-        let n = count.clamp(2, MAX_BUFFERS);
         let size = (self.sizeimage as usize).max(1).div_ceil(PAGE) * PAGE;
+        // (review 3: at most BUFFERS_MAX_BYTES in all, fewer buffers for large frames)
+        let n = count.clamp(2, MAX_BUFFERS).min((BUFFERS_MAX_BYTES / size).max(2));
         self.stream_off(cam);
         // (review 2: the old queue goes first, so a failed allocation leaves none behind
         // whose memory is gone)

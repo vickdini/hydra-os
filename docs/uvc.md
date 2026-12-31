@@ -187,7 +187,7 @@ interfaces (libusb programs get `EBUSY`); after the last close they go back.
 
 ## 6. Tests
 
-- Host (`tests/host-w30-u`, 33 tests): descriptor sets built from the UVC 1.1/1.5 layouts
+- Host (`tests/host-w30-u`, 34 tests): descriptor sets built from the UVC 1.1/1.5 layouts
   with the shapes of public `lsusb -v` dumps (a high-speed UVC 1.0 webcam with a
   microphone and eleven alternates up to 3 x 1020 bytes, modelled on a Logitech C270; a
   SuperSpeed UVC 1.5 camera with stepwise intervals and endpoint companions; a bulk UVC 1.1
@@ -207,7 +207,7 @@ interfaces (libusb programs get `EBUSY`); after the last close they go back.
   on the same file), a restarted usb-driver (another epoch: the camera is gone), a failed
   `REQBUFS` allocation, 65535x65535 frames (sizes kept to 64 MiB), a 9 KiB configuration
   (read whole; cut at 4096 bytes it had no alternates) and usb-driver's long-read buffer
-  placement (no 64 KiB boundary crossed).
+  placement (no 64 KiB boundary crossed); review round 3: buffers kept to 256 MiB in all.
 - Linux side (`tests/linux/v4l2_test.c`, `esp/bin/v4l2.elf`): `v4l2 list`, `v4l2 capture N
   FILE [DEV] [FMT] [WxH]` (MMAP streaming with poll, checks sizes, MJPEG markers, error
   flags, sequence gaps; prints fps), `v4l2 absent`. Lines start with `V4L2 `.

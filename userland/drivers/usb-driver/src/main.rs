@@ -442,9 +442,6 @@ struct Xhci {
     // wave15 GU end
     /// wave16 GN: the USB device protocol's state (`usbdev.rs`).
     udev: usbdev::UsbDevState,
-    /// w30-u: the buffer of configuration descriptors longer than the control buffer's
-    /// page ([`udesc::LONG_PAGES`], made at the first such device and kept).
-    long_buf: Option<Dma>,
     // wave16 GM begin
     /// Serving requests (start-up is over): port changes are logged, the ports are looked at
     /// periodically.
@@ -1163,24 +1160,49 @@ impl Xhci {
     // w30-u begin
     /// Configuration descriptor `index` of device `di`, whole (up to `wTotalLength`, 64 KiB:
     /// review 2 of w30-u, a webcam's runs past the control buffer's page). One page or less
-    /// is read into the control buffer as before; longer ones into [`Xhci::long_buf`].
+    /// is read into the control buffer as before; longer ones into a DMA block of their own
+    /// from the pool (review 3: [`udesc::LONG_PAGES`], given back after the read).
     fn read_config(&mut self, di: usize, index: u16) -> Result<Vec<u8>, &'static str> {
         self.control(di, 0x80, 6, 0x0200 | index, 0, 9)?;
-        let total = udesc::config_total(self.devices[di].mem.bytes(DEV_CTL_BUF, 4)).max(9);
+        let head = self.devices[di].mem.bytes(DEV_CTL_BUF, 4);
+        let stated = u16::from_le_bytes([head[2], head[3]]) as usize;
+        let total = udesc::config_total(head);
+        // (review 3: a head that is no configuration, or states less than 9 bytes: the
+        // stated length is asked for as before, within the page)
+        if total < 9 {
+            println!("[usb-driver] {}: configuration {} states {} bytes (type {:#04x}): read as stated", self.loc(di), index, stated, head[1]);
+            let got = self.control(di, 0x80, 6, 0x0200 | index, 0, stated.min(PAGE) as u16)?;
+            return Ok(self.devices[di].mem.bytes(DEV_CTL_BUF, got).to_vec());
+        }
         if total <= PAGE {
             let got = self.control(di, 0x80, 6, 0x0200 | index, 0, total as u16)?;
             return Ok(self.devices[di].mem.bytes(DEV_CTL_BUF, got).to_vec());
         }
-        if self.long_buf.is_none() {
-            self.long_buf = Some(Dma::alloc(udesc::LONG_PAGES)?);
-        }
-        let (virt, phys) = self.long_buf.as_ref().map(|b| (b.virt, b.phys)).ok_or("no DMA memory")?;
-        let off = udesc::long_at(phys, udesc::LONG_PAGES * PAGE, total).ok_or("configuration too long")?;
-        let got = self.control_buf(di, 0x80, 6, 0x0200 | index, 0, total as u16, 2000, phys + off as u64)?;
-        // SAFETY: the buffer is this driver's DMA memory of LONG_PAGES pages, `off + got`
-        // within it (got <= total, long_at checked off + total), written by the controller
-        // and complete once the transfer finished
-        Ok(unsafe { core::slice::from_raw_parts(virt.add(off), got.min(total)) }.to_vec())
+        // (review 3: a buffer of its own per read: the wait below serves other requests,
+        // maybe another device's long read, which must not share it; back to the pool on
+        // every path. No memory for it: the first page only, as before w30-u)
+        let buf = match self.udev.pool.take(udesc::LONG_PAGES) {
+            Ok(b) => b,
+            Err(e) => {
+                println!("[usb-driver] {}: configuration {} has {} bytes, no memory to read it whole ({}): its first {} only", self.loc(di), index, total, e, PAGE);
+                let got = self.control(di, 0x80, 6, 0x0200 | index, 0, PAGE as u16)?;
+                return Ok(self.devices[di].mem.bytes(DEV_CTL_BUF, got).to_vec());
+            }
+        };
+        let (virt, phys) = (buf.virt, buf.phys);
+        let r = match udesc::long_at(phys, udesc::LONG_PAGES * PAGE, total) {
+            None => Err("configuration too long"),
+            Some(off) => self.control_buf(di, 0x80, 6, 0x0200 | index, 0, total as u16, 2000, phys + off as u64).map(|got| {
+                // SAFETY: `buf` is this read's own DMA memory of LONG_PAGES pages, `off +
+                // got` within it (got <= total, long_at checked off + total), written by
+                // the controller and complete once the transfer finished
+                unsafe { core::slice::from_raw_parts(virt.add(off), got.min(total)) }.to_vec()
+            }),
+        };
+        // (after a timeout control_buf stopped the endpoint: the controller no longer
+        // writes there)
+        self.udev.pool.give(buf, udesc::LONG_PAGES);
+        r
     }
     // w30-u end
 
@@ -2305,7 +2327,6 @@ fn main(args: &[&str]) {
         // wave15 GU end
         // wave16 GN: the epoch tells clients a restarted driver's handles apart
         udev: usbdev::UsbDevState::new(unsafe { core::arch::x86_64::_rdtsc() } | 1),
-        long_buf: None, // w30-u
         // wave16 GM begin
         ready: false,
         port_poll: Deadline(0, 0),

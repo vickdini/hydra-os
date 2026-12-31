@@ -1306,3 +1306,33 @@ fn configurations_past_4k_are_read_whole() {
     assert_eq!(crate::udesc::long_at(0x10_F000, 8192, 8192), None);
     assert_eq!(crate::udesc::long_at(0x10_0000, 8192, 8192), Some(0));
 }
+
+#[test]
+fn buffers_are_kept_to_256_mib() {
+    let mut d = dev();
+    let mut c = fake();
+    let mut r = rec(v4l2::VIDIOC_REQBUFS);
+    put(&mut r, 0, 16);
+    put(&mut r, 4, 1);
+    put(&mut r, 8, 1);
+    // 40 MiB frames: 6 buffers (240 MiB), not 16
+    d.sizeimage = 40 << 20;
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+    assert_eq!(get(&r, 0), 6);
+    assert_eq!(c.mem, 6 * (40 << 20));
+    // the largest frames: still two
+    put(&mut r, 0, 0);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+    d.sizeimage = uvc::FRAME_MAX;
+    put(&mut r, 0, 16);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+    assert_eq!(get(&r, 0), 4);
+    assert!(c.mem <= v4l2::BUFFERS_MAX_BYTES);
+    // small frames: as many as asked
+    put(&mut r, 0, 0);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+    d.sizeimage = 614_400;
+    put(&mut r, 0, 16);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+    assert_eq!(get(&r, 0), 16);
+}

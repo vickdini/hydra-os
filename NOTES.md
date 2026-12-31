@@ -1886,7 +1886,7 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   `sound_entries` in the tree; `v4l2dev::announce` in `announce`), `userland/drivers/Cargo.toml`
   (member). New kernel file `src/compat/linux/v4l2dev.rs` (node 0660 root:video + udev record
   `c81:0` with seat/uaccess, `ID_V4L_CAPABILITIES=:capture:`, sysfs video4linux, uevents).
-- Tests: host crate `tests/host-w30-u` (33); `tests/linux/v4l2_test.c` -> `esp/bin/v4l2.elf`
+- Tests: host crate `tests/host-w30-u` (34); `tests/linux/v4l2_test.c` -> `esp/bin/v4l2.elf`
   (`v4l2 list|capture N FILE [DEV] [FMT] [WxH]|absent`; not in run_suite.py: QEMU has no UVC
   device). Install/check on the NUC: `tools/camera/install-camera.sh [--check] [--ffmpeg]`.
 - Not proven anywhere but on a real camera: the stream (transfers, bandwidth, probe answers,
@@ -1913,3 +1913,11 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   for clients' own control requests is unchanged; the other clients (bt-hci, wifi-rtw88,
   usbnet, usb-printer, sound-server) still cut their copies at 4096; the kernel's usbfs
   takes the whole. `udesc::config_total`/`long_at`/`LONG_PAGES` are tested in host-w30-u.
+- Review 3: `read_config` takes a block of its own per read from `udev.pool` (`DmaPool::give`
+  is `pub(crate)` now) and gives it back on every path (a nested request during the wait,
+  another device's long read, never shares it); no memory for it: the first page, logged;
+  a head stating < 9 bytes or of another type: the stated length (within a page), logged.
+  The other clients take whole configurations too (`.min(USBDEV_REGION)`: sound-server
+  usbaudio, usbnet-driver, usb-printer, wifi-rtw88, bt-hci; their parsers walk by slice
+  length, as for the 4096-byte cut before). V4L2 buffers: at most 256 MiB in all
+  (`BUFFERS_MAX_BYTES`, fewer buffers for large frames).

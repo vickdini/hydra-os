@@ -450,7 +450,7 @@ impl St {
                     continue;
                 }
             };
-            let desc = usb_win()[..(n[0] as usize).min(4096)].to_vec();
+            let desc = usb_win()[..(n[0] as usize).min(USBDEV_REGION)].to_vec(); // w30-u review 3: whole configurations
             let Some(f) = usb::find(&desc) else {
                 let why = usb::why_not(&desc);
                 println!("[bt] {:04x}:{:04x} (device {}) not used until it is plugged in again: {}", v, p, h, why);

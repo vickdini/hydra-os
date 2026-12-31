@@ -194,7 +194,7 @@ impl St {
     /// Descriptor `ty`/`index` of device `h` (a copy).
     fn descriptor(&self, h: u32, ty: u8, index: u8) -> Option<Vec<u8>> {
         let n = self.call(MSG_USBDEV_DESCRIPTOR, [h as u64, (ty as u64) << 8 | index as u64, 0, 0]).ok()?[0] as usize;
-        Some(self.usb()[..n.min(4096)].to_vec())
+        Some(self.usb()[..n.min(USBDEV_REGION)].to_vec()) // w30-u review 3: whole configurations
     }
 
     /// Takes the hot-plug events since the last look: an adapter that went is dropped; new
