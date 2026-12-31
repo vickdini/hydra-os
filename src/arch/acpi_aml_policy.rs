@@ -4,7 +4,7 @@
 //! the power button's decisions and the small table readings they need. The host unit
 //! tests (`tests/host-w30-a`) run these; `docs/aml.md` explains them.
 
-use super::aml::{Access, SPACE_EC, SPACE_IO, SPACE_MEMORY, SPACE_PCI};
+use super::aml::{Access, PciAddr, SPACE_EC, SPACE_IO, SPACE_MEMORY, SPACE_PCI};
 
 /// The boot words of the AML interpreter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,14 +100,15 @@ pub fn io_allowed(a: &Access) -> Result<(), Deny> {
 /// SLP_EN, bit 13 of a PM1 control register.
 pub const SLP_EN: u64 = 1 << 13;
 
-/// Whether a port write of `v` sets SLP_EN in the PM1 control register at `cnt`.
-pub fn sets_sleep_enable(a: &Access, v: u64, cnt: u16) -> bool {
+/// Whether a write of `v` sets SLP_EN in the PM1 control register at `cnt` (a port, or a
+/// memory address for a PM1 block in memory space).
+pub fn sets_sleep_enable(a: &Access, v: u64, cnt: u64) -> bool {
     if cnt == 0 {
         return false;
     }
     // The byte of the register that holds SLP_EN (bit 5 of its second byte)
-    let byte = cnt as u64 + 1;
-    if byte < a.addr || byte >= a.addr + a.width as u64 {
+    let byte = cnt.saturating_add(1);
+    if byte < a.addr || byte >= a.addr.saturating_add(a.width as u64) {
         return false;
     }
     let shift = (byte - a.addr) * 8;
@@ -270,6 +271,85 @@ pub struct Policy {
     pub mem: MemMap,
     /// PM1a and PM1b control ports (SLP_EN writes refused).
     pub pm1_cnt: [u16; 2],
+    /// PM1a and PM1b control registers in memory space (FADT X_PM1x_CNT_BLK with address
+    /// space 0), 0 for none: SLP_EN writes refused there too.
+    pub pm1_cnt_mem: [u64; 2],
+    /// The PCI Express configuration windows (MCFG): a memory access inside one is a
+    /// configuration access, under the PCI rules.
+    pub ecam: alloc::vec::Vec<Ecam>,
+}
+
+/// One MCFG entry: configuration space of segment `seg`, buses `start..=end`, at `base`
+/// (the address of bus 0's function 0, even when `start` is not 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ecam {
+    /// The window's base address.
+    pub base: u64,
+    /// The PCI segment.
+    pub seg: u16,
+    /// The first bus decoded.
+    pub start: u8,
+    /// The last bus decoded.
+    pub end: u8,
+}
+
+impl Ecam {
+    /// The window's first and last-plus-one address.
+    pub fn range(&self) -> (u64, u64) {
+        let lo = self.base.saturating_add((self.start as u64) << 20);
+        let hi = self.base.saturating_add(((self.end as u64) + 1) << 20);
+        (lo, hi)
+    }
+}
+
+/// The configuration windows of an MCFG table (entries of 16 bytes after 44).
+pub fn mcfg_windows(t: &[u8]) -> alloc::vec::Vec<Ecam> {
+    let mut out = alloc::vec::Vec::new();
+    if t.get(..4) != Some(b"MCFG") {
+        return out;
+    }
+    let len = le32(t, 4).map_or(t.len(), |l| (l as usize).min(t.len()));
+    let mut i = 44;
+    while i + 16 <= len {
+        if let Some(base) = le64(t, i) {
+            out.push(Ecam { base, seg: u16::from_le_bytes([t[i + 8], t[i + 9]]), start: t[i + 10], end: t[i + 11] });
+        }
+        i += 16;
+    }
+    out
+}
+
+/// The PM1a/PM1b control registers of a FADT that are in memory space (X_PM1a_CNT_BLK at
+/// 172, X_PM1b_CNT_BLK at 184: address space 0, the address 4 bytes in), 0 for none.
+pub fn fadt_pm1_cnt_mem(fadt: &[u8]) -> [u64; 2] {
+    let at = |o: usize| match fadt.get(o) {
+        Some(0) => le64(fadt, o + 4).unwrap_or(0),
+        _ => 0,
+    };
+    if fadt.get(..4) != Some(b"FACP") {
+        return [0, 0];
+    }
+    [at(172), at(184)]
+}
+
+/// A memory access inside a configuration window, as the configuration access it is; Err
+/// when it is in one but cannot be decoded (a bus outside the window's).
+pub fn ecam_access(windows: &[Ecam], a: &Access) -> Option<Result<Access, Deny>> {
+    let w = windows.iter().find(|w| {
+        let (lo, hi) = w.range();
+        a.addr < hi && a.addr.saturating_add(a.width as u64) > lo
+    })?;
+    let (lo, hi) = w.range();
+    if a.addr < lo || a.addr.saturating_add(a.width as u64) > hi {
+        return Some(Err(Deny::PciRegister));
+    }
+    let off = a.addr - w.base;
+    let bus = off >> 20;
+    if bus > 0xFF {
+        return Some(Err(Deny::PciRegister));
+    }
+    let pci = PciAddr { seg: w.seg, bus: bus as u8, dev: ((off >> 15) & 0x1F) as u8, func: ((off >> 12) & 7) as u8 };
+    Some(Ok(Access { space: SPACE_PCI, addr: off & 0xFFF, width: a.width, pci: Some(pci) }))
 }
 
 impl Policy {
@@ -279,13 +359,26 @@ impl Policy {
             SPACE_IO => {
                 io_allowed(a)?;
                 if let Some(v) = write {
-                    if self.pm1_cnt.iter().any(|&c| sets_sleep_enable(a, v, c)) {
+                    if self.pm1_cnt.iter().any(|&c| sets_sleep_enable(a, v, c as u64)) {
                         return Err(Deny::SleepEnable);
                     }
                 }
                 Ok(())
             }
-            SPACE_MEMORY => self.mem.check(a.addr, a.width),
+            SPACE_MEMORY => {
+                self.mem.check(a.addr, a.width)?;
+                if let Some(v) = write {
+                    if self.pm1_cnt_mem.iter().any(|&c| sets_sleep_enable(a, v, c)) {
+                        return Err(Deny::SleepEnable);
+                    }
+                }
+                // PCI Express configuration space through memory: the PCI rules
+                match ecam_access(&self.ecam, a) {
+                    Some(Ok(cfg)) => pci_allowed(&cfg, write.is_some()),
+                    Some(Err(d)) => Err(d),
+                    None => Ok(()),
+                }
+            }
             SPACE_PCI => pci_allowed(a, write.is_some()),
             // (the EC has 256 byte registers)
             SPACE_EC if a.width == 1 && a.addr <= 0xFF => Ok(()),

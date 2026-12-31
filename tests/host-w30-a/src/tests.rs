@@ -617,6 +617,278 @@ fn unaligned_pci_dwords_reach_the_policy_as_unaligned() {
     assert_eq!(pci_allowed(&w[0].a, true), Err(Deny::Unaligned));
 }
 
+// ----- review round 2 (w30-a) -----
+
+/// `name` (4 bytes) with a PkgLength'd body: Method, Field, Device, ...
+fn op_pkg(op: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut v = op.to_vec();
+    v.extend(pkg_len(body.len()));
+    v.extend(body);
+    v
+}
+
+fn method(name: &[u8; 4], args: u8, body: &[u8]) -> Vec<u8> {
+    let mut b = name.to_vec();
+    b.push(args);
+    b.extend(body);
+    op_pkg(&[0x14], &b)
+}
+
+/// OperationRegion (name, space, offset (dword), length (dword))
+fn region(name: &[u8; 4], space: u8, off: u32, len: u32) -> Vec<u8> {
+    let mut v = vec![0x5B, 0x80];
+    v.extend(name);
+    v.push(space);
+    v.push(0x0C);
+    v.extend(off.to_le_bytes());
+    v.push(0x0C);
+    v.extend(len.to_le_bytes());
+    v
+}
+
+/// Field (region, flags) { units: raw field-list bytes }
+fn field_op(region: &[u8; 4], flags: u8, list: &[u8]) -> Vec<u8> {
+    let mut b = region.to_vec();
+    b.push(flags);
+    b.extend(list);
+    op_pkg(&[0x5B, 0x81], &b)
+}
+
+/// A field list entry: a name and its bit length (as a PkgLength).
+fn unit(name: &[u8; 4], bits: u32) -> Vec<u8> {
+    let mut v = name.to_vec();
+    v.extend(raw_len(bits));
+    v
+}
+
+/// A reserved entry of `bits`.
+fn skip(bits: u32) -> Vec<u8> {
+    let mut v = vec![0x00];
+    v.extend(raw_len(bits));
+    v
+}
+
+/// A field length in PkgLength encoding (the value itself, not counting its bytes).
+fn raw_len(n: u32) -> Vec<u8> {
+    match n {
+        0..=0x3F => vec![n as u8],
+        0x40..=0xFFF => vec![0x40 | (n & 0xF) as u8, (n >> 4) as u8],
+        0x1000..=0xF_FFFF => vec![0x80 | (n & 0xF) as u8, (n >> 4) as u8, (n >> 12) as u8],
+        _ => vec![0xC0 | (n & 0xF) as u8, (n >> 4) as u8, (n >> 12) as u8, (n >> 20) as u8],
+    }
+}
+
+fn mcfg(base: u64, start: u8, end: u8) -> Vec<u8> {
+    let mut t = vec![0u8; 44];
+    t[..4].copy_from_slice(b"MCFG");
+    t.extend(base.to_le_bytes());
+    t.extend([0, 0, start, end, 0, 0, 0, 0]);
+    let n = t.len() as u32;
+    t[4..8].copy_from_slice(&n.to_le_bytes());
+    t
+}
+
+#[test]
+fn ecam_through_system_memory_follows_the_pci_rules() {
+    use crate::acpi_aml_policy::*;
+    // q35's window: 256 MiB at 0xB0000000, reserved in the UEFI map
+    let mut p = Policy { mem: MemMap::from_uefi([(0u32, 0xB000_0000u64, 0x1_0000u64)].into_iter()), ..Policy::default() };
+    p.ecam = mcfg_windows(&mcfg(0xB000_0000, 0, 0xFF));
+    assert_eq!(p.ecam, vec![Ecam { base: 0xB000_0000, seg: 0, start: 0, end: 0xFF }]);
+    // OperationRegion (ECM_, SystemMemory, 0xB0008000, 0x100): bus 0, device 1, function 0
+    // Field (ECM_, WordAcc) { Offset (4), CMD_, 16, Offset (0x40), PRV_, 16 }
+    let mut b = region(b"ECM_", 0, 0xB000_8000, 0x100);
+    let mut list = skip(32);
+    list.extend(unit(b"CMD_", 16));
+    list.extend(skip(0x40 * 8 - 48));
+    list.extend(unit(b"PRV_", 16));
+    b.extend(field_op(b"ECM_", 0x02, &list));
+    b.extend(method(b"WCMD", 1, &[0x70, 0x68, b'C', b'M', b'D', b'_']));
+    b.extend(method(b"WPRV", 1, &[0x70, 0x68, b'P', b'R', b'V', b'_']));
+    b.extend(method(b"RCMD", 0, &[0xA4, b'C', b'M', b'D', b'_']));
+    let mut f = Fake::new();
+    f.policy = Some(p.clone());
+    let mut a = Aml::new(Limits::default());
+    let s = a.load_table(&table(&b), &mut f).unwrap();
+    assert_eq!(s.errors, 0, "{:?}", s.first_errors);
+    // The command register: no writes, reads fine
+    assert!(matches!(a.eval("\\WCMD", &[Value::Int(7)], &mut f), Err(Error::Region(Refused::Denied, _))));
+    assert_eq!(f.refused.last().map(|r| r.1), Some(Deny::PciRegister));
+    assert!(a.eval("\\RCMD", &[], &mut f).is_ok());
+    // A device register past the header: allowed
+    a.eval("\\WPRV", &[Value::Int(1)], &mut f).unwrap();
+    assert_eq!(f.writes().iter().map(|l| (l.a.addr, l.a.width)).collect::<Vec<_>>(), vec![(0xB000_8040, 2)]);
+    // The decoding: bus 3, device 2, function 1, BAR 0
+    let addr = 0xB000_0000 + (3 << 20) + (2 << 15) + (1 << 12) + 0x10;
+    let m = |addr: u64, w: u8| aml::Access { space: SPACE_MEMORY, addr, width: w, pci: None };
+    let cfg = ecam_access(&p.ecam, &m(addr, 4)).unwrap().unwrap();
+    assert_eq!((cfg.addr, cfg.pci.unwrap()), (0x10, aml::PciAddr { seg: 0, bus: 3, dev: 2, func: 1 }));
+    assert_eq!(p.check(&m(addr, 4), Some(0)), Err(Deny::PciRegister), "a BAR");
+    let func = addr - 0x10;
+    assert_eq!(p.check(&m(func + 0x30, 4), Some(0)), Err(Deny::PciRegister), "the ROM address");
+    assert_eq!(p.check(&m(func + 0x04, 2), Some(0)), Err(Deny::PciRegister), "the command register");
+    assert_eq!(p.check(&m(func + 0x06, 4), None), Err(Deny::Unaligned));
+    assert_eq!(p.check(&m(func + 0x200, 4), None), Err(Deny::PciRegister), "extended space");
+    assert_eq!(p.check(&m(func + 0x40, 4), Some(0)), Ok(()));
+    // A window from bus 0x10: below it is no configuration space, inside it bus 0x10 is the first
+    let w = mcfg_windows(&mcfg(0xE000_0000, 0x10, 0x1F));
+    assert!(ecam_access(&w, &m(0xE000_0004, 2)).is_none());
+    assert_eq!(ecam_access(&w, &m(0xE100_0004, 2)).unwrap().unwrap().pci.unwrap().bus, 0x10);
+    assert!(mcfg_windows(b"APIC").is_empty());
+    assert!(mcfg_windows(&mcfg(0xE000_0000, 0, 0)[..50]).is_empty(), "a truncated entry");
+}
+
+#[test]
+fn pm1_control_in_memory_space_refuses_slp_en() {
+    use crate::acpi_aml_policy::*;
+    let mut fadt = vec![0u8; 244];
+    fadt[..4].copy_from_slice(b"FACP");
+    fadt[172] = 0; // X_PM1a_CNT_BLK: system memory
+    fadt[176..184].copy_from_slice(&0xFED0_0004u64.to_le_bytes());
+    fadt[184] = 1; // X_PM1b_CNT_BLK: I/O (the port rule covers it)
+    fadt[188..196].copy_from_slice(&0x404u64.to_le_bytes());
+    assert_eq!(fadt_pm1_cnt_mem(&fadt), [0xFED0_0004, 0]);
+    assert_eq!(fadt_pm1_cnt_mem(&fadt[..100]), [0, 0]);
+    let p = Policy { mem: MemMap::from_uefi([(0u32, 0xFED0_0000u64, 1u64)].into_iter()), pm1_cnt_mem: fadt_pm1_cnt_mem(&fadt), ..Policy::default() };
+    let m = |addr: u64, w: u8| aml::Access { space: SPACE_MEMORY, addr, width: w, pci: None };
+    assert_eq!(p.check(&m(0xFED0_0004, 2), Some(0x3C01)), Err(Deny::SleepEnable));
+    assert_eq!(p.check(&m(0xFED0_0004, 4), Some(0x2000)), Err(Deny::SleepEnable));
+    assert_eq!(p.check(&m(0xFED0_0004, 2), Some(0x1C01)), Ok(()));
+    assert_eq!(p.check(&m(0xFED0_0004, 2), None), Ok(()));
+}
+
+#[test]
+fn huge_fields_are_refused_before_any_access() {
+    // OperationRegion (RIO_, SystemIO, 0x400, 16)
+    let mut b = region(b"RIO_", 1, 0x400, 16);
+    // Field (RIO_, ByteAcc) { HUGE, 0x0FFFFFF0 } / { MEDM, 0x80000 } / { IDX0, 8, DAT0, 8 }
+    b.extend(field_op(b"RIO_", 0x01, &unit(b"HUGE", 0x0FFF_FFF0)));
+    b.extend(field_op(b"RIO_", 0x01, &unit(b"MEDM", 0x8_0000)));
+    let mut l = unit(b"IDX0", 8);
+    l.extend(unit(b"DAT0", 8));
+    b.extend(field_op(b"RIO_", 0x01, &l));
+    // IndexField (IDX0, DAT0, ByteAcc) { HUGI, 0x0FFFFFF0 }
+    let mut ib = b"IDX0DAT0\x01".to_vec();
+    ib.extend(unit(b"HUGI", 0x0FFF_FFF0));
+    b.extend(op_pkg(&[0x5B, 0x86], &ib));
+    for (m, n) in [(b"WHUG", b"HUGE"), (b"WMED", b"MEDM"), (b"WHUI", b"HUGI")] {
+        let mut body = vec![0x70, 0x00];
+        body.extend(n);
+        b.extend(method(m, 0, &body));
+    }
+    let mut f = Fake::new();
+    let mut a = Aml::new(Limits::default());
+    let s = a.load_table(&table(&b), &mut f).unwrap();
+    assert_eq!(s.errors, 0, "{:?}", s.first_errors);
+    assert_eq!(a.eval("\\HUGE", &[], &mut f).unwrap_err(), Error::SizeLimit);
+    assert_eq!(a.eval("\\WHUG", &[], &mut f).unwrap_err(), Error::SizeLimit);
+    assert_eq!(a.eval("\\HUGI", &[], &mut f).unwrap_err(), Error::SizeLimit);
+    assert_eq!(a.eval("\\WHUI", &[], &mut f).unwrap_err(), Error::SizeLimit);
+    // 64 KiB of field over a 16-byte region: refused before the first access
+    assert!(matches!(a.eval("\\MEDM", &[], &mut f), Err(Error::BadRegion(_))));
+    assert!(matches!(a.eval("\\WMED", &[], &mut f), Err(Error::BadRegion(_))));
+    assert!(f.log.is_empty(), "{:?}", f.text());
+    // The units are an iterator: a long field's units cost nothing until walked
+    assert_eq!(field_units_count(0, 0x0FFF_FFF0, 4), 0x0FFF_FFF0u64.div_ceil(32));
+    assert_eq!(aml::field::units_end(0, 0x0FFF_FFF0, 1), Some(0x01FF_FFFE));
+    assert_eq!(aml::field::units_end(u64::MAX - 3, 8, 1), None);
+}
+
+fn field_units_count(bit: u64, len: u64, w: u8) -> u64 {
+    aml::field::units(bit, len, w).count() as u64
+}
+
+#[test]
+fn makers_pay_for_what_they_make_and_keep() {
+    // Name (BIGB, Buffer (0x80000) {})
+    let mut b = vec![0x08, b'B', b'I', b'G', b'B'];
+    b.extend(op_pkg(&[0x11], &[0x0C, 0x00, 0x00, 0x08, 0x00]));
+    // Methods returning Package (40) { ToBuffer (BIGB), ... } and { Mid (BIGB, 0, 0x80000), ... },
+    // and ToString / ToHexString loops
+    let elems = |e: &[u8]| {
+        let mut p = vec![40u8];
+        for _ in 0..40 {
+            p.extend(e);
+        }
+        let mut r = vec![0xA4];
+        r.extend(op_pkg(&[0x12], &p));
+        r
+    };
+    b.extend(method(b"PKTB", 0, &elems(&[0x96, b'B', b'I', b'G', b'B', 0x00])));
+    b.extend(method(b"PKMD", 0, &elems(&[0x9E, b'B', b'I', b'G', b'B', 0x00, 0x0C, 0x00, 0x00, 0x08, 0x00, 0x00])));
+    // Package (40) { BIGB, ... }: elements that share the named buffer still count what they keep
+    b.extend(method(b"PKNM", 0, &elems(&[0x83, 0x71, b'B', b'I', b'G', b'B'])));
+    let mut f = Fake::new();
+    let mut a = Aml::new(Limits::default());
+    let s = a.load_table(&table(&b), &mut f).unwrap();
+    assert_eq!(s.errors, 0, "{:?}", s.first_errors);
+    for m in ["\\PKTB", "\\PKMD", "\\PKNM"] {
+        assert_eq!(a.eval(m, &[], &mut f).unwrap_err(), Error::MemoryLimit, "{}", m);
+    }
+    // With room for them, they are built
+    a.limits.memory = 64 << 20;
+    match a.eval("\\PKTB", &[], &mut f).unwrap() {
+        Value::Pkg(p) => assert_eq!(p.borrow().len(), 40),
+        v => panic!("{:?}", v),
+    }
+}
+
+#[test]
+fn failing_hid_fails_the_pci_access() {
+    // Device (PCIF) { Method (_HID) { Return (1 / 0) }
+    //   Device (DEVF) { Name (_ADR, 0x00020000) OperationRegion (PCF_, PCI_Config, 0, 16)
+    //     Field (PCF_, AnyAcc) { VIDF, 16 } } }
+    let mut devf = b"DEVF".to_vec();
+    devf.extend([0x08, b'_', b'A', b'D', b'R', 0x0C, 0x00, 0x00, 0x02, 0x00]);
+    devf.extend(region(b"PCF_", 2, 0, 16));
+    devf.extend(field_op(b"PCF_", 0x00, &unit(b"VIDF", 16)));
+    let mut pcif = b"PCIF".to_vec();
+    pcif.extend(method(b"_HID", 0, &[0xA4, 0x78, 0x01, 0x00, 0x00, 0x00]));
+    pcif.extend(op_pkg(&[0x5B, 0x82], &devf));
+    let b = op_pkg(&[0x5B, 0x82], &pcif);
+    let mut f = Fake::new();
+    let mut a = Aml::new(Limits::default());
+    let s = a.load_table(&table(&b), &mut f).unwrap();
+    assert_eq!(s.errors, 0, "{:?}", s.first_errors);
+    for _ in 0..2 {
+        assert_eq!(a.eval("\\PCIF.DEVF.VIDF", &[], &mut f).unwrap_err(), Error::DivZero);
+    }
+    assert!(f.log.is_empty(), "no guess of bus 0: {:?}", f.text());
+}
+
+#[test]
+fn deep_packages_drop_without_recursion() {
+    use crate::aml::value::Reference;
+    std::thread::Builder::new()
+        .stack_size(KERNEL_STACK)
+        .spawn(|| {
+            // Nested through element stores, a package has no depth bound: 200,000 levels
+            let mut v = Value::pkg(vec![Value::Int(0)]);
+            for _ in 0..200_000 {
+                v = Value::pkg(vec![v]);
+            }
+            drop(v);
+            // and through element references
+            let mut v = Value::Int(0);
+            for _ in 0..100_000 {
+                let Value::Pkg(p) = Value::pkg(vec![v]) else { unreachable!() };
+                v = Value::Ref(std::rc::Rc::new(Reference::Elem(p, 0)));
+            }
+            drop(v);
+            // A shared inner package survives its outer one
+            let inner = Value::pkg(vec![Value::Int(5)]);
+            let outer = Value::pkg(vec![inner.clone()]);
+            drop(outer);
+            match inner {
+                Value::Pkg(p) => assert_eq!(p.borrow().len(), 1),
+                _ => unreachable!(),
+            }
+        })
+        .unwrap()
+        .join()
+        .expect("no stack overflow");
+}
+
 // ----- fuzzing: random and mutated method bodies, executed -----
 
 struct Rng(u64);
@@ -660,7 +932,7 @@ fn pkg_len(body_len: usize) -> Vec<u8> {
 }
 
 const NAMES: &[&[u8; 4]] =
-    &[b"NINT", b"NSTR", b"NBUF", b"NPKG", b"FIO0", b"FMEM", b"FPCI", b"FEC0", b"FIDX", b"FBNK", b"FBIG", b"EVT0", b"MTX0", b"DEV0", b"BUFF"];
+    &[b"NINT", b"NSTR", b"NBUF", b"NPKG", b"FIO0", b"FMEM", b"FPCI", b"FEC0", b"FIDX", b"FBNK", b"FBIG", b"EVT0", b"MTX0", b"DEV0", b"BUFF", b"FHUG", b"FECM", b"FHUI"];
 
 fn gen_const(r: &mut Rng) -> Vec<u8> {
     let extremes = [0u64, 1, 0x7F, 0xFF, 0xFFFF, 0xFFFF_FFFF, u64::MAX, 1 << 63, 0x1000, 64, 65];
@@ -967,6 +1239,15 @@ fn fuzz_prelude() -> Vec<u8> {
     p.extend(field(b"RIO0", 0x02, &[(b"FIO0", 16), (b"FIX0", 8), (b"FIX1", 8)]));
     p.extend(field(b"RMEM", 0x00, &[(b"FMEM", 32), (b"FBIG", 0x3F)]));
     p.extend(field(b"REC0", 0x01, &[(b"FEC0", 16)]));
+    // (round 2) a field of a huge declared length, an IndexField one, and a region over a
+    // PCI Express configuration window
+    p.extend(field_op(b"RMEM", 0x00, &unit(b"FHUG", 0x0FFF_FFF0)));
+    p.extend(region(b"RECM", 0, 0xB000_8000, 0x1000));
+    p.extend(field_op(b"RECM", 0x02, &{
+        let mut l = skip(32);
+        l.extend(unit(b"FECM", 16));
+        l
+    }));
     p.extend(field(b"\x2EDEV0PCR0", 0x03, &[(b"FPCI", 32)]));
     // IndexField (FIX0, FIX1, ByteAcc) { FIDX, 16 }
     let mut ib = b"FIX0FIX1".to_vec();
@@ -975,6 +1256,9 @@ fn fuzz_prelude() -> Vec<u8> {
     p.extend([0x5B, 0x86]);
     p.extend(pkg_len(ib.len()));
     p.extend(ib);
+    let mut hb = b"FIX0FIX1\x01".to_vec();
+    hb.extend(unit(b"FHUI", 0x0FFF_FFF0));
+    p.extend(op_pkg(&[0x5B, 0x86], &hb));
     // BankField (RIO0, FIX0, 1, ByteAcc) { Offset (8), FBNK, 8 }
     let mut bb = b"RIO0FIX0".to_vec();
     bb.extend([0x01, 0x01, 0x00, 0x40, 0x04]);

@@ -24,6 +24,10 @@ pub struct Fake {
     pub fill: u8,
     pub clock: u64,
     pub slept: u64,
+    /// The kernel's region policy, applied as `KHost` applies it (None: everything allowed).
+    pub policy: Option<crate::acpi_aml_policy::Policy>,
+    /// The refusals of the policy.
+    pub refused: Vec<(Access, crate::acpi_aml_policy::Deny)>,
 }
 
 impl Fake {
@@ -68,6 +72,10 @@ impl Host for Fake {
         if self.deny.contains(&a.space) {
             return Err(Refused::Denied);
         }
+        if let Some(Err(d)) = self.policy.as_ref().map(|p| p.check(a, None)) {
+            self.refused.push((*a, d));
+            return Err(Refused::Denied);
+        }
         let v = self.get(a.space, a.pci, a.addr, a.width as usize);
         self.log.push(Logged { write: false, a: *a, v });
         Ok(v)
@@ -75,6 +83,10 @@ impl Host for Fake {
 
     fn write(&mut self, a: &Access, v: u64) -> Result<(), Refused> {
         if self.deny.contains(&a.space) {
+            return Err(Refused::Denied);
+        }
+        if let Some(Err(d)) = self.policy.as_ref().map(|p| p.check(a, Some(v))) {
+            self.refused.push((*a, d));
             return Err(Refused::Denied);
         }
         self.log.push(Logged { write: true, a: *a, v });

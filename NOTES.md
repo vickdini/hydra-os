@@ -1893,5 +1893,8 @@ ACPI AML interpreter (wave 30, group 30-A; design `docs/aml.md`).
 - Review round 1: `frame_allocator.rs` is no longer touched (memory is allowed by UEFI type,
   not by asking the allocator); ports 0x64/0x92 and SLP_EN writes refused; aligned accesses
   only; a 40 KiB stack bound in the interpreter.
+- Review round 2: ECAM (MCFG) memory accesses under the PCI rules, SLP_EN for a PM1 block in
+  memory space, field sizes and region bounds checked before access, every maker paid from the
+  budget, packages dropped without recursion (`value::PkgRef` is a newtype now).
 - Boot words: `aml=off`, `aml.ini`, `aml.pts` (implies `aml.ini`; default off), `aml.log`,
   `aml.button=off`.

@@ -211,6 +211,15 @@ pub struct Interp<'a> {
     stack_top: usize,
 }
 
+/// The bytes a value keeps of its own (a buffer's or string's contents).
+fn kept_size(v: &Value) -> usize {
+    match v {
+        Value::Buf(b) => b.borrow().len(),
+        Value::Str(s) => s.len(),
+        _ => 0,
+    }
+}
+
 /// An address in the current stack frame (the stack grows down).
 #[inline(never)]
 fn stack_address() -> usize {
@@ -1303,6 +1312,8 @@ impl<'a> Interp<'a> {
                         let e = self.eval(c)?;
                         // (a package in a package is a copy: its depth stays bounded)
                         let e = if let Value::Pkg(_) = e { self.copy(&e)? } else { e };
+                        // (what the element keeps, beside its slot)
+                        self.charge(kept_size(&e))?;
                         v.push(e);
                     }
                 }
@@ -1663,6 +1674,7 @@ impl<'a> Interp<'a> {
             let v = self.eval(c)?;
             let v = self.deref_node(v)?;
             let b = v.to_buf(i64).ok_or(Error::Type("ToBuffer"))?;
+            self.sized(b.len())?;
             self.result(c, Value::buf(b))?
         })
     }
@@ -1676,23 +1688,29 @@ impl<'a> Interp<'a> {
             let v = self.eval(c)?;
             let v = self.deref_node(v)?;
             let s = match (&v, op) {
-                (Value::Str(s), _) => s.clone(),
+                (Value::Str(s), _) => {
+                    self.sized(s.len())?;
+                    s.clone()
+                },
                 (Value::Int(i), 0x97) => format!("{}", i).into_bytes(),
                 (Value::Int(i), _) => value::hex_digits(*i, if i64 { 16 } else { 8 }),
                 (Value::Buf(b), _) => {
-                    let parts: Vec<String> = b
-                        .borrow()
-                        .iter()
-                        .map(|x| {
-                            if op == 0x97 {
-                                format!("{}", x)
-                            } else {
-                                format!("0x{:02X}", x)
-                            }
-                        })
-                        .collect();
-                    let t = parts.join(",").into_bytes();
-                    self.sized(t.len())?;
+                    // (the size first: at most "255," or "0xFF," a byte)
+                    let b = b.borrow();
+                    let per = if op == 0x97 { 4 } else { 5 };
+                    self.sized(b.len().saturating_mul(per))?;
+                    let mut t = Vec::with_capacity(b.len() * per);
+                    for (k, x) in b.iter().enumerate() {
+                        if k > 0 {
+                            t.push(b',');
+                        }
+                        if op == 0x97 {
+                            t.extend_from_slice(format!("{}", x).as_bytes());
+                        } else {
+                            t.extend_from_slice(b"0x");
+                            t.extend_from_slice(&value::hex_digits(*x as u64, 2));
+                        }
+                    }
                     t
                 },
                 _ => return Err(Error::Type("ToString")),
@@ -1725,11 +1743,14 @@ impl<'a> Interp<'a> {
         Ok({
             let b = self.buf_arg(c)?;
             let n = self.int_arg(c)?;
-            let b = b.borrow().clone();
-            let mut s: Vec<u8> = b.into_iter().take_while(|x| *x != 0).collect();
-            if n != self.ones() && (n as usize) < s.len() {
-                s.truncate(n as usize);
+            let b = b.borrow();
+            let mut k = b.iter().take_while(|x| **x != 0).count();
+            if n != self.ones() && (n as usize) < k {
+                k = n as usize;
             }
+            self.sized(k)?;
+            let s = b[..k].to_vec();
+            drop(b);
             self.result(c, Value::Str(s))?
         })
     }
@@ -1758,6 +1779,12 @@ impl<'a> Interp<'a> {
             let v = self.deref_node(v)?;
             let i = self.int_arg(c)? as usize;
             let n = self.int_arg(c)? as usize;
+            let len = match &v {
+                Value::Str(s) => s.len(),
+                Value::Buf(b) => b.borrow().len(),
+                _ => return Err(Error::Type("Mid")),
+            };
+            self.sized(n.min(len.saturating_sub(i)))?;
             let r = match v {
                 Value::Str(s) => Value::Str(s.get(i..).map_or(Vec::new(), |t| t[..n.min(t.len())].to_vec())),
                 Value::Buf(b) => Value::buf(
@@ -2213,7 +2240,11 @@ impl<'a> Interp<'a> {
                 if len <= 64 && (len <= 32 || self.int64()) {
                     Ok(Value::Int(field::get_bits(&b, bit, len as u32)))
                 } else {
-                    let mut out = alloc::vec![0u8; len.div_ceil(8) as usize];
+                    let n = usize::try_from(len.div_ceil(8)).map_err(|_| Error::SizeLimit)?;
+                    drop(b);
+                    self.sized(n)?;
+                    let b = buf.borrow();
+                    let mut out = alloc::vec![0u8; n];
                     for i in 0..len {
                         field::put_bits(&mut out, i, 1, field::get_bits(&b, bit + i, 1));
                     }
@@ -2247,10 +2278,26 @@ impl<'a> Interp<'a> {
         r
     }
 
+    /// A field's size and its region's bounds, before any access or allocation.
+    fn field_check(&mut self, f: &FieldUnit, w: u8) -> R<()> {
+        let bytes = usize::try_from(f.len.div_ceil(8)).map_err(|_| Error::SizeLimit)?.max(1);
+        self.sized(bytes)?;
+        let r = match f.kind {
+            FieldKind::Region(r) | FieldKind::Bank { region: r, .. } => r,
+            FieldKind::Index { .. } => return Ok(()),
+        };
+        if let Object::Region(reg) = self.aml.ns.obj(r) {
+            if field::units_end(f.bit, f.len, w).is_none_or(|e| e > reg.len) {
+                return Err(Error::BadRegion("a field past its region's end"));
+            }
+        }
+        Ok(())
+    }
+
     fn field_read_in(&mut self, f: &FieldUnit) -> R<Value> {
         let bytes = (f.len.div_ceil(8) as usize).max(1);
-        self.sized(bytes)?;
         let w = field::access_bytes(f.access, f.bit, f.len, self.field_space(&f.kind));
+        self.field_check(f, w)?;
         let mut out = alloc::vec![0u8; bytes];
         for (boff, lo, n, at) in field::units(f.bit, f.len, w) {
             self.tick()?;
@@ -2274,12 +2321,13 @@ impl<'a> Interp<'a> {
 
     fn field_write_in(&mut self, f: &FieldUnit, v: &Value) -> R<()> {
         let i64 = self.int64();
+        let w = field::access_bytes(f.access, f.bit, f.len, self.field_space(&f.kind));
+        self.field_check(f, w)?;
         let src = match v {
             Value::Int(x) => x.to_le_bytes().to_vec(),
             Value::Uninit => alloc::vec![0u8; 8],
             v => v.to_buf(i64).ok_or(Error::Type("a store to a field"))?,
         };
-        let w = field::access_bytes(f.access, f.bit, f.len, self.field_space(&f.kind));
         for (boff, lo, n, at) in field::units(f.bit, f.len, w) {
             self.tick()?;
             let bits = field::get_bits(&src, at, n);
@@ -2382,7 +2430,7 @@ impl<'a> Interp<'a> {
         let mut n = self.aml.ns.parent(rid);
         let mut root = None;
         loop {
-            if self.is_root_bridge(n) {
+            if self.is_root_bridge(n)? {
                 root = Some(n);
                 break;
             }
@@ -2450,21 +2498,22 @@ impl<'a> Interp<'a> {
         self.to_int(&v).map(Some)
     }
 
-    fn is_root_bridge(&mut self, id: NodeId) -> bool {
+    /// Whether `id` is a PCI root bridge (PNP0A03/PNP0A08): a `_HID` or `_CID` that fails
+    /// fails the access (no guess).
+    fn is_root_bridge(&mut self, id: NodeId) -> R<bool> {
         if !matches!(self.aml.ns.obj(id), Object::Device) {
-            return false;
+            return Ok(false);
         }
         let mut ids = Vec::new();
         for n in [b"_HID", b"_CID"] {
             if let Some(c) = self.aml.ns.child(id, n) {
-                match self.call(c, Vec::new()) {
-                    Ok(Value::Pkg(p)) => ids.extend(p.borrow().iter().filter_map(value::id_text)),
-                    Ok(v) => ids.extend(value::id_text(&v)),
-                    Err(_) => {},
+                match self.call(c, Vec::new())? {
+                    Value::Pkg(p) => ids.extend(p.borrow().iter().filter_map(value::id_text)),
+                    v => ids.extend(value::id_text(&v)),
                 }
             }
         }
-        ids.iter().any(|s| s == "PNP0A03" || s == "PNP0A08")
+        Ok(ids.iter().any(|s| s == "PNP0A03" || s == "PNP0A08"))
     }
 }
 

@@ -8,8 +8,46 @@ use core::cell::RefCell;
 
 /// A buffer shared by its name, its buffer fields and the references into it.
 pub type BufRef = Rc<RefCell<Vec<u8>>>;
-/// A package's elements, shared the same way.
-pub type PkgRef = Rc<RefCell<Vec<Value>>>;
+/// A package's elements, shared the same way. Dropping the last handle frees nested
+/// packages (and packages behind element references) with a loop, not by recursion: a
+/// package can be nested deeper than any bound by stores into its elements.
+#[derive(Clone, Debug)]
+pub struct PkgRef(pub Rc<RefCell<Vec<Value>>>);
+
+impl core::ops::Deref for PkgRef {
+    type Target = Rc<RefCell<Vec<Value>>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for PkgRef {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        take_elems(&self.0, &mut stack);
+        while let Some(v) = stack.pop() {
+            match v {
+                Value::Pkg(p) => take_elems(&p.0, &mut stack),
+                Value::Ref(r) => {
+                    if let Ok(Reference::Elem(p, _)) = Rc::try_unwrap(r) {
+                        take_elems(&p.0, &mut stack);
+                    }
+                },
+                _ => {},
+            }
+            // (what is dropped here holds no packages any more)
+        }
+    }
+}
+
+/// Moves the elements of a package nobody else holds onto `stack`.
+fn take_elems(p: &Rc<RefCell<Vec<Value>>>, stack: &mut Vec<Value>) {
+    if Rc::strong_count(p) == 1 {
+        if let Ok(mut g) = p.try_borrow_mut() {
+            stack.append(&mut g);
+        }
+    }
+}
 
 /// Where a reference (`RefOf`, `Index`, `CondRefOf`) points.
 #[derive(Clone, Debug)]
@@ -49,7 +87,7 @@ impl Value {
     }
 
     pub fn pkg(v: Vec<Value>) -> Value {
-        Value::Pkg(Rc::new(RefCell::new(v)))
+        Value::Pkg(PkgRef(Rc::new(RefCell::new(v))))
     }
 
     pub fn str(s: &str) -> Value {

@@ -58,7 +58,10 @@ fn build_policy(tables: &[([u8; 4], Vec<u8>)]) -> Policy {
         mem.deny(base, size, "the framebuffer");
     }
     let pm1_cnt = super::power::sleep_acpi().map_or([0, 0], |(f, _, _, _)| [f.pm1a_cnt, f.pm1b_cnt]);
-    Policy { mem, pm1_cnt }
+    let find = |sig: &[u8; 4]| tables.iter().find(|(s, _)| s == sig).map(|(_, t)| t.as_slice());
+    let pm1_cnt_mem = find(b"FACP").map_or([0, 0], policy::fadt_pm1_cnt_mem);
+    let ecam = find(b"MCFG").map_or(Vec::new(), policy::mcfg_windows);
+    Policy { mem, pm1_cnt, pm1_cnt_mem, ecam }
 }
 static STARTED: AtomicBool = AtomicBool::new(false);
 

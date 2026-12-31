@@ -2,7 +2,6 @@
 //! reading and writing them through access-width units (ACPI 6.5 section 19.6.48).
 
 use super::ns::NodeId;
-use alloc::vec::Vec;
 
 /// Where a field unit's access units go.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,25 +70,45 @@ pub fn access_bytes(access: u8, bit: u64, len: u64, space: Option<u8>) -> u8 {
 }
 
 /// The access units a field covers: (byte offset, bit range in the unit, bit position of
-/// that range in the field's value), for units of `width` bytes.
-pub fn units(bit: u64, len: u64, width: u8) -> Vec<(u64, u32, u32, u64)> {
-    let wb = width as u64 * 8;
-    let mut out = Vec::new();
-    if len == 0 {
-        return out;
+/// that range in the field's value), for units of `width` bytes. An iterator: a field's
+/// declared length allocates nothing here.
+pub fn units(bit: u64, len: u64, width: u8) -> Units {
+    let wb = (width.max(1) as u64) * 8;
+    Units { bit, end: if len == 0 { bit } else { bit.saturating_add(len) }, wb, u: bit / wb * wb, done: len == 0 }
+}
+
+/// The iterator of [`units`].
+pub struct Units {
+    bit: u64,
+    end: u64,
+    wb: u64,
+    u: u64,
+    done: bool,
+}
+
+impl Iterator for Units {
+    type Item = (u64, u32, u32, u64);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.u >= self.end {
+            return None;
+        }
+        let u = self.u;
+        let lo = self.bit.max(u);
+        let hi = self.end.min(u.saturating_add(self.wb));
+        match u.checked_add(self.wb) {
+            Some(n) => self.u = n,
+            None => self.done = true,
+        }
+        Some((u / 8, (lo - u) as u32, (hi - lo) as u32, lo - self.bit))
     }
-    let end = bit.saturating_add(len);
-    let mut u = bit / wb * wb;
-    while u < end {
-        let lo = bit.max(u);
-        let hi = end.min(u.saturating_add(wb));
-        out.push((u / 8, (lo - u) as u32, (hi - lo) as u32, lo - bit));
-        u = match u.checked_add(wb) {
-            Some(n) => n,
-            None => break,
-        };
-    }
-    out
+}
+
+/// The byte just past the last access unit of a field (for a bounds check before any
+/// access): None when it does not fit in 64 bits.
+pub fn units_end(bit: u64, len: u64, width: u8) -> Option<u64> {
+    let wb = (width.max(1) as u64) * 8;
+    let last = bit.checked_add(len.max(1) - 1)?;
+    (last / wb).checked_add(1)?.checked_mul(width.max(1) as u64)
 }
 
 /// A mask of `n` bits from bit `at`.

@@ -156,7 +156,7 @@ The caller logs it and goes on without that method's result.
 | loops | 100,000 iterations of one While | a firmware loop waiting for hardware that never answers |
 | Sleep | 2 s in all, the rest skipped | Stall is capped at 100 us, as ACPI says |
 | memory | 16 MiB created per call (buffers, strings, package copies) | a doubling loop under the size bound |
-| size | 1 MiB per buffer or string; packages nested 16 deep | every operator that makes one: Buffer, Package, String, Concatenate, ConcatenateResTemplate, Mid, ToString, ToHex/DecimalString, ToBuffer, the copies of Store/CopyObject/Return |
+| size | 1 MiB per buffer or string; packages nested 16 deep in a copy | every operator that makes one, paid before it is made: Buffer, Package (each element by what it keeps), String, Concatenate, ConcatenateResTemplate, Mid, ToString, ToHex/DecimalString, ToBuffer, reads of wide fields and buffer fields, the copies of Store/CopyObject/Return |
 
 Stack: one nested AML call costs about 2.6 KiB in the kernel's release build on x86_64 and
 3.5 KiB in the test crate (overflow checks and debug assertions on;
@@ -165,6 +165,14 @@ functions for this reason: before that split a call cost 6.7 KiB. The counted li
 do not bound the stack (a term in a term in a call costs more than a call), so `enter()`
 also measures it: past 40 KiB below the entry a call ends with `DepthLimit`. That leaves
 24 KiB of a kernel task's 64 KiB for the caller, the last frames and the host's access.
+
+A field's declared length is checked before anything happens: its bytes against the size
+bound and the budget (reads and writes), its last access unit against the region's end.
+The access units are an iterator, so a field declared 2^28 bits long allocates nothing.
+
+Dropping a package frees nested packages (and packages behind element references) with
+a loop: a store into an inner element can nest packages past any depth bound, and the
+drop must not recurse.
 
 Arithmetic on table values is checked (field offsets and lengths, `CreateField` bit
 index + length, byte index * 8, region offsets): an overflow is `Error::Index` or
@@ -196,6 +204,15 @@ mutated methods on a 64 KiB stack.
   services memory and undescribed addresses are refused. Taken away from those again: the
   local APIC and the I/O APICs (MADT), the HPET, the IOMMUs (DMAR) and the framebuffer.
   Accesses must be aligned to their width.
+
+  A memory access inside a PCI Express configuration window (MCFG; firmware maps the
+  window as reserved or MMIO, so the map alone would allow it) is decoded into its
+  segment, bus, device, function and register and checked by the PCI_Config rules below:
+  no writes to command registers, BARs or ROM addresses through memory either, nothing
+  past offset 0x100. An address in a window that does not decode is refused.
+
+  A PM1 control register in memory space (FADT X_PM1a_CNT_BLK/X_PM1b_CNT_BLK with
+  address space 0) gets the SLP_EN rule of the ports: a write that sets SLP_EN is refused.
 - **PCI_Config.** Segment 0, offsets below 0x100, aligned to the access width (a dword at 6
   would write the command register at 4). Reads anywhere. Writes are refused to the
   command register (0x04-0x05), the BARs (0x10-0x27) and the ROM address (0x30-0x33): those
@@ -204,7 +221,8 @@ mutated methods on a 64 KiB stack.
   The function comes from the device's `_ADR`. The bus comes from the root bridge's `_BBN`
   (PNP0A03/PNP0A08) and the secondary bus numbers of the bridges in between, read from
   their configuration space. A `_BBN` that fails or a bridge read that is refused fails the
-  access (no guess of bus 0), and only a found bus is cached. Each access is one
+  access (no guess of bus 0), and only a found bus is cached; so does a `_HID`/`_CID`
+  that fails while the root bridge is looked for. Each access is one
   configuration cycle of its own width, with no read-modify-write of neighbouring bytes.
 - **EmbeddedControl.** The EC (PNP0C09) at its `_CRS` ports, 0x62/0x66 if it has none. It
   is used only after `_REG(3, 1)` ran (`aml.ini`), with bounded waits (2,000 polls of 1 us
