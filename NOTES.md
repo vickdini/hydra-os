@@ -1918,3 +1918,9 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   in-window SYN on a synchronized connection (RFC 5961 4.2: cheap, one more branch in
   `input` beside rst_action), challenge ACKs not rate-limited (RFC 5961 7: needs a
   per-stack counter).
+- Review 3: ids only for names not defined yet (a redefined w29 tunnel keeps NAME); the
+  caller's umask kept (`CALLER_UMASK`) and given to the program (`enter --umask`, checked
+  octal; applied just before the exec, after hydra-vpn's own files); `new --keep` writes the
+  id before the definition; a store file that is no 16-hex id is made again.
+  The reaper counts a start only until it sees a program after it (`seen`), so a connection
+  goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).

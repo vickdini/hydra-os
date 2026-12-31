@@ -1070,8 +1070,19 @@ DE
     ( umask 000; hydra-vpn tunnel add tz tor de >/dev/null )
     t "  added again (umask 000): another id, so another profile; nothing world-writable" bash -c "z2=\$(cat /var/lib/hydra-vpn-store/tz); [ -n \"\$z2\" ] && [ \"\$z2\" != '$z1' ] && [ \"\$(stat -c %a /var/lib/hydra-vpn-store/tz)\" = 644 ] && [ \"\$(stat -c %a /etc/hydra/vpn-tunnels.conf)\" = 644 ] && cd /tmp && timeout -k 5 30 setsid -w runuser -u $un -- env -u DISPLAY -u WAYLAND_DISPLAY SUDO_ASKPASS=/bin/false hydra-vpn run --via tz -- firefox < /dev/null 2>&1 | grep -qF \"hydra-vpn/tz.\$z2)\""
     hydra-vpn tunnel remove tz >/dev/null
-    t "the command lock is root's only (600: no user can flock it)" bash -c "[ \"\$(stat -c '%U %a' /run/hydra-vpn.lock)\" = 'root 600' ]"
     hydra-vpn tunnel remove $nt >/dev/null 2>&1
+    # review 3: a tunnel without an id (defined before wave 30) keeps its NAME profile when
+    # redefined; and the programs get the caller's umask, hydra-vpn's files 022
+    hydra-vpn tunnel add tw wg w29pb >/dev/null; rm -f /var/lib/hydra-vpn-store/tw
+    t "redefining a tunnel without an id (w29's): no id made, its profile stays NAME" bash -c "hydra-vpn tunnel add tw wg w29pa >/dev/null && [ ! -e /var/lib/hydra-vpn-store/tw ] && cd /tmp && timeout -k 5 30 setsid -w runuser -u $un -- env -u DISPLAY -u WAYLAND_DISPLAY SUDO_ASKPASS=/bin/false hydra-vpn run --via tw -- firefox < /dev/null 2>&1 | grep -qF 'hydra-vpn/tw)'"
+    t "a damaged id file is made again (for a new name)" bash -c "hydra-vpn tunnel remove tw >/dev/null; echo junk > /var/lib/hydra-vpn-store/tw; hydra-vpn tunnel add tw wg w29pa >/dev/null && grep -qxE '[0-9a-f]{16}' /var/lib/hydra-vpn-store/tw"
+    hydra-vpn tunnel remove tw >/dev/null
+    hydra-vpn tunnel down tb >/dev/null 2>&1
+    t "run with the caller's umask 077: the program has 0077" bash -c "[ \"\$(umask 077; hydra-vpn run --via tb -- sh -c umask 2>/dev/null)\" = 0077 ]"
+    t "  the tunnel it brought up has hydra-vpn's modes (022: resolv.conf 644)" bash -c "[ \"\$(stat -c %a /run/hydra-vpn/apps/tb/dns/resolv.conf)\" = 644 ]"
+    t "  and umask 002 gives 0002" bash -c "[ \"\$(umask 002; hydra-vpn run --via tb -- sh -c umask 2>/dev/null)\" = 0002 ]"
+    t "  enter refuses a bad --umask" bash -c "! hydra-vpn enter --via tb --umask 999 -- true 2>/dev/null"
+    t "the command lock is root's only (600: no user can flock it)" bash -c "[ \"\$(stat -c '%U %a' /run/hydra-vpn.lock)\" = 'root 600' ]"
     t "a new connection's spec checked (bad country, unknown configuration)" bash -c "! hydra-vpn tunnel new tor:xyz 2>/dev/null && ! hydra-vpn tunnel new wg:nosuch 2>/dev/null && ! hydra-vpn tunnel new bogus 2>/dev/null"
     t "enter never takes --new (the polkit rule lets 'enter --via NAME' pass)" bash -c "! hydra-vpn enter --via tb --new tor -- true 2>/dev/null"
     t "polkit: newnym without a password, tunnel new/keep not listed (an administrator)" bash -c "grep -qF 'tunnel (list|(up|down|newnym) ' /etc/polkit-1/rules.d/49-hydra-vpn.rules && grep -qF 'tor newnym' /etc/polkit-1/rules.d/49-hydra-vpn.rules && ! grep -qE 'tunnel (new|keep)' /etc/polkit-1/rules.d/49-hydra-vpn.rules"

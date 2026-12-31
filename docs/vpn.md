@@ -412,7 +412,8 @@ tunnel** (a name). Underneath: `hydra-vpn run --new SPEC [--keep NAME] -- PROGRA
 Decisions:
 - **Kept or not**: a new connection is removed when its last program ends (a reaper,
   `hydra-vpn reap NAME`, checks every 3 s and removes it after two checks with no program; it
-  waits up to 60 s for the first program, and a program being started counts for 20 s).
+  waits up to 60 s for the first program, and a program being started counts for 20 s or
+  until the reaper saw a program after that start).
   A program counts in any namespace the connection had (review 1: after a `tunnel down` or
   a failed revive its programs may be in an older one; `$RUN/new/NAME/nslist`). Removed with
   it: the namespace, the daemon, its Tor data folder and the owner's per-tunnel browser
@@ -427,7 +428,10 @@ Decisions:
   by everyone (755, ids 644): `run` reads it as the user; an id only chooses a folder in the
   user's own home and a Tor data folder, it is no secret. hydra-vpn sets `umask 022` itself
   (also hydra-vpn-appup, resolvconf, install-vpn.sh), so pkexec's or sudo's umask changes no
-  mode, and `/run/hydra-vpn.lock` and the reapers' locks are root's only (600). `tunnel add` with the name of a
+  mode of its own files, while the programs it runs get the caller's umask back (`run`
+  passes it as `enter --umask`, an octal value checked; review 3). Redefining a name never
+  makes an id (a tunnel of w29 keeps its `NAME` profile), a damaged id file is made again
+  for a new name, and `new --keep` keeps the id before it writes the definition. Also `/run/hydra-vpn.lock` and the reapers' locks are root's only (600). `tunnel add` with the name of a
   live new connection is refused (`tunnel keep` keeps it). `hydra-vpn tunnel keep NAME` (or "Keep it as a tunnel" / `--keep NAME`)
   makes it an ordinary tunnel in `vpn-tunnels.conf`. `tunnel list` marks the new ones
   ("new connection: removed when its last program ends").
@@ -710,7 +714,9 @@ its network back).
   new id for the same name, a kept one's id and profile kept, `tunnel add` of a live new
   name refused), `w30rep` 12/12, apps 113/113, wgns 18/18; review 2: `w30` 67/67 (a kept
   connection's profile found by `run` as uid 1000, the id store's modes, ids for `tunnel add`,
-  another id after remove + add, modes under umask 077 and 000, the lock 600), `w30rep` 12/12; host-w30-p 7/7 (SipHash
+  another id after remove + add, modes under umask 077 and 000, the lock 600), `w30rep` 12/12; review 3: `w30` 73/73 (a redefined tunnel without an id keeps
+  `NAME`, a damaged id file made again, umask 077 / 002 reach the program, the tunnel's own
+  files 644, a bad `--umask` refused); host-w30-p 7/7 (SipHash
   vectors, RFC 5961 resets), host-w9-n 22/22; hydra-nm `run.sh` vpn 130/130 (integration 50, security 125, wpa3 67, restart 15, wired
   10); regression with the fixes: tun 1/1, sec 25/25, wg 30/30, ovpn 11/11, tor 21/21, switch
   31/31, nsrestart 2/2 + 7/7, apps 113/113, wgns 18/18. Before the fixes (same loop):

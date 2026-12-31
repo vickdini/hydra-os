@@ -66,7 +66,8 @@ STOREDIR=/var/lib/hydra-vpn-store
 # and re-made "tor-de" must not find the old one's cookies; $2: the id to take)
 store_id_make() {
     local t=$1 i=${2:-}
-    [ -z "$i" ] && [ -s "$STOREDIR/$t" ] && return 0
+    # (review 3: an existing id only if it is one: a damaged file is made again)
+    [ -z "$i" ] && [[ $(head -c 17 "$STOREDIR/$t" 2>/dev/null) =~ ^[0-9a-f]{16}$ ]] && return 0
     [ -n "$i" ] || i=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
     [[ $i =~ ^[0-9a-f]{16}$ ]] || { say "tunnel $t: no id for its profiles"; return 1; }
     install -d -m 755 "$STOREDIR" && printf '%s\n' "$i" > "$STOREDIR/$t.new" && chmod 644 "$STOREDIR/$t.new" &&
@@ -494,9 +495,10 @@ tunnel_new() {
     if [ -n "$keep" ]; then
         valid_tunnel "$keep" || die "a tunnel's name is 1-11 of a-z 0-9 _ - (starting with a letter or digit)"
         [ -z "$(tunnel_def "$keep")" ] && [ ! -d "$APPDIR/$keep" ] || die "a tunnel \"$keep\" exists already"
+        # (review 3: its id first: no definition is left behind when the id cannot be kept)
+        rm -f "$STOREDIR/$keep"; store_id_make "$keep" || die "the new tunnel was not made"
         mkdir -p "${TUNNELS%/*}"
         { cat "$TUNNELS" 2>/dev/null; echo "$keep $kind $arg"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
-        rm -f "$STOREDIR/$keep"; store_id_make "$keep" || die "the new tunnel was not made"
         x=$keep
     else
         case $kind in tor) base=tor-$arg ;; wg) base=wg ;; *) base=ovpn ;; esac
@@ -554,9 +556,12 @@ cmd_reap() {
     ( umask 077; : >> "$NEWDIR/$t/reap.lock" ); chmod 600 "$NEWDIR/$t/reap.lock" 2>/dev/null
     exec 8>"$NEWDIR/$t/reap.lock"; flock -n 8 || exit 0
     start=$(date +%s)
-    starting() { [ -n "$(find "$NEWDIR/$t/starting" -newermt '-20 seconds' 2>/dev/null)" ]; }
+    # (a start counts for 20 s, or until a program was seen after it: review 3, so the
+    # connection goes a few seconds after its last program, not 20 s later)
+    starting() { [ -n "$(find "$NEWDIR/$t/starting" -newermt '-20 seconds' 2>/dev/null)" ] && { [ ! -e "$NEWDIR/$t/seen" ] || [ "$NEWDIR/$t/starting" -nt "$NEWDIR/$t/seen" ]; }; }
     while sleep "$every"; tunnel_is_new "$t"; do
-        if [ -n "$(new_procs "$t")" ] || starting; then seen=1; idle=0; continue; fi
+        if [ -n "$(new_procs "$t")" ]; then seen=1; idle=0; : > "$NEWDIR/$t/seen"; continue; fi
+        if starting; then seen=1; idle=0; continue; fi
         [ $seen = 1 ] || [ $(( $(date +%s) - start )) -ge 60 ] || continue
         idle=$((idle + 1)); [ $idle -ge 2 ] || continue
         exec 9>"$LOCK"; flock -w 120 9 || continue
@@ -597,8 +602,12 @@ cmd_tunnel() {
             tunnel_is_new "$t" && die "tunnel $t is a new connection: keep it with hydra-vpn tunnel keep $t, or choose another name"
             mkdir -p "${TUNNELS%/*}"
             # (review 2: a new name gets an id; a redefined one keeps its own)
-            [ -n "$(tunnel_def "$t")" ] || rm -f "$STOREDIR/$t"
-            store_id_make "$t" || die "tunnel $t was not added"
+            # (review 3: only a name not defined yet: a redefined one, also one of w29 without
+            # an id, keeps its profiles and Tor data)
+            if [ -z "$(tunnel_def "$t")" ]; then
+                rm -f "$STOREDIR/$t"
+                store_id_make "$t" || die "tunnel $t was not added"
+            fi
             { grep -v "^$t " "$TUNNELS" 2>/dev/null; echo "$t $kind $arg"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
             say "tunnel $t: $kind $arg (it comes up with its first program, or: hydra-vpn tunnel up $t)" ;;
         remove)
@@ -785,13 +794,16 @@ cmd_run() {
     fi
     set -- "${args[@]:0:pi+1}" "${extra[@]}" "${args[@]:pi+1}"
     local e=(); mapfile -t e < <(env_args)
-    # (review 1, 4: the program starts in the caller's folder, not root's)
-    e+=(--cwd "$PWD")
+    # (review 1, 4: the program starts in the caller's folder, not root's; review 3: with the
+    # caller's umask, not hydra-vpn's 022)
+    e+=(--cwd "$PWD" --umask "${CALLER_UMASK:-0022}")
     if [ "$(id -u)" = 0 ]; then
         cmd_enter --via "$t" "${e[@]}" -- "$@"
     elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null; then
+        umask "${CALLER_UMASK:-0022}"
         exec pkexec "$me" enter --via "$t" "${e[@]}" -- "$@"
     else
+        umask "${CALLER_UMASK:-0022}"
         exec sudo -- "$me" enter --via "$t" "${e[@]}" -- "$@"
     fi
 }
@@ -843,11 +855,12 @@ single_instance() {
 # hydra-vpn enter --via NAME [--env K=V]... -- PROGRAM ARGS (root; pkexec's or sudo's
 # caller): the tunnel up if it is down, then the program in its namespaces as the caller
 cmd_enter() {
-    local t= envs=() uid gid cwd=/
+    local t= envs=() uid gid cwd=/ um=${CALLER_UMASK:-0022}
     while [ $# -gt 0 ]; do
         case $1 in
             --via) t=${2:-}; shift 2 ;;
             --cwd) [[ ${2:-} == /* && ${2:-} != *$'\n'* ]] || die "bad --cwd"; cwd=$2; shift 2 ;;
+            --umask) [[ ${2:-} =~ ^0?[0-7]{3}$ ]] || die "bad --umask"; um=$2; shift 2 ;;
             --env) [[ ${2:-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "bad --env"; envs+=("$2"); shift 2 ;;
             --) shift; break ;;
             # (w30-p: a new connection is "tunnel new", never part of "enter")
@@ -873,6 +886,9 @@ cmd_enter() {
     fi
     [ -n "${HYDRA_VPN_QUIET:-}" ] || say "running $1 through tunnel $t$([ "$uid" != 0 ] && echo " as $(id -un "$uid")")" >&2
     exec 9>&-
+    # (review 3: the program gets the caller's umask; hydra-vpn's own files above had 022)
+    [[ $um =~ ^0?[0-7]{3}$ ]] || um=0022
+    umask "$um"
     exec nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- unshare --mount -- \
         "$APPEXEC" "$APPDIR/$t/dns/resolv.conf" "$uid" "$gid" "$t" "$cwd" "${envs[@]}" -- "$@"
 }

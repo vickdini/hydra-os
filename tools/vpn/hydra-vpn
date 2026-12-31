@@ -67,7 +67,9 @@ set -u
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # (w30-p review 2: the files under /run/hydra-vpn, /etc/hydra and /var/lib keep their modes
 # whatever umask pkexec or sudo passed on: 077 hid ids users read, 000 made root's torrc and
-# state files writable for anyone)
+# state files writable for anyone). Review 3: the caller's umask is kept for the programs
+# run through a tunnel ("run" passes it to "enter --umask")
+CALLER_UMASK=$(umask)
 umask 022
 RUN=/run/hydra-vpn
 SETTINGS=/etc/hydra/vpn.conf
