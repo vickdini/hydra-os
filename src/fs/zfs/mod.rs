@@ -979,8 +979,27 @@ impl ZfsServer {
         let _changed = Changed(ino);
         let mut done = 0;
         let mut failed = None;
+        let mut held_ms = 0u64; // w30-n review 1
+        // w30-n review 2: after a wait for the hold, the caller's buffer is copied chunk by
+        // chunk with the user-copy routine (a buffer another thread unmapped meanwhile is
+        // EFAULT, not a kernel-mode fault that kills the task holding the server's window),
+        // and each chunk goes to the page cache at once; `cached`: the bytes already there
+        // (review 3: the user range as the memory layout says: on the late higher-half path
+        // the kernel's heap sits at its low identity address, in a GiB slot the kernel keeps)
+        let user_buf = !data.is_empty() && crate::memory::vm::is_user_range(data.as_ptr() as u64, data.len() as u64);
+        let mut cached = 0usize;
+        let mut copy: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let killed = || crate::compat::linux::proc::fatal_signal_pending();
         while done < data.len() || data.is_empty() {
-            let chunk = &data[done..(done + MAX_IO).min(data.len())];
+            let mut chunk = &data[done..(done + MAX_IO).min(data.len())];
+            if held_ms > 0 && user_buf {
+                copy.resize(chunk.len(), 0);
+                if let Err(e) = crate::lx::copy::read_user(chunk.as_ptr() as u64, &mut copy) {
+                    failed = Some(e);
+                    break;
+                }
+                chunk = &copy[..];
+            }
             let kill = kill_suid();
             let sent = self.request(FS_WRITE, |w| {
                 w.u64(ino);
@@ -997,18 +1016,46 @@ impl ZfsServer {
             });
             let n = match sent {
                 Ok((n, _)) => n,
+                // w30-n review 1: the pool is held by a sleep and its dirty data at the cap:
+                // the write waits for the release, the window given back meanwhile (the
+                // sleep path's release goes through it)
+                // (review 2: not for a killed task: EINTR, or the part written, as a write
+                // a signal ends)
+                Err(-11) if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 && !killed() => {
+                    if held_ms == 0 && user_buf {
+                        // (what was written so far, while the buffer is as it was)
+                        crate::compat::linux::mm::cache_written(ino, offset, &data[..done]);
+                        cached = done;
+                    }
+                    self.window = None;
+                    crate::task::sleep_ms(20);
+                    held_ms += 20;
+                    continue;
+                }
+                Err(-11) => {
+                    // (the guard above found it killed, or waited its limit)
+                    failed = Some(if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 { -4 } else { -11 });
+                    break;
+                }
                 Err(e) => {
                     failed = Some(e);
                     break;
                 }
             };
+            if held_ms > 0 && user_buf {
+                crate::compat::linux::mm::cache_written(ino, offset + done as u64, &chunk[..(n as usize).min(chunk.len())]);
+                cached = done + (n as usize).min(chunk.len());
+            }
             done += n as usize;
             if (n as usize) < chunk.len() || data.is_empty() {
                 break;
             }
         }
         // The page cache takes what reached the file, even when a later part failed
-        crate::compat::linux::mm::cache_written(ino, offset, &data[..done]);
+        // (w30-n review 2: after a wait, the copied chunks went there one by one)
+        if cached == 0 {
+            crate::compat::linux::mm::cache_written(ino, offset, &data[..done]);
+        }
         match failed {
             Some(e) if done == 0 => Err(e),
             _ => Ok(done),
@@ -1635,6 +1682,18 @@ impl ZfsServer {
     /// The transaction group number committed on success, or a negative errno error code on failure.
     pub fn sync(&mut self) -> Result<u64, i64> {
         self.request(FS_SYNC, |_| {}).map(|r| r.0)
+    }
+
+    /// w30-n: the sleep path's commit, then no pool write until [`ZfsServer::sleep_release`]
+    /// (`FS_SLEEP_HOLD`); returns the committed transaction group.
+    pub fn sleep_hold(&mut self) -> Result<u64, i64> {
+        self.request(FS_SLEEP_HOLD, |_| {}).map(|r| r.0)
+    }
+
+    /// w30-n: the end of [`ZfsServer::sleep_hold`] (`FS_SLEEP_RELEASE`): what changed meanwhile is
+    /// committed.
+    pub fn sleep_release(&mut self) -> Result<u64, i64> {
+        self.request(FS_SLEEP_RELEASE, |_| {}).map(|r| r.0)
     }
 
     /// Commits if there are uncommitted changes; returns whether it did.

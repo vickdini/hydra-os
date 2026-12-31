@@ -91,7 +91,17 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             } else {
                 None
             };
-            with_server(|s| s.write(ino, off, data, kill.as_deref())).map(|n| (n as u64, 0))
+            with_server(|s| {
+                // w30-n review 1: while the sleep path holds the pool the dirty data is
+                // capped: the write waits (EAGAIN: its client asks again after the release)
+                // (review 2: and before the intent log would be full: its change would switch
+                // it off, a kill would lose it)
+                if crate::sleephold::held() && crate::sleephold::write_waits(s.dmu.dirty_blocks(), crate::zfs::dmu::DIRTY_SYNC_THRESHOLD, crate::durable::room(), data.len()) {
+                    return Err(-11);
+                }
+                s.write(ino, off, data, kill.as_deref())
+            })
+            .map(|n| (n as u64, 0))
         }
         FS_CREATE | FS_MKDIR => {
             let dir = r.u64();
@@ -131,7 +141,14 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             let name = r.bytes();
             let value = r.bytes();
             let flags = r.u64() as u32;
-            with_server(|s| s.setxattr(ino, name, value, flags)).map(|()| (0, 0))
+            with_server(|s| {
+                // w30-n review 3: a value is bulk data like a write's: held back the same way
+                if crate::sleephold::held() && crate::sleephold::write_waits(s.dmu.dirty_blocks(), crate::zfs::dmu::DIRTY_SYNC_THRESHOLD, crate::durable::room(), value.len()) {
+                    return Err(-11);
+                }
+                s.setxattr(ino, name, value, flags)
+            })
+            .map(|()| (0, 0))
         }
         FS_REMOVEXATTR => {
             let ino = r.u64();
@@ -263,7 +280,33 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             crate::commitstat::set_fsync(false);
             r
         }
+        // w30-n: the sleep's hold of the pool (crate::sleephold), the kernel's only
+        FS_SLEEP_HOLD => with_server(|s| {
+            let t = s.sync()?;
+            crate::sleephold::hold();
+            crate::println!("[zfs-server] sleep hold: committed TXG #{}, no pool write until the release", t);
+            Ok((t, 0))
+        }),
+        // (w30-n review 1: sent at every power-off and restart too: without a hold it does
+        // nothing and answers 0)
+        FS_SLEEP_RELEASE => match crate::sleephold::release_if_held() {
+            None => Ok((0, 0)),
+            Some((refused, writes)) => with_server(|s| {
+                let pending = s.dmu.has_pending_changes();
+                let t = s.sync()?;
+                crate::println!(
+                    "[zfs-server] sleep hold released: {} commit request(s) refused meanwhile{}{}",
+                    refused,
+                    if writes > 0 { alloc::format!(", {} write request(s) refused (the dirty-data cap or a nearly full intent log)", writes) } else { alloc::string::String::new() },
+                    if pending { alloc::format!(", the changes meanwhile committed as TXG #{}", t) } else { alloc::string::String::new() }
+                );
+                Ok((t, 0))
+            }),
+        },
         FS_SYNC_IF_DIRTY => with_server(|s| {
+            if crate::sleephold::held() {
+                return Ok((0, 0)); // (w30-n: the txgd's commit waits for the release)
+            }
             if s.dmu.has_pending_changes() {
                 s.sync().map(|_| (1, 0))
             } else {

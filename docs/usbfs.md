@@ -169,10 +169,18 @@ ones the device lists (`Engine::rates`, `Params::rates`).
   open: `aplay -D hw:1,0` of a 44.1 kHz file on a 48 kHz-only device gets 48 kHz with
   aplay's "rate is not accurate" warning, `plughw:1,0` resamples). Card 1 is the
   lowest-handle device that has such a stream with a usable rate (`uac::pick`, shared
-  with the kernel's `audio_card`, which announces it). One difference remains: the kernel
-  does not ask a UAC2 device its rates, so a UAC2 device whose rates cannot be read (its
-  AudioControl interface held by libusb, or no 44.1/48 kHz) is announced but skipped here
-  (opening card 1 then plays on the next device, or says `ENODEV`). `START` queues up to `DEPTH` (6) transfers of
+  with the kernel's `audio_card`, which announces it). The kernel does not ask a UAC2
+  device its rates; (w30-n) the service tells it what it read instead
+  (`LX_OBJ_SND`/`LX_SND_USB_RATES`: the device's handle and its rate mask, `uac::rate_mask`,
+  sent by `usbaudio::find` for every UAC2 device it looked at, also when the rates could
+  not be read), and the kernel's `audio_card` applies those readings before `uac::pick`
+  (`uac::apply_reports`: the read rates, or the device dropped). So a UAC2 device whose
+  rates cannot be read (its AudioControl interface held by libusb, or no 44.1/48 kHz) is no
+  longer announced as card 1 while the service skips it: when a reading changes the card,
+  the kernel logs `[usbfs] card 1: the sound service's reading of device N changes it (..)`
+  and announces the card again (udev remove/add of `controlC1`/`pcmC1D0p`). The service
+  probes at its start (card 1's plug flag starts set) and on every plug change. Readings of
+  devices that are gone are dropped; a new usb-driver drops all. `START` queues up to `DEPTH` (6) transfers of
   `XFER_MS` (4) ms each (4 packets at full speed, 32 at high speed);
   `usbaudio::pump` (on the kernel's `NOTIFY_USB_XFER` and every tick) reaps and refills,
   copying the frames from the ring when a transfer is queued, but never past what the

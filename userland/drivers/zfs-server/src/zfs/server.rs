@@ -332,6 +332,11 @@ impl ZfsServer {
     /// Returns negative error code on failure.
     pub fn snapshot(&mut self, dataset_index: usize, snap_name: &str) -> Result<u64, i64> {
         let ds = *self.datasets.iter().filter(|d| d.is_snapshot == 0).nth(dataset_index).ok_or(-22i64)?;
+        // w30-n review 1: no snapshot while the sleep path holds the pool (its commit would
+        // be refused after the dataset record changed, and the record is not in the log)
+        if crate::sleephold::held() {
+            return Err(-11);
+        }
         let txg = self.sync()?;
         self.dmu.ub.snapshot_txg = txg;
         let full = alloc::format!("{}@{}", ds.name_str(), snap_name);
@@ -349,6 +354,16 @@ impl ZfsServer {
     /// # Errors
     /// Returns negative error code on sync failure.
     pub fn sync(&mut self) -> Result<u64, i64> {
+        // w30-n: no pool write while the sleep path holds the pool (crate::sleephold):
+        // nothing to commit is the last commit, changes wait (EAGAIN: the kernel's client
+        // asks again after the hold)
+        if crate::sleephold::held() {
+            if self.dmu.has_pending_changes() {
+                crate::sleephold::refused();
+                return Err(-11);
+            }
+            return Ok(self.dmu.ub.txg);
+        }
         // w27-f: what a commit costs (crate::commitstat)
         if self.dmu.has_pending_changes() {
             let t0 = crate::commitstat::now_us();

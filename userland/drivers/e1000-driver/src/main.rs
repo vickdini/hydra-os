@@ -49,6 +49,7 @@ hydra_rt::entry!(main);
 
 mod rxwatch; // w28-f
 mod pchseq; // w29-n review 3
+mod pchnvm; // w30-n: the NVM through BAR1's flash registers
 
 const REG_CTRL: usize = 0x0000;
 const REG_STATUS: usize = 0x0008;
@@ -147,6 +148,13 @@ const MMIO_LEN: usize = 128 * 1024;
 //   e1000_read/write_kmrn_reg_locked                              (Nic::kmrn)
 //   e1000_k1_workaround_lpt_lp                                    (Nic::link_check)
 //   e1000_reset_hw_ich8lan, e1000_disable_pcie_master_generic     (Nic::reset)
+// w30-n:
+//   e1000_enable/disable_phy_wakeup_reg_access_bm,
+//   e1000_access_phy_wakeup_reg_bm, __e1000_read/write_phy_reg_hv  (Nic::wuc_phy, hv_phy_sc)
+//   e1000_resume_workarounds_pchlan's "Disable Proxy"             (Nic::pch_resume)
+//   e1000_sw_lcd_config_ich8lan, e1000_write_smbus_addr           (Nic::sw_lcd_config)
+//   e1000_init_nvm_params_ich8lan, e1000_read_nvm_ich8lan and the
+//   flash cycle functions under it                                 (src/pchnvm.rs)
 // Its notice, for these parts:
 //
 //   SPDX-License-Identifier: BSD-3-Clause
@@ -247,6 +255,40 @@ const E1000_EXTCNF_SIZE: usize = 0x00F08;
 const E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK: u32 = 0x00FF_0000;
 const E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_SHIFT: u32 = 16;
 const E1000_STATUS_SPEED_100: u32 = 0x0000_0040;
+// w30-n begin: the wake-up register page, the LCD configuration (same source)
+/// BM_PORT_CTRL_PAGE, BM_WUC_PAGE, BM_WUC_ADDRESS_OPCODE, BM_WUC_DATA_OPCODE,
+/// BM_WUC_ENABLE_REG, BM_WUC_ENABLE_BIT, BM_WUC_ME_WU_BIT (e1000_phy.h).
+const BM_PORT_CTRL_PAGE: u16 = 769;
+const BM_WUC_PAGE: u16 = 800;
+const BM_WUC_ADDRESS_OPCODE: u32 = 0x11;
+const BM_WUC_DATA_OPCODE: u32 = 0x12;
+const BM_WUC_ENABLE_REG: u32 = 17;
+const BM_WUC_ENABLE_BIT: u16 = 1 << 2;
+const BM_WUC_ME_WU_BIT: u16 = 1 << 5;
+/// I217_PROXY_CTRL = BM_PHY_REG(BM_WUC_PAGE, 70).
+const I217_PROXY_CTRL_REG: u16 = 70;
+/// HV_INTC_FC_PAGE_START, MAX_PHY_MULTI_PAGE_REG.
+const HV_INTC_FC_PAGE_START: u16 = 768;
+const MAX_PHY_MULTI_PAGE_REG: u32 = 0xF;
+const E1000_EXTCNF_CTRL_EXT_CNF_POINTER_MASK: u32 = 0x0FFF_0000;
+const E1000_EXTCNF_CTRL_EXT_CNF_POINTER_SHIFT: u32 = 16;
+const E1000_STRAP: usize = 0x0000C;
+const E1000_STRAP_SMBUS_ADDRESS_MASK: u32 = 0x00FE_0000;
+const E1000_STRAP_SMBUS_ADDRESS_SHIFT: u32 = 17;
+const E1000_STRAP_SMT_FREQ_MASK: u32 = 0x0000_3000;
+const E1000_STRAP_SMT_FREQ_SHIFT: u32 = 12;
+const E1000_LEDCTL: usize = 0x00E00;
+const HV_SMB_ADDR: (u16, u32) = (768, 26);
+const HV_SMB_ADDR_MASK: u16 = 0x007F;
+const HV_SMB_ADDR_PEC_EN: u16 = 0x0200;
+const HV_SMB_ADDR_VALID: u16 = 0x0080;
+const HV_SMB_ADDR_FREQ_MASK: u16 = 0x1100;
+const HV_SMB_ADDR_FREQ_LOW_SHIFT: u16 = 8;
+const HV_SMB_ADDR_FREQ_HIGH_SHIFT: u16 = 12;
+const HV_LED_CONFIG: (u16, u32) = (768, 30);
+/// The flash register window (BAR1 on Lynx Point) the driver maps.
+const FLASH_LEN: usize = 4096;
+// w30-n end
 const E1000_STATUS_FD: u32 = 0x0000_0001;
 const PHY_REVISION_MASK: u32 = 0xFFFF_FFF0;
 const KMRN_K1_CONFIG: u32 = 0x7;
@@ -361,6 +403,44 @@ struct Nic {
     rx_since_wake: u64,
     /// w29-n: transmits that never completed (they count as frames out for the watchdog).
     tx_timeouts: u64,
+    /// w30-n: the flash registers (BAR1, `bar1=`; null without them) and the NVM's GbE
+    /// region found there.
+    flash: *mut u8,
+    nvm: Option<pchnvm::Nvm>,
+    /// w30-n: the boot word `e1000lcd=on` (`lcdcfg=1`): with FEXTNVM.SW_CONFIG and an NVM
+    /// extended configuration the PHY is reset and the configuration loaded from the NVM
+    /// (e1000_sw_lcd_config_ich8lan); without it no PHY reset, as before (the
+    /// configuration is only read, for the log).
+    lcd_load: bool,
+}
+
+/// w30-n: the flash registers of BAR1 and the clock, for [`pchnvm`].
+struct FlashRegs(*mut u8);
+
+impl pchnvm::Flash for FlashRegs {
+    fn r16(&mut self, off: usize) -> u16 {
+        // SAFETY: `off` is below FLASH_LEN (pchnvm's register offsets), the window mapped
+        unsafe { core::ptr::read_volatile(self.0.add(off) as *const u16) }
+    }
+    fn w16(&mut self, off: usize, v: u16) {
+        // SAFETY: as r16
+        unsafe { core::ptr::write_volatile(self.0.add(off) as *mut u16, v) }
+    }
+    fn r32(&mut self, off: usize) -> u32 {
+        // SAFETY: as r16
+        unsafe { core::ptr::read_volatile(self.0.add(off) as *const u32) }
+    }
+    fn w32(&mut self, off: usize, v: u32) {
+        // SAFETY: as r16
+        unsafe { core::ptr::write_volatile(self.0.add(off) as *mut u32, v) }
+    }
+    fn now_us(&mut self) -> u64 {
+        // (the uptime's 10 ms ticks: only the bounds of the waits use it)
+        sys::uptime_ticks() * 10_000
+    }
+    fn delay_us(&mut self, _us: u64) {
+        core::hint::spin_loop();
+    }
 }
 
 const RX_DESC_OFF: usize = 0;
@@ -1278,10 +1358,14 @@ impl Nic {
                 self.hv_phy(I217_LPI_GPIO_CTRL, Some(v & !I217_LPI_GPIO_CTRL_AUTO_EN_LPI));
             }
             let mut mem = None;
+            let mut proxy = None;
             if !fw {
                 mem = self.hv_phy(I217_MEMPWR, None);
                 if let Some(v) = mem {
                     self.hv_phy(I217_MEMPWR, Some(v | I217_MEMPWR_DISABLE_SMB_RELEASE));
+                    // w30-n: "Disable Proxy": I217_PROXY_CTRL on the wake-up page (as there:
+                    // after the MEMPWR write, which a failed read skips)
+                    proxy = Some(self.wuc_phy(I217_PROXY_CTRL_REG, Some(0)).is_some());
                 }
             }
             let cg = self.hv_phy(I217_CGFREG, None);
@@ -1289,7 +1373,17 @@ impl Nic {
                 self.hv_phy(I217_CGFREG, Some(v & !I217_CGFREG_ENABLE_MTA_RESET));
             }
             self.release_swflag();
-            s.push_str(&format!("; I217 LPI_GPIO {} MEMPWR {} CGFREG {}", hx(lpi), if fw { alloc::string::String::from("(firmware)") } else { hx(mem) }, hx(cg)));
+            s.push_str(&format!(
+                "; I217 LPI_GPIO {} MEMPWR {} PROXY_CTRL {} CGFREG {}",
+                hx(lpi),
+                if fw { alloc::string::String::from("(firmware)") } else { hx(mem) },
+                match proxy {
+                    Some(true) => "0 (written)",
+                    Some(false) => "not written (page 800 not reached)",
+                    None => "(firmware, or no MEMPWR)",
+                },
+                hx(cg)
+            ));
         }
         s
     }
@@ -1305,15 +1399,25 @@ impl Nic {
     /// and LEDs too), which needs the NVM flash (BAR1) this driver does not have; the PHY
     /// keeps its settings instead. With a length of 0 the shared code loads nothing either,
     /// and the reset is done. What happened, for the log.
-    fn phy_reset(&self) -> &'static str {
-        if self.lcd_config_needed() {
-            return "no PHY reset (FEXTNVM.SW_CONFIG with an NVM extended configuration: it could not be loaded again)";
+    /// w30-n: with the boot word `e1000lcd=on` and the NVM readable (BAR1), such a PHY is
+    /// reset too and the configuration loaded again ([`Nic::sw_lcd_config`]); without the
+    /// word the NVM's configuration is only read and its size logged.
+    fn phy_reset(&self) -> alloc::string::String {
+        use alloc::string::String;
+        let lcd = self.lcd_config_needed();
+        if lcd && !(self.lcd_load && self.nvm.is_some()) {
+            let region = match (self.nvm.is_some(), self.lcd_region()) {
+                (false, _) => String::from("no NVM access"),
+                (true, None) => String::from("the NVM region could not be read"),
+                (true, Some(w)) => alloc::format!("the NVM region has {} PHY register write(s); boot word e1000lcd=on loads it", w.len()),
+            };
+            return alloc::format!("no PHY reset (FEXTNVM.SW_CONFIG with an NVM extended configuration: {})", region);
         }
         if self.reset_blocked() {
-            return "no PHY reset (blocked)";
+            return String::from("no PHY reset (blocked)");
         }
         if !self.acquire_swflag() {
-            return "no PHY reset (the semaphore stayed taken)";
+            return String::from("no PHY reset (the semaphore stayed taken)");
         }
         let ctrl = self.read(REG_CTRL);
         self.write(REG_CTRL, ctrl | CTRL_PHY_RST);
@@ -1330,7 +1434,7 @@ impl Nic {
             self.write(REG_STATUS, st & !E1000_STATUS_PHYRA);
         }
         if self.reset_blocked() {
-            return "PHY reset (then blocked by the management firmware)";
+            return String::from("PHY reset (then blocked by the management firmware)");
         }
         sys::sleep_ms(10);
         if self.acquire_swflag() {
@@ -1339,7 +1443,12 @@ impl Nic {
             }
             self.release_swflag();
         }
-        if done { "PHY reset" } else { "PHY reset (no LAN_INIT_DONE)" }
+        let r = String::from(if done { "PHY reset" } else { "PHY reset (no LAN_INIT_DONE)" });
+        // w30-n: e1000_post_phy_reset_ich8lan's next step, e1000_sw_lcd_config_ich8lan
+        if lcd {
+            return alloc::format!("{}, {}", r, self.sw_lcd_config());
+        }
+        r
     }
 
     /// w29-n review 3: e1000_sw_lcd_config_ich8lan would load something after a PHY reset:
@@ -1348,6 +1457,123 @@ impl Nic {
         self.read(E1000_FEXTNVM) & E1000_FEXTNVM_SW_CONFIG_ICH8M != 0
             && (self.read(E1000_EXTCNF_SIZE) & E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK) >> E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_SHIFT != 0
     }
+
+    // w30-n begin: the wake-up register page and the LCD configuration from the NVM
+    /// A register of the PHY's wake-up page 800 (e1000_access_phy_wakeup_reg_bm with
+    /// e1000_enable_phy_wakeup_reg_access_bm and e1000_disable_phy_wakeup_reg_access_bm
+    /// around it): at PHY address 1, page 769 selected, BM_WUC_ENABLE_REG's enable bit set
+    /// and the ME and host wake-up bits cleared (no power state change meanwhile), page 800
+    /// selected, the register's number written with the address opcode and its value read
+    /// or written with the data opcode, then page 769 and the enable register as it was.
+    /// The caller holds the semaphore.
+    fn wuc_phy(&self, reg: u16, write: Option<u16>) -> Option<u16> {
+        self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_PORT_CTRL_PAGE << 5))?;
+        let saved = self.mdic_raw(1, BM_WUC_ENABLE_REG, None)?;
+        let temp = (saved | BM_WUC_ENABLE_BIT) & !(BM_WUC_ME_WU_BIT | BM_WUC_HOST_WU_BIT);
+        let r = self
+            .mdic_raw(1, BM_WUC_ENABLE_REG, Some(temp))
+            .and_then(|_| self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_WUC_PAGE << 5)))
+            .and_then(|_| self.mdic_raw(1, BM_WUC_ADDRESS_OPCODE, Some(reg)))
+            .and_then(|_| self.mdic_raw(1, BM_WUC_DATA_OPCODE, write));
+        // (restored also after a failed step, from the enable write on (review 1: also when
+        // selecting page 800 failed): the shared code returns at once there, but leaving the
+        // wake-up access enabled and ME/host wake-up cleared is the worse state)
+        // (review 2: not when page 769 could not be selected again: register 17 would then be
+        // the wake-up page's)
+        if self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_PORT_CTRL_PAGE << 5)).is_some() {
+            let _ = self.mdic_raw(1, BM_WUC_ENABLE_REG, Some(saved));
+        }
+        r
+    }
+
+    /// A PCH PHY register `(page, reg)` as __e1000_read_phy_reg_hv / __e1000_write_phy_reg_hv
+    /// reach it (for the registers the NVM's extended configuration names, any page): page
+    /// 800 through [`Nic::wuc_phy`]; pages 1 to 767 (the debug registers) not supported
+    /// (`None`); page 768 selected as page 0; the page selected only for registers above 15;
+    /// PHY address 1 from page 768 on, else 2. The caller holds the semaphore.
+    fn hv_phy_sc(&self, at: (u16, u32), write: Option<u16>) -> Option<u16> {
+        let (page, reg) = at;
+        if page == BM_WUC_PAGE {
+            return self.wuc_phy(reg as u16, write);
+        }
+        if page > 0 && page < HV_INTC_FC_PAGE_START {
+            return None;
+        }
+        let addr = if page >= HV_INTC_FC_PAGE_START { 1 } else { 2 };
+        if reg > MAX_PHY_MULTI_PAGE_REG {
+            let sel = if page == HV_INTC_FC_PAGE_START { 0 } else { page };
+            self.mdic_raw(addr, PHY_PAGE_SELECT, Some(sel << 5))?;
+        }
+        self.mdic_raw(addr, reg & 0x1F, write)
+    }
+
+    /// e1000_write_smbus_addr: the PHY's SMBus address (HV_SMB_ADDR) from the MAC's STRAP,
+    /// PEC and valid set, and for I217/I218 the SMBus frequency. The caller holds the
+    /// semaphore.
+    fn write_smbus_addr(&self) -> Option<u16> {
+        let strap = self.read(E1000_STRAP);
+        let freq = (strap & E1000_STRAP_SMT_FREQ_MASK) >> E1000_STRAP_SMT_FREQ_SHIFT;
+        let addr = (strap & E1000_STRAP_SMBUS_ADDRESS_MASK) >> E1000_STRAP_SMBUS_ADDRESS_SHIFT;
+        let mut v = self.hv_phy_sc(HV_SMB_ADDR, None)?;
+        v &= !HV_SMB_ADDR_MASK;
+        v |= addr as u16 | HV_SMB_ADDR_PEC_EN | HV_SMB_ADDR_VALID;
+        if PHY_I217_IDS.contains(&self.dev_id) && freq != 0 {
+            let f = (freq - 1) as u16;
+            v &= !HV_SMB_ADDR_FREQ_MASK;
+            v |= (f & 1) << HV_SMB_ADDR_FREQ_LOW_SHIFT;
+            v |= (f & 2) << (HV_SMB_ADDR_FREQ_HIGH_SHIFT - 1);
+        }
+        self.hv_phy_sc(HV_SMB_ADDR, Some(v))
+    }
+
+    /// The writes of the NVM's extended configuration region (EXTCNF_CTRL's pointer, in
+    /// dwords; EXTCNF_SIZE's length, in entries), read through the flash registers
+    /// ([`pchnvm`]). `None`: no NVM, or a word could not be read.
+    fn lcd_region(&self) -> Option<alloc::vec::Vec<(u16, u16, u16)>> {
+        let nvm = self.nvm?;
+        let size = (self.read(E1000_EXTCNF_SIZE) & E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK) >> E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_SHIFT;
+        let base = (self.read(REG_EXTCNF_CTRL) & E1000_EXTCNF_CTRL_EXT_CNF_POINTER_MASK) >> E1000_EXTCNF_CTRL_EXT_CNF_POINTER_SHIFT;
+        let mut f = FlashRegs(self.flash);
+        pchnvm::lcd_entries(|w| nvm.read_word(&mut f, w), base << 1, size)
+    }
+
+    /// e1000_sw_lcd_config_ich8lan for Lynx Point, after a PHY reset (its place in
+    /// e1000_post_phy_reset_ich8lan): with FEXTNVM.SW_CONFIG and a non-empty extended
+    /// configuration, under the semaphore: the SMBus address and the LED configuration
+    /// (HV_LED_CONFIG from LEDCTL: done by software on these parts), then each register
+    /// write of the region. The region is read first (the shared code reads each word as it
+    /// writes: a read failing halfway leaves part of it written; here nothing is written
+    /// then). What happened, for the log.
+    fn sw_lcd_config(&self) -> alloc::string::String {
+        use alloc::format;
+        if !self.lcd_config_needed() {
+            return alloc::string::String::from("no NVM extended configuration to load");
+        }
+        let Some(writes) = self.lcd_region() else {
+            return alloc::string::String::from("the NVM extended configuration could not be read: not loaded");
+        };
+        if !self.acquire_swflag() {
+            return alloc::string::String::from("NVM extended configuration not loaded (the semaphore stayed taken)");
+        }
+        let smb = self.write_smbus_addr();
+        let led = self.hv_phy_sc(HV_LED_CONFIG, Some(self.read(E1000_LEDCTL) as u16));
+        let mut done = 0;
+        for &(page, reg, data) in &writes {
+            if self.hv_phy_sc((page, reg as u32), Some(data)).is_none() {
+                break;
+            }
+            done += 1;
+        }
+        self.release_swflag();
+        format!(
+            "NVM extended configuration: {} of {} PHY register write(s) done{}{}",
+            done,
+            writes.len(),
+            if smb.is_none() { ", SMBus address not written" } else { "" },
+            if led.is_none() { ", LED configuration not written" } else { "" }
+        )
+    }
+    // w30-n end
 
     /// After the set-up: e1000_oem_bits_config_ich8lan for D0: the PHY's gigabit-disable and
     /// LPLU bits (HV_OEM_BITS) from the MAC's PHY_CTRL. As there only when the PHY's
@@ -1488,7 +1714,31 @@ fn main(args: &[&str]) {
     // Test only (QEMU opt/hydra/iommu=test): accept MSG_NET_DMA_TEST
     let dma_test = arg(args, "dma_test") == Some(1);
     let dev_id = arg(args, "dev").unwrap_or(0) as u16;
-    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false, watch: rxwatch::RxWatch::new(0), rxdead_test: false, reinit_due: None, rx_note: None, replug: rxwatch::Replug::default(), replug_due: false, resume_note_at: None, rx_since_wake: 0, tx_timeouts: 0 };
+    let mut nic = Nic { model, regs, mem, mem_phys, mac: [0; 6], tx_cur: 0, rx_cur: 0, irq: None, dev_id, link_bits: u32::MAX, stats: [0; 11], dropped: 0, stats_at: 0, in_long: false, watch: rxwatch::RxWatch::new(0), rxdead_test: false, reinit_due: None, rx_note: None, replug: rxwatch::Replug::default(), replug_due: false, resume_note_at: None, rx_since_wake: 0, tx_timeouts: 0, flash: core::ptr::null_mut(), nvm: None, lcd_load: arg(args, "lcdcfg") == Some(1) };
+    // w30-n: the PCH's flash registers (BAR1: the NVM, for e1000_sw_lcd_config_ich8lan)
+    if model == Model::Pch {
+        if let Some(bar1) = arg(args, "bar1") {
+            match sys::physmap(bar1, FLASH_LEN) {
+                Ok(p) => {
+                    nic.flash = p;
+                    nic.nvm = pchnvm::Nvm::init(&mut FlashRegs(p));
+                    let bank = nic.nvm.map(|n| n.bank(&mut FlashRegs(p)));
+                    println!(
+                        "[e1000-driver] NVM flash (BAR1): {}; FEXTNVM.SW_CONFIG {}, extended configuration {} entr(ies){}",
+                        match (nic.nvm, bank) {
+                            (Some(n), Some(Some(b))) => alloc::format!("GbE region at {:#x}, {} words a bank, bank {} valid", n.base, n.bank_words, b),
+                            (Some(n), _) => alloc::format!("GbE region at {:#x}, no valid bank", n.base),
+                            (None, _) => alloc::string::String::from("no GbE region (GFPREG)"),
+                        },
+                        if nic.read(E1000_FEXTNVM) & E1000_FEXTNVM_SW_CONFIG_ICH8M != 0 { "on" } else { "off" },
+                        (nic.read(E1000_EXTCNF_SIZE) & E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_MASK) >> E1000_EXTCNF_SIZE_EXT_PCIE_LENGTH_SHIFT,
+                        if nic.lcd_load { ", loaded after PHY resets (e1000lcd=on)" } else { "" }
+                    );
+                }
+                Err(e) => println!("[e1000-driver] cannot map the flash registers at {:#x}: error {}", bar1, e),
+            }
+        }
+    }
     nic.init();
     nic.watch = rxwatch::RxWatch::new(sys::uptime_ticks()); // w28-f
     if let Some(irq) = arg(args, "irq") {

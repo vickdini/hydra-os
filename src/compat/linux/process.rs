@@ -250,21 +250,33 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             crate::task::wait::wait(None);
         },
         // getrusage(who, struct rusage *): user and system time (RUSAGE_SELF: the process,
-        // RUSAGE_THREAD: this thread, RUSAGE_CHILDREN: the children waited for); the other
-        // fields stay zero
+        // RUSAGE_THREAD: this thread, RUSAGE_CHILDREN: the children waited for), w30-n: and
+        // the page faults (ru_minflt, ru_majflt); the other fields stay zero
         98 => {
             let who = a[0] as i32;
             if !(-1..=1).contains(&who) {
                 EINVAL
             } else {
-                let (user, sys) = match who {
-                    1 => crate::task::with_current_task_mut(|t| (t.ticks_run - t.ticks_sys.min(t.ticks_run), t.ticks_sys)).unwrap_or((0, 0)),
+                // (w30-n: this CPU's faults not yet added to the calling thread count for it;
+                // review 1: read with them, no task switch in between)
+                let ((user, sys), (minflt, majflt)) = crate::task::with_pending_faults(|pend| match who {
+                    1 => {
+                        let (u, s, f) = crate::task::with_current_task_mut(|t| (t.ticks_run - t.ticks_sys.min(t.ticks_run), t.ticks_sys, t.faults)).unwrap_or((0, 0, [0; 2]));
+                        let (all, maj) = (f[0] + pend[0], f[1] + pend[1]);
+                        ((u, s), (all - maj.min(all), maj))
+                    }
                     _ => {
                         let (_, pid) = super::proc::current_ids();
                         let c = super::proc::cpu_times(pid);
-                        if who == 0 { (c.0, c.1) } else { (c.2, c.3) }
+                        let f = super::proc::fault_counts(pid);
+                        if who == 0 {
+                            let (all, maj) = (f[0] + f[1] + pend[0], f[1] + pend[1]);
+                            ((c.0, c.1), (all - maj.min(all), maj))
+                        } else {
+                            ((c.2, c.3), (f[2], f[3]))
+                        }
                     }
-                };
+                });
                 let hz = crate::arch::pit::frequency_hz().max(1);
                 let mut ru = [0u8; 144];
                 for (i, ticks) in [user, sys].into_iter().enumerate() {
@@ -272,6 +284,8 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
                     ru[i * 16..i * 16 + 8].copy_from_slice(&(us / 1_000_000).to_le_bytes());
                     ru[i * 16 + 8..i * 16 + 16].copy_from_slice(&(us % 1_000_000).to_le_bytes());
                 }
+                ru[64..72].copy_from_slice(&minflt.to_le_bytes());
+                ru[72..80].copy_from_slice(&majflt.to_le_bytes());
                 copy_out(a[1], &ru)
             }
         }

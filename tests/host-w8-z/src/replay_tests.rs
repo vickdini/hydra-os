@@ -1124,3 +1124,175 @@ fn a_generation_past_32_bits_is_checked_by_its_low_bits() {
     assert!(gen_ok(7, 1 << 32));
 }
 // wave24 24-O end
+
+// w30-n: the sleep's hold of the pool (zfs-server's sleephold.rs): the hold commits, no
+// commit reaches the disk until the release (the acknowledged changes stay in the log),
+// the release commits them as the next TXG; a hold never released ends by itself.
+#[test]
+fn a_sleep_hold_keeps_the_disk_unchanged_until_the_release() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::sleephold::HOST_NOW.store(1000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    workload(1);
+    let held = ok(req(FS_SLEEP_HOLD, |_| {}));
+    assert_eq!(held, txg());
+    let disk_then = m.disk_bytes().to_vec();
+    // Changes during the hold: acknowledged (in the log), not committed
+    let inos = workload(2);
+    assert_eq!(req(FS_SYNC, |_| {}).0, -11);
+    assert_eq!(req(FS_SYNC, |_| {}).0, -11);
+    assert_eq!(req(FS_SYNC_IF_DIRTY, |_| {}).1, 0);
+    assert_eq!(txg(), held);
+    assert!(m.disk_bytes()[..] == disk_then[..], "a pool write during the hold");
+    let before = whole_tree();
+    // The release: the waited changes as the next TXG
+    let t = ok(req(FS_SLEEP_RELEASE, |_| {}));
+    assert_eq!(t, held + 1);
+    assert_eq!(txg(), held + 1);
+    assert!(m.disk_bytes()[..] != disk_then[..]);
+    assert_eq!(whole_tree(), before);
+    assert!(lookup(inos[0], "new1").is_ok());
+    // Commits again as before
+    workload(3);
+    ok(req(FS_SYNC, |_| {}));
+    assert_eq!(txg(), held + 2);
+    m.kill();
+}
+
+#[test]
+fn a_kill_during_a_sleep_hold_loses_nothing_and_a_lost_release_expires() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let now = &crate::sleephold::HOST_NOW;
+    now.store(5000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    let held = ok(req(FS_SLEEP_HOLD, |_| {}));
+    workload(1);
+    let before = whole_tree();
+    assert_eq!(req(FS_SYNC, |_| {}).0, -11);
+    m.kill();
+    // The changes of the hold come back from the log
+    let r = m.start();
+    assert!(r.matched && !r.given_up, "{:?}", r);
+    assert_eq!(whole_tree(), before);
+    // (the hold is the module's: a new instance's first commit would still wait; its
+    // limit lets it go) A hold past SLEEP_HOLD_MAX_S ends by itself
+    assert!(crate::sleephold::held_at(5000 + SLEEP_HOLD_MAX_S * 100));
+    now.store(5000 + SLEEP_HOLD_MAX_S * 100 + 1, std::sync::atomic::Ordering::Relaxed);
+    assert!(!crate::sleephold::held());
+    workload(2);
+    ok(req(FS_SYNC, |_| {}));
+    assert!(txg() > held);
+    m.kill();
+}
+
+// w30-n review 1: a release with no hold (sent at every power-off and restart) changes
+// nothing; a snapshot waits while held; the dirty data's cap while held.
+#[test]
+fn a_release_without_a_hold_and_a_snapshot_while_held() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::sleephold::HOST_NOW.store(9000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    workload(1);
+    sync();
+    let t = txg();
+    workload(2);
+    // No hold: answers 0 and commits nothing (the power-off's own commit follows)
+    let r = req(FS_SLEEP_RELEASE, |_| {});
+    assert_eq!((r.0, r.1), (0, 0));
+    assert_eq!(txg(), t);
+    sync();
+    let held = ok(req(FS_SLEEP_HOLD, |_| {}));
+    let snap = req(FS_SNAPSHOT, |w| {
+        w.u64(0);
+        w.bytes(b"w30n");
+    });
+    assert_eq!(snap.0, -11, "a snapshot while held");
+    assert_eq!(txg(), held);
+    // The release commits as before; then the snapshot works
+    ok(req(FS_SLEEP_RELEASE, |_| {}));
+    assert!(req(FS_SNAPSHOT, |w| {
+        w.u64(0);
+        w.bytes(b"w30n");
+    })
+    .0 >= 0);
+    m.kill();
+}
+
+#[test]
+fn writes_wait_at_the_dirty_cap_only_while_held() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::sleephold::{write_waits, HELD_DIRTY_FACTOR};
+    let t = crate::zfs::dmu::DIRTY_SYNC_THRESHOLD;
+    crate::sleephold::HOST_NOW.store(20000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    // Not held: never
+    assert!(!write_waits(t * HELD_DIRTY_FACTOR * 2, t, Some(0), 1));
+    ok(req(FS_SLEEP_HOLD, |_| {}));
+    assert!(!write_waits(t * HELD_DIRTY_FACTOR - 1, t, None, 1 << 20));
+    assert!(write_waits(t * HELD_DIRTY_FACTOR, t, None, 1));
+    // (review 2) the log's room: the write and the margin must fit
+    let margin = crate::sleephold::HELD_LOG_MARGIN;
+    assert!(!write_waits(0, t, Some(margin + 4096), 4096));
+    assert!(write_waits(0, t, Some(margin + 4095), 4096));
+    // Writes below the cap are taken while held
+    let f = create(root(), "held");
+    write(f, 0, &pattern(7, 8192));
+    let r = req(FS_SLEEP_RELEASE, |_| {});
+    assert!(r.0 >= 0);
+    assert_eq!(read_all(f), pattern(7, 8192));
+    // After the release: never again
+    assert!(!write_waits(t * HELD_DIRTY_FACTOR * 2, t, Some(0), 1));
+    m.kill();
+}
+
+// w30-n review 2: through the FS_WRITE path: while held, writes fill the intent log's
+// generation only up to its margin, then wait (EAGAIN) with the log still on; a kill then
+// loses none of the acknowledged writes; after the release the waiting write goes through.
+#[test]
+fn a_held_write_waits_before_the_log_would_switch_off() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::sleephold::HOST_NOW.store(30000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    let f = create(root(), "big");
+    sync();
+    let held = ok(req(FS_SLEEP_HOLD, |_| {}));
+    let mut acked = 0usize;
+    let data = pattern(11, 64 * 1024);
+    let refused = loop {
+        let r = req(FS_WRITE, |w| {
+            w.u64(f);
+            w.u64(acked as u64);
+            w.bytes(&data[..MAX_IO.min(data.len())]);
+            w.u64(0);
+        });
+        if r.0 < 0 {
+            break r.0;
+        }
+        acked += r.1 as usize;
+        assert!(acked < 40 << 20, "no write waited");
+    };
+    assert_eq!(refused, -11);
+    assert!(durable::active(), "the log switched off");
+    assert!(durable::room().unwrap() < crate::sleephold::HELD_LOG_MARGIN + MAX_IO);
+    assert!(acked > 16 << 20, "waited early: {}", acked);
+    assert_eq!(txg(), held);
+    let before = read_all(f);
+    assert_eq!(before.len(), acked);
+    // A kill during the hold: every acknowledged write comes back from the log (review 3:
+    // the new process starts unheld, as a restarted zfs-server does)
+    m.kill();
+    crate::sleephold::host_new_instance();
+    let r = m.start();
+    assert!(r.matched && !r.given_up && !r.torn, "{:?}", r);
+    assert_eq!(read_all(f), before);
+    assert!(!crate::sleephold::held());
+    // Writes go through again
+    let r = req(FS_WRITE, |w| {
+        w.u64(f);
+        w.u64(acked as u64);
+        w.bytes(&data[..MAX_IO.min(data.len())]);
+        w.u64(0);
+    });
+    assert!(r.0 >= 0);
+    m.kill();
+}

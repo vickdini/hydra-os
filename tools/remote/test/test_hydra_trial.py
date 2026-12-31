@@ -27,6 +27,7 @@ def code():
 B1 = "11111111-aaaa-bbbb-cccc-000000000001"
 B2 = "22222222-aaaa-bbbb-cccc-000000000002"
 B3 = "33333333-aaaa-bbbb-cccc-000000000003"
+B0 = "00000000-aaaa-bbbb-cccc-000000000000"  # the arming boot (w30-n: the arming lines carry it, as hydra-trial writes them since w29-n)
 
 
 def judge(history, cur=B3, is_trial="0", next_now="", entry_now=""):
@@ -41,8 +42,8 @@ def judge(history, cur=B3, is_trial="0", next_now="", entry_now=""):
         os.unlink(name)
 
 
-ARM1 = "2026-12-29 08:01:00 install 0123456789abcdef entry Boot0003 words: trial trialwait=600 watchdogtime=60\n"
-ARM2 = "2026-12-29 09:30:00 install fedcba9876543210 entry Boot0003 words: trial trialwait=600 watchdogtime=60\n"
+ARM1 = "2026-12-29 08:01:00 install 0123456789abcdef entry Boot0003 boot=" + B0 + " words: trial trialwait=600 watchdogtime=60\n"
+ARM2 = "2026-12-29 09:30:00 install fedcba9876543210 entry Boot0003 boot=" + B0 + " words: trial trialwait=600 watchdogtime=60\n"
 
 
 class LastTrial(unittest.TestCase):
@@ -148,7 +149,7 @@ class LastTrial(unittest.TestCase):
     def test_the_arming_boots_own_late_record_is_skipped(self):
         # review 2: the arming lines carry their boot ID; that boot's record, written late
         # (after the install line), is not the trial's result, whatever its start= says
-        arm = ARM1.replace(" words:", " boot=%s words:" % B1)
+        arm = ARM1.replace(B0, B1)
         h = (arm
              + "2026-12-29 08:01:30 boot id=%s current=0002 next=0003 trial=0 image=\\EFI\\hydra\\hydra.efi start=1798527660 lastreset=other kernel=x\n" % B1)
         out = judge(h, cur=B1, next_now="0003", entry_now="0003")
@@ -178,6 +179,37 @@ class LastTrial(unittest.TestCase):
         out = judge(h, cur=B2)
         self.assertNotIn("REACHED", out)
         self.assertIn("up locally (desktop) but its network was never proven", out)
+
+    def test_nuc_2026_12_29_old_records_before_install(self):
+        # w30-n: the NUC right after w29n-nuc-install.sh: an old-format arming and trial up
+        # line (no boot=, hydra-trial before wave 29), then the first per-boot record of the
+        # new hydra-trial, a normal boot: the trial came up, the old records say so
+        h = ("2026-12-29 10:05:00 install 0123456789abcdef entry Boot0003 words: trial trialwait=600\n"
+             + "2026-12-29 10:05:10 reboot into the trial (Boot0003)\n"
+             + "2026-12-29 10:14:15 trial up (sshd) \\EFI\\hydra\\trial.efi\n"
+             + "2026-12-29 12:40:00 boot id=34d0e3c6-aaaa-bbbb-cccc-000000000001 current=0002 next=none trial=0 image=\\EFI\\hydra\\hydra.efi start=1798540000 lastreset=other kernel=kernel_0.28.1_(stamp_1)\n")
+        out = judge(h, cur="34d0e3c6-aaaa-bbbb-cccc-000000000001")
+        self.assertIn("REACHED", out)
+        self.assertIn("old-format record", out)
+        self.assertIn("10:14:15 trial up (sshd)", out)
+        self.assertNotIn("did NOT come up", out)
+        # the same without the up line: the history cannot tell; it says so plainly
+        h2 = h.replace("2026-12-29 10:14:15 trial up (sshd) \\EFI\\hydra\\trial.efi\n", "")
+        out = judge(h2, cur="34d0e3c6-aaaa-bbbb-cccc-000000000001")
+        self.assertIn("UNKNOWN", out)
+        self.assertIn("before per-boot records", out)
+        self.assertIn("boot 34d0e3c6", out)
+        self.assertNotIn("did NOT come up", out)
+        self.assertNotIn("REACHED", out)
+        # an old arming whose first recorded boot is a trial boot is judged from that record
+        h3 = h2 + "2026-12-29 12:50:00 trial up (sshd) x boot=34d0e3c6-aaaa-bbbb-cccc-000000000001\n"
+        h3 = h3.replace("trial=0 image", "trial=1 image").replace("current=0002", "current=0003")
+        self.assertIn("REACHED", judge(h3, cur="x"))
+        # a new arming (boot= on its lines) after old records is judged as before
+        h4 = h + ARM2 + "2026-12-29 13:00:00 boot id=%s current=0002 next=none trial=0 image=x lastreset=other kernel=x\n" % B2
+        out = judge(h4, cur=B2)
+        self.assertIn("did NOT come up", out)
+        self.assertNotIn("old-format", out)
 
     def test_no_arming(self):
         self.assertEqual(judge("2026-12-29 08:00:00 cancel\n"), "")

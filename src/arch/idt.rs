@@ -1108,6 +1108,9 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
                 }
             }
             if let Some(Ok(())) = resolved {
+                // w30-n: the running task's fault count (`/proc/<pid>/stat` minflt/majflt,
+                // getrusage), also for the kernel's accesses to its memory, as Linux counts
+                crate::task::note_faults(1);
                 if is_user && crate::compat::linux::perf::active() {
                     crate::compat::linux::perf::fault(crate::compat::linux::proc::current_ids().1);
                 }

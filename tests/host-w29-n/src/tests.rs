@@ -253,3 +253,169 @@ mod pch_reachable {
         assert!(!f.smbus);
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// w30-n: the PCH NVM through the flash registers (pchnvm.rs)
+// ---------------------------------------------------------------------------------------
+
+mod nvm {
+    use crate::pchnvm::*;
+
+    /// A flash part behind the ICH flash registers: HSFSTS's done/error/log bits are write-1-
+    /// to-clear; FLCGO in HSFCTL runs a read cycle of HSFCTL's byte count at FADDR.
+    struct FakeFlash {
+        bytes: Vec<u8>,
+        gfpreg: u32,
+        hsfsts: u16,
+        hsfctl: u16,
+        faddr: u32,
+        fdata0: u32,
+        /// cycles that end in FCERR before one works
+        errors: u32,
+        cycles: u32,
+        clock: u64,
+    }
+
+    impl FakeFlash {
+        fn new(gfpreg: u32, bytes: Vec<u8>) -> Self {
+            FakeFlash { bytes, gfpreg, hsfsts: HSFSTS_FLDESVALID, hsfctl: 0, faddr: 0, fdata0: 0, errors: 0, cycles: 0, clock: 0 }
+        }
+    }
+
+    impl Flash for FakeFlash {
+        fn r16(&mut self, off: usize) -> u16 {
+            match off {
+                ICH_FLASH_HSFSTS => self.hsfsts,
+                ICH_FLASH_HSFCTL => self.hsfctl,
+                _ => 0xFFFF,
+            }
+        }
+        fn w16(&mut self, off: usize, v: u16) {
+            match off {
+                ICH_FLASH_HSFSTS => self.hsfsts &= !(v & (HSFSTS_FLCDONE | HSFSTS_FLCERR | HSFSTS_DAEL)),
+                ICH_FLASH_HSFCTL => {
+                    self.hsfctl = v & !HSFCTL_FLCGO;
+                    if v & HSFCTL_FLCGO != 0 {
+                        self.cycles += 1;
+                        assert_eq!((v & HSFCTL_FLCYCLE_MASK) >> HSFCTL_FLCYCLE_SHIFT, ICH_CYCLE_READ);
+                        if self.errors > 0 {
+                            self.errors -= 1;
+                            self.hsfsts |= HSFSTS_FLCDONE | HSFSTS_FLCERR;
+                            return;
+                        }
+                        let n = ((v & HSFCTL_FLDBCOUNT_MASK) >> HSFCTL_FLDBCOUNT_SHIFT) as usize + 1;
+                        let mut d = 0u32;
+                        for k in 0..n {
+                            d |= (*self.bytes.get(self.faddr as usize + k).unwrap_or(&0xFF) as u32) << (8 * k);
+                        }
+                        self.fdata0 = d;
+                        self.hsfsts |= HSFSTS_FLCDONE;
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn r32(&mut self, off: usize) -> u32 {
+            match off {
+                ICH_FLASH_GFPREG => self.gfpreg,
+                ICH_FLASH_FDATA0 => self.fdata0,
+                _ => u32::MAX,
+            }
+        }
+        fn w32(&mut self, off: usize, v: u32) {
+            if off == ICH_FLASH_FADDR {
+                self.faddr = v;
+            }
+        }
+        fn now_us(&mut self) -> u64 {
+            self.clock += 1;
+            self.clock
+        }
+        fn delay_us(&mut self, us: u64) {
+            self.clock += us;
+        }
+    }
+
+    /// A flash with the GbE region at sector 1..2 (2 sectors: 4 KiB a bank), `bank` valid
+    /// (its word 0x13's high byte 0x80), the words given at their word offsets of that bank.
+    fn flash_with(bank: usize, words: &[(u32, u16)]) -> FakeFlash {
+        let mut bytes = vec![0xFFu8; 3 * 4096];
+        let region = 4096;
+        let bank_base = region + bank * 4096;
+        // bank 0 invalid unless it is the one (high byte of word 0x13: 0xFF has bits 7:6 = 11)
+        bytes[bank_base + 0x13 * 2 + 1] = 0x80;
+        for &(w, v) in words {
+            let at = bank_base + w as usize * 2;
+            bytes[at] = v as u8;
+            bytes[at + 1] = (v >> 8) as u8;
+        }
+        // GFPREG: base sector 1, end sector 2
+        FakeFlash::new(2 << 16 | 1, bytes)
+    }
+
+    #[test]
+    fn gfpreg_gives_the_region_and_bank_size() {
+        let mut f = flash_with(0, &[]);
+        let n = Nvm::init(&mut f).unwrap();
+        assert_eq!(n, Nvm { base: 4096, bank_words: 2048 });
+        assert_eq!(Nvm::init(&mut FakeFlash::new(u32::MAX, vec![])), None, "no flash registers");
+    }
+
+    #[test]
+    fn words_come_from_the_valid_bank() {
+        for bank in [0, 1] {
+            let mut f = flash_with(bank, &[(0x40, 0xBEEF), (0x41, 0x1234)]);
+            let n = Nvm::init(&mut f).unwrap();
+            assert_eq!(n.bank(&mut f), Some(bank as u32));
+            assert_eq!(n.read_word(&mut f, 0x40), Some(0xBEEF));
+            assert_eq!(n.read_word(&mut f, 0x41), Some(0x1234));
+        }
+        // no valid bank: bank 0, as the shared code assumes
+        let mut f = flash_with(0, &[(0x40, 0xBEEF)]);
+        f.bytes[4096 + 0x13 * 2 + 1] = 0x00;
+        let n = Nvm::init(&mut f).unwrap();
+        assert_eq!(n.bank(&mut f), None);
+        assert_eq!(n.read_word(&mut f, 0x40), Some(0xBEEF));
+        assert_eq!(n.read_word(&mut f, E1000_SHADOW_RAM_WORDS), None, "past the NVM's words");
+    }
+
+    #[test]
+    fn a_flash_error_is_retried_then_given_up() {
+        let mut f = flash_with(0, &[(0x40, 0xBEEF)]);
+        let n = Nvm::init(&mut f).unwrap();
+        f.errors = 3;
+        assert_eq!(n.read_data(&mut f, 0x80, 2), Some(0xBEEF), "FCERR: the sequence again");
+        f.errors = 100;
+        let before = f.cycles;
+        assert_eq!(n.read_data(&mut f, 0x80, 2), None);
+        assert_eq!(f.cycles - before, ICH_FLASH_CYCLE_REPEAT_COUNT + 1, "the shared code's repeat count");
+        // no valid flash descriptor: no cycle at all
+        f.errors = 0;
+        f.hsfsts &= !HSFSTS_FLDESVALID;
+        let before = f.cycles;
+        assert_eq!(n.read_data(&mut f, 0x80, 2), None);
+        assert_eq!(f.cycles, before);
+    }
+
+    #[test]
+    fn the_extended_configuration_keeps_the_page_for_the_writes_after_it() {
+        // entries (data, register): page 769 selected (769 << 5), then two writes on it, a
+        // page 0 write
+        let region = [(769u16 << 5, 0x1F), (0x1234, 17), (0x00AB, 23), (0, 0x1F), (0x5555, 4)];
+        let mut words = std::collections::BTreeMap::new();
+        for (i, (d, r)) in region.iter().enumerate() {
+            words.insert(0x100 + i as u32 * 2, *d);
+            words.insert(0x100 + i as u32 * 2 + 1, *r);
+        }
+        let w = lcd_entries(|a| words.get(&a).copied(), 0x100, region.len() as u32).unwrap();
+        assert_eq!(w, vec![(769, 17, 0x1234), (769, 23, 0x00AB), (0, 4, 0x5555)]);
+        // a word that cannot be read: nothing
+        assert_eq!(lcd_entries(|a| if a == 0x103 { None } else { words.get(&a).copied() }, 0x100, 5), None);
+        // read through the flash: EXTCNF_CTRL's pointer is in dwords (word 2 * pointer)
+        let flat: Vec<(u32, u16)> = words.iter().map(|(a, v)| (*a, *v)).collect();
+        let mut f = flash_with(1, &flat);
+        let n = Nvm::init(&mut f).unwrap();
+        let w2 = lcd_entries(|a| n.read_word(&mut f, a), 0x80 << 1, 5).unwrap();
+        assert_eq!(w2, w);
+    }
+}

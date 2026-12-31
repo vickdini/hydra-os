@@ -651,6 +651,13 @@ pub struct SleepOptions {
     /// w28-f (`rxdead=NAME`): network driver NAME leaves its receive path dead after the
     /// wake (the e1000 driver shuts its receive filter: its watchdog's test).
     pub rx_dead: Option<alloc::string::String>,
+    /// w30-n review 1 (`slowcommit=MS`): the sleep's pool commit waits MS milliseconds first
+    /// (a slow cache flush: past the 30 s limit the sleep is given up and the late commit
+    /// must not leave the pool held).
+    pub slow_commit: Option<u64>,
+    /// w30-n review 1 (`keephold`): the pool's hold is not released after the sleep (a
+    /// stuck hold: a power-off or restart must still commit everything).
+    pub keep_hold: bool,
     /// Words not understood.
     pub unknown: u32,
 }
@@ -668,6 +675,14 @@ impl SleepOptions {
                 o.rx_dead = Some(alloc::string::String::from_utf8_lossy(&w[7..]).into_owned()); // w28-f
             } else if w.eq_ignore_ascii_case(b"unlocked") {
                 o.unlocked = true;
+            } else if starts_with_nocase(w, b"slowcommit=") {
+                // w30-n review 1
+                match core::str::from_utf8(&w[11..]).ok().and_then(|v| v.parse::<u64>().ok()) {
+                    Some(ms) => o.slow_commit = Some(ms.min(120_000)),
+                    None => o.unknown += 1,
+                }
+            } else if w.eq_ignore_ascii_case(b"keephold") {
+                o.keep_hold = true; // w30-n review 1
             } else if starts_with_nocase(w, b"slowsuspend=") && w.len() > 12 {
                 let v = &w[12..];
                 let colon = v.iter().rposition(|&c| c == b':');

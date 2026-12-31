@@ -36,6 +36,32 @@ const FUSE: u64 = 1 << 62;
 // ------------------------------------------------------------- zfs/mod.rs
 
 #[test]
+fn a_write_refused_while_the_pool_is_held_is_retried_until_it_goes_through() {
+    let _g = serial();
+    let d = fakefs::test_dir("held");
+    let f = with_fs(|fs| fs.put(d, "w", b""));
+    let data = vec![7u8; 1000];
+    // w30-n review 3: EAGAIN (the sleep path holds the pool) waits 20 ms a try, then goes on
+    fail(FS_WRITE, -11, 3);
+    assert_eq!(srv(|s| s.write(f, 0, &data)), Ok(data.len()));
+    assert_eq!(ops(FS_WRITE), 4, "three refusals, then the write");
+    assert_eq!(fake::SLEPT_MS.get(), 60);
+    let mut back = vec![0u8; 1000];
+    assert_eq!(srv(|s| s.read(f, 0, &mut back)), Ok(1000));
+    assert_eq!(back, data);
+    // A fatal signal ends the wait: EINTR, nothing written
+    clear_ops();
+    fake::SLEPT_MS.set(0);
+    fail(FS_WRITE, -11, 1000);
+    fake::SIGKILL_PENDING.set(true);
+    assert_eq!(srv(|s| s.write(f, 0, &data)), Err(-4));
+    assert_eq!(ops(FS_WRITE), 1);
+    assert_eq!(fake::SLEPT_MS.get(), 0);
+    fake::SIGKILL_PENDING.set(false);
+    fakefs::FAIL.with_borrow_mut(|v| v.clear());
+}
+
+#[test]
 fn init_server_learned_the_root() {
     let _g = serial();
     assert_eq!(srv(|s| Ok(s.root_obj())), Ok(ROOT_INO));

@@ -28,6 +28,14 @@ pub mod scheduler {
     pub fn finish_clone() {}
 }
 pub use crate::fake::wait;
+/// *stub* w30-n: this CPU's page faults not yet added to the running thread (none here).
+pub fn pending_faults() -> [u64; 2] {
+    [0; 2]
+}
+/// *stub* w30-n review 1: `f` with the pending counts (no interrupts on the host).
+pub fn with_pending_faults<R>(f: impl FnOnce([u64; 2]) -> R) -> R {
+    f(pending_faults())
+}
 pub mod tcb {
     pub use crate::fake::{Caps, Task, TaskId, TaskPriority, TaskState};
     /// wave16 GI: *mirror* of `src/task/tcb.rs`'s 32-bit program state.

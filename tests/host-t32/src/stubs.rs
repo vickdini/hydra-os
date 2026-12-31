@@ -281,6 +281,11 @@ pub mod task {
     pub static TICK_YIELD: AtomicU64 = AtomicU64::new(0);
     pub static CURRENT_SYSCALL: AtomicU64 = AtomicU64::new(u64::MAX);
     pub static CURRENT_SYSCALL_ARGS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    /// w30-n: the page faults counted (`task::note_faults`, the #PF path).
+    pub static FAULTS: AtomicU64 = AtomicU64::new(0);
+    pub fn note_faults(n: u64) {
+        FAULTS.fetch_add(n, Ordering::Relaxed);
+    }
 
     thread_local! {
         /// Whether the scheduler runs (`task::is_active`).

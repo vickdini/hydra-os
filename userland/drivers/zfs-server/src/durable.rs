@@ -66,14 +66,22 @@ pub fn active() -> bool {
     LOG.lock().as_ref().is_some_and(|l| l.gen() != 0)
 }
 
+/// w30-n review 2: the bytes still free in the log's generation (`None`: no usable log).
+pub fn room() -> Option<usize> {
+    LOG.lock().as_ref().filter(|l| l.gen() != 0).map(|l| l.room())
+}
+
 /// The log's size in use (0: no log).
 pub fn used() -> usize {
     LOG.lock().as_ref().map_or(0, |l| l.used())
 }
 
 /// Requests that commit by themselves or are checks: never logged, followed by a commit.
+/// (w30-n review 2: not `FS_SLEEP_RELEASE`: with a hold it commits itself, which starts a
+/// new generation here as any commit does; without one, as at every power-off, it changes
+/// nothing and commits nothing)
 fn commits_itself(op: u32) -> bool {
-    matches!(op, FS_SYNC | FS_SYNC_IF_DIRTY | FS_SNAPSHOT | FS_SELFTEST | FS_VERIFY | FS_FSCK)
+    matches!(op, FS_SYNC | FS_SYNC_IF_DIRTY | FS_SNAPSHOT | FS_SELFTEST | FS_VERIFY | FS_FSCK | FS_SLEEP_HOLD)
 }
 
 fn guid(s: &ZfsServer) -> u64 {
@@ -95,6 +103,16 @@ fn reset(s: &ZfsServer, log: &mut Option<Log<'static>>) {
 /// the pool's last commit (a request committed by itself, or a change could not be logged)
 /// is disabled: a kill loses what a power loss would, never replays a log with a gap.
 fn commit(s: &mut ZfsServer, log: &mut Option<Log<'static>>) -> bool {
+    // w30-n: while the sleep path holds the pool nothing is committed; the log goes on
+    // describing the changes since the last commit (its generation is that commit's), so
+    // it is neither reset nor switched off (crate::sleephold)
+    if crate::sleephold::held() {
+        if s.dmu.has_pending_changes() {
+            return false;
+        }
+        reset(s, log);
+        return true;
+    }
     if s.sync().is_ok() && !s.dmu.has_pending_changes() {
         reset(s, log);
         return true;

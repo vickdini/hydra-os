@@ -812,6 +812,10 @@ pub mod linux_stubs {
         pub fn sigkill_pending() -> bool {
             crate::fake::SIGKILL_PENDING.get()
         }
+        /// *stub* w30-n review 2: as `sigkill_pending` (the kernel's never blocks).
+        pub fn fatal_signal_pending() -> bool {
+            sigkill_pending()
+        }
         pub fn in_supplementary_groups(gid: u32) -> bool {
             let (_, pid) = current_ids();
             PROCS.lock().get(&pid).map_or(false, |p| p.groups.contains(&gid))

@@ -1029,6 +1029,12 @@ pub mod compat {
         // wave8 GH end
         // wave8 GS begin
         /// *stub* The in-kernel ALSA layer, as the sound service's kernel side uses it.
+        /// *stub* w30-n: the kernel's USB audio card (a UAC2 device's rates, as the service read them).
+        pub mod usbdevfs {
+            pub fn uac2_report(_handle: u32, _mask: u64) -> i64 {
+                0
+            }
+        }
         pub mod snd {
             pub fn card() -> Option<(u32, u32, [u32; 2], alloc::string::String, u64)> {
                 None

@@ -1151,6 +1151,7 @@ impl Scheduler {
             interp_image: None,
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             timeslice_remaining: self.default_timeslice,
             cspace: alloc::boxed::Box::new(CapabilityTable::new()),
             fds: crate::fs::FdTable::new_default().into_shared(),
@@ -1267,6 +1268,7 @@ impl Scheduler {
             interp_image: None,
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             timeslice_remaining: self.default_timeslice,
             cspace: alloc::boxed::Box::new(CapabilityTable::new()),
             fds: crate::fs::FdTable::new_default().into_shared(),
@@ -1369,6 +1371,7 @@ impl Scheduler {
             interp_image: image.interp_image,
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             timeslice_remaining: self.default_timeslice,
             cspace: alloc::boxed::Box::new(CapabilityTable::new()),
             fds: crate::fs::FdTable::new_default().into_shared(),
@@ -1474,6 +1477,7 @@ impl Scheduler {
             interp_image: image.interp_image,
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             timeslice_remaining: self.default_timeslice,
             cspace: alloc::boxed::Box::new(CapabilityTable::new()),
             fds: crate::fs::FdTable::new_default().into_shared(),
@@ -1593,6 +1597,7 @@ impl Scheduler {
             interp_image: None,
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             timeslice_remaining: self.default_timeslice,
             cspace: alloc::boxed::Box::new(CapabilityTable::new()),
             fds: {
@@ -1881,6 +1886,7 @@ impl Scheduler {
             interp_image: None,
             ticks_run: 0,
             ticks_sys: 0,
+            faults: [0; 2],
             timeslice_remaining: self.default_timeslice,
             cspace: alloc::boxed::Box::new(CapabilityTable::new()),
             fds: parent_fds,
@@ -2311,6 +2317,10 @@ impl Scheduler {
         // 4a. The preemption-point marker belongs to the task, not the CPU
         self.tasks[curr_idx].preempt_depth =
             super::PREEMPT_POINTS.swap(self.tasks[next_idx].preempt_depth, core::sync::atomic::Ordering::SeqCst);
+        // w30-n: the page faults this CPU took for the task leaving it
+        let f = super::take_faults();
+        self.tasks[curr_idx].faults[0] += f[0];
+        self.tasks[curr_idx].faults[1] += f[1];
         self.tasks[curr_idx].syscall_nr =
             super::CURRENT_SYSCALL.swap(self.tasks[next_idx].syscall_nr, core::sync::atomic::Ordering::Relaxed);
         for k in 0..2 {
@@ -3029,6 +3039,21 @@ impl Scheduler {
             .map(|t| (t.ticks_run, t.ticks_sys, matches!(t.state, TaskState::Running | TaskState::Ready)))
     }
 
+    /// w30-n: thread `tid`'s page faults `[all, major]` (`None`: no such live thread).
+    pub fn thread_faults(&self, tid: u64) -> Option<[u64; 2]> {
+        self.tasks.iter().find(|t| t.id.0 == tid && t.state != TaskState::Dead).map(|t| t.faults)
+    }
+
+    /// w30-n: the page faults `[all, major]` of the live threads of process `tgid`.
+    pub fn process_faults(&self, tgid: u64) -> [u64; 2] {
+        self.tasks
+            .iter()
+            // (review 1: nor a retired one still running elsewhere: its counts went to the
+            // process's exited-thread counts at its retirement)
+            .filter(|t| t.tgid == tgid && t.state != TaskState::Dead && !t.retired)
+            .fold([0, 0], |a, t| [a[0] + t.faults[0], a[1] + t.faults[1]])
+    }
+
     /// CPU time of the live threads of process `tgid`: `(ticks run, of which in the kernel)`.
     pub fn process_cpu(&self, tgid: u64) -> (u64, u64) {
         self.tasks
@@ -3321,7 +3346,15 @@ impl Scheduler {
                 let t = &self.tasks[idx];
                 crate::compat::linux::admin::note_task(t.tgid, t.uid, t.gid, t.exe_path());
             }
+            // w30-n: its page faults stay the process's (with this CPU's not yet added when
+            // it dies running here)
+            if self.cur[crate::arch::percpu::cpu()] == idx {
+                let f = super::take_faults();
+                self.tasks[idx].faults[0] += f[0];
+                self.tasks[idx].faults[1] += f[1];
+            }
             let t = &self.tasks[idx];
+            crate::compat::linux::proc::thread_faults_exited(t.tgid, t.faults);
             crate::compat::linux::proc::thread_exited(t.tgid, t.id.0, t.ticks_run, t.ticks_sys, (t.uid, t.suid));
         }
     }

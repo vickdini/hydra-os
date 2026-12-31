@@ -884,3 +884,44 @@ fn card_1_is_the_first_device_with_a_usable_rate() {
     assert_eq!(uac::pick(&[(1, only96)], false), None);
 }
 
+
+// ---------------------------------------------------------------------------------------
+// w30-n: the UAC2 announce gap (the sound service's readings decide the kernel's card 1)
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn uac2_readings_make_the_kernels_card_1_the_services() {
+    assert_eq!(uac::rate_mask(&[48000]), uac::RATES_READ | 2);
+    assert_eq!(uac::rate_mask(&[44100, 48000, 96000]), uac::RATES_READ | 3);
+    assert_eq!(uac::rate_mask(&[]), uac::RATES_READ);
+    assert_eq!(uac::mask_rates(uac::RATES_READ | 3), vec![44100, 48000]);
+    let uac2 = uac::UacOut { uac2: true, rates: vec![], ..Default::default() };
+    let dac48 = uac::UacOut { rates: vec![48000], ..Default::default() };
+    let both = vec![(1, uac2.clone()), (2, dac48.clone())];
+    // no reading yet: the kernel takes the UAC2 device (A), as before
+    let mut k = both.clone();
+    uac::apply_reports(&mut k, &[]);
+    assert_eq!(k[uac::pick(&k, true).unwrap()].0, 1);
+    // the service could not read A's rates (or it takes none of 44.1/48 kHz): it plays on
+    // B, and the kernel's card 1 is B too (before w30-n: A announced, B played)
+    let mut k = both.clone();
+    uac::apply_reports(&mut k, &[(1, uac::rate_mask(&[]))]);
+    assert_eq!(k[uac::pick(&k, true).unwrap()].0, 2);
+    let mut svc = both.clone();
+    svc[0].1.rates = vec![];
+    assert_eq!(svc[uac::pick(&svc, false).unwrap()].0, 2, "the service's own choice");
+    // A read with 48 kHz: card 1 is A, with that rate (stream0's Rates)
+    let mut k = both.clone();
+    uac::apply_reports(&mut k, &[(1, uac::rate_mask(&[48000]))]);
+    let i = uac::pick(&k, true).unwrap();
+    assert_eq!((k[i].0, k[i].1.rates.clone()), (1, vec![48000]));
+    // a reading never touches a UAC1 device, nor another handle's stream
+    let mut k = both.clone();
+    uac::apply_reports(&mut k, &[(2, uac::rate_mask(&[])), (7, uac::RATES_READ)]);
+    assert_eq!(k.len(), 2);
+    assert_eq!(k[uac::pick(&k, true).unwrap()].0, 1);
+    // a forgotten reading (0) counts as none
+    let mut k = both;
+    uac::apply_reports(&mut k, &[(1, 0)]);
+    assert_eq!(k[uac::pick(&k, true).unwrap()].0, 1);
+}

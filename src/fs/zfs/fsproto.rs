@@ -231,6 +231,20 @@ pub const FS_RAW_NVME: u32 = 0x3126;
 /// `dirent bytes` (0: no such limit; the first entry always comes). `flags`:
 /// [`PLUS_ATTRS`], [`PLUS_LINKS`].
 pub const FS_READDIR_PLUS: u32 = 0x3127;
+// w30-n begin: no pool write during a suspend to RAM (docs/sleep-power.md)
+/// `() -> txg` (the kernel's sleep path only): commit the open transaction group, then
+/// write nothing to the pool until [`FS_SLEEP_RELEASE`]: requests are still served (in
+/// memory, in the intent log's RAM), a commit is not made (`FS_SYNC` with changes
+/// answers `EAGAIN`, which the kernel's client waits out; `FS_SYNC_IF_DIRTY` commits
+/// nothing). The server lets go by itself after [`SLEEP_HOLD_MAX_S`] of uptime.
+pub const FS_SLEEP_HOLD: u32 = 0x3128;
+/// `() -> txg`: the hold of [`FS_SLEEP_HOLD`] ends (after the wake, the disks' drivers
+/// resumed; also when the sleep was given up); what changed meanwhile is committed.
+pub const FS_SLEEP_RELEASE: u32 = 0x3129;
+/// See [`FS_SLEEP_HOLD`]: the longest hold, in seconds of uptime (the time asleep does not
+/// count).
+pub const SLEEP_HOLD_MAX_S: u64 = 180;
+// w30-n end
 /// [`FS_READDIR_PLUS`] flag: each entry's attributes.
 pub const PLUS_ATTRS: u64 = 1;
 /// [`FS_READDIR_PLUS`] flag: the target of each symbolic link kept in its dnode (no data

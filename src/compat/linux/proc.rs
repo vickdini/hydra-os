@@ -303,6 +303,10 @@ pub struct Process {
     pub dead_ticks: (u64, u64),
     /// CPU time of its children it waited for (and theirs, recursively), likewise.
     pub child_ticks: (u64, u64),
+    /// w30-n: page faults `[all, major]` of its exited threads.
+    pub dead_faults: [u64; 2],
+    /// w30-n: those of its children it waited for (and theirs, recursively), likewise.
+    pub child_faults: [u64; 2],
     /// Namespaces the process is in.
     pub ns: super::ns::Ns,
     /// `/proc/<pid>/oom_score_adj` (-1000..=1000). Hydra has no OOM killer: it is kept
@@ -400,6 +404,8 @@ pub fn register_process(pid: u64, ppid: u64, tid: u64, inherit_from: Option<u64>
             exit_cred: (0, 0),
             dead_ticks: (0, 0),
             child_ticks: (0, 0),
+            dead_faults: [0; 2],
+            child_faults: [0; 2],
             ns,
             oom_score_adj,
             abac,
@@ -465,6 +471,30 @@ pub fn cpu_times(pid: u64) -> (u64, u64, u64, u64) {
     let (dead, child) = PROCS.lock().get(&pid).map_or(((0, 0), (0, 0)), |p| (p.dead_ticks, p.child_ticks));
     let (run, sys) = (run + dead.0, sys + dead.1);
     (run - sys.min(run), sys, child.0 - child.1.min(child.0), child.1)
+}
+
+/// w30-n: the page faults of process `pid` (`/proc/<pid>/stat` fields 10-13, `getrusage`):
+/// `[minor, major, children's minor, children's major]`, its live threads' and its exited
+/// threads'; the children's are those it waited for.
+pub fn fault_counts(pid: u64) -> [u64; 4] {
+    // (review 1: the exited threads' counts read under the scheduler's lock too: a thread's
+    // exit moves its counts from live to dead under that lock, so none is counted twice or
+    // missed, and the value never goes down)
+    let sched = crate::task::SCHEDULER.lock();
+    let live = sched.process_faults(pid);
+    let (dead, child) = PROCS.lock().get(&pid).map_or(([0; 2], [0; 2]), |p| (p.dead_faults, p.child_faults));
+    drop(sched);
+    let (all, maj) = (live[0] + dead[0], live[1] + dead[1]);
+    [all - maj.min(all), maj, child[0] - child[1].min(child[0]), child[1]]
+}
+
+/// w30-n: the page faults `[all, major]` of thread `tid` of process `pid`, which is
+/// exiting: they stay the process's (called by the scheduler before [`thread_exited`]).
+pub fn thread_faults_exited(pid: u64, faults: [u64; 2]) {
+    if let Some(p) = PROCS.lock().get_mut(&pid) {
+        p.dead_faults[0] += faults[0];
+        p.dead_faults[1] += faults[1];
+    }
 }
 
 /// Timer ticks in clock ticks (`USER_HZ`, 100 per second), the unit of `times` and `/proc`.
@@ -3557,6 +3587,10 @@ fn reap(sel: i64, options: u64) -> Result<Option<(u64, i32)>, i64> {
                         if let Some(p) = procs.get_mut(&me) {
                             p.child_ticks.0 += c.dead_ticks.0 + c.child_ticks.0;
                             p.child_ticks.1 += c.dead_ticks.1 + c.child_ticks.1;
+                            // w30-n: its page faults likewise
+                            for k in 0..2 {
+                                p.child_faults[k] += c.dead_faults[k] + c.child_faults[k];
+                            }
                         }
                         // (wave17 G17-A review: the last of a PID namespace frees its numbers)
                         crate::lx::procview_kernel::note_gone(&procs, c.ns.pid_inits.last().copied());

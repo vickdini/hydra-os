@@ -2036,3 +2036,59 @@ terminal reads, SIGTERM of threaded programs, host-t26 flake). Shared files touc
   can still hold back a window holder (only the window rule was the reusestorm hang);
   default-action SIGTSTP/SIGTTIN/SIGTTOU sent to an already orphaned group are not
   discarded (Linux drops them).
+## w30-n
+
+Wave 30 group 30-N: NUC follow-ups (docs/nuc-fixes-w30.md). Shared files touched (small,
+own functions, `w30-n` comments):
+- `src/ipc/protocol.rs`: `LxTaskInfo.faults: [u64; 4]` at the end (after `caps`),
+  `LX_INFO_TASK_FAULTS = 1 << 60` (next to NOMEM 63, NSFD 62, CAPS 61), `LX_TASK_INFO_V1`
+  = size - 24 - 32, `LX_TASK_INFO_V2` = size - 32 (a caller without bit 60 gets the old
+  bytes); `LX_SND_USB_RATES = 6` (LX_OBJ_SND sub-op).
+- `src/fs/zfs/fsproto.rs`: `FS_SLEEP_HOLD = 0x3128`, `FS_SLEEP_RELEASE = 0x3129`,
+  `SLEEP_HOLD_MAX_S = 180` (kernel only: zfs-server refuses them from vfs-server).
+- Kernel: `task/mod.rs` (`CURRENT_FAULTS`, note_faults/note_major_fault/pending_faults/
+  take_faults), `task/tcb.rs` (`faults: [u64; 2]`), `task/scheduler.rs` (drain at the
+  switch and in retire_task, `thread_faults`, `process_faults`), `arch/idt.rs` (#PF count),
+  `memory/vm.rs` (fault-ahead count, major = read-ahead of a page not cached),
+  `compat/linux/proc.rs` (dead_faults/child_faults, fault_counts, thread_faults_exited),
+  `compat/linux/process.rs` (getrusage ru_minflt/ru_majflt), `lx/info.rs` (out_task tail),
+  `compat/linux/usbdevfs.rs` (uac2_report, readings in audio_card, announce's card_was),
+  `ipc/sound.rs`, `fs/client.rs` (sync waits on EAGAIN, sleep_hold/sleep_release),
+  `fs/zfs/mod.rs`, `arch/sleep.rs` (commit_task holds, release_pool at finish),
+  `task/supervisor.rs` (e1000 `bar1=`, `lcdcfg=1` with boot word `e1000lcd=on`, BAR1 grant).
+- Services: zfs-server (`sleephold.rs`, server.rs sync, serve.rs, durable.rs), lx-proc
+  (asks bit 60, stat fields 10-13), sound-server (uac.rs readings, usbaudio.rs reports,
+  probe at start), e1000-driver (`pchnvm.rs`, wake-up register access, proxy, LCD config).
+- Deploy together: kernel + lx-proc + zfs-server + sound-server + e1000-driver (an old
+  lx-proc on a new kernel still works: V2; a new lx-proc on an old kernel asks again without bit 60: 0 faults).
+- Tests: `tests/linux/faultcount_test.c` (esp/bin/faultcount.elf, run_suite.py), host-w8-z
+  (sleep hold), host-w28-s (UAC2 readings), host-w29-n (NVM reads), host-w7-40 (layout),
+  test_hydra_trial.py (old-format records); VM `tests/sleep/vm-sleep.sh w30pool`.
+- Review 2: while held, writes also wait before the intent log's generation would be full
+  (`sleephold::HELD_LOG_MARGIN` 256 KiB, `durable::room`, `zil::Log::room`), so a kill during
+  a hold loses nothing; `FS_SLEEP_RELEASE` no longer counts as a self-committing request (no
+  commit without a hold). Kernel `ZfsServer::write`'s wait ends for a task with SIGKILL
+  pending (EINTR or the part written). Found (pre-existing): a kernel write keeps the
+  caller's user buffer as a raw slice across file-server calls; a kernel-mode fault on it
+  (another thread unmapped it) is not EFAULT: `idt.rs` kills the task in the middle of the
+  kernel (`kill_or_signal` -> `terminate_current` + `schedule`, no unwinding), which would
+  leave the server's window guard and any lock it holds taken. Fixed only for the window the
+  hold's waits open: after a wait the chunks are copied with `lx::copy::read_user` (EFAULT)
+  and given to the page cache one by one. The narrow window without a wait remains as before
+  (all multi-chunk kernel writes, and FUSE writes).
+
+### w30-n review 3
+
+- `ZfsServer::write` uses `vm::is_user_range` for the buffer (the old `< 0x8000_0000_0000`
+  test called the late path's identity-mapped kernel heap "user": write_back from mm.rs
+  lost mmap'd data to EFAULT); the fatal-signal check is read once per refusal.
+- fd.rs IO_ERRORS has -14 "Bad address"; writev breaks on a short write; FS_SETXATTR is
+  gated like FS_WRITE while held; the release log says "write request(s) refused".
+- Known, not fixed (pre-existing, widened by the 20 ms waits): the OpenFile/FdTable locks
+  are held across the waits, so every fd operation of that process blocks during a hold;
+  the O_APPEND race between opens of one file is wider; a zfs-server restart during a hold
+  loses the hold (the new instance starts unheld) and its recover() commits.
+- VM test `tests/sleep/vm-sleep.sh w30late` (`--high late`): a shared mapping's last unmap 8 s
+  into a hold with 1064 write requests refused waits 8 s for the release; after a power-off
+  and a new boot all 1024 pages hold the final value (`tests/sleep/w30n-mmap.c`). The old
+  check was not run for comparison.
