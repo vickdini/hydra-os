@@ -527,12 +527,29 @@ fn aio_mapping_failures() {
 
 // ----------------------------------------------------------------- recent
 
+/// The NUL-terminated string at user address `p`, read up to its NUL (w30-k: the model read
+/// 4096 bytes from each path, past the end of its small allocation: a rare access violation
+/// when that ran off the heap's committed pages, or Rust's copy check aborting when the
+/// over-read range overlapped the new buffer; `cargo test` then saw the binary end with rc
+/// 101 and no failed test).
+fn c_string(p: u64) -> String {
+    let mut v = Vec::new();
+    for i in 0..4096 {
+        let c = read(p + i, 1)[0];
+        if c == 0 {
+            break;
+        }
+        v.push(c);
+    }
+    String::from_utf8(v).unwrap()
+}
+
 /// A model of newfstatat/readlinkat/openat over a small tree of paths (from "/"),
 /// relative paths are taken from the root too (dirfd ignored except 7 = "/d").
 fn tree_model(links: &'static [(&'static str, &'static str)], files: &'static [&'static str], dev_of: fn(&str) -> u64) {
     set_nested(move |nr, a| {
         let path = |p: u64| {
-            let s = String::from_utf8(read(p, 4096).into_iter().take_while(|&c| c != 0).collect()).unwrap();
+            let s = c_string(p);
             if s.starts_with('/') || s.starts_with("/proc") {
                 s
             } else if a[0] == 7 {
@@ -577,7 +594,7 @@ fn tree_model(links: &'static [(&'static str, &'static str)], files: &'static [&
                 }
             }
             257 => {
-                let p = String::from_utf8(read(a[1], 4096).into_iter().take_while(|&c| c != 0).collect()).unwrap();
+                let p = c_string(a[1]);
                 RESOLVED.with_borrow_mut(|r| r.push((a[0], p)));
                 5
             }
