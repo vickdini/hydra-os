@@ -372,9 +372,29 @@ The NUC's DSDT goes in `tables/nuc` at the next NUC session.
    - `power button: fixed feature ...` or `... on GPE ...`. A line "the firmware is in
      legacy mode (SCI_EN clear ...)" means the button is not watched: note it (the
      firmware did not switch to ACPI mode).
-3. Press the power button in the KDE session: Plasma's logout dialog. Press it to wake
+3. Press the power button in the KDE session: `[aml] power button pressed: KEY_POWER sent`,
+   and KEY_POWER (type 1, code 116, press and release) on the keyboard's `/dev/input/event0`
+   (checked in QEMU). Plasma's logout dialog needs powerdevil, which is not in the pool
+   (`tools/services/install-services.sh powerdevil`); without it nothing acts on the key.
+   With powerdevil installed: the logout dialog. Press it to wake
    from S3: no dialog after the wake.
 4. Boot with `aml.ini`: the `_REG`/`_INI` counts, no failures, and the same `_S5`/`_S3`.
 5. Boot with `aml.pts` and sleep (S3) twice: `\_PTS(3): ok (n region accesses)` and
    `\_WAK(3): ok`, the picture back, USB, network and Wi-Fi as before. If good, `aml.pts`
    can become the default.
+
+## 9. VM results (QEMU/KVM, 2026-12-31)
+
+- Boot with the default words, q35: `loaded 1 tables: 259 objects, 75 methods, 0 load
+  errors, 0 region accesses (0 refused)`; `\_S5` 0/0 and `\_S3` 1/1, both "the byte search
+  agrees"; `power button: fixed feature (PM1 status 0x600)`. The std suite's boots (pc):
+  346 objects, 105 methods, the same agreement.
+- QMP `system_powerdown` in a logged-in KDE session: `power button pressed: KEY_POWER sent
+  to the Linux session`; KEY_POWER press and release on `/dev/input/event0`. No logout
+  dialog: powerdevil is not in the pool. (QEMU latches PWRBTN_STS only with PWRBTN_EN set:
+  found here, hence the enable in section 5.)
+- `tests/sleep/vm-sleep.sh shell`: 5/5 cycles with the default words, and 5/5 with
+  `aml.pts` (an ISO with `\hydra\options.txt`): `_TTS`, `_PTS`, `_SST`, `_WAK` called at each
+  cycle (QEMU has none of them: "none"), `_REG`/`_INI` run with no failure. With `aml.ini`
+  one read is refused: QEMU's HPET `_STA` reads the HPET's registers (`refused: read mem
+  0xfed00000/4 (the HPET)`), so that `_STA` fails and the HPET device counts as absent.
