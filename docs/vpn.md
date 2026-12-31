@@ -419,8 +419,15 @@ Decisions:
   profiles. Those go by the connection's **store name** `NAME.ID` (ID: 16 random hex digits,
   `$RUN/new/NAME/id`): names like `tor-any-1` come again after a remove or a reboot, and the
   next connection of the name must not find the earlier one's cookies or logins (another
-  identity). A kept connection keeps its id (`/var/lib/hydra-vpn/store/NAME`), and a reaper
-  never removes a kept tunnel's files; `tunnel remove` does. `tunnel add` with the name of a
+  identity). A kept connection keeps its id (`/var/lib/hydra-vpn-store/NAME`), and a reaper
+  never removes a kept tunnel's files; `tunnel remove` does. Review 2: every newly defined
+  name gets an id too (`tunnel add`, `tunnel new --keep`; redefining a name keeps its id),
+  so a removed and re-made `tor-de` starts with new profiles and Tor data; tunnels defined
+  before wave 30 have none and keep their `NAME` profiles. The store is root's and readable
+  by everyone (755, ids 644): `run` reads it as the user; an id only chooses a folder in the
+  user's own home and a Tor data folder, it is no secret. hydra-vpn sets `umask 022` itself
+  (also hydra-vpn-appup, resolvconf, install-vpn.sh), so pkexec's or sudo's umask changes no
+  mode, and `/run/hydra-vpn.lock` and the reapers' locks are root's only (600). `tunnel add` with the name of a
   live new connection is refused (`tunnel keep` keeps it). `hydra-vpn tunnel keep NAME` (or "Keep it as a tunnel" / `--keep NAME`)
   makes it an ordinary tunnel in `vpn-tunnels.conf`. `tunnel list` marks the new ones
   ("new connection: removed when its last program ends").
@@ -701,7 +708,9 @@ its network back).
   `tests/host-w9-n` 21/21. Review 1 (same day): `w30` 60/60 (+ a connection's programs
   counted after `tunnel down` and after a failed revive, its profile kept until they end, a
   new id for the same name, a kept one's id and profile kept, `tunnel add` of a live new
-  name refused), `w30rep` 12/12, apps 113/113, wgns 18/18; host-w30-p 7/7 (SipHash
+  name refused), `w30rep` 12/12, apps 113/113, wgns 18/18; review 2: `w30` 67/67 (a kept
+  connection's profile found by `run` as uid 1000, the id store's modes, ids for `tunnel add`,
+  another id after remove + add, modes under umask 077 and 000, the lock 600), `w30rep` 12/12; host-w30-p 7/7 (SipHash
   vectors, RFC 5961 resets), host-w9-n 22/22; hydra-nm `run.sh` vpn 130/130 (integration 50, security 125, wpa3 67, restart 15, wired
   10); regression with the fixes: tun 1/1, sec 25/25, wg 30/30, ovpn 11/11, tor 21/21, switch
   31/31, nsrestart 2/2 + 7/7, apps 113/113, wgns 18/18. Before the fixes (same loop):

@@ -65,6 +65,10 @@
 # of a running mode: /run/hydra-vpn (made new at boot). Log lines start with "hydra-vpn:".
 set -u
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# (w30-p review 2: the files under /run/hydra-vpn, /etc/hydra and /var/lib keep their modes
+# whatever umask pkexec or sudo passed on: 077 hid ids users read, 000 made root's torrc and
+# state files writable for anyone)
+umask 022
 RUN=/run/hydra-vpn
 SETTINGS=/etc/hydra/vpn.conf
 TORDIR=/etc/hydra/tor
@@ -117,6 +121,9 @@ gen() { cat "$GENF" 2>/dev/null || echo 0; }
 # (daemons started under the lock are started with fd 9 closed: wireguard-go, openvpn and
 # tor would hold the lock for their whole life)
 take_lock() {
+    # (w30-p review 2: root's only: a user who could open it, even read-only, could flock
+    # it and stall every command)
+    ( umask 077; : >> "$LOCK" ); chmod 600 "$LOCK" 2>/dev/null
     exec 9>"$LOCK"
     flock -w 900 9 || die "another hydra-vpn command is still running"
     load_settings

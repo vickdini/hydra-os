@@ -1907,3 +1907,14 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   the reaper counts programs in every namespace the connection had (`new_procs`, nslist),
   revive without `ready`, `tunnel add` refuses a live new connection's name, Tor caches
   copied as debian-tor without following links; `python3 -I` in tools/vpn.
+- Review 2: the id store moved to `/var/lib/hydra-vpn-store` (755/644, install-vpn.sh moves
+  round 1's `/var/lib/hydra-vpn/store`); ids for every new name (`store_id_make`: `tunnel
+  add`, `new --keep`, `keep`; removed with `tunnel remove`); `umask 022` in hydra-vpn,
+  hydra-vpn-appup, resolvconf, install-vpn.sh; `/run/hydra-vpn.lock` and `reap.lock` 600
+  (a user could flock them through a read-only descriptor and stall commands or keep a
+  reaper from starting: cheap fix, done); new_procs checks holders with pid_is only.
+  Pre-existing, not changed (net-server): an RST in TIME-WAIT ends it (ECONNRESET-style;
+  RFC 1337 would ignore it: cheap, a state check in `input`), no challenge ACK for an
+  in-window SYN on a synchronized connection (RFC 5961 4.2: cheap, one more branch in
+  `input` beside rst_action), challenge ACKs not rate-limited (RFC 5961 7: needs a
+  per-stack counter).

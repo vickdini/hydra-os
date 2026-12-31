@@ -12,6 +12,7 @@
 # kept in /var/lib/hydra-vpn (review 1: kept across a restart, so the boot of hydra-vpn
 # puts it back if the machine went down with a VPN's DNS in /etc/resolv.conf).
 set -u
+umask 022 # (w30-p review 2)
 DIR=/run/hydra-vpn/resolv
 SAVE=/var/lib/hydra-vpn/resolv.conf.orig
 RESOLV=/etc/resolv.conf

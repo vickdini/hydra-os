@@ -8,6 +8,7 @@
 # openvpn tor tor-geoipdb (+ curl, iproute2, kdialog for the switch). NO_APT=1 skips apt.
 # Prints "install-vpn: OK" at the end.
 set -e
+umask 022 # (w30-p review 2: the modes below whatever umask sudo passed on)
 SRC=${1:-$(cd "$(dirname "$0")" && pwd)}
 [ "$(id -u)" = 0 ] || { echo "install-vpn: run as root" >&2; exit 1; }
 if [ "${NO_APT:-0}" != 1 ]; then
@@ -74,6 +75,17 @@ install -d /usr/local/share/applications /var/lib/hydra-vpn
 [ -e /etc/hydra/vpn-tunnels.conf ] || printf '# hydra-vpn per-app tunnels: NAME wg|openvpn CONFIG, or NAME tor [CC|any]\n' > /etc/hydra/vpn-tunnels.conf
 [ -e /etc/hydra/vpn-apps.conf ] || printf '# hydra-vpn: APP.desktop TUNNEL (the menu entry starts APP through TUNNEL, for every user)\n' > /etc/hydra/vpn-apps.conf
 install -d -m 700 /var/lib/hydra-vpn
+# w30-p review 2: the tunnels' profile ids, readable by every user ("run" reads them as the
+# user); moved from round 1's /var/lib/hydra-vpn/store (root's only)
+install -d -m 755 /var/lib/hydra-vpn-store
+if [ -d /var/lib/hydra-vpn/store ]; then
+    for f in /var/lib/hydra-vpn/store/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "/var/lib/hydra-vpn-store/${f##*/}" ] && install -m 644 "$f" "/var/lib/hydra-vpn-store/${f##*/}"
+    done
+    rm -rf /var/lib/hydra-vpn/store
+fi
+chmod 644 /var/lib/hydra-vpn-store/* 2>/dev/null || true
+[ -e /run/hydra-vpn.lock ] && chmod 600 /run/hydra-vpn.lock
 # The switch asks for root through polkit (pkexec). Review 1, tools 1: without a password
 # only for what cannot run a program or read a file: kept configurations by name, Tor, the
 # kill switch, off, status; an import (a file's path) asks for an administrator's password

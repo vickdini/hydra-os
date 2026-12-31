@@ -57,12 +57,25 @@ tunnel_is_new() { [ -s "$NEWDIR/$1/def" ] && [ -z "$(awk -v n="$1" '$1==n{print;
 # w30-p review 1: the name a tunnel's own files go by (its browser profiles, its Tor's data):
 # a new connection's name with its random id (names like tor-any-1 come again after a
 # reboot or a remove: another identity must not find the cookies of an earlier one); a kept
-# one's id stays with it (/var/lib/hydra-vpn/store/NAME); else the name
-STOREDIR=/var/lib/hydra-vpn/store
+# one's id stays with it (/var/lib/hydra-vpn-store/NAME); a tunnel of w29 without one: the
+# name. Review 2: the store is root's but readable by everyone (755, files 644): "run" reads
+# it as the user (the chooser); the ids only choose a profile folder in the user's own home
+# and a Tor data folder, they are no secret
+STOREDIR=/var/lib/hydra-vpn-store
+# (review 2: a newly defined tunnel name gets an id of its own unless it has one: a removed
+# and re-made "tor-de" must not find the old one's cookies; $2: the id to take)
+store_id_make() {
+    local t=$1 i=${2:-}
+    [ -z "$i" ] && [ -s "$STOREDIR/$t" ] && return 0
+    [ -n "$i" ] || i=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+    [[ $i =~ ^[0-9a-f]{16}$ ]] || { say "tunnel $t: no id for its profiles"; return 1; }
+    install -d -m 755 "$STOREDIR" && printf '%s\n' "$i" > "$STOREDIR/$t.new" && chmod 644 "$STOREDIR/$t.new" &&
+        mv -f "$STOREDIR/$t.new" "$STOREDIR/$t" || { say "tunnel $t: its id could not be kept in $STOREDIR"; return 1; }
+}
 tunnel_store() {
     local i
-    i=$(cat "$NEWDIR/$1/id" 2>/dev/null) || i=
-    [ -n "$i" ] || i=$(cat "$STOREDIR/$1" 2>/dev/null) || i=
+    i=$(head -c 16 "$NEWDIR/$1/id" 2>/dev/null) || i=
+    [ -n "$i" ] || i=$(head -c 16 "$STOREDIR/$1" 2>/dev/null) || i=
     if [[ $i =~ ^[0-9a-f]{16}$ ]]; then echo "$1.$i"; else echo "$1"; fi
 }
 tunnel_names() { { awk 'NF>=2 && $1 !~ /^#/{print $1}' "$TUNNELS" 2>/dev/null; ls "$APPDIR" "$NEWDIR" 2>/dev/null | grep -v ':$'; } | grep -E '^[a-z0-9][a-z0-9_-]{0,10}$' | sort -u; }
@@ -483,6 +496,7 @@ tunnel_new() {
         [ -z "$(tunnel_def "$keep")" ] && [ ! -d "$APPDIR/$keep" ] || die "a tunnel \"$keep\" exists already"
         mkdir -p "${TUNNELS%/*}"
         { cat "$TUNNELS" 2>/dev/null; echo "$keep $kind $arg"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
+        rm -f "$STOREDIR/$keep"; store_id_make "$keep" || die "the new tunnel was not made"
         x=$keep
     else
         case $kind in tor) base=tor-$arg ;; wg) base=wg ;; *) base=ovpn ;; esac
@@ -517,7 +531,7 @@ tunnel_new() {
     apps_log "new connection $x: $kind $arg for uid $(invoker)${keep:+ (kept)}"
     if ! ( tunnel_up "$x" ); then
         [ -z "$keep" ] && rm -rf "/var/lib/hydra-vpn-tor/$(tunnel_store "$x")" "${NEWDIR:?}/$x"
-        [ -n "$keep" ] && { grep -v "^$x " "$TUNNELS" > "$TUNNELS.new"; mv -f "$TUNNELS.new" "$TUNNELS"; }
+        [ -n "$keep" ] && { grep -v "^$x " "$TUNNELS" > "$TUNNELS.new"; mv -f "$TUNNELS.new" "$TUNNELS"; rm -rf "/var/lib/hydra-vpn-tor/$(tunnel_store "$x")" "${STOREDIR:?}/$x"; }
         apps_log "new connection $x did not come up"
         die "the new connection did not come up"
     fi
@@ -537,6 +551,7 @@ tunnel_new() {
 cmd_reap() {
     local t=${1:-} idle=0 seen=0 start every=${HYDRA_VPN_REAP_EVERY:-3}
     valid_tunnel "$t" && tunnel_is_new "$t" || exit 0
+    ( umask 077; : >> "$NEWDIR/$t/reap.lock" ); chmod 600 "$NEWDIR/$t/reap.lock" 2>/dev/null
     exec 8>"$NEWDIR/$t/reap.lock"; flock -n 8 || exit 0
     start=$(date +%s)
     starting() { [ -n "$(find "$NEWDIR/$t/starting" -newermt '-20 seconds' 2>/dev/null)" ]; }
@@ -581,6 +596,9 @@ cmd_tunnel() {
             # (review 1: a new connection of that name: "hydra-vpn tunnel keep" keeps it)
             tunnel_is_new "$t" && die "tunnel $t is a new connection: keep it with hydra-vpn tunnel keep $t, or choose another name"
             mkdir -p "${TUNNELS%/*}"
+            # (review 2: a new name gets an id; a redefined one keeps its own)
+            [ -n "$(tunnel_def "$t")" ] || rm -f "$STOREDIR/$t"
+            store_id_make "$t" || die "tunnel $t was not added"
             { grep -v "^$t " "$TUNNELS" 2>/dev/null; echo "$t $kind $arg"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
             say "tunnel $t: $kind $arg (it comes up with its first program, or: hydra-vpn tunnel up $t)" ;;
         remove)
@@ -603,7 +621,7 @@ cmd_tunnel() {
             tunnel_is_new "$t" || die "tunnel $t is no new connection (kept already, or none)"
             def=$(head -1 "$NEWDIR/$t/def")
             # (review 1: its id goes with it: its profiles and Tor data keep their names)
-            install -d -m 755 "$STOREDIR"; cp "$NEWDIR/$t/id" "$STOREDIR/$t" 2>/dev/null
+            store_id_make "$t" "$(head -c 16 "$NEWDIR/$t/id" 2>/dev/null)" || die "tunnel $t is not kept: its profiles' id could not be kept"
             mkdir -p "${TUNNELS%/*}"
             { grep -v "^$t " "$TUNNELS" 2>/dev/null; echo "$t $def"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
             rm -rf "${NEWDIR:?}/$t"
@@ -644,12 +662,11 @@ tunnel_procs() {
 # w30-p review 1: the programs of new connection $1 in any namespace it had (a "tunnel down"
 # or a failed revive leaves programs in an older one; holders do not count)
 new_procs() {
-    local p ns l h=" $(tstate "$1" pid) "
+    local p ns l
     l=$( { cat "$NEWDIR/$1/nslist" 2>/dev/null; tstate "$1" ns; } | grep -E '^net:\[[0-9]+\]$' | sort -u)
     [ -n "$l" ] || return 0
     for p in /proc/[0-9]*; do
         p=${p#/proc/}
-        [[ $h == *" $p "* ]] && continue
         ns=$(readlink "/proc/$p/ns/net" 2>/dev/null) || continue
         grep -qxF -- "$ns" <<<"$l" || continue
         pid_is "$p" "hydra-vpn-hold-$1" && continue

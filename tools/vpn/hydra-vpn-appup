@@ -5,6 +5,7 @@
 # gives it there the address, MTU and a default route; the pushed DNS servers become the
 # tunnel's /etc/resolv.conf (its programs only). Runs again after a reconnect (--up-restart).
 set -u
+umask 022 # (w30-p review 2)
 t=${HYDRA_APP_TUNNEL:?} p=${HYDRA_APP_PID:?} dev=${dev:?}
 D=/run/hydra-vpn/apps/$t
 NS="nsenter --net=/proc/$p/ns/net --"

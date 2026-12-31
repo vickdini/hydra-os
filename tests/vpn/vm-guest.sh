@@ -1054,7 +1054,23 @@ DE
     t "tunnel keep NAME: a new connection stays after its program" bash -c "hydra-vpn tunnel keep $nt && grep -qx '$nt wg w29pb' /etc/hydra/vpn-tunnels.conf"
     wait $sp; sleep 10
     t "  still up 10 s after its program ended" bash -c "[ -e /run/hydra-vpn/apps/$nt/ready ] && hydra-vpn tunnel list | grep -q '^tunnel $nt: wg w29pb - up'"
-    t "  its id and profile stay with it (review 1: never removed by a reaper)" bash -c "[ \"\$(cat /var/lib/hydra-vpn/store/$nt)\" = '${st#*.}' ] && [ -d '$hh/.mozilla/hydra-vpn/$st' ]"
+    t "  its id and profile stay with it (review 1: never removed by a reaper)" bash -c "[ \"\$(cat /var/lib/hydra-vpn-store/$nt)\" = '${st#*.}' ] && [ -d '$hh/.mozilla/hydra-vpn/$st' ]"
+    # review 2: "run" as the user (the chooser's way) finds the kept id: the same profile
+    local un; un=$(getent passwd 1000 | cut -d: -f1)
+    t "  run as uid 1000 (not root) picks the kept profile NAME.ID" bash -c "cd /tmp; timeout -k 5 30 setsid -w runuser -u $un -- env -u DISPLAY -u WAYLAND_DISPLAY SUDO_ASKPASS=/bin/false hydra-vpn run --via $nt -- firefox < /dev/null > $W/ff.out 2>&1; grep -qF 'uses a profile of its own ($hh/.mozilla/hydra-vpn/$st)' $W/ff.out"
+    show cat $W/ff.out
+    t "  the id store: root's, readable by all (755, ids 644)" bash -c "[ \"\$(stat -c '%U %a' /var/lib/hydra-vpn-store)\" = 'root 755' ] && [ \"\$(stat -c '%U %a' /var/lib/hydra-vpn-store/$nt)\" = 'root 644' ]"
+    # review 2: tunnel add gives a new name an id; remove + add again: another profile
+    ( umask 077; hydra-vpn tunnel add tz tor de >/dev/null )
+    local z1; z1=$(cat /var/lib/hydra-vpn-store/tz 2>/dev/null)
+    t "tunnel add (umask 077): the name gets an id, readable (644; hydra-vpn sets umask 022)" bash -c "[[ '$z1' =~ ^[0-9a-f]{16}\$ ]] && [ \"\$(stat -c %a /var/lib/hydra-vpn-store/tz)\" = 644 ] && [ \"\$(stat -c %a /etc/hydra/vpn-tunnels.conf)\" = 644 ]"
+    t "  redefining it keeps its id" bash -c "hydra-vpn tunnel add tz tor any >/dev/null && [ \"\$(cat /var/lib/hydra-vpn-store/tz)\" = '$z1' ]"
+    hydra-vpn tunnel remove tz >/dev/null
+    t "  removed: its id goes" bash -c "[ ! -e /var/lib/hydra-vpn-store/tz ]"
+    ( umask 000; hydra-vpn tunnel add tz tor de >/dev/null )
+    t "  added again (umask 000): another id, so another profile; nothing world-writable" bash -c "z2=\$(cat /var/lib/hydra-vpn-store/tz); [ -n \"\$z2\" ] && [ \"\$z2\" != '$z1' ] && [ \"\$(stat -c %a /var/lib/hydra-vpn-store/tz)\" = 644 ] && [ \"\$(stat -c %a /etc/hydra/vpn-tunnels.conf)\" = 644 ] && cd /tmp && timeout -k 5 30 setsid -w runuser -u $un -- env -u DISPLAY -u WAYLAND_DISPLAY SUDO_ASKPASS=/bin/false hydra-vpn run --via tz -- firefox < /dev/null 2>&1 | grep -qF \"hydra-vpn/tz.\$z2)\""
+    hydra-vpn tunnel remove tz >/dev/null
+    t "the command lock is root's only (600: no user can flock it)" bash -c "[ \"\$(stat -c '%U %a' /run/hydra-vpn.lock)\" = 'root 600' ]"
     hydra-vpn tunnel remove $nt >/dev/null 2>&1
     t "a new connection's spec checked (bad country, unknown configuration)" bash -c "! hydra-vpn tunnel new tor:xyz 2>/dev/null && ! hydra-vpn tunnel new wg:nosuch 2>/dev/null && ! hydra-vpn tunnel new bogus 2>/dev/null"
     t "enter never takes --new (the polkit rule lets 'enter --via NAME' pass)" bash -c "! hydra-vpn enter --via tb --new tor -- true 2>/dev/null"
