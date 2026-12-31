@@ -199,8 +199,9 @@ minflt +480 and majflt +32 (the read-ins). `FAULTCOUNT PASS: 0 failure(s)`.
 ## Review round 2
 
 - **The intent log while held:** a write also waits (EAGAIN) when the log's generation
-  has less room than the write plus 256 KiB (`HELD_LOG_MARGIN`): the log is never filled
-  while held, so it never switches off and a zfs-server kill during a hold loses no
+  has less room than the write plus 256 KiB (`HELD_LOG_MARGIN`): writes never fill the
+  log while held (review 3: setxattr values wait the same way; other small records share
+  the margin), so it never switches off and a zfs-server kill during a hold loses no
   acknowledged write (host test `a_held_write_waits_before_the_log_would_switch_off`,
   through the FS_WRITE path: more than 16 MiB taken, then EAGAIN, the log on, a kill and
   replay give every acknowledged byte back). A release without a hold commits nothing.
@@ -209,3 +210,15 @@ minflt +480 and majflt +32 (the read-ins). `FAULTCOUNT PASS: 0 failure(s)`.
 - **The caller's buffer after a wait:** copied chunk by chunk with the user-copy routine
   (an unmapped buffer is EFAULT, not a kernel-mode fault; NOTES.md "w30-n" review 2).
 - **e1000 `wuc_phy`:** register 17 is restored only when page 769 was selected again.
+
+## Review round 3
+
+- **Kernel buffers on the late higher-half path:** the write retry tells a caller's buffer
+  from a kernel one with `vm::is_user_range` (the heap sits at its identity address there,
+  below the old `0x8000_0000_0000` line), so an mmap write-back is not lost to EFAULT.
+- **EFAULT** now reads "Bad address" in the I/O error table; **writev** stops after a short
+  write; **setxattr** values wait while held like writes do.
+- **The release line** counts refused write requests (each retry, for the dirty-data cap
+  or the log margin).
+- Host tests: the kernel retry loop (three EAGAINs, then the write; a fatal signal ends it
+  with EINTR); the restarted-server test resets the hold first.

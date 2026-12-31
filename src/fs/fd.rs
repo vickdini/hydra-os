@@ -383,7 +383,8 @@ pub const EFBIG_MSG: &str = "File too large";
 
 /// Errors of file I/O that keep their errno through the string-typed descriptor calls (a
 /// FUSE daemon's answers): `(errno, message)`.
-const IO_ERRORS: [(i64, &str); 14] = [
+const IO_ERRORS: [(i64, &str); 15] = [
+    (-14, "Bad address"), // w30-n review 3 (a write's buffer unmapped while it waited)
     (-3, "No such process"), // wave13 GSA (cgroup.procs)
     (-1, "Operation not permitted"),
     (-9, EBADF_MSG),

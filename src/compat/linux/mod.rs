@@ -1121,6 +1121,11 @@ pub(crate) fn dispatch_checked(frame: &mut SyscallFrame) -> i64 {
                         return if total_written > 0 { total_written } else { res };
                     }
                     total_written += res;
+                    // w30-n review 3: a short write ends it (as Linux: the next buffer must
+                    // not land after a gap)
+                    if (res as u64) < iov.iov_len {
+                        break;
+                    }
                 }
             }
             total_written

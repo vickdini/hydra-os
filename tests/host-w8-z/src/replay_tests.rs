@@ -1278,13 +1278,15 @@ fn a_held_write_waits_before_the_log_would_switch_off() {
     assert_eq!(txg(), held);
     let before = read_all(f);
     assert_eq!(before.len(), acked);
-    // A kill during the hold: every acknowledged write comes back from the log
+    // A kill during the hold: every acknowledged write comes back from the log (review 3:
+    // the new process starts unheld, as a restarted zfs-server does)
     m.kill();
+    crate::sleephold::host_new_instance();
     let r = m.start();
     assert!(r.matched && !r.given_up && !r.torn, "{:?}", r);
     assert_eq!(read_all(f), before);
-    // (the new instance's hold is the module's; let it go) Then writes go through again
-    let _ = req(FS_SLEEP_RELEASE, |_| {});
+    assert!(!crate::sleephold::held());
+    // Writes go through again
     let r = req(FS_WRITE, |w| {
         w.u64(f);
         w.u64(acked as u64);

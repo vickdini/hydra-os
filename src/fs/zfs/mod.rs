@@ -984,9 +984,12 @@ impl ZfsServer {
         // chunk with the user-copy routine (a buffer another thread unmapped meanwhile is
         // EFAULT, not a kernel-mode fault that kills the task holding the server's window),
         // and each chunk goes to the page cache at once; `cached`: the bytes already there
-        let user_buf = (data.as_ptr() as u64) < 0x0000_8000_0000_0000 && !data.is_empty();
+        // (review 3: the user range as the memory layout says: on the late higher-half path
+        // the kernel's heap sits at its low identity address, in a GiB slot the kernel keeps)
+        let user_buf = !data.is_empty() && crate::memory::vm::is_user_range(data.as_ptr() as u64, data.len() as u64);
         let mut cached = 0usize;
         let mut copy: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let killed = || crate::compat::linux::proc::fatal_signal_pending();
         while done < data.len() || data.is_empty() {
             let mut chunk = &data[done..(done + MAX_IO).min(data.len())];
             if held_ms > 0 && user_buf {
@@ -1018,7 +1021,7 @@ impl ZfsServer {
                 // sleep path's release goes through it)
                 // (review 2: not for a killed task: EINTR, or the part written, as a write
                 // a signal ends)
-                Err(-11) if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 && !crate::compat::linux::proc::fatal_signal_pending() => {
+                Err(-11) if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 && !killed() => {
                     if held_ms == 0 && user_buf {
                         // (what was written so far, while the buffer is as it was)
                         crate::compat::linux::mm::cache_written(ino, offset, &data[..done]);
@@ -1030,7 +1033,8 @@ impl ZfsServer {
                     continue;
                 }
                 Err(-11) => {
-                    failed = Some(if crate::compat::linux::proc::fatal_signal_pending() { -4 } else { -11 });
+                    // (the guard above found it killed, or waited its limit)
+                    failed = Some(if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 { -4 } else { -11 });
                     break;
                 }
                 Err(e) => {

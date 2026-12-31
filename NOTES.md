@@ -1910,3 +1910,16 @@ own functions, `w30-n` comments):
   hold's waits open: after a wait the chunks are copied with `lx::copy::read_user` (EFAULT)
   and given to the page cache one by one. The narrow window without a wait remains as before
   (all multi-chunk kernel writes, and FUSE writes).
+
+### w30-n review 3
+
+- `ZfsServer::write` uses `vm::is_user_range` for the buffer (the old `< 0x8000_0000_0000`
+  test called the late path's identity-mapped kernel heap "user": write_back from mm.rs
+  lost mmap'd data to EFAULT); the fatal-signal check is read once per refusal.
+- fd.rs IO_ERRORS has -14 "Bad address"; writev breaks on a short write; FS_SETXATTR is
+  gated like FS_WRITE while held; the release log says "write request(s) refused".
+- Known, not fixed (pre-existing, widened by the 20 ms waits): the OpenFile/FdTable locks
+  are held across the waits, so every fd operation of that process blocks during a hold;
+  the O_APPEND race between opens of one file is wider; a zfs-server restart during a hold
+  loses the hold (the new instance starts unheld) and its recover() commits.
+- Not VM-tested on the late path (`high=late`); host test covers the retry loop.

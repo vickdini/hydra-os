@@ -141,7 +141,14 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             let name = r.bytes();
             let value = r.bytes();
             let flags = r.u64() as u32;
-            with_server(|s| s.setxattr(ino, name, value, flags)).map(|()| (0, 0))
+            with_server(|s| {
+                // w30-n review 3: a value is bulk data like a write's: held back the same way
+                if crate::sleephold::held() && crate::sleephold::write_waits(s.dmu.dirty_blocks(), crate::zfs::dmu::DIRTY_SYNC_THRESHOLD, crate::durable::room(), value.len()) {
+                    return Err(-11);
+                }
+                s.setxattr(ino, name, value, flags)
+            })
+            .map(|()| (0, 0))
         }
         FS_REMOVEXATTR => {
             let ino = r.u64();
@@ -290,7 +297,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
                 crate::println!(
                     "[zfs-server] sleep hold released: {} commit request(s) refused meanwhile{}{}",
                     refused,
-                    if writes > 0 { alloc::format!(", {} write(s) waited for the dirty-data cap", writes) } else { alloc::string::String::new() },
+                    if writes > 0 { alloc::format!(", {} write request(s) refused (the dirty-data cap or a nearly full intent log)", writes) } else { alloc::string::String::new() },
                     if pending { alloc::format!(", the changes meanwhile committed as TXG #{}", t) } else { alloc::string::String::new() }
                 );
                 Ok((t, 0))

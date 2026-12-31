@@ -8,8 +8,9 @@
 //! held in the suspended driver over the sleep (the NUC's boot log showed commits around S3).
 //! Requests are still served: their changes stay in memory and in the intent log (kept RAM,
 //! not the disk), so a kill meanwhile loses nothing a power loss would not: writes wait
-//! (EAGAIN) before the log's generation would be full (review 2) or the dirty data reaches
-//! its cap ([`write_waits`]).
+//! (EAGAIN) before they would fill the log's generation (review 2) or the dirty data reaches
+//! its cap ([`write_waits`]); other requests' small records share a 256 KiB margin.
+//! (A zfs-server restart during a hold ends the hold: the new instance's replay commits.)
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -20,7 +21,8 @@ static HELD: AtomicBool = AtomicBool::new(false);
 static SINCE: AtomicU64 = AtomicU64::new(0);
 /// Commits refused while held (reported at the release).
 static REFUSED: AtomicU64 = AtomicU64::new(0);
-/// w30-n review 1: writes refused while held because the dirty data reached its cap.
+/// w30-n review 1: write requests refused while held (review 3: each retry counts; the
+/// dirty-data cap or the intent log's margin).
 static WRITES_WAITED: AtomicU64 = AtomicU64::new(0);
 /// w30-n review 1: while held, the dirty data may grow to this many times the commit
 /// threshold (`dmu::DIRTY_SYNC_THRESHOLD`); further writes wait (EAGAIN, the kernel's client
@@ -53,6 +55,14 @@ fn now() -> u64 {
 }
 #[cfg(not(target_os = "none"))]
 pub static HOST_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// The host tests' stand-in for a new server process (review 3): its statics start unheld.
+#[cfg(not(target_os = "none"))]
+pub fn host_new_instance() {
+    HELD.store(false, Ordering::SeqCst);
+    REFUSED.store(0, Ordering::SeqCst);
+    WRITES_WAITED.store(0, Ordering::SeqCst);
+}
 
 /// Whether the pool is held now.
 pub fn held() -> bool {
@@ -89,8 +99,10 @@ pub const HELD_LOG_MARGIN: usize = 256 * 1024;
 /// w30-n review 1: whether a write of `len` bytes must wait now: held, and `dirty` blocks
 /// at [`HELD_DIRTY_FACTOR`] times the commit threshold `threshold` or more, or (review 2)
 /// the intent log's generation (`log_room`: its free bytes, `None` without a usable log)
-/// too full for it and [`HELD_LOG_MARGIN`]. The log is never filled while held: a change it
-/// cannot take would switch it off (its commit is refused), and a kill would lose it.
+/// too full for it and [`HELD_LOG_MARGIN`]. Writes never fill the log while held: a change
+/// it cannot take would switch it off (its commit is refused), and a kill would lose it.
+/// (review 3) Other requests are not held back: their records are small and share the
+/// margin; only very many of them (setxattr with large values) could still fill it.
 pub fn write_waits(dirty: usize, threshold: usize, log_room: Option<usize>, len: usize) -> bool {
     let log_full = log_room.is_some_and(|r| r < len.saturating_add(HELD_LOG_MARGIN));
     if (dirty < threshold.saturating_mul(HELD_DIRTY_FACTOR) && !log_full) || !held() {
