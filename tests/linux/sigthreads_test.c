@@ -241,6 +241,40 @@ static void run_case(const char *name, int m, int unb, int sig, int want_sig, in
     }
 }
 
+// wireguard-go's TUN reader: Go registers the non-blocking TUN fd with its netpoller
+// (epoll, EPOLLIN|EPOLLOUT|EPOLLRDHUP|EPOLLET). Refused, Go reads it blocking in a thread,
+// and device.Close then waits for ever for that read (the fd is closed only when it ends).
+static void tun_epoll_case(void) {
+    int fd = open("/dev/net/tun", O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        printf("skip tun-epoll: no /dev/net/tun (root needed)\n");
+        return;
+    }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+    snprintf(ifr.ifr_name, IFNAMSIZ, "sige%d", getpid() % 10000);
+    int ok = ioctl(fd, TUNSETIFF, &ifr) == 0;
+    ok = ok && fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0;
+    int e = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.fd = fd};
+    int add = epoll_ctl(e, EPOLL_CTL_ADD, fd, &ev);
+    int add_errno = errno;
+    struct epoll_event out;
+    int n = add == 0 ? epoll_wait(e, &out, 1, 100) : -1;
+    char b[64];
+    int r = read(fd, b, sizeof b);
+    int r_errno = errno;
+    int good = ok && add == 0 && n >= 0 && r < 0 && r_errno == EAGAIN;
+    if (!good) {
+        fails++;
+    }
+    printf("%s tun-epoll: TUNSETIFF+O_NONBLOCK %d, epoll_ctl ADD %d (errno %d), epoll_wait %d (events %#x), read %d (errno %d)\n",
+           good ? "ok  " : "FAIL", ok, add, add ? add_errno : 0, n, n == 1 ? out.events : 0, r, r < 0 ? r_errno : 0);
+    close(e);
+    close(fd);
+}
+
 int main(int argc, char **argv) {
     int rounds = argc > 1 ? atoi(argv[1]) : 3;
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -249,6 +283,7 @@ int main(int argc, char **argv) {
     if (t >= 0) {
         close(t);
     }
+    tun_epoll_case();
     for (int i = 0; i < rounds; i++) {
         run_case("term-dfl", 0, -1, SIGTERM, SIGTERM, 0);
         run_case("kill", 0, -1, SIGKILL, SIGKILL, 0);
