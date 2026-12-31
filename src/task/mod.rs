@@ -115,6 +115,13 @@ pub fn pending_faults() -> [u64; 2] {
     [CURRENT_FAULTS[0].load(core::sync::atomic::Ordering::Relaxed), CURRENT_FAULTS[1].load(core::sync::atomic::Ordering::Relaxed)]
 }
 
+/// w30-n review 1: `f` with this CPU's pending fault counts, interrupts off meanwhile: no
+/// task switch can move them into the task's own counts between the two reads (the sum
+/// never goes down).
+pub fn with_pending_faults<R>(f: impl FnOnce([u64; 2]) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| f(pending_faults()))
+}
+
 /// w30-n: takes this CPU's fault counts (for the task leaving it, or dying on it).
 pub fn take_faults() -> [u64; 2] {
     [CURRENT_FAULTS[0].swap(0, core::sync::atomic::Ordering::Relaxed), CURRENT_FAULTS[1].swap(0, core::sync::atomic::Ordering::Relaxed)]

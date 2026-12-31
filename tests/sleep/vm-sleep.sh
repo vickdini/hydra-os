@@ -32,6 +32,8 @@
 #   w30pool (w30-n) a Linux program writes+syncs a pool file through 2 cycles (the 2nd
 #           with the disk's suspend 4 s late: syncs while held); each cycle's pool hold
 #           and release logged, the release's TXG = the hold's + 1 (2nd: >= 1 sync waited)
+#   w30hold (w30-n review 1) a sleep given up while its pool commit is slow: no hold
+#           left; a stuck hold (keephold) ended and committed by a power-off
 #   w28net  (w28-f) the network across a sleep: (a) a sleep with Linux programs asking
 #           net-server all the time (ip link, /proc/net/dev for 25 s, through the sleep; ping)
 #           and the disk driver's suspend 4 s late (slowsuspend=ahci_driver:4000, so the
@@ -533,6 +535,43 @@ for mode in "$@"; do
         wait_log '^W30F:FAULTCOUNT' 150 $m
         since $m | grep -a '^W30F:' | sed 's/^W30F:/W26P   /' | tee -a $SUMMARY
         W "w30pool: $pass/2 cycles passed"
+        ;;
+    w30hold)
+        # (w30-n review 1) (a) a sleep given up while its pool commit is slow (slowcommit:
+        # the commit waits 35 s, the sleep gives up at 30 s): the late commit must not hold
+        # the pool (a plain commit), so the pool commits at once afterwards; (b) a stuck hold
+        # (keephold: the release after the sleep skipped), a pool change, then a power-off:
+        # the power-off ends the hold and commits the change before the power goes
+        shell_boot w30hold || continue
+        m=$(size)
+        step "suspend nos3 slowcommit=35000" >/dev/null
+        wait_log "$SHELL_DONE" 90 $m
+        wait_log 'given-up sleep.s pool' 30 $m
+        since $m | grep -a '\[sleep\]' | sed 's/.*\[sleep\]/[sleep]/' | head -8 | sed 's/^/W26P   /' | tee -a $SUMMARY
+        if since $m | grep -aq 'not sleeping' && since $m | grep -aq "given-up sleep's pool" && ! since $m | grep -aq 'and held: no pool write'; then
+            W "w30hold abandoned: given up, the late commit held nothing: PASS"
+        else
+            W "w30hold abandoned: FAIL"
+        fi
+        m=$(size); t0=$(now_ms)
+        step "write /w30h.txt held-check" "~1" "sync" "~1" "cat /w30h.txt" >/dev/null
+        if wait_log '^held-check' 20 $m; then W "  a pool write+sync after it: ok ($(( $(now_ms) - t0 )) ms)"; else W "w30hold: FAIL: the pool write+sync after it waited"; fi
+        m=$(size)
+        step "suspend nos3 keephold" >/dev/null
+        wait_log "$SHELL_DONE" 90 $m
+        since $m | grep -a 'keephold\|and held' | sed 's/.*\[sleep\]/[sleep]/' | sed 's/^/W26P   /' | tee -a $SUMMARY
+        sleep 2
+        m=$(size)
+        # (the Hydra shell's poweroff: sudo syncs its timestamp file, which waits for the hold)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo w30k >/var/tmp/w30k'" "~2" "poweroff" >/dev/null
+        wait_log 'Powering off' 90 $m
+        sleep 2
+        since $m | grep -a 'still held\|sleep hold released\|\[power\]' | head -6 | sed 's/^/W26P   /' | tee -a $SUMMARY
+        if since $m | grep -aq '\[power\] the pool was still held' && since $m | grep -aq 'sleep hold released: .*committed as TXG' && ! since $m | grep -aq 'pool commit failed'; then
+            W "w30hold stuck hold at power-off: released and committed: PASS"
+        else
+            W "w30hold stuck hold at power-off: FAIL"
+        fi
         ;;
     # w30-n end
     kde)

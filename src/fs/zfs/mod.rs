@@ -979,6 +979,7 @@ impl ZfsServer {
         let _changed = Changed(ino);
         let mut done = 0;
         let mut failed = None;
+        let mut held_ms = 0u64; // w30-n review 1
         while done < data.len() || data.is_empty() {
             let chunk = &data[done..(done + MAX_IO).min(data.len())];
             let kill = kill_suid();
@@ -997,6 +998,15 @@ impl ZfsServer {
             });
             let n = match sent {
                 Ok((n, _)) => n,
+                // w30-n review 1: the pool is held by a sleep and its dirty data at the cap:
+                // the write waits for the release, the window given back meanwhile (the
+                // sleep path's release goes through it)
+                Err(-11) if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 => {
+                    self.window = None;
+                    crate::task::sleep_ms(20);
+                    held_ms += 20;
+                    continue;
+                }
                 Err(e) => {
                     failed = Some(e);
                     break;

@@ -18,6 +18,12 @@ static HELD: AtomicBool = AtomicBool::new(false);
 static SINCE: AtomicU64 = AtomicU64::new(0);
 /// Commits refused while held (reported at the release).
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+/// w30-n review 1: writes refused while held because the dirty data reached its cap.
+static WRITES_WAITED: AtomicU64 = AtomicU64::new(0);
+/// w30-n review 1: while held, the dirty data may grow to this many times the commit
+/// threshold (`dmu::DIRTY_SYNC_THRESHOLD`); further writes wait (EAGAIN, the kernel's client
+/// and vfs-server ask again) instead of filling the server's memory.
+pub const HELD_DIRTY_FACTOR: usize = 4;
 
 /// Whether the pool is held now (`now`: uptime ticks); a hold past [`SLEEP_HOLD_MAX_S`]
 /// ends by itself (a sleep path that never released it must not stop commits for ever).
@@ -60,13 +66,27 @@ pub fn expired(since: u64, now: u64) -> bool {
 pub fn hold() {
     SINCE.store(now(), Ordering::Release);
     REFUSED.store(0, Ordering::Relaxed);
+    WRITES_WAITED.store(0, Ordering::Relaxed);
     HELD.store(true, Ordering::Release);
 }
 
-/// The hold ends; returns the commits refused during it.
-pub fn release() -> u64 {
-    HELD.store(false, Ordering::Release);
-    REFUSED.swap(0, Ordering::Relaxed)
+/// w30-n review 1: the hold ends if there is one: `Some((commits refused, writes refused))`
+/// when the pool was held, `None` when not (a release at power-off or restart, sent always).
+pub fn release_if_held() -> Option<(u64, u64)> {
+    if !HELD.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    Some((REFUSED.swap(0, Ordering::Relaxed), WRITES_WAITED.swap(0, Ordering::Relaxed)))
+}
+
+/// w30-n review 1: whether a write must wait now: held, and `dirty` blocks at
+/// [`HELD_DIRTY_FACTOR`] times the commit threshold `threshold` or more.
+pub fn write_waits(dirty: usize, threshold: usize) -> bool {
+    if dirty < threshold.saturating_mul(HELD_DIRTY_FACTOR) || !held() {
+        return false;
+    }
+    WRITES_WAITED.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 /// A commit was refused because of the hold.

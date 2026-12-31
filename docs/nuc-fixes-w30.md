@@ -162,3 +162,37 @@ thread's kept, `cminflt 0 -> 524` for the child's 512 pages, a 512-page file map
 minflt +480 and majflt +32 (the read-ins). `FAULTCOUNT PASS: 0 failure(s)`.
 
 **NUC.** Boot files: kernel + lx-proc (+ `faultcount.elf` in esp/bin).
+
+## Review round 1
+
+- **A hold outliving a given-up sleep (bug).** `commit_pool` gave up after 30 s while its
+  task could still be in the cache flush; that task then took a hold nobody released (no
+  commit for up to 180 s, and a power-off in that window waited only 30 s). Now each
+  sleep's commit has a number (`COMMIT_GEN`); a sleep that gives up marks it
+  (`ABANDONED_GEN`); the task checks before the hold (then only a plain commit: `[sleep]
+  the given-up sleep's pool commit: a plain commit, no hold`) and after it (it releases its
+  own hold: `... hold (TXG #N) released by its commit`); no new sleep starts while an
+  earlier commit task runs. Power-off and restart (`ZfsClient::sync_final`) always send
+  `FS_SLEEP_RELEASE` first (`[power] the pool was still held (a sleep's hold): released,
+  TXG #N`; without a hold zfs-server answers 0). Test words `slowcommit=MS` and `keephold`;
+  VM `tests/sleep/vm-sleep.sh w30hold`: (a) `slowcommit=35000`: given up at 30 s,
+  `pool release: no hold (it had ended)`, at 35 s `the given-up sleep's pool commit: a plain
+  commit, no hold`, a shell write+sync right after took ~4 s; (b) `keephold`, a Linux file
+  write, the shell's `poweroff`: `[zfs-server] sleep hold released: ... committed as TXG
+  #102521`, `[power] the pool was still held (a sleep's hold): released, TXG #102521`,
+  `[power] Powering off.`. (While a hold is stuck, every fsync waits: `sudo` too, which
+  syncs its timestamp file; hence the shell's poweroff in the test.)
+- **Dirty data while held.** Writes are refused with EAGAIN once the dirty data reaches
+  `HELD_DIRTY_FACTOR` (4) times `DIRTY_SYNC_THRESHOLD` while held; the kernel's
+  `ZfsServer::write` gives its window back and asks again every 20 ms (≤ 190 s), vfs-server's
+  FUSE-internal write likewise. The release line counts them (`N write(s) waited for the
+  dirty-data cap`).
+- **Snapshot while held:** EAGAIN before anything changes.
+- **e1000 `wuc_phy`:** the wake-up enable register is restored after every failed step from
+  the enable write on (also when selecting page 800 fails).
+- **Fault counts:** the exited threads' counts are read under the scheduler's lock (a
+  thread's exit moves them there under that lock), a retired thread still running elsewhere
+  is no longer counted twice, and `getrusage` reads this CPU's pending counts with
+  interrupts off (no task switch between the two reads).
+- **UAC2:** a refused AudioControl claim (libusb holding it) is not reported as a reading.
+

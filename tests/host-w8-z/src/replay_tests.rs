@@ -1184,3 +1184,60 @@ fn a_kill_during_a_sleep_hold_loses_nothing_and_a_lost_release_expires() {
     assert!(txg() > held);
     m.kill();
 }
+
+// w30-n review 1: a release with no hold (sent at every power-off and restart) changes
+// nothing; a snapshot waits while held; the dirty data's cap while held.
+#[test]
+fn a_release_without_a_hold_and_a_snapshot_while_held() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::sleephold::HOST_NOW.store(9000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    workload(1);
+    sync();
+    let t = txg();
+    workload(2);
+    // No hold: answers 0 (the main loop's commit of a request that commits by itself still
+    // runs: the power-off commits next anyway)
+    let r = req(FS_SLEEP_RELEASE, |_| {});
+    assert_eq!((r.0, r.1), (0, 0));
+    assert!(txg() <= t + 1);
+    sync();
+    let held = ok(req(FS_SLEEP_HOLD, |_| {}));
+    let snap = req(FS_SNAPSHOT, |w| {
+        w.u64(0);
+        w.bytes(b"w30n");
+    });
+    assert_eq!(snap.0, -11, "a snapshot while held");
+    assert_eq!(txg(), held);
+    // The release commits as before; then the snapshot works
+    ok(req(FS_SLEEP_RELEASE, |_| {}));
+    assert!(req(FS_SNAPSHOT, |w| {
+        w.u64(0);
+        w.bytes(b"w30n");
+    })
+    .0 >= 0);
+    m.kill();
+}
+
+#[test]
+fn writes_wait_at_the_dirty_cap_only_while_held() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::sleephold::{write_waits, HELD_DIRTY_FACTOR};
+    let t = crate::zfs::dmu::DIRTY_SYNC_THRESHOLD;
+    crate::sleephold::HOST_NOW.store(20000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    // Not held: never
+    assert!(!write_waits(t * HELD_DIRTY_FACTOR * 2, t));
+    ok(req(FS_SLEEP_HOLD, |_| {}));
+    assert!(!write_waits(t * HELD_DIRTY_FACTOR - 1, t));
+    assert!(write_waits(t * HELD_DIRTY_FACTOR, t));
+    // Writes below the cap are taken while held
+    let f = create(root(), "held");
+    write(f, 0, &pattern(7, 8192));
+    let r = req(FS_SLEEP_RELEASE, |_| {});
+    assert!(r.0 >= 0);
+    assert_eq!(read_all(f), pattern(7, 8192));
+    // After the release: never again
+    assert!(!write_waits(t * HELD_DIRTY_FACTOR * 2, t));
+    m.kill();
+}

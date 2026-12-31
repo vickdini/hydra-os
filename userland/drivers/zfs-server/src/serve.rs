@@ -91,7 +91,15 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             } else {
                 None
             };
-            with_server(|s| s.write(ino, off, data, kill.as_deref())).map(|n| (n as u64, 0))
+            with_server(|s| {
+                // w30-n review 1: while the sleep path holds the pool the dirty data is
+                // capped: the write waits (EAGAIN: its client asks again after the release)
+                if crate::sleephold::write_waits(s.dmu.dirty_blocks(), crate::zfs::dmu::DIRTY_SYNC_THRESHOLD) {
+                    return Err(-11);
+                }
+                s.write(ino, off, data, kill.as_deref())
+            })
+            .map(|n| (n as u64, 0))
         }
         FS_CREATE | FS_MKDIR => {
             let dir = r.u64();
@@ -270,15 +278,22 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             crate::println!("[zfs-server] sleep hold: committed TXG #{}, no pool write until the release", t);
             Ok((t, 0))
         }),
-        FS_SLEEP_RELEASE => {
-            let refused = crate::sleephold::release();
-            with_server(|s| {
+        // (w30-n review 1: sent at every power-off and restart too: without a hold it does
+        // nothing and answers 0)
+        FS_SLEEP_RELEASE => match crate::sleephold::release_if_held() {
+            None => Ok((0, 0)),
+            Some((refused, writes)) => with_server(|s| {
                 let pending = s.dmu.has_pending_changes();
                 let t = s.sync()?;
-                crate::println!("[zfs-server] sleep hold released: {} commit request(s) refused meanwhile{}", refused, if pending { alloc::format!(", the changes meanwhile committed as TXG #{}", t) } else { alloc::string::String::new() });
+                crate::println!(
+                    "[zfs-server] sleep hold released: {} commit request(s) refused meanwhile{}{}",
+                    refused,
+                    if writes > 0 { alloc::format!(", {} write(s) waited for the dirty-data cap", writes) } else { alloc::string::String::new() },
+                    if pending { alloc::format!(", the changes meanwhile committed as TXG #{}", t) } else { alloc::string::String::new() }
+                );
                 Ok((t, 0))
-            })
-        }
+            }),
+        },
         FS_SYNC_IF_DIRTY => with_server(|s| {
             if crate::sleephold::held() {
                 return Ok((0, 0)); // (w30-n: the txgd's commit waits for the release)

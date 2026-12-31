@@ -257,9 +257,9 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
             if !(-1..=1).contains(&who) {
                 EINVAL
             } else {
-                // (w30-n: this CPU's faults not yet added to the calling thread count for it)
-                let pend = crate::task::pending_faults();
-                let ((user, sys), (minflt, majflt)) = match who {
+                // (w30-n: this CPU's faults not yet added to the calling thread count for it;
+                // review 1: read with them, no task switch in between)
+                let ((user, sys), (minflt, majflt)) = crate::task::with_pending_faults(|pend| match who {
                     1 => {
                         let (u, s, f) = crate::task::with_current_task_mut(|t| (t.ticks_run - t.ticks_sys.min(t.ticks_run), t.ticks_sys, t.faults)).unwrap_or((0, 0, [0; 2]));
                         let (all, maj) = (f[0] + pend[0], f[1] + pend[1]);
@@ -276,7 +276,7 @@ pub fn dispatch(num: u64, a: [u64; 6]) -> Option<i64> {
                             ((c.2, c.3), (f[2], f[3]))
                         }
                     }
-                };
+                });
                 let hz = crate::arch::pit::frequency_hz().max(1);
                 let mut ru = [0u8; 144];
                 for (i, ticks) in [user, sys].into_iter().enumerate() {

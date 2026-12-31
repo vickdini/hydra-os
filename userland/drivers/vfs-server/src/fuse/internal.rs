@@ -168,12 +168,23 @@ impl Store for ZStore {
         Ok(r.data[..k].to_vec())
     }
     fn write(&mut self, ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
-        let r = zfs::request(FS_WRITE, |w| {
-            w.u64(ino);
-            w.u64(off);
-            w.bytes(data);
-            w.u64(0);
-        })?;
+        // w30-n review 1: EAGAIN = the pool is held by a sleep with its dirty data at the
+        // cap: asked again until the release (zfs-server ends a hold within 190 s)
+        let mut waited = 0;
+        let r = loop {
+            match zfs::request(FS_WRITE, |w| {
+                w.u64(ino);
+                w.u64(off);
+                w.bytes(data);
+                w.u64(0);
+            }) {
+                Err(-11) if waited < 190_000 => {
+                    hydra_rt::sys::sleep_ms(20);
+                    waited += 20;
+                }
+                r => break r?,
+            }
+        };
         attr_changed(ino);
         Ok(r.value as usize)
     }

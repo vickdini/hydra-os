@@ -158,35 +158,77 @@ fn ms_since(t0: u64) -> u64 {
 /// until [`release_pool`] (after the drivers' resume, or when the sleep is given up). Before,
 /// the txgd's commit, an fsync or the dirty-data threshold could write between this commit
 /// and the disk driver's suspend, or have a commit wait in the suspended driver over S3.
-fn commit_pool(limit_ms: u64) -> bool {
+fn commit_pool(limit_ms: u64, slow_ms: u64) -> bool {
     static COMMITTED: AtomicBool = AtomicBool::new(false);
     static OK: AtomicBool = AtomicBool::new(false);
+    static SLOW_MS: AtomicU64 = AtomicU64::new(0);
     fn commit_task() {
-        let r = match crate::fs::ZfsClient::sleep_hold() {
-            Ok(txg) => {
-                crate::kprintln!("[sleep] pool committed (TXG #{}) and held: no pool write until the wake", txg);
-                true
+        let gen = COMMIT_GEN.load(Ordering::SeqCst);
+        let slow = SLOW_MS.load(Ordering::SeqCst);
+        if slow > 0 {
+            crate::kprintln!("[sleep] test (slowcommit): the pool commit waits {} ms first", slow);
+            crate::task::sleep_ms(slow);
+        }
+        // w30-n review 1: a sleep that gave up waiting for this commit must not be left
+        // with a hold nobody releases: no hold once abandoned, and a hold taken just as it
+        // was abandoned is released here
+        let r = if ABANDONED_GEN.load(Ordering::SeqCst) == gen {
+            crate::kprintln!("[sleep] the given-up sleep's pool commit: a plain commit, no hold");
+            crate::fs::ZfsClient::sync().is_ok()
+        } else {
+            match crate::fs::ZfsClient::sleep_hold() {
+                Ok(txg) => {
+                    if ABANDONED_GEN.load(Ordering::SeqCst) == gen {
+                        match crate::fs::ZfsClient::sleep_release() {
+                            Ok(t) => crate::kprintln!("[sleep] the given-up sleep's pool hold (TXG #{}) released by its commit (TXG #{})", txg, t),
+                            Err(e) => crate::kprintln!("[sleep] the given-up sleep's pool hold (TXG #{}): release failed: {}", txg, e),
+                        }
+                    } else {
+                        crate::kprintln!("[sleep] pool committed (TXG #{}) and held: no pool write until the wake", txg);
+                    }
+                    true
+                }
+                // (a zfs-server without the hold, ENOSYS: the plain commit, as before w30-n)
+                Err(-38) => crate::fs::ZfsClient::sync().is_ok(),
+                Err(_) => false,
             }
-            // (a zfs-server without the hold, ENOSYS: the plain commit, as before w30-n)
-            Err(-38) => crate::fs::ZfsClient::sync().is_ok(),
-            Err(_) => false,
         };
         OK.store(r, Ordering::SeqCst);
         COMMITTED.store(true, Ordering::SeqCst);
+        COMMIT_RUNNING.store(false, Ordering::SeqCst);
         crate::task::exit();
     }
+    // w30-n review 1: an earlier sleep's commit still running (given up, its flush slow):
+    // no new sleep until it ends (its hold and this one's would be the same)
+    if COMMIT_RUNNING.load(Ordering::SeqCst) {
+        crate::kprintln!("[sleep] an earlier sleep's pool commit is still running");
+        return false;
+    }
     COMMITTED.store(false, Ordering::SeqCst);
+    SLOW_MS.store(slow_ms, Ordering::SeqCst);
+    COMMIT_GEN.fetch_add(1, Ordering::SeqCst);
+    COMMIT_RUNNING.store(true, Ordering::SeqCst);
     POOL_HELD.store(true, Ordering::SeqCst);
     crate::task::spawn("sleep-commit", commit_task, crate::task::TaskPriority::High);
     let t0 = super::pit::now_ns();
     while !COMMITTED.load(Ordering::SeqCst) {
         if ms_since(t0) >= limit_ms {
+            // (the task reads this before and after it takes the hold)
+            ABANDONED_GEN.store(COMMIT_GEN.load(Ordering::SeqCst), Ordering::SeqCst);
             return false;
         }
         crate::task::sleep_ms(10);
     }
     OK.load(Ordering::SeqCst)
 }
+
+/// w30-n review 1: the sleep commits counted ([`commit_pool`]); the one a sleep gave up
+/// waiting for; whether a commit task still runs.
+static COMMIT_GEN: AtomicU64 = AtomicU64::new(0);
+static ABANDONED_GEN: AtomicU64 = AtomicU64::new(0);
+static COMMIT_RUNNING: AtomicBool = AtomicBool::new(false);
+/// w30-n review 1: the `keephold` test: the next release is skipped (a stuck hold).
+static KEEP_HOLD: AtomicBool = AtomicBool::new(false);
 
 /// w30-n: a hold of the pool was asked for this sleep ([`commit_pool`]), not yet released.
 static POOL_HELD: AtomicBool = AtomicBool::new(false);
@@ -198,6 +240,7 @@ fn release_pool() {
     static RELEASED: AtomicBool = AtomicBool::new(false);
     fn release_task() {
         match crate::fs::ZfsClient::sleep_release() {
+            Ok(0) => crate::kprintln!("[sleep] pool release: no hold (it had ended)"),
             Ok(txg) => crate::kprintln!("[sleep] pool released (TXG #{})", txg),
             Err(-38) => {}
             Err(e) => crate::kprintln!("[sleep] the pool's release failed: {}", e),
@@ -206,6 +249,10 @@ fn release_pool() {
         crate::task::exit();
     }
     if !POOL_HELD.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    if KEEP_HOLD.swap(false, Ordering::SeqCst) {
+        crate::kprintln!("[sleep] test (keephold): the pool stays held");
         return;
     }
     RELEASED.store(false, Ordering::SeqCst);
@@ -341,7 +388,8 @@ fn run(opts: &SleepOptions) -> i64 {
     );
     crate::task::supervisor::SLEEP_HOLD.store(true, Ordering::SeqCst);
     // 1. The pool
-    if !commit_pool(30_000) {
+    KEEP_HOLD.store(opts.keep_hold, Ordering::SeqCst);
+    if !commit_pool(30_000, opts.slow_commit.unwrap_or(0)) {
         crate::kprintln!("[sleep] the pool commit failed or did not finish: not sleeping");
         release_pool(); // w30-n
         crate::task::supervisor::SLEEP_HOLD.store(false, Ordering::SeqCst);

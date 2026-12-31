@@ -477,8 +477,13 @@ pub fn cpu_times(pid: u64) -> (u64, u64, u64, u64) {
 /// `[minor, major, children's minor, children's major]`, its live threads' and its exited
 /// threads'; the children's are those it waited for.
 pub fn fault_counts(pid: u64) -> [u64; 4] {
-    let live = crate::task::SCHEDULER.lock().process_faults(pid);
+    // (review 1: the exited threads' counts read under the scheduler's lock too: a thread's
+    // exit moves its counts from live to dead under that lock, so none is counted twice or
+    // missed, and the value never goes down)
+    let sched = crate::task::SCHEDULER.lock();
+    let live = sched.process_faults(pid);
     let (dead, child) = PROCS.lock().get(&pid).map_or(([0; 2], [0; 2]), |p| (p.dead_faults, p.child_faults));
+    drop(sched);
     let (all, maj) = (live[0] + dead[0], live[1] + dead[1]);
     [all - maj.min(all), maj, child[0] - child[1].min(child[0]), child[1]]
 }

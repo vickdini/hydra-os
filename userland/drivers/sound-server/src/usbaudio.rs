@@ -240,6 +240,9 @@ impl State {
             let Some(dd) = self.descriptor(handle, 1, 0) else { continue };
             let Some(conf) = self.descriptor(handle, 2, 0) else { continue };
             let Some(mut out) = uac::find_playback(&conf) else { continue };
+            // (review 1: whether the rates were asked at all: a claim refused, as while
+            // libusb holds the AudioControl interface, is not a reading)
+            let mut asked = false;
             if out.uac2 {
                 // the clock's rates; the request goes to the AudioControl interface, which
                 // is claimed for it (usb-driver refuses requests to interfaces not claimed:
@@ -247,6 +250,7 @@ impl State {
                 let cfg = conf.get(5).copied().unwrap_or(1) as u64;
                 match self.call(MSG_USBDEV_CLAIM, [handle as u64, cfg, out.ac_iface as u64, 0]) {
                     Ok(_) => {
+                        asked = true;
                         match self.control(handle, uac::range_request(&out), &[]) {
                             Ok(b) => out.rates = uac::parse_ranges(&b),
                             Err(e) => println!("[sound-server] USB audio device {}: its rates not read: {}", handle, e),
@@ -260,7 +264,7 @@ impl State {
                 // (no rate guessed: skipped, as the kernel skips it)
                 println!("[sound-server] USB audio device {}: no rate of {:?} it takes", handle, uac::RATES);
             }
-            if out.uac2 {
+            if out.uac2 && asked {
                 // w30-n: the kernel announces card 1 by this reading (it does not ask UAC2
                 // devices their rates: docs/usbfs.md section 2)
                 if let Err(e) = sys::lx_obj(LX_OBJ_SND, LX_SND_USB_RATES, handle as u64, uac::rate_mask(&out.rates)) {

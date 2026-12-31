@@ -1470,11 +1470,14 @@ impl Nic {
         self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_PORT_CTRL_PAGE << 5))?;
         let saved = self.mdic_raw(1, BM_WUC_ENABLE_REG, None)?;
         let temp = (saved | BM_WUC_ENABLE_BIT) & !(BM_WUC_ME_WU_BIT | BM_WUC_HOST_WU_BIT);
-        self.mdic_raw(1, BM_WUC_ENABLE_REG, Some(temp))?;
-        self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_WUC_PAGE << 5))?;
-        let r = self.mdic_raw(1, BM_WUC_ADDRESS_OPCODE, Some(reg)).and_then(|_| self.mdic_raw(1, BM_WUC_DATA_OPCODE, write));
-        // (restored also after a failed access: the shared code returns at once there, but
-        // leaving the wake-up access enabled is the worse state)
+        let r = self
+            .mdic_raw(1, BM_WUC_ENABLE_REG, Some(temp))
+            .and_then(|_| self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_WUC_PAGE << 5)))
+            .and_then(|_| self.mdic_raw(1, BM_WUC_ADDRESS_OPCODE, Some(reg)))
+            .and_then(|_| self.mdic_raw(1, BM_WUC_DATA_OPCODE, write));
+        // (restored also after a failed step, from the enable write on (review 1: also when
+        // selecting page 800 failed): the shared code returns at once there, but leaving the
+        // wake-up access enabled and ME/host wake-up cleared is the worse state)
         let _ = self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_PORT_CTRL_PAGE << 5));
         let _ = self.mdic_raw(1, BM_WUC_ENABLE_REG, Some(saved));
         r

@@ -2973,7 +2973,9 @@ impl Scheduler {
     pub fn process_faults(&self, tgid: u64) -> [u64; 2] {
         self.tasks
             .iter()
-            .filter(|t| t.tgid == tgid && t.state != TaskState::Dead)
+            // (review 1: nor a retired one still running elsewhere: its counts went to the
+            // process's exited-thread counts at its retirement)
+            .filter(|t| t.tgid == tgid && t.state != TaskState::Dead && !t.retired)
             .fold([0, 0], |a, t| [a[0] + t.faults[0], a[1] + t.faults[1]])
     }
 

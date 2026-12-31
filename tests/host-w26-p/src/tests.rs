@@ -396,3 +396,16 @@ fn deadlines_on_jumping_clocks() {
     // A periodic timer's target moves on by whole periods
     assert_eq!(advance(1_000, 3, 250), 1_750);
 }
+
+// w30-n review 1: the pool-hold test words
+#[test]
+fn sleep_words_slowcommit_and_keephold() {
+    let o = SleepOptions::parse(b"nos3 slowcommit=35000 keephold");
+    assert_eq!(o.slow_commit, Some(35000));
+    assert!(o.keep_hold && o.no_s3);
+    assert_eq!(o.unknown, 0);
+    assert_eq!(SleepOptions::parse(b"slowcommit=999999").slow_commit, Some(120_000));
+    let bad = SleepOptions::parse(b"slowcommit=x");
+    assert_eq!((bad.slow_commit, bad.unknown), (None, 1));
+    assert!(!SleepOptions::parse(b"nos3").keep_hold);
+}

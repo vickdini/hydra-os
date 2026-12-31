@@ -682,6 +682,13 @@ impl ZfsClient {
     /// flush and the commit gives its reference straight back), then as [`ZfsClient::sync_flush`].
     pub fn sync_final() -> Result<(), &'static str> {
         crate::fs::zfs::linger_stop();
+        // w30-n review 1: a hold of the pool left by a sleep (never released) ends first, so
+        // this commit is not refused: zfs-server answers 0 when nothing is held
+        match Self::sleep_release() {
+            Ok(0) | Err(-38) => {}
+            Ok(txg) => crate::kprintln!("[power] the pool was still held (a sleep's hold): released, TXG #{}", txg),
+            Err(e) => crate::kprintln!("[power] the pool's hold release failed: {}", e),
+        }
         Self::sync()
     }
 
