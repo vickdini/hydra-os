@@ -1533,7 +1533,38 @@ pub fn start_all() {
     crate::arch::usb_input::start();
     crate::compat::linux::snd::start();
     crate::task::spawn("supervisor", watchdog_task, crate::task::TaskPriority::Normal);
+    ALL_STARTED.store(true, core::sync::atomic::Ordering::Release); // w30-d
 }
+
+// w30-d begin: a service started after the boot (the late screen's display-server)
+/// [`start_all`] went through every service.
+static ALL_STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Waits until [`start_all`] went through every service (a later start of one of them must
+/// not race its first).
+pub fn wait_all_started() {
+    while !ALL_STARTED.load(core::sync::atomic::Ordering::Acquire) {
+        crate::task::sleep_ms(100);
+    }
+}
+
+/// Starts service `name` (one that ended at the boot: display-server without a screen) and
+/// waits for it to register: whether it did.
+pub fn start_late(name: &str) -> bool {
+    let started = {
+        let mut sup = SUPERVISOR.lock();
+        let ep = sup.index(name).map(|i| sup.services[i].endpoint_id);
+        ep.and_then(|ep| sup.start_service(name).map(|id| (ep, id)))
+    };
+    match started {
+        Ok((ep, id)) => await_registration(ep, id),
+        Err(e) => {
+            crate::kprintln!("[supervisor] '{}' not started late: {}", name, e);
+            false
+        }
+    }
+}
+// w30-d end
 
 /// Called by a kernel client whose service has no live server: restarts it and waits for
 /// it to register. Returns whether the service is back.

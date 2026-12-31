@@ -3333,6 +3333,24 @@ pub const SCREEN_WAIT: u64 = 4;
 pub const SCREEN_NOW: u64 = 5;
 /// `SYS_SCREEN` operation: `() -> 0`: ends the service's current [`SCREEN_WAIT`] at once.
 pub const SCREEN_KICK: u64 = 6;
+// w30-d begin: the screen that comes late (`src/video/late.rs`)
+/// `SYS_SCREEN` operation, **the Intel display driver's** (the process serving
+/// [`ENDPOINT_GPU_DEV`] while the kernel runs it, not the display service): `(bytes) ->
+/// physical address`: on a start without a screen, memory for the framebuffer the driver
+/// will light a monitor with: contiguous, zeroed, out of the CPU's caches, kept by the
+/// kernel for the whole boot (the console draws into it, a restarted driver finds it on the
+/// screen). The driver maps it at graphics address 0 (where GOP puts its own). Asked again
+/// with no more bytes: the same memory. `-ENXIO`: the start had a screen.
+pub const SCREEN_LATE_FB: u64 = 7;
+/// `SYS_SCREEN` operation, the Intel display driver's: `(width | height << 16 | stride in
+/// pixels << 32) -> 0`: the driver lit a monitor showing the [`SCREEN_LATE_FB`] memory:
+/// the console comes up on it (through the graphics aperture, as on GOP's framebuffer),
+/// the planes are saved for the console, and the boot goes on as with a screen
+/// (display-server, then the desktop the start held back). `0`: the driver lit a monitor
+/// on the firmware's framebuffer (a start with one but no picture): only the planes are
+/// saved for the console.
+pub const SCREEN_LATE_SHOW: u64 = 8;
+// w30-d end
 
 /// Screen state: the console owns the screen (no desktop session shows).
 pub const SCREEN_CONSOLE: u32 = 0;

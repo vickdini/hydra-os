@@ -150,7 +150,9 @@ pub fn make_wc(entry: u64) -> u64 {
 ///
 /// # Safety
 ///
-/// `slot` is an entry of the kernel's live page tables; only the boot processor runs.
+/// `slot` is an entry of the kernel's live page tables; only the boot processor runs, or
+/// (w30-d, [`alias_wc_late`]) [`LATE_LOCK`] is held: the split entry maps the same memory
+/// with the same type, so another processor's walk sees either form.
 unsafe fn split_slot(slot: *mut u64, size: u64) -> bool {
     let Some(frame) = crate::memory::frame_allocator::FRAME_ALLOCATOR.lock().allocate_zeroed_frame() else {
         return false;
@@ -172,7 +174,8 @@ unsafe fn split_slot(slot: *mut u64, size: u64) -> bool {
 ///
 /// # Safety
 ///
-/// The kernel's own tables; one CPU running.
+/// The kernel's own tables; one CPU running, or [`LATE_LOCK`] held and no other processor
+/// using the range (w30-d, [`alias_wc_late`]).
 unsafe fn wc_range(pml4: u64, va: u64, phys: u64, pages: u64) -> Result<(), u64> {
     let p2v = crate::memory::frame_allocator::phys_to_virt;
     for i in 0..pages {
@@ -250,6 +253,63 @@ pub fn alias_wc(phys: u64, len: u64) -> Option<u64> {
     direct.ok()?;
     Some(base + phys)
 }
+
+// w30-d begin (review 1)
+/// Serializes [`alias_wc_late`]'s page table edits (other processors run then).
+static LATE_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+/// [`alias_wc`] for a screen that comes after the start (`video::late`), with every
+/// processor running: the direct-map view only (the low half belongs to programs by
+/// now: no identity alias is touched), its edits under [`LATE_LOCK`], and the range's
+/// cache lines written back with `clflush` (coherent on every processor, unlike the boot
+/// path's local `wbinvd`). This processor's TLB entries are
+/// flushed; the caller then shoots down the others' (`smp::shootdown`) before anyone
+/// uses the view. Nobody else uses the range meanwhile (the console takes it only
+/// after). `None` as [`alias_wc`]; after a partial failure the changed pages are
+/// write-combining and the rest keep their type (the caller's fallback, the direct map,
+/// works either way).
+pub fn alias_wc_late(phys: u64, len: u64) -> Option<u64> {
+    if !enabled() || len == 0 || phys & 0xFFF != 0 {
+        return None;
+    }
+    let base = crate::memory::frame_allocator::DIRECT_MAP_BASE;
+    let pml4 = crate::memory::paging::KERNEL_PML4.load(Ordering::SeqCst) & ADDR_4K;
+    if pml4 == 0 {
+        return None;
+    }
+    let pages = len.div_ceil(4096);
+    let _g = LATE_LOCK.lock();
+    // SAFETY: the kernel's own tables, LATE_LOCK held, the range unused by the others
+    let r = unsafe { wc_range(pml4, base + phys, phys, pages) };
+    // The pages wc_range found mapped (it checks them one by one): their lines cached
+    // through the old write-back type go out with CLFLUSH (whatever type the mapping has
+    // now, on every processor's caches)
+    let done = match r {
+        Ok(()) => pages,
+        Err(i) => i,
+    };
+    // The SDM's order for a memory type change (vol 3, the PAT chapter): the entries, then
+    // the TLB, then the caches. The other processors' TLBs are flushed by the caller's
+    // shootdown only after this; harmless here, as no other processor touches the range
+    // before the view is installed (it was not in use: a fresh aperture range)
+    for i in 0..done {
+        x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(base + phys + i * 4096));
+    }
+    #[cfg(target_os = "uefi")]
+    {
+        let mut a = base + phys;
+        while a < base + phys + done * 4096 {
+            // SAFETY: a mapped page of the direct map (checked by wc_range)
+            unsafe { core::arch::x86_64::_mm_clflush(a as *const u8) };
+            a += 64;
+        }
+        // SAFETY: a plain fence
+        unsafe { core::arch::x86_64::_mm_mfence() };
+    }
+    r.ok()?;
+    Some(base + phys)
+}
+// w30-d end
 
 /// How many pages of the framebuffer's identity mapping [`alias_wc`] made write-combining.
 static IDENTITY_WC: AtomicU64 = AtomicU64::new(0);

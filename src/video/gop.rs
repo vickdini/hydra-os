@@ -295,6 +295,33 @@ pub fn install(info: VideoModeInfo) {
     *VIDEO_CONSOLE.lock() = Some(console);
 }
 
+// w30-d begin
+/// The screen that came after the start (`video::late`): the framebuffer at `phys`
+/// (`bytes`; the Intel display's aperture, 32-bit BGR pixels), `width` x `height`, `stride`
+/// pixels per line, becomes the console's, reached through a write-combining view in the
+/// direct map (no identity mapping: programs run already, the low half is theirs).
+#[cfg(target_os = "uefi")]
+pub fn install_late(phys: u64, bytes: u64, width: usize, height: usize, stride: usize) {
+    FB_BYTES.store(bytes, core::sync::atomic::Ordering::Release);
+    FB_PHYS.store(phys, core::sync::atomic::Ordering::Release);
+    // (every processor runs by now: the SMP-safe variant, direct map only, clflush
+    // instead of a local wbinvd; `pat::alias_wc` is for the boot processor alone)
+    let va = match crate::arch::pat::alias_wc_late(phys, bytes) {
+        Some(v) => {
+            FB_WC.store(true, core::sync::atomic::Ordering::Release);
+            v as *mut u8
+        }
+        None => crate::memory::frame_allocator::phys_to_virt(phys),
+    };
+    // (other processors run now: none may keep an old translation of the view)
+    crate::arch::smp::shootdown(None, None);
+    let info = mode_info_for(va, bytes as usize, width, height, stride, PixelFormat::Bgr);
+    let console = VideoConsole::new(Framebuffer::new(info));
+    *VIDEO_CONSOLE.lock() = Some(console);
+    crate::kprintln!("[video] late framebuffer at {:#x} ({} bytes, {}x{}, {} pixels per line): {}", phys, bytes, width, height, stride, if FB_WC.load(core::sync::atomic::Ordering::Acquire) { "write-combining view" } else { "the direct map (no write-combining view)" });
+}
+// w30-d end
+
 /// Returns the detected video mode information if GOP is active.
 ///
 /// # Returns

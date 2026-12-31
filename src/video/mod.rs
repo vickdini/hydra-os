@@ -32,5 +32,8 @@ pub mod gop;
 pub mod gop_connect;
 /// The Hydra logo shown during boot instead of the boot messages.
 pub mod splash;
+/// w30-d: the screen the Intel display driver lights after a start without one.
+#[cfg(target_os = "uefi")]
+pub mod late;
 
 pub use gop::{get_video_info, init_gop, VideoModeInfo};

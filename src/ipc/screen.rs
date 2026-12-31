@@ -555,6 +555,10 @@ fn wait(gen: u64, deadline_ns: u64) -> i64 {
 
 /// `SYS_SCREEN(op, a, b)` (native 73): the display service's screen operations.
 pub fn sys_screen(op: u64, a: u64, b: u64) -> i64 {
+    // w30-d: the Intel display driver's late screen (`video::late`, its own check)
+    if op == crate::ipc::protocol::SCREEN_LATE_FB || op == crate::ipc::protocol::SCREEN_LATE_SHOW {
+        return crate::video::late::sys_late(op, a);
+    }
     if crate::task::current_service() != Some(ENDPOINT_DISPLAY_DEV) {
         return EPERM;
     }
