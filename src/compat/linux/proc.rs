@@ -622,6 +622,9 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
         || procs.get(&reaper).is_none_or(|r| r.actions[SIGCHLD as usize].handler == SIG_IGN || r.actions[SIGCHLD as usize].flags & SA_NOCLDWAIT != 0);
     // wave13 GFC end
     let orphans: Vec<u64> = procs.values().filter(|c| c.ppid == pid).map(|c| c.pid).collect();
+    // w30-k: the groups this exit may orphan (Linux exit_notify and reparent_leader): its own,
+    // when its parent links it to the session, and each child's other group in the session
+    let orphan_groups = groups_this_exit_may_orphan(&procs, pid, ppid, &orphans);
     for c in orphans {
         let reap = procs.get(&c).map_or(false, |c| c.zombie);
         if reap && reaper_autoreaps {
@@ -639,6 +642,7 @@ pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
             }
         }
     }
+    hup_orphaned_stopped_groups(&mut procs, pid, &orphan_groups);
     // SA_NOCLDWAIT: the parent gets SIGCHLD but no zombie (Linux's autoreap)
     let mut autoreap = false;
     match procs.get_mut(&ppid) {
@@ -977,6 +981,70 @@ pub fn vfork_released(child: u64) -> bool {
 /// `true` if default action is ignore, `false` otherwise.
 fn default_ignored(sig: u32) -> bool {
     matches!(sig, SIGCHLD | SIGURG | SIGWINCH | SIGCONT)
+}
+
+/// w30-k: the process groups the exit of `pid` (parent `ppid`, children `children`) may
+/// orphan: its own, if its parent is in another group of its session (it linked the group to
+/// the session), and each child's, if that is another group of the same session (Linux
+/// exit_notify and reparent_leader).
+fn groups_this_exit_may_orphan(procs: &BTreeMap<u64, alloc::boxed::Box<Process>>, pid: u64, ppid: u64, children: &[u64]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let Some(me) = procs.get(&pid) else { return out };
+    if procs.get(&ppid).is_some_and(|q| !q.zombie && q.pgid != me.pgid && q.sid == me.sid) {
+        out.push(me.pgid);
+    }
+    for c in children.iter().filter_map(|c| procs.get(c)) {
+        if !c.zombie && c.pgid != me.pgid && c.sid == me.sid && !out.contains(&c.pgid) {
+            out.push(c.pgid);
+        }
+    }
+    out
+}
+
+/// w30-k: Linux's kill_orphaned_pgrp: each of `groups` that the exit of `gone` left orphaned
+/// (no live member has a live parent, other than init, in another group of its session) and
+/// that has a stopped member gets `SIGHUP` and then `SIGCONT`. Without it such a member
+/// stayed stopped for ever (sudo at its password prompt in the group of `timeout`, stopped
+/// by SIGTTIN with it, after timeout was killed). Runs under the process table lock (and
+/// the scheduler lock at a task exit): the members are woken later.
+fn hup_orphaned_stopped_groups(procs: &mut BTreeMap<u64, alloc::boxed::Box<Process>>, gone: u64, groups: &[u64]) {
+    const SIGHUP: u32 = 1;
+    for &pgid in groups {
+        let members: Vec<u64> = procs.values().filter(|p| p.pgid == pgid && !p.zombie && p.pid != gone).map(|p| p.pid).collect();
+        let linked = members.iter().any(|m| {
+            let p = &procs[m];
+            p.ppid != 1 && p.ppid != gone && procs.get(&p.ppid).is_some_and(|q| !q.zombie && q.pgid != pgid && q.sid == p.sid)
+        });
+        if linked || !members.iter().any(|m| procs[m].stopped) {
+            continue;
+        }
+        if super::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) {
+            crate::kprintln!("[signal] group {} orphaned by the exit of {} with stopped members: SIGHUP, SIGCONT", pgid, gone);
+        }
+        let mut resumed = Vec::new();
+        for m in &members {
+            let Some(p) = procs.get_mut(m) else { continue };
+            p.pending &= !STOP_MASK;
+            for t in p.threads.values_mut() {
+                t.pending &= !STOP_MASK;
+            }
+            p.pending |= bit(SIGHUP) | bit(SIGCONT);
+            if p.stopped {
+                p.stopped = false;
+                p.continued = true;
+                resumed.push((p.ppid, p.pid));
+            }
+            crate::personality::fbsd_kq::count_signal(*m, SIGHUP);
+            crate::personality::fbsd_kq::count_signal(*m, SIGCONT);
+            crate::task::wait::wake_process_deferred(*m);
+        }
+        if !resumed.is_empty() {
+            super::pidfd::EXIT_WQ.wake_all(); // WCONTINUED waiters
+        }
+        for (ppid, m) in resumed {
+            notify_parent_stop(procs, ppid, Some((6, m, SIGCONT as i32))); // CLD_CONTINUED
+        }
+    }
 }
 
 /// Returns `true` if `sig` is a job-control stop signal (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`).

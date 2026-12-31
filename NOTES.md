@@ -1869,3 +1869,35 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
   rename back and at activation (activation refused while a matching forget runs); the copy's
   owner in vpn_name_blocker only with the same type and kept name.
+
+## w30-k
+
+Kernel fixes of wave 30 group 30-K (reusestorm hang, SCHEDULER/BKL lock order, SIGKILL on
+terminal reads, SIGTERM of threaded programs, host-t26 flake). Shared files touched:
+
+- `src/task/scheduler.rs`: `SchedLock` records the CPU holding it (`held_here`, `owner`;
+  the guard is `SchedGuard`). Lock order documented there: the BKL before SCHEDULER; code
+  holding SCHEDULER never waits for the BKL. `can_run` no longer holds a service-window
+  holder back because another task holds a window (two holders held each other back: the
+  reusestorm hang). `dump_tasks` prints the ready tasks held back and the lock-order count.
+- `src/arch/idt.rs`: a kernel-mode trap taken while this CPU holds SCHEDULER without the BKL
+  (device IRQ, MSI, #DB) is handled without the BKL and reported once per kind as
+  `[lockorder] ...` with a short stack (first 16; `LOCKORDER_SEEN` counts them).
+- `src/arch/smp.rs`: `bkl_enter` with SCHEDULER held reports `[lockorder] bkl_enter under the
+  scheduler lock`.
+- `src/compat/linux/proc.rs`: Linux's kill_orphaned_pgrp at a process exit: a group the exit
+  orphans that has a stopped member gets SIGHUP and SIGCONT (`groups_this_exit_may_orphan`,
+  `hup_orphaned_stopped_groups`); with `linux trace on` a `[signal] group N orphaned ...` line.
+- `src/lx/console.rs`: a background read of the console from an orphaned group gives EIO
+  (as tty-server's pseudo-terminals since w27-f), no SIGTTIN.
+- `tools/hydra_run.py`: `--stall-dump` also sends the QEMU `nmi` (the kernel's task dump;
+  `HYDRA_STALL_NMI=0` turns it off); the per-CPU register split no longer shifts CPUs.
+- Host test fakes: host-t31 `window_held_by_other` as the kernel's (any other holder), an
+  `idt::LOCKORDER_SEEN` mirror; host-t32 stub `Scheduler::held_here`.
+- New test programs: `tests/linux/ttykill_test.c` (esp/bin/ttykill.elf; SIGKILL/EINTR/stop
+  on console and pty reads, sudo's prompt under `timeout -s KILL`), `tests/linux/sigthreads_test.c`
+  (esp/bin/sigthreads.elf; SIGTERM/SIGKILL of a process whose threads block in read, futex,
+  nanosleep, poll, epoll_wait, recv, accept, sigtimedwait, TUN read).
+- Note: Ubuntu 26.04's `timeout` is uutils 0.8, which (unlike GNU) leaves SIGTTIN at its
+  default: `timeout CMD` (no `--foreground`) around a command that prompts on the terminal
+  stops with it and never times out, on Linux too. Use `timeout --foreground` or `sudo -n`.

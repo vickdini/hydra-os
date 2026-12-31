@@ -367,6 +367,13 @@ mod kernel {
                 return EIO;
             }
             let (_, pgid, _) = ids();
+            // w30-k: nor in an orphaned group (Linux's tty_check_change, as tty-server's
+            // pseudo-terminals since w27-f): its stop would not be done, and the read
+            // restarted at once, again and again (sudo's password prompt under `timeout -s
+            // KILL`, whose group was orphaned when timeout died)
+            if crate::lx::proc::pgrp_orphaned(pgid) {
+                return EIO;
+            }
             proc::post_group(pgid, proc::SIGTTIN);
             return proc::ERESTARTSYS;
         }
