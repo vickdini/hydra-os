@@ -386,6 +386,14 @@ pub mod pkg;
 
 /// *stub* The forwarding to the ring-3 Linux server.
 pub mod lx {
+    /// *stub* w30-n review 2: the user-copy routine (host buffers are plain memory).
+    pub mod copy {
+        pub fn read_user(addr: u64, dst: &mut [u8]) -> Result<(), i64> {
+            // SAFETY: the host tests pass their own buffers
+            unsafe { core::ptr::copy_nonoverlapping(addr as *const u8, dst.as_mut_ptr(), dst.len()) };
+            Ok(())
+        }
+    }
     pub mod pcache {
         include!("../../pcache_stub.rs"); // wave22 22-C
     }
