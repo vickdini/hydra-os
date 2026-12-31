@@ -260,6 +260,13 @@ impl State {
                 // (no rate guessed: skipped, as the kernel skips it)
                 println!("[sound-server] USB audio device {}: no rate of {:?} it takes", handle, uac::RATES);
             }
+            if out.uac2 {
+                // w30-n: the kernel announces card 1 by this reading (it does not ask UAC2
+                // devices their rates: docs/usbfs.md section 2)
+                if let Err(e) = sys::lx_obj(LX_OBJ_SND, LX_SND_USB_RATES, handle as u64, uac::rate_mask(&out.rates)) {
+                    println!("[sound-server] USB audio device {}: its rates not told to the kernel: {}", handle, e);
+                }
+            }
             cands.push((handle, out));
             more.push((e, dd, conf));
         }
@@ -481,6 +488,12 @@ pub fn plug() {
     let mut s = STATE.lock();
     if s.dev.is_some() && !s.present() {
         s.lost();
+    }
+    // w30-n: with no card 1 device, the devices are looked at now, not at the first open:
+    // the UAC2 rates read go to the kernel, which announces card 1 by them
+    if s.dev.is_none() {
+        let f = s.find();
+        s.set_dev(f);
     }
 }
 

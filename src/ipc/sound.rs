@@ -25,7 +25,7 @@ use alloc::sync::Arc;
 
 
 use crate::ipc::protocol::{
-    LxSndInfo, SndStatus, ENDPOINT_LX_SOUND, ENDPOINT_SOUND_DEV, LXS_SOUND, LX_SND_BOOST, LX_SND_DRVGEN, LX_SND_GET, LX_SND_NOW, LX_SND_SETUP, LX_SND_UNBOOST, SND_DESC_MAX, SND_RING_BYTES, SND_STATUS_STRIDE,
+    LxSndInfo, SndStatus, ENDPOINT_LX_SOUND, ENDPOINT_SOUND_DEV, LXS_SOUND, LX_SND_BOOST, LX_SND_DRVGEN, LX_SND_GET, LX_SND_NOW, LX_SND_SETUP, LX_SND_UNBOOST, LX_SND_USB_RATES, SND_DESC_MAX, SND_RING_BYTES, SND_STATUS_STRIDE,
 };
 use crate::ipc::service::ContiguousFrames;
 use crate::memory::vm::MemObject;
@@ -168,6 +168,8 @@ pub fn ctl(h: u8, op: u64, x: u64, y: u64) -> i64 {
             1 => crate::compat::linux::snd::wall_base_ns(),
             _ => EINVAL,
         },
+        // w30-n: the service's reading of a UAC2 device's rates (card 1's announcement)
+        LX_SND_USB_RATES => crate::compat::linux::usbdevfs::uac2_report(x as u32, y),
         LX_SND_SETUP => {
             let (dir, fmt, bytes, period) = (x & 0xFF, x >> 8, y & 0xFFFF_FFFF, y >> 32);
             match crate::compat::linux::snd::program_stream(dir as usize, bytes, period, fmt) {

@@ -316,3 +316,43 @@ pub fn pick(cands: &[(u32, UacOut)], uac2_unread: bool) -> Option<usize> {
     best
 }
 // w28-s end
+// w30-n begin: the UAC2 announce gap (docs/usbfs.md section 2). The kernel does not ask a
+// UAC2 device its rates; the sound service does, and tells the kernel what it found
+// (`LX_SND_USB_RATES`, a [`rate_mask`]), so the kernel announces the card the service
+// plays on: a UAC2 device whose rates could not be read, or that takes none of
+// [`RATES`], is no longer announced as card 1 while the service skips it.
+
+/// [`rate_mask`]'s mark that the service looked at the device (with no rate bit: it is
+/// skipped, its rates unreadable or none of [`RATES`]).
+pub const RATES_READ: u64 = 1 << 63;
+
+/// The sound service's report of a UAC2 stream's rates: bit `k` = [`RATES`]`[k]`, with
+/// [`RATES_READ`].
+pub fn rate_mask(rates: &[u32]) -> u64 {
+    RATES.iter().enumerate().filter(|(_, r)| rates.contains(r)).fold(RATES_READ, |m, (k, _)| m | 1 << k)
+}
+
+/// The rates of a [`rate_mask`].
+pub fn mask_rates(mask: u64) -> Vec<u32> {
+    RATES.iter().enumerate().filter(|(k, _)| mask & 1 << k != 0).map(|(_, r)| *r).collect()
+}
+
+/// The kernel's candidates with the sound service's reports (`(handle, rate_mask)`) applied:
+/// a UAC2 stream it read gets those rates, one it skipped (no rate) goes; one it has not
+/// looked at yet stays as it was (counted by [`pick`] with `uac2_unread`).
+pub fn apply_reports(cands: &mut Vec<(u32, UacOut)>, reports: &[(u32, u64)]) {
+    cands.retain_mut(|(h, o)| {
+        if !o.uac2 || !o.rates.is_empty() {
+            return true;
+        }
+        match reports.iter().find(|(rh, _)| rh == h) {
+            Some((_, m)) if m & RATES_READ != 0 => {
+                o.rates = mask_rates(*m);
+                !o.rates.is_empty()
+            }
+            _ => true,
+        }
+    });
+}
+// w30-n end
+

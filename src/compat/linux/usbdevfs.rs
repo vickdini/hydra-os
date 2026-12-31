@@ -149,6 +149,12 @@ static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
 pub static WQ: WaitQueue = WaitQueue::new();
 /// The list must be read again (a device came or went, or it was never read).
 static STALE_LIST: AtomicBool = AtomicBool::new(true);
+/// w30-n: the sound service's readings of UAC2 devices' rates `(handle, uac::rate_mask)`
+/// (`LX_SND_USB_RATES`), for card 1's choice ([`audio_card`]).
+static RATE_REPORTS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+/// w30-n: card 1 as announced before a reading changed the choice (`Some`: the device task
+/// announces the change).
+static CARD_WAS: Mutex<Option<Option<(GenDev, usbgen::uac::UacOut)>>> = Mutex::new(None);
 
 // ---------------------------------------------------------------------------------------
 // Calls to usb-driver
@@ -262,6 +268,7 @@ pub fn on_signal(bits: u64) {
         INFLIGHT.lock().clear();
         DONE.lock().clear();
         CLAIMS.lock().clear();
+        RATE_REPORTS.lock().clear(); // w30-n: (handles are usb-driver's)
         WQ.wake_all();
         plug_changed();
         return;
@@ -283,9 +290,57 @@ fn plug_changed() {
     // (review 1, A4: the sound service checks card 1's device at once)
     crate::ipc::service::notify(ENDPOINT_LX_SOUND, NOTIFY_USB_PLUG);
     STALE_LIST.store(true, Ordering::Release);
+    run_task();
+}
+
+/// The device task runs (again).
+fn run_task() {
     PENDING.store(true, Ordering::Release);
     if !TASK.swap(true, Ordering::AcqRel) {
         crate::task::spawn("usb-devices", task, crate::task::TaskPriority::Normal);
+    }
+}
+
+/// w30-n: `LX_SND_USB_RATES`: the sound service read USB audio device `handle`'s UAC2
+/// rates (`mask`, `uac::rate_mask`; 0: forget the reading). When that changes card 1 (the
+/// UAC2 device announced is one the service skips, or the other way round), the device
+/// task rewrites card 1's files and announces the change (docs/usbfs.md section 2: before,
+/// such a device stayed announced as card 1 while the service played on the next one).
+pub fn uac2_report(handle: u32, mask: u64) -> i64 {
+    if handle == 0 {
+        return EINVAL;
+    }
+    let devs = DEVS.lock().clone();
+    let was = audio_card(&devs);
+    {
+        let mut r = RATE_REPORTS.lock();
+        if r.iter().any(|e| *e == (handle, mask)) {
+            return 0;
+        }
+        r.retain(|(h, _)| *h != handle);
+        if mask != 0 {
+            r.push((handle, mask));
+        }
+    }
+    let now = audio_card(&devs);
+    if !same_card(&was, &now) {
+        crate::kprintln!("[usbfs] card 1: the sound service's reading of device {} changes it ({:?} -> {:?})", handle, was.as_ref().map(|c| c.0.handle), now.as_ref().map(|c| c.0.handle));
+        let mut w = CARD_WAS.lock();
+        if w.is_none() {
+            *w = Some(was);
+        }
+        drop(w);
+        run_task();
+    }
+    0
+}
+
+/// w30-n: the same card 1 (device and stream rates).
+fn same_card(a: &Option<(GenDev, usbgen::uac::UacOut)>, b: &Option<(GenDev, usbgen::uac::UacOut)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some((x, xo)), Some((y, yo))) => x.handle == y.handle && x.gen == y.gen && xo.rates == yo.rates,
+        _ => false,
     }
 }
 
@@ -298,10 +353,13 @@ fn task() {
             let old = DEVS.lock().clone();
             let (added, removed) = refresh();
             let new = DEVS.lock().clone();
+            // (w30-n: the readings of devices that went are dropped)
+            RATE_REPORTS.lock().retain(|(h, _)| new.iter().any(|d| d.handle == *h));
+            let card_was = CARD_WAS.lock().take();
             super::devices::usb_rewrite();
-            if !added.is_empty() || !removed.is_empty() {
+            if !added.is_empty() || !removed.is_empty() || card_was.is_some() {
                 WQ.wake_all();
-                announce(&old, &new, &added, &removed);
+                announce(&old, &new, &added, &removed, card_was);
             }
         });
         if !PENDING.load(Ordering::Acquire) {
@@ -1323,9 +1381,14 @@ pub fn audio_card(list: &[GenDev]) -> Option<(GenDev, usbgen::uac::UacOut)> {
             cands.push((d.clone(), o));
         }
     }
-    let keys: Vec<(u32, usbgen::uac::UacOut)> = cands.iter().map(|(d, o)| (d.handle, o.clone())).collect();
+    let mut keys: Vec<(u32, usbgen::uac::UacOut)> = cands.iter().map(|(d, o)| (d.handle, o.clone())).collect();
+    // w30-n: the sound service's readings of UAC2 rates: a device it skips is not card 1,
+    // one it read has those rates (`/proc/asound/card1/stream0`)
+    usbgen::uac::apply_reports(&mut keys, &RATE_REPORTS.lock());
     let i = usbgen::uac::pick(&keys, true)?;
-    Some(cands.swap_remove(i))
+    let (h, o) = keys.swap_remove(i);
+    let d = cands.into_iter().find(|(d, _)| d.handle == h)?.0;
+    Some((d, o))
 }
 
 /// Card 1's sysfs path below `/sys` (under its AudioControl interface, as Linux).
@@ -1482,10 +1545,11 @@ fn record(d: &GenDev, slot: &str, usec: u64) -> crate::lx::uevent::DevRecord {
 /// "add" and "remove" for the devices that came and went.
 /// (Review 1, A7: card 1 is the whole list's choice before and after, not the changed
 /// devices': a second USB audio device plugged in or out leaves the first one's card alone.)
-fn announce(old: &[GenDev], new_list: &[GenDev], added: &[GenDev], removed: &[GenDev]) {
+/// (w30-n: `card_was`, card 1 before a reading of the sound service changed it, when one did.)
+fn announce(old: &[GenDev], new_list: &[GenDev], added: &[GenDev], removed: &[GenDev], card_was: Option<Option<(GenDev, usbgen::uac::UacOut)>>) {
     let Some(slot) = super::hwinfo::xhci_slots().into_iter().next() else { return };
     let usec = crate::arch::pit::ticks() * 10_000;
-    let (was, now) = (audio_card(old), audio_card(new_list));
+    let (was, now) = (card_was.unwrap_or_else(|| audio_card(old)), audio_card(new_list));
     let same = matches!((&was, &now), (Some((a, _)), Some((b, _))) if a.handle == b.handle && a.gen == b.gen);
     // (w28-s: card 1's records go before its device, and come after it)
     let mut gone: Vec<_> = Vec::new();

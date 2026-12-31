@@ -242,7 +242,9 @@ static WAITERS: YLock<Vec<(u64, Wait)>> = YLock::new(Vec::new());
 /// not stall card 0's waiters or the main thread.
 static WAITERS1: YLock<Vec<(u64, Wait)>> = YLock::new(Vec::new());
 /// A USB device came or went since card 1's thread last looked.
-static C1_PLUG: AtomicBool = AtomicBool::new(false);
+/// (w30-n: set at the start: the devices already there are looked at once, their UAC2
+/// rates told to the kernel)
+static C1_PLUG: AtomicBool = AtomicBool::new(true);
 
 /// The waiters' list of `w`'s card.
 fn waiters_of(w: &Wait) -> &'static YLock<Vec<(u64, Wait)>> {
