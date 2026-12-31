@@ -304,7 +304,9 @@ pub fn install(info: VideoModeInfo) {
 pub fn install_late(phys: u64, bytes: u64, width: usize, height: usize, stride: usize) {
     FB_BYTES.store(bytes, core::sync::atomic::Ordering::Release);
     FB_PHYS.store(phys, core::sync::atomic::Ordering::Release);
-    let va = match crate::arch::pat::alias_wc(phys, bytes) {
+    // (every processor runs by now: the SMP-safe variant, direct map only, clflush
+    // instead of a local wbinvd; `pat::alias_wc` is for the boot processor alone)
+    let va = match crate::arch::pat::alias_wc_late(phys, bytes) {
         Some(v) => {
             FB_WC.store(true, core::sync::atomic::Ordering::Release);
             v as *mut u8

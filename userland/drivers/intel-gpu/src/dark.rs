@@ -291,19 +291,75 @@ impl Plan {
         out
     }
 
-    /// A try on `port` failed at `now` (no EDID, no mode, or the bring-up failed): the next
-    /// one waits ([`BACKOFF_US`]).
-    pub fn failed(&mut self, now: u64, port: usize, why: Why) {
+    /// A try on `port` failed at `now`; `sink`: a monitor answered (an EDID came) but no
+    /// picture followed. The next try waits ([`BACKOFF_US`]): always after a hot plug try,
+    /// and after a probe that found a monitor and failed to light it (a KVM switch that
+    /// answers DDC with its hot plug line down: two mode sets per try, so not every
+    /// [`PROBE_US`] forever). A probe of an empty port keeps its pace. A new hot plug edge
+    /// starts the backoff over ([`Plan::tick`]).
+    pub fn failed(&mut self, now: u64, port: usize, why: Why, sink: bool) {
         if port >= 5 {
             return;
         }
-        if why == Why::HotPlug {
+        if why == Why::HotPlug || sink {
             let i = (self.fails[port] as usize).min(BACKOFF_US.len() - 1);
             self.fails[port] += 1;
             self.next_try[port] = now + BACKOFF_US[i];
         }
-        // (a failed probe waits for the next probe round anyway)
     }
+
+    /// Whether a try on `port` logs in full (its steps, its monitor): the first three
+    /// tries since the last edge, then the 4th, 8th, 16th, ... (a monitor that never lights
+    /// does not flood the log; the one-line failure is always logged).
+    pub fn loud(&self, port: usize) -> bool {
+        let f = self.fails.get(port).copied().unwrap_or(0);
+        f < 3 || (f + 1).is_power_of_two()
+    }
+}
+
+// Review round 1: the kernel's SCREEN_LATE_SHOW, retried; a restarted driver's adoption
+
+/// SCREEN_LATE_SHOW tries at most (a refusal is retried this often, [`SHOW_PAUSE_MS`] apart).
+pub const SHOW_TRIES: u32 = 4;
+/// The pause between two SCREEN_LATE_SHOW tries.
+pub const SHOW_PAUSE_MS: u64 = 500;
+const EBUSY: i64 = -16;
+const ENXIO: i64 = -6;
+
+/// Sends SCREEN_LATE_SHOW with `send` until it is taken, at most [`SHOW_TRIES`] times. Stops
+/// at 0 (taken), EBUSY (a late screen is already shown) and ENXIO (the start has a screen,
+/// or no framebuffer memory is left to show: nothing a retry changes). Returns the last
+/// answer and the tries.
+pub fn show_with_retry(send: &mut dyn FnMut() -> i64, pause: &mut dyn FnMut(u64)) -> (i64, u32) {
+    let mut r = 0;
+    for k in 1..=SHOW_TRIES {
+        r = send();
+        if r == 0 || r == EBUSY || r == ENXIO {
+            return (r, k);
+        }
+        if k < SHOW_TRIES {
+            pause(SHOW_PAUSE_MS);
+        }
+    }
+    (r, SHOW_TRIES)
+}
+
+/// A driver started on a start without a screen (`noscreen`) that finds a pipeline running:
+/// its predecessor lit the monitor with the kernel's framebuffer and died before the kernel
+/// took the screen. The SCREEN_LATE_SHOW argument for it when the plane shows graphics
+/// address 0, the first GTT entry (`pte0`) points at the kernel's framebuffer memory
+/// (`phys`, SCREEN_LATE_FB's answer: <= 0 when there is none, or a screen was already
+/// taken) and the mode is known; `None` otherwise.
+pub fn adopt_show(c: &modeset::Current, pte0: u32, phys: i64) -> Option<u64> {
+    if phys <= 0 || c.surface & !0xFFF != 0 || c.mode.hdisplay == 0 || c.mode.vdisplay == 0 || c.stride < c.mode.hdisplay as u32 * 4 {
+        return None;
+    }
+    (crate::gtt::pte_addr(pte0) == Some(phys as u64)).then(|| show_arg(&c.mode, c.stride))
+}
+
+/// The framebuffer bytes of a running pipeline (stride x lines, whole pages).
+pub fn live_bytes(c: &modeset::Current) -> u64 {
+    (c.stride as u64 * c.mode.vdisplay as u64).next_multiple_of(4096)
 }
 
 /// The cold bring-up as `resume::bring_up` sees it: one target, no driver state.

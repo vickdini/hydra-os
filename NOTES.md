@@ -1897,6 +1897,8 @@ Own area: `userland/drivers/intel-gpu/src/dark.rs` (new), `src/video/late.rs` (n
 - `userland/drivers/intel-gpu/src/main.rs`: the dark start (`dark_start`, `dark_try`,
   `GopFb`), `aux_of`/`gmbus_pin`/`hdmi_limit` moved into `dark.rs`, the registration skipped
   when the dark start registered.
+- `src/arch/pat.rs`: `alias_wc_late` (SMP-safe, direct map only, `LATE_LOCK`, clflush), for
+  `gop::install_late`; SAFETY notes of `split_slot`/`wc_range` name it.
 - `tools/hydra_run.py`: `--late-screen SECS` (fw_cfg `opt/hydra/latescreen`).
 - `tools/lxbench/greeter.sh`: `BG=lock-fast`, `BG=lock-color`, `GWAIT`.
 - Deploy/NUC: the kernel (boot files, `nuc-stage-bin.sh`); the lock screen's pictures by

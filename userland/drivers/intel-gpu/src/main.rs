@@ -1094,6 +1094,11 @@ fn main(args: &[&str]) {
             None => return,
         },
     };
+    // w30-d review 1: a running pipeline on a start still without a screen: a driver
+    // before this one lit the monitor and died before the kernel took the screen
+    if !registered && args.iter().any(|a| *a == "noscreen") {
+        adopt_late_screen(&mut hw, &live);
+    }
     // The firmware's plane as the kernel saved it before our first start (a restarted
     // driver finds its predecessor's picture on the screen instead)
     let mut fw = live;
@@ -1482,15 +1487,14 @@ fn dark_start(hw: &mut Mmio, args: &[&str], well: bool) -> Option<Current> {
             last_lines = lines;
         }
         for (port, why) in plan.tick(now, lines, &ports) {
-            match dark_try(hw, port, why, noscreen, gop, &base) {
-                Some(mut c) => {
+            let loud = plan.loud(port);
+            match dark_try(hw, port, why, noscreen, gop, &base, loud) {
+                Ok(mut c) => {
                     if noscreen {
                         let (stride, _) = dark::fb_layout(&c.mode);
-                        let r = sys::screen(SCREEN_LATE_SHOW, dark::show_arg(&c.mode, stride), 0);
+                        let r = late_show(dark::show_arg(&c.mode, stride));
                         if r == 0 {
                             println!("[intel-gpu] dark: the kernel's console is on the new screen; the boot goes on (display-server, then the desktop) after {} s dark", (hw.now_us() - t0) / 1_000_000);
-                        } else {
-                            println!("[intel-gpu] dark: the kernel refused the new screen ({}): the picture stays lit, the console stays off it", r);
                         }
                     } else {
                         let r = sys::screen(SCREEN_LATE_SHOW, 0, 0);
@@ -1499,7 +1503,7 @@ fn dark_start(hw: &mut Mmio, args: &[&str], well: bool) -> Option<Current> {
                     c.surface &= !0xFFF;
                     return Some(c);
                 }
-                None => plan.failed(hw.now_us(), port, why),
+                Err(sink) => plan.failed(hw.now_us(), port, why, sink),
             }
         }
     }
@@ -1508,16 +1512,16 @@ fn dark_start(hw: &mut Mmio, args: &[&str], well: bool) -> Option<Current> {
 /// One try to light the monitor on `port`: its kind and EDID, a mode, the framebuffer (the
 /// kernel's, mapped at graphics address 0; or the firmware's), the cold bring-up. The
 /// pipeline when it runs.
-fn dark_try(hw: &mut Mmio, port: usize, why: dark::Why, noscreen: bool, gop: Option<GopFb>, base: &resume::Snapshot) -> Option<Current> {
+fn dark_try(hw: &mut Mmio, port: usize, why: dark::Why, noscreen: bool, gop: Option<GopFb>, base: &resume::Snapshot, loud: bool) -> Result<Current, bool> {
     use hydra_rt::protocol::SCREEN_LATE_FB;
     let l = dark::letter(port);
     let (kind, dpcd) = dark::detect(hw, port);
     let e = dark::read_edid(hw, port, kind);
     if e.is_empty() {
-        if why == dark::Why::HotPlug {
+        if why == dark::Why::HotPlug && loud {
             println!("[intel-gpu] dark: port {}: hot plug line up, but no EDID answers ({:?}): tried again later", l, kind);
         }
-        return None;
+        return Err(false);
     }
     let (hmax, link) = match kind {
         Kind::Hdmi => {
@@ -1528,8 +1532,9 @@ fn dark_try(hw: &mut Mmio, port: usize, why: dark::Why, noscreen: bool, gop: Opt
     };
     let Some(m) = dark::choose(&e, kind, &dpcd, hmax, gop.map(|g| (g.width, g.height))) else {
         println!("[intel-gpu] dark: port {}: EDID {} bytes ({}), but no mode to use{}", l, e.len(), edid::name(&e).unwrap_or("no name"), if gop.is_some() { " inside the firmware's framebuffer" } else { "" });
-        return None;
+        return Err(true);
     };
+    if loud {
     println!(
         "[intel-gpu] dark: monitor on port {} ({}): {} ({} EDID bytes), {}; lighting it with {}x{}@{}.{:03} Hz ({} kHz)",
         l,
@@ -1543,24 +1548,25 @@ fn dark_try(hw: &mut Mmio, port: usize, why: dark::Why, noscreen: bool, gop: Opt
         m.refresh_mhz() % 1000,
         m.clock
     );
+    }
     let (surface, stride) = match gop {
         Some(g) => (g.surface, g.stride),
         None if noscreen => {
             let (stride, bytes) = dark::fb_layout(&m);
             if bytes > dark::MAX_FB {
                 println!("[intel-gpu] dark: a {}x{} framebuffer ({} bytes) is too large", m.hdisplay, m.vdisplay, bytes);
-                return None;
+                return Err(true);
             }
             let phys = sys::screen(SCREEN_LATE_FB, bytes, 0);
             if phys <= 0 {
                 println!("[intel-gpu] dark: the kernel gave no framebuffer memory ({})", phys);
-                return None;
+                return Err(true);
             }
             dark::map_at_zero(hw, phys as u64, bytes);
             println!("[intel-gpu] dark: framebuffer {} bytes at {:#x} (the kernel's), mapped at graphics address 0, stride {}", bytes, phys, stride);
             (0, stride)
         }
-        None => return None,
+        None => return Err(false),
     };
     let mut snap = base.clone();
     let lcpll = hw.mmio_r32(LCPLL_CTL);
@@ -1570,19 +1576,59 @@ fn dark_try(hw: &mut Mmio, port: usize, why: dark::Why, noscreen: bool, gop: Opt
     }
     let t = dark::target(hw, port, kind, dpcd, m, surface, stride);
     let t1 = hw.now_us();
-    let out = dark::light(hw, &snap, t, "monitor on", &mut |x| println!("[intel-gpu] {}", x), &mut |ms| sys::sleep_ms(ms));
+    let out = dark::light(hw, &snap, t, "monitor on", &mut |x| if loud { println!("[intel-gpu] {}", x) }, &mut |ms| sys::sleep_ms(ms));
     if !out.pipeline {
-        println!("[intel-gpu] dark: lighting port {} FAILED after {} tries ({:?}): tried again later", l, out.tries, out);
+        if loud {
+            println!("[intel-gpu] dark: lighting port {} FAILED after {} tries ({:?}): tried again later", l, out.tries, out);
+        } else {
+            println!("[intel-gpu] dark: lighting port {} failed again (steps not logged: they were at the earlier tries)", l);
+        }
         // (nothing half-lit stays on: the next try starts from off)
         if let Some(c) = modeset::read_state(hw) {
             let _ = modeset::disable(hw, &c);
         }
-        return None;
+        return Err(true);
     }
-    let mut c = modeset::read_state(hw)?;
+    let Some(mut c) = modeset::read_state(hw) else { return Err(true) };
     c.mode = m;
     println!("[intel-gpu] dark: port {} lit in {} ms ({} tries{}): {}x{} on transcoder {}, pipe {}", l, (hw.now_us() - t1) / 1000, out.tries, if out.buf_trans_bad { ", buffer translations read back wrong" } else { "" }, m.hdisplay, m.vdisplay, c.trans, c.pipe);
-    Some(c)
+    Ok(c)
+}
+
+/// w30-d review 1: the driver started on a start without a screen (`noscreen`) and found
+/// a pipeline running: when it shows the kernel's framebuffer (graphics address 0, mapped
+/// to SCREEN_LATE_FB's memory), its predecessor lit it and died before SCREEN_LATE_SHOW
+/// went through: the screen goes to the kernel now (else the start stays without a console
+/// and a desktop until the next boot).
+fn adopt_late_screen(hw: &mut Mmio, c: &Current) {
+    use hydra_rt::protocol::SCREEN_LATE_FB;
+    let bytes = dark::live_bytes(c);
+    let phys = if c.surface & !0xFFF == 0 && bytes > 0 && bytes <= dark::MAX_FB { sys::screen(SCREEN_LATE_FB, bytes, 0) } else { 0 };
+    let pte0 = hw.mmio_r32(GTT_OFFSET);
+    match dark::adopt_show(c, pte0, phys) {
+        Some(a) => {
+            println!("[intel-gpu] dark: a picture lit by the driver before this one ({}x{}), not yet the kernel's screen: handing it over now", c.mode.hdisplay, c.mode.vdisplay);
+            if late_show(a) == 0 {
+                println!("[intel-gpu] dark: the kernel's console is on the screen lit before this driver's start");
+            }
+        }
+        None => println!(
+            "[intel-gpu] dark: a pipeline runs on a start without a screen, but not on the kernel's framebuffer (surface {:#x}, first GTT entry {:#x}, framebuffer {:#x}): the console stays off it",
+            c.surface, pte0, phys
+        ),
+    }
+}
+
+/// SCREEN_LATE_SHOW with `arg`, a refusal retried (`dark::show_with_retry`); logged.
+fn late_show(arg: u64) -> i64 {
+    use hydra_rt::protocol::SCREEN_LATE_SHOW;
+    let (r, tries) = dark::show_with_retry(&mut || sys::screen(SCREEN_LATE_SHOW, arg, 0), &mut |ms| sys::sleep_ms(ms));
+    if r != 0 {
+        println!("[intel-gpu] dark: the kernel refused the new screen ({}, {} tries): the picture stays lit, the console stays off it", r, tries);
+    } else if tries > 1 {
+        println!("[intel-gpu] dark: the kernel took the new screen at try {}", tries);
+    }
+    r
 }
 // w30-d end
 

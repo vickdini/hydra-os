@@ -38,9 +38,12 @@ test below says it in its first line (`[gop] ...` and `[intel-gpu] dark start: .
    registers at once (requests other than the supervisor's and the sleep's get `ENODEV`) and logs the evidence:
    `[intel-gpu] dark start: no picture (...); power well on; waiting for a monitor on ports BCD; SDEISR ...
    (monitors on ports 000, bits D C B), ... C Hdmi EDID none, ...`.
-2. It watches the hot plug lines of ports B-D every 50 ms (a line up 300 ms is a monitor), and every 10 s asks each
+2. It watches the hot plug lines of ports B-D every 50 timer ticks (500 ms at 100 Hz; a line up 300 ms at the next look is a monitor), and every 10 s asks each
    port whose line is down for an EDID (a KVM switch may answer DDC while it hides HPD). Failed tries back off (2, 5,
-   15, 30, 60 s); a new edge starts over.
+   15, 30, 60 s): every hot plug try, and a probe that found a monitor but could not light it (a KVM answering DDC
+   with HPD low would otherwise get two mode sets every 10 s); a probe of an empty port keeps its 10 s pace. A new
+   hot plug edge starts over. A try logs its steps in full only at the 1st-4th, 8th, 16th, ... failure since the
+   last edge (else one line: `dark: lighting port C failed again (steps not logged ...)`).
 3. A monitor that answers: its kind (DisplayPort if a sink answers on AUX, else HDMI; the DP++ adapter's limit), its
    EDID, the mode: its preferred one (at least 50 Hz, else its largest mode that is), within the adapter's limit.
 4. The framebuffer: on a start without a screen, memory from the kernel (`SYS_SCREEN` `SCREEN_LATE_FB`:
@@ -56,9 +59,20 @@ test below says it in its first line (`[gop] ...` and `[intel-gpu] dark start: .
    GOP's framebuffer: `src/video/late.rs`, `gop::install_late`), saves the planes for the console
    (`igfx::resave_planes`), counts the start as one with a screen, and starts display-server (`supervisor::
    start_late`) and then the desktop the start held back (`admin::boot::after_late_screen`: SDDM, autologin, the
-   locked session as on any start).
+   locked session as on any start). A refused `SCREEN_LATE_SHOW` is retried up to 4 times, 500 ms apart (not after
+   EBUSY, a late screen already shown, or ENXIO, a start with a screen).
 7. The driver then goes on exactly as after a takeover of the firmware's picture (that pipeline is now its own):
    the EDID's modes, hot plug, the watch, S3, display-server's buffers.
+8. A driver that dies between lighting the monitor and `SCREEN_LATE_SHOW`: its restart (still `noscreen`) finds the
+   pipeline running; when the plane shows graphics address 0 and the first GTT entry points at the kernel's
+   framebuffer memory (`SCREEN_LATE_FB` gives the same block again), it sends `SCREEN_LATE_SHOW` with the running
+   mode (`[intel-gpu] dark: a picture lit by the driver before this one (WxH), not yet the kernel's screen: handing
+   it over now`); otherwise the console stays off it (logged).
+
+The kernel's side keeps at most 3 framebuffer blocks per boot (a larger monitor's request after a smaller one: the
+smaller block stays out of use, the display may still scan it out), and makes the console's view write-combining
+with an SMP-safe path (`pat::alias_wc_late`: the direct map only, under a lock, `clflush` instead of the boot path's
+local `wbinvd`, then a TLB shootdown).
 
 ## Tests
 
@@ -78,7 +92,7 @@ test below says it in its first line (`[gop] ...` and `[intel-gpu] dark start: .
 
 ### Results (2026-12-31)
 
-- Host tests (`tests/host-w30-d`): 16/16 pass.
+- Host tests (`tests/host-w30-d`): 22/22 pass (16, plus 6 of review 1: probe backoff, empty-port pace, log rate, SHOW retry, the restarted driver's hand-over and its refusals). `tests/latescreen/bg-test.sh`: 10/10.
 - QEMU (`bash tests/latescreen/vm-late.sh 40`, `--gop none`, standard VGA shown 40 s after the start):
   **10/10 checks pass**. The start runs headless (`[boot] no screen: this start runs headless`, the desktop
   held back with `[boot] the desktop starts when a monitor is lit`). 40 s later the console moves to the late

@@ -169,14 +169,14 @@ fn a_line_up_at_the_start_is_tried_at_once_and_a_late_one_after_the_debounce() {
 fn failed_tries_back_off_and_a_new_edge_starts_over() {
     let mut p = Plan::new(0, 1 << 2);
     assert_eq!(p.tick(0, 1 << 2, &[2]), vec![(2, Why::HotPlug)]);
-    p.failed(0, 2, Why::HotPlug);
+    p.failed(0, 2, Why::HotPlug, false);
     assert!(p.tick(1_000_000, 1 << 2, &[2]).is_empty(), "2 s after the first failure");
     assert_eq!(p.tick(2_000_000, 1 << 2, &[2]), vec![(2, Why::HotPlug)]);
-    p.failed(2_000_000, 2, Why::HotPlug);
+    p.failed(2_000_000, 2, Why::HotPlug, false);
     assert!(p.tick(6_000_000, 1 << 2, &[2]).is_empty(), "5 s after the second");
     assert_eq!(p.tick(7_000_000, 1 << 2, &[2]), vec![(2, Why::HotPlug)]);
     for k in 0..10 {
-        p.failed(7_000_000 + k, 2, Why::HotPlug);
+        p.failed(7_000_000 + k, 2, Why::HotPlug, false);
     }
     assert_eq!(p.fails[2], 12);
     // unplugged and plugged again: at once after the debounce
@@ -190,7 +190,7 @@ fn failed_tries_back_off_and_a_new_edge_starts_over() {
 fn ports_whose_line_is_down_are_probed_every_ten_seconds() {
     let mut p = Plan::new(0, 0);
     assert_eq!(p.tick(0, 0, &[2, 3]), vec![(2, Why::Probe), (3, Why::Probe)]);
-    p.failed(0, 2, Why::Probe);
+    p.failed(0, 2, Why::Probe, false);
     assert!(p.tick(dark::PROBE_US - 1, 0, &[2, 3]).is_empty());
     assert_eq!(p.tick(dark::PROBE_US, 0, &[2, 3]).len(), 2);
 }
@@ -303,4 +303,116 @@ fn the_evidence_line_names_each_port_and_its_edid() {
     assert!(l.contains("B Hdmi EDID none"), "{}", l);
     assert!(l.contains("monitors on ports 010"), "{}", l);
     assert!(m.0.writes.iter().all(|(off, _)| !(0x60000..0x80000).contains(off)), "the evidence touches no pipeline register");
+}
+
+// ---- review round 1 ----
+
+#[test]
+fn a_probe_that_finds_a_monitor_but_cannot_light_it_backs_off() {
+    // a KVM switch answering DDC with its hot plug line down, lighting failing every time
+    let mut p = Plan::new(0, 0);
+    assert_eq!(p.tick(0, 0, &[2]), vec![(2, Why::Probe)]);
+    p.failed(0, 2, Why::Probe, true);
+    // the next probe round (10 s) is past the first backoff (2 s): tried again
+    assert_eq!(p.tick(dark::PROBE_US, 0, &[2]), vec![(2, Why::Probe)]);
+    p.failed(dark::PROBE_US, 2, Why::Probe, true);
+    // the backoff grows (5, 15, 30, 60 s): by the 5th failure, a probe round passes untried
+    let mut now = dark::PROBE_US;
+    let mut tries = 0;
+    for _ in 0..60 {
+        now += dark::PROBE_US;
+        if !p.tick(now, 0, &[2]).is_empty() {
+            tries += 1;
+            p.failed(now, 2, Why::Probe, true);
+        }
+    }
+    // 600 s: about one try a minute once the backoff tops out (not 60 tries)
+    assert!(tries <= 13, "{} tries in 600 s", tries);
+    assert!(p.fails[2] >= 5);
+    // a hot plug edge starts over: at once after the debounce
+    let _ = p.tick(now + 1, 1 << 2, &[2]);
+    assert_eq!(p.tick(now + 1 + dark::DEBOUNCE_US, 1 << 2, &[2]), vec![(2, Why::HotPlug)]);
+    assert_eq!(p.fails[2], 0);
+}
+
+#[test]
+fn a_probe_of_an_empty_port_keeps_its_pace() {
+    let mut p = Plan::new(0, 0);
+    let mut now = 0;
+    for _ in 0..10 {
+        assert_eq!(p.tick(now, 0, &[3]), vec![(3, Why::Probe)]);
+        p.failed(now, 3, Why::Probe, false);
+        now += dark::PROBE_US;
+    }
+    assert_eq!(p.fails[3], 0);
+}
+
+#[test]
+fn a_monitor_that_never_lights_logs_in_full_only_now_and_then() {
+    let mut p = Plan::new(0, 1 << 2);
+    let mut loud = Vec::new();
+    for k in 0..20u64 {
+        loud.push(p.loud(2));
+        p.failed(k, 2, Why::HotPlug, true);
+    }
+    let at: Vec<usize> = loud.iter().enumerate().filter(|(_, l)| **l).map(|(i, _)| i + 1).collect();
+    assert_eq!(at, vec![1, 2, 3, 4, 8, 16], "the tries logged in full");
+}
+
+#[test]
+fn a_refused_show_is_retried_a_few_times() {
+    // taken at the third try
+    let mut n = 0;
+    let mut pauses = Vec::new();
+    let (r, k) = dark::show_with_retry(&mut || { n += 1; if n < 3 { -12 } else { 0 } }, &mut |ms| pauses.push(ms));
+    assert_eq!((r, k), (0, 3));
+    assert_eq!(pauses, vec![dark::SHOW_PAUSE_MS; 2]);
+    // never taken: bounded
+    let mut n = 0;
+    let (r, k) = dark::show_with_retry(&mut || { n += 1; -22 }, &mut |_| {});
+    assert_eq!((r, k, n), (-22, dark::SHOW_TRIES, dark::SHOW_TRIES));
+    // already shown (EBUSY) or a start with a screen (ENXIO): no retry
+    for e in [-16, -6] {
+        let mut n = 0;
+        assert_eq!(dark::show_with_retry(&mut || { n += 1; e }, &mut |_| {}), (e, 1));
+    }
+}
+
+/// The NUC lit from cold on the kernel's framebuffer at `phys` (what a driver that died
+/// before SCREEN_LATE_SHOW leaves running).
+fn lit_on(phys: u64) -> (M, modeset::Current) {
+    let mut m = cold_nuc();
+    let snap = resume::snapshot(&mut m, false);
+    let (_, bytes) = dark::fb_layout(&m1080());
+    dark::map_at_zero(&mut m, phys, bytes);
+    let t = dark::target(&mut m, 2, Kind::Hdmi, [0; 16], m1080(), 0, 7680);
+    assert!(dark::light(&mut m, &snap, t, "monitor on", &mut |_| {}, &mut |_| {}).pipeline);
+    let c = modeset::read_state(&mut m).expect("a pipeline");
+    (m, c)
+}
+
+#[test]
+fn a_restarted_driver_hands_over_the_screen_its_predecessor_lit() {
+    let phys = 0x1_2340_0000u64;
+    let (m, c) = lit_on(phys);
+    let pte0 = m.0.reg(GTT_OFFSET);
+    assert_eq!(dark::live_bytes(&c), dark::fb_layout(&m1080()).1);
+    assert_eq!(dark::adopt_show(&c, pte0, phys as i64), Some(dark::show_arg(&m1080(), 7680)));
+}
+
+#[test]
+fn a_pipeline_not_on_the_kernels_framebuffer_is_not_handed_over() {
+    let phys = 0x1_2340_0000u64;
+    let (m, c) = lit_on(phys);
+    let pte0 = m.0.reg(GTT_OFFSET);
+    // other memory at graphics address 0
+    assert_eq!(dark::adopt_show(&c, pte0, 0x9000_0000), None);
+    // no kernel framebuffer (SCREEN_LATE_FB refused: a screen was already taken)
+    assert_eq!(dark::adopt_show(&c, pte0, -6), None);
+    // a plane elsewhere than graphics address 0
+    let mut c2 = c.clone();
+    c2.surface = 0x80_0000;
+    assert_eq!(dark::adopt_show(&c2, pte0, phys as i64), None);
+    // an invalid first entry
+    assert_eq!(dark::adopt_show(&c, 0, phys as i64), None);
 }

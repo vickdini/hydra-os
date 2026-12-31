@@ -31,6 +31,16 @@ package's pictures. Plasma's image wallpaper then picks the exact size for that 
 same picture, nothing decoded at 5K. Idempotent (an existing `WxH.*` is left alone), the files
 it made are listed in `/var/lib/hydra/w30d-login-background.files` for `undo`. The lock's
 security is unchanged (no setting of kscreenlocker or SDDM is touched; LockOnStart stays on).
+
+Root never follows a user's path (review 1): a package named in a user's configuration is
+resolved (`realpath`) and used only when it lies under `/usr/share/wallpapers` in directories
+owned by root that nobody else can write (a user's own wallpaper elsewhere is skipped, and
+the script says so); the picture is scaled into a fresh `mktemp -d` directory inside that
+root-owned package and moved into place with `mv -n` (a rename, which never writes through a
+link, and never over a file that appeared meanwhile); `undo` removes only plain files of the
+list whose real path is a `WxH.png` in a package under `/usr/share/wallpapers`. Test:
+`tests/latescreen/bg-test.sh` (WSL root, scratch tree: planted link, user path, spaces, a
+redirected list entry).
 The desktop's wallpaper (plasmashell) gets the same picture, so the desktop after the unlock
 is cheaper too.
 

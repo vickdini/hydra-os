@@ -42,8 +42,14 @@ static FB_PHYS: AtomicU64 = AtomicU64::new(0);
 static FB_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The late screen is installed (once per boot).
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Serializes [`SCREEN_LATE_FB`] (one allocation).
+/// Serializes [`SCREEN_LATE_FB`].
 static LOCK: spin::Mutex<()> = spin::Mutex::new(());
+/// Blocks [`SCREEN_LATE_FB`] gave this boot (each is kept: see [`alloc`]).
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+/// At most this many blocks per boot: a larger request reuses nothing (the display engine
+/// may still scan out the smaller one), so the cap bounds what stays out of use, at most
+/// `MAX_ALLOCS * MAX_BYTES` (192 MiB; in practice one 8 MiB block for a 1080p monitor).
+const MAX_ALLOCS: u64 = 3;
 
 /// Whether a late screen was installed this boot.
 pub fn shown() -> bool {
@@ -74,6 +80,10 @@ fn alloc(bytes: u64) -> i64 {
     if FB_BYTES.load(Ordering::Acquire) >= bytes {
         return FB_PHYS.load(Ordering::Acquire) as i64;
     }
+    if ALLOCS.load(Ordering::Acquire) >= MAX_ALLOCS {
+        crate::kprintln!("[late-screen] no more framebuffer memory for the Intel display driver: {} blocks given this boot already (the most), {} bytes asked", MAX_ALLOCS, bytes);
+        return ENOMEM;
+    }
     let pages = bytes.div_ceil(4096);
     let Some(f) = crate::ipc::service::ContiguousFrames::allocate(pages) else {
         crate::kprintln!("[late-screen] no {} contiguous pages for the framebuffer", pages);
@@ -88,6 +98,7 @@ fn alloc(bytes: u64) -> i64 {
     flush(base, pages * 4096);
     FB_PHYS.store(base, Ordering::Release);
     FB_BYTES.store(pages * 4096, Ordering::Release);
+    ALLOCS.fetch_add(1, Ordering::AcqRel);
     crate::kprintln!("[late-screen] {} KiB of framebuffer memory at {:#x} for the Intel display driver (kept for this boot)", pages * 4, base);
     base as i64
 }
