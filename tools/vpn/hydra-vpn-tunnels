@@ -42,9 +42,19 @@ APPEXEC=$LIB/hydra-vpn-exec
 valid_tunnel() { [[ $1 =~ ^[a-z0-9][a-z0-9_-]{0,10}$ ]]; }
 tstate() { cat "$APPDIR/$1/$2" 2>/dev/null; }
 tsetstate() { mkdir -p "$APPDIR/$1"; chmod 755 "$APPDIR" "$APPDIR/$1"; printf '%s\n' "$2" > "$APPDIR/$1/$3"; }
+# w30-p: new connections ("hydra-vpn run --new", "New connection..." of the chooser): a
+# tunnel made for one start, not in vpn-tunnels.conf; its definition is $NEWDIR/NAME/def
+# ("KIND ARG"), its owner's uid $NEWDIR/NAME/owner; it goes when its last program ends
+# (hydra-vpn reap NAME) unless kept ("hydra-vpn tunnel keep NAME"). /run: gone at a restart.
+NEWDIR=$RUN/new
 # the definition of tunnel $1: "KIND ARG"
-tunnel_def() { awk -v n="$1" '$1==n{$1=""; sub(/^ /,""); print; exit}' "$TUNNELS" 2>/dev/null; }
-tunnel_names() { { awk 'NF>=2 && $1 !~ /^#/{print $1}' "$TUNNELS" 2>/dev/null; ls "$APPDIR" 2>/dev/null; } | sort -u; }
+tunnel_def() {
+    local d; d=$(awk -v n="$1" '$1==n{$1=""; sub(/^ /,""); print; exit}' "$TUNNELS" 2>/dev/null)
+    [ -n "$d" ] || { valid_tunnel "$1" && d=$(head -1 "$NEWDIR/$1/def" 2>/dev/null); }
+    printf '%s\n' "$d" | sed '/^$/d'
+}
+tunnel_is_new() { [ -s "$NEWDIR/$1/def" ] && [ -z "$(awk -v n="$1" '$1==n{print; exit}' "$TUNNELS" 2>/dev/null)" ]; }
+tunnel_names() { { awk 'NF>=2 && $1 !~ /^#/{print $1}' "$TUNNELS" 2>/dev/null; ls "$APPDIR" "$NEWDIR" 2>/dev/null | grep -v ':$'; } | grep -E '^[a-z0-9][a-z0-9_-]{0,10}$' | sort -u; }
 
 # Review 1 (9): whether PID $1 is root's (or uid $3's) and runs program $2 (its argv[0]'s base name), as
 # anyone can read it in /proc (status, cmdline); as root also /proc/PID/exe (the holder's
@@ -81,6 +91,9 @@ tunnel_up_p() {
         *) d=$(tstate "$1" daemon.pid) ;;
     esac
     [ -n "$d" ] && pid_is "$d" $(tunnel_daemon "$1") || return 1
+    # (w30-p, bug 5: an OpenVPN that has been reconnecting too long counts as down: stale
+    # addresses, a refused password; "tunnel up"/"run --via" start it again in its namespace)
+    [ "$(tstate "$1" kind)" = openvpn ] && ovpn_stuck "$1" && return 1
     # (review 3: a WireGuard daemon whose device is gone counts as gone, also when the
     # process stays (seen once on Hydra after a SIGTERM); root looks into the namespace.
     # Review 4: not OpenVPN's: it keeps its device (--persist-tun), and while it restarts
@@ -89,6 +102,27 @@ tunnel_up_p() {
     [ "$(id -u)" != 0 ] || in_ns "$1" ip link show "$(tstate "$1" iface)" >/dev/null 2>&1
 }
 in_ns() { local t=$1; shift; nsenter --net="/proc/$(tstate "$t" pid)/ns/net" -- "$@"; }
+
+# w30-p (bug 5): the seconds tunnel $1's OpenVPN has been restarting ("process restarting",
+# "Restart pause", AUTH_FAILED with auth-retry nointeract) without a later "Initialization
+# Sequence Completed"; nothing when it is not restarting. Its log's own time stamps.
+ovpn_restarting_for() {
+    local log=$APPDIR/$1/openvpn.log lr li ts
+    [ -r "$log" ] || return 1
+    lr=$(grep -n -E 'process restarting|Restart pause|AUTH_FAILED' "$log" | tail -1 | cut -d: -f1)
+    [ -n "$lr" ] || return 1
+    li=$(grep -n 'Initialization Sequence Completed' "$log" | tail -1 | cut -d: -f1)
+    [ -n "$li" ] && [ "$li" -gt "$lr" ] && return 1
+    # (the first restart line since the last completion: how long it has been trying)
+    ts=$(awk -v from="${li:-0}" 'NR>from && /process restarting|Restart pause|AUTH_FAILED/ {print; exit}' "$log" | grep -oE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}')
+    ts=$(date -d "$ts" +%s 2>/dev/null) || return 1
+    echo $(( $(date +%s) - ts ))
+}
+# Stuck: restarting for more than HYDRA_VPN_OVPN_STUCK seconds (default 90)
+ovpn_stuck() {
+    local s; s=$(ovpn_restarting_for "$1") || return 1
+    [ "$s" -ge "${HYDRA_VPN_OVPN_STUCK:-90}" ]
+}
 
 # Marks and Tor's user for the all-programs policy: the per-app tunnels' packets may leave
 # with the kill switch on (printed as hydra-vpnctl arguments, one per line)
@@ -136,7 +170,8 @@ ns_resolv() {
     # (written in place: programs running see it through their bind mount)
 }
 
-tunnel_stop() {
+# The daemon of tunnel $1 stopped (wireguard-go, openvpn, tor); the namespace stays
+daemon_stop() {
     local t=$1 p
     local dm; dm=$(tunnel_daemon "$t")
     # (the pid files, if they name the daemon, and the daemon found by its command line:
@@ -150,6 +185,11 @@ tunnel_stop() {
         # (one that does not end on SIGTERM)
         kill -0 "$p" 2>/dev/null && pid_is "$p" $dm && { say "the old $(echo $dm | cut -d' ' -f1) of $t did not end; killed" >&2; kill -KILL "$p" 2>/dev/null; sleep 0.5; }
     done
+    rm -f "$APPDIR/$t/daemon.pid" "$APPDIR/$t/tor.pid"
+}
+tunnel_stop() {
+    local t=$1 p
+    daemon_stop "$t"
     # (the programs still in it lose their network: the namespace goes with the holder once
     # they end; its links go with it)
     p=$(tstate "$t" pid)
@@ -188,7 +228,9 @@ tunnel_start_wg() {
         fi
         printf '%s\n' "$line" >> "$rt"
     done < "$conf"
-    ns_make "$t" || { say "the tunnel's network namespace could not be made"; return 1; }
+    # (w30-p: a revived tunnel keeps its namespace; its old device goes first)
+    if [ "${KEEPNS:-0}" = 1 ]; then in_ns "$t" ip link del "$dev" 2>/dev/null; ip link del "$dev" 2>/dev/null
+    else ns_make "$t" || { say "the tunnel's network namespace could not be made"; return 1; }; fi
     tsetstate "$t" "$dev" iface
     # (it starts itself again in the background; no WG_PROCESS_FOREGROUND in its environment:
     # a "0" there comes before the "1" it adds for the second start, which Go then ignores)
@@ -241,12 +283,14 @@ tunnel_start_openvpn() {
         done
     done < <(awk '$1=="remote"{print $2, $3, $4}' "$conf")
     [ ${#rlines[@]} -gt 0 ] || { say "no \"remote\" of $cname could be resolved"; return 1; }
-    ns_make "$t" || { say "the tunnel's network namespace could not be made"; return 1; }
+    # (w30-p: a revived tunnel keeps its namespace; its old device goes first)
+    if [ "${KEEPNS:-0}" = 1 ]; then in_ns "$t" ip link del "$dev" 2>/dev/null; ip link del "$dev" 2>/dev/null
+    else ns_make "$t" || { say "the tunnel's network namespace could not be made"; return 1; }; fi
     tsetstate "$t" "$dev" iface
     rt=$APPDIR/$t/openvpn.conf
     ( umask 077
       printf '%s\n' "${rlines[@]}"
-      awk -v auth="$auth" '$1=="remote"||$1=="remote-random-hostname"||$1=="dev"||$1=="dev-type"||$1=="dev-node"{next} auth!="" && $1=="auth-user-pass" && NF==1 {print "auth-user-pass " auth; next} {print}' "$conf" ) > "$rt"
+      awk -v auth="$auth" '$1=="remote"||$1=="remote-random-hostname"||$1=="dev"||$1=="dev-type"||$1=="dev-node"||$1=="suppress-timestamps"{next} auth!="" && $1=="auth-user-pass" && NF==1 {print "auth-user-pass " auth; next} {print}' "$conf" ) > "$rt"
     log=$APPDIR/$t/openvpn.log
     : > "$log"
     # (review 4: --persist-tun: a reconnect (ping-restart, SIGUSR1) keeps hv-NAME in the
@@ -341,6 +385,29 @@ tunnel_up() {
         [ "$(tstate "$t" kind)" = "$kind" ] && { say "tunnel $t is up"; return 0; }
         tunnel_stop "$t"
     fi
+    # w30-p (bug 5, and a WireGuard daemon gone): the namespace is still there with programs
+    # in it: only the daemon starts again (WireGuard, OpenVPN: the configuration read and
+    # resolved again), so they get their network back instead of being left in a dead
+    # namespace. They have none meanwhile. A failure leaves the namespace (fails closed).
+    if [ "$kind" != tor ] && tunnel_alive "$t" && [ "$(tstate "$t" kind)" = "$kind" ] && [ -e "$APPDIR/$t/ready" ]; then
+        local why="its daemon is gone"
+        [ "$kind" = openvpn ] && ovpn_stuck "$t" && why="its OpenVPN has been reconnecting for $(ovpn_restarting_for "$t") s"
+        say "tunnel $t: $why; the daemon starts again (the namespace and its programs stay)"
+        daemon_stop "$t"
+        rm -f "$APPDIR/$t/ready"
+        case $kind in
+            wg) KEEPNS=1 tunnel_start_wg "$t" "$arg" ;;
+            openvpn) KEEPNS=1 tunnel_start_openvpn "$t" "$arg" ;;
+        esac
+        rc=$?
+        if [ $rc != 0 ]; then
+            daemon_stop "$t"
+            FAIL_RC=$rc die "tunnel $t did not come up again (its programs have no network; hydra-vpn tunnel up $t)"
+        fi
+        : > "$APPDIR/$t/ready"
+        say "tunnel $t is up again ($kind${arg:+ $arg})"
+        return 0
+    fi
     tunnel_stop "$t" 2>/dev/null
     mkdir -p "$APPDIR/$t"; chmod 755 "$APPDIR" "$APPDIR/$t"
     tsetstate "$t" "$kind" kind
@@ -359,6 +426,119 @@ tunnel_up() {
     fi
     : > "$APPDIR/$t/ready"
     say "tunnel $t is up ($kind${arg:+ $arg}); hydra-vpn run --via $t -- PROGRAM"
+}
+
+# w30-p: what happened to per-app tunnels (new connections made and removed, revivals),
+# with times: /run/hydra-vpn/apps.log
+apps_log() { mkdir -p "$RUN"; echo "$(date '+%F %T') $*" >> "$RUN/apps.log" 2>/dev/null; }
+
+# w30-p: hydra-vpn tunnel new tor[:CC|any] | wg:CONFIG | openvpn:CONFIG [--keep NAME]
+# A tunnel made on the spot ("New connection..."): a Tor of its own (fresh circuits and
+# guards: a new identity, its own exit country) or one of the kept WireGuard/OpenVPN
+# configurations. Without --keep it gets a name of its own (tor-CC-N, wg-N, ovpn-N) and goes
+# when its last program ends (hydra-vpn reap); with --keep NAME it is a tunnel as "tunnel
+# add" makes. It comes up now; the last line says its name ("hydra-vpn: new connection: NAME").
+tunnel_new() {
+    local spec=${1:-} keep= kind arg x n base
+    shift || true
+    while [ $# -gt 0 ]; do
+        case $1 in --keep) keep=${2:-}; shift 2 ;; *) die "usage: hydra-vpn tunnel new tor[:CC|any]|wg:CONFIG|openvpn:CONFIG [--keep NAME]" ;; esac
+    done
+    case $spec in
+        tor|tor:*) kind=tor; arg=${spec#tor}; arg=${arg#:}; arg=${arg:-any}; arg=${arg,,}
+            valid_cc "$arg" || die "country must be a two-letter code or \"any\"" ;;
+        wg:*) kind=wg; arg=${spec#wg:}
+            valid_name "$arg" && [ -f "$WGDIR/$arg.conf" ] || die "no WireGuard configuration \"$arg\" (hydra-vpn wg import FILE)" ;;
+        openvpn:*|ovpn:*) kind=openvpn; arg=${spec#*:}
+            valid_name "$arg" && [ -f "$OVDIR/$arg.conf" ] || die "no OpenVPN configuration \"$arg\" (hydra-vpn openvpn import FILE)" ;;
+        *) die "usage: hydra-vpn tunnel new tor[:CC|any]|wg:CONFIG|openvpn:CONFIG [--keep NAME]" ;;
+    esac
+    # (one WireGuard key, one connection: the server answers only the newest endpoint of a
+    # key, so a second tunnel with it would take the first one's traffic)
+    if [ "$kind" = wg ]; then
+        [ "$(state mode)" = wg ] && [ "$(state iface)" = "$arg" ] && die "WireGuard $arg already carries all programs; a server talks to one connection per key (choose another configuration, or Tor)"
+        for x in $(ls "$APPDIR" 2>/dev/null); do
+            [ "$(tstate "$x" kind)" = wg ] && [ "$(tstate "$x" config)" = "$arg" ] && tunnel_alive "$x" &&
+                die "WireGuard $arg is already used by tunnel $x (a server talks to one connection per key): run the program through $x instead"
+        done
+    fi
+    if [ -n "$keep" ]; then
+        valid_tunnel "$keep" || die "a tunnel's name is 1-11 of a-z 0-9 _ - (starting with a letter or digit)"
+        [ -z "$(tunnel_def "$keep")" ] && [ ! -d "$APPDIR/$keep" ] || die "a tunnel \"$keep\" exists already"
+        mkdir -p "${TUNNELS%/*}"
+        { cat "$TUNNELS" 2>/dev/null; echo "$keep $kind $arg"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
+        x=$keep
+    else
+        case $kind in tor) base=tor-$arg ;; wg) base=wg ;; *) base=ovpn ;; esac
+        x=
+        for n in $(seq 1 99); do
+            [ -z "$(tunnel_def "$base-$n")" ] && [ ! -e "$APPDIR/$base-$n" ] && [ ! -e "$NEWDIR/$base-$n" ] && { x=$base-$n; break; }
+        done
+        [ -n "$x" ] || die "too many new connections of $base"
+        mkdir -p "$NEWDIR/$x"; chmod 755 "$NEWDIR" "$NEWDIR/$x"
+        echo "$kind $arg" > "$NEWDIR/$x/def"
+        invoker > "$NEWDIR/$x/owner"
+        : > "$NEWDIR/$x/starting"
+    fi
+    # (a fresh Tor: no guards or state of an earlier one; the directory documents of a Tor
+    # that ran here are copied, so it connects in seconds instead of minutes)
+    if [ "$kind" = tor ]; then
+        local d=/var/lib/hydra-vpn-tor/$x src f
+        rm -rf "$d"
+        src=$(ls -td /var/lib/hydra-vpn-tor/*/ /var/lib/tor/ 2>/dev/null | while read -r f; do [ -s "$f/cached-microdesc-consensus" ] && { echo "$f"; break; }; done)
+        if [ -n "$src" ]; then
+            install -d -m 755 /var/lib/hydra-vpn-tor; install -d -o debian-tor -g debian-tor -m 700 "$d"
+            for f in cached-certs cached-microdesc-consensus cached-microdescs cached-microdescs.new; do
+                [ -f "$src/$f" ] && install -o debian-tor -g debian-tor -m 600 "$src/$f" "$d/$f"
+            done
+        fi
+    fi
+    apps_log "new connection $x: $kind $arg for uid $(invoker)${keep:+ (kept)}"
+    if ! ( tunnel_up "$x" ); then
+        [ -z "$keep" ] && rm -rf "${NEWDIR:?}/$x" "/var/lib/hydra-vpn-tor/$x"
+        [ -n "$keep" ] && { grep -v "^$x " "$TUNNELS" > "$TUNNELS.new"; mv -f "$TUNNELS.new" "$TUNNELS"; }
+        apps_log "new connection $x did not come up"
+        die "the new connection did not come up"
+    fi
+    apply_policy >/dev/null 2>&1
+    # (its reaper: removes it once its last program ended)
+    if [ -z "$keep" ]; then
+        local me=/usr/local/bin/hydra-vpn; [ -x "$me" ] || me=$(readlink -f "$0")
+        setsid "$me" reap "$x" </dev/null >/dev/null 2>&1 9>&- &
+    fi
+    say "new connection: $x"
+}
+
+# w30-p: hydra-vpn reap NAME (root; started by "tunnel new"): waits until new connection
+# NAME has had no program for two checks in a row (after its first program, or 60 s without
+# one; a start under way counts as one for 20 s), then removes it. Ends at once when the
+# tunnel is kept or removed meanwhile. One per tunnel.
+cmd_reap() {
+    local t=${1:-} idle=0 seen=0 start every=${HYDRA_VPN_REAP_EVERY:-3}
+    valid_tunnel "$t" && tunnel_is_new "$t" || exit 0
+    exec 8>"$NEWDIR/$t/reap.lock"; flock -n 8 || exit 0
+    start=$(date +%s)
+    starting() { [ -n "$(find "$NEWDIR/$t/starting" -newermt '-20 seconds' 2>/dev/null)" ]; }
+    while sleep "$every"; tunnel_is_new "$t"; do
+        if [ -n "$(tunnel_procs "$t")" ] || starting; then seen=1; idle=0; continue; fi
+        [ $seen = 1 ] || [ $(( $(date +%s) - start )) -ge 60 ] || continue
+        idle=$((idle + 1)); [ $idle -ge 2 ] || continue
+        exec 9>"$LOCK"; flock -w 120 9 || continue
+        if tunnel_is_new "$t" && [ -z "$(tunnel_procs "$t")" ] && ! starting; then
+            tunnel_stop "$t"
+            # (the browser profiles made for it: a later connection of the same name is
+            # another identity; removed as their owner)
+            local o h; o=$(cat "$NEWDIR/$t/owner" 2>/dev/null)
+            if [[ $o =~ ^[0-9]+$ ]] && [ "$o" != 0 ] && h=$(getent passwd "$o" | cut -d: -f6) && [ -d "$h" ]; then
+                as_user "$o" sh -c 'rm -rf -- "$1/.mozilla/hydra-vpn/$2"; for b in chromium chromium-browser google-chrome google-chrome-stable brave-browser; do rm -rf -- "$1/.config/hydra-vpn/$b-$2"; done' sh "$h" "$t" 2>/dev/null
+            fi
+            rm -rf "${NEWDIR:?}/$t" "/var/lib/hydra-vpn-tor/$t"
+            apply_policy >/dev/null 2>&1
+            apps_log "new connection $t removed: its last program ended"
+            exit 0
+        fi
+        flock -u 9; exec 9>&-; idle=0
+    done
 }
 
 cmd_tunnel() {
@@ -382,16 +562,41 @@ cmd_tunnel() {
             valid_tunnel "$t" || die "usage: hydra-vpn tunnel remove NAME"
             tunnel_stop "$t"
             grep -v "^$t " "$TUNNELS" > "$TUNNELS.new" 2>/dev/null; mv -f "$TUNNELS.new" "$TUNNELS" 2>/dev/null
+            # (w30-p: a new connection's definition, and a Tor tunnel's data: its guards)
+            rm -rf "${NEWDIR:?}/$t" "/var/lib/hydra-vpn-tor/$t"
             apply_policy >/dev/null 2>&1
+            apps_log "tunnel $t removed"
             say "tunnel $t removed" ;;
         up) tunnel_up "$@" ;;
+        new) tunnel_new "$@" ;;
+        keep)
+            # w30-p: a new connection becomes a kept tunnel (as "tunnel add")
+            local t=${1:-} def
+            valid_tunnel "$t" || die "usage: hydra-vpn tunnel keep NAME"
+            tunnel_is_new "$t" || die "tunnel $t is no new connection (kept already, or none)"
+            def=$(head -1 "$NEWDIR/$t/def")
+            mkdir -p "${TUNNELS%/*}"
+            { grep -v "^$t " "$TUNNELS" 2>/dev/null; echo "$t $def"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
+            rm -rf "${NEWDIR:?}/$t"
+            apps_log "tunnel $t kept ($def)"
+            say "tunnel $t is kept ($def): it stays after its programs end (hydra-vpn tunnel remove $t)" ;;
+        newnym)
+            # w30-p: a Tor tunnel's new identity: new circuits (new exits) for new connections
+            local t=${1:-} n
+            valid_tunnel "$t" || die "usage: hydra-vpn tunnel newnym NAME"
+            [ "$(tstate "$t" kind)" = tor ] && tunnel_up_p "$t" || die "tunnel $t is no Tor tunnel that is up"
+            n=$(tstate "$t" torix)
+            HYDRA_TOR_CONTROL=$((9160 + n)) HYDRA_TOR_COOKIE=$APPDIR/$t/tor/control.authcookie HYDRA_TOR_DATA=/var/lib/hydra-vpn-tor/$t \
+                hydra-tor-ctl newnym || die "Tor of tunnel $t did not take the new identity (its control port)"
+            apps_log "tunnel $t: new Tor identity"
+            say "tunnel $t: a new Tor identity: new connections go through new circuits (new exit relays; Tor allows one change in 10 s); connections already open keep theirs" ;;
         down)
             local t=${1:-}
             valid_tunnel "$t" || die "usage: hydra-vpn tunnel down NAME"
             tunnel_stop "$t"; apply_policy >/dev/null 2>&1
             say "tunnel $t is down (its programs, if any still run, have no network)" ;;
         list) tunnel_status ;;
-        *) die "usage: hydra-vpn tunnel add|remove|up|down|list ..." ;;
+        *) die "usage: hydra-vpn tunnel add|remove|up|down|list|new|keep|newnym ..." ;;
     esac
 }
 
@@ -422,9 +627,11 @@ tunnel_status() {
     for t in $(tunnel_names); do
         kind=$(tstate "$t" kind); [ -n "$kind" ] || kind=$(tunnel_def "$t" | awk '{print $1}')
         if tunnel_up_p "$t"; then st=up
-        elif [ -d "$APPDIR/$t" ]; then st="broken: $(tunnel_alive "$t" && echo "its daemon is gone (or its device)" || echo "its namespace is gone"); its programs have no network (hydra-vpn tunnel up $t)"
+        elif [ -d "$APPDIR/$t" ]; then st="broken: $(if ! tunnel_alive "$t"; then echo "its namespace is gone"; elif [ "$kind" = openvpn ] && ovpn_stuck "$t"; then echo "its OpenVPN has been reconnecting for $(ovpn_restarting_for "$t") s"; else echo "its daemon is gone (or its device)"; fi); its programs have no network (hydra-vpn tunnel up $t)"
         else st=down; fi
         echo "tunnel $t: $kind $(tunnel_def "$t" | awk '{print $2}') - $st"
+        # (w30-p: a new connection's)
+        tunnel_is_new "$t" && echo "  new connection: removed when its last program ends (hydra-vpn tunnel keep $t keeps it)"
         if [ "$st" = up ]; then
             rx=; tx=
             [ "$(id -u)" = 0 ] && read -r rx tx < <(in_ns "$t" ip -s link show dev "$([ "$kind" = tor ] && echo eth0 || tstate "$t" iface)" 2>/dev/null | awk '/RX:/{getline; r=$1} /TX:/{getline; x=$1} END{print r, x}')
@@ -458,15 +665,32 @@ env_args() {
 # hydra-vpn run --via NAME [--] PROGRAM ARGS (as the user): asks for root (pkexec in a
 # desktop session, else sudo) to enter the tunnel, then runs the program as the user
 cmd_run() {
-    local t=
+    local t= new= keep=
     while [ $# -gt 0 ]; do
         case $1 in
             --via) t=${2:-}; shift 2 ;;
             --via=*) t=${1#--via=}; shift ;;
+            --new) new=${2:-}; shift 2 ;;
+            --keep) keep=${2:-}; shift 2 ;;
             --) shift; break ;;
             *) break ;;
         esac
     done
+    local me=/usr/local/bin/hydra-vpn; [ -x "$me" ] || me=$(readlink -f "$0")
+    # w30-p: a new connection first (as root: pkexec/sudo; an administrator's password, as
+    # for "tunnel add"), then the program through it
+    if [ -n "$new" ]; then
+        [ -z "$t" ] && [ $# -gt 0 ] || die "usage: hydra-vpn run --new tor[:CC]|wg:CONFIG|openvpn:CONFIG [--keep NAME] [--] PROGRAM [ARGS]"
+        local o rc
+        if [ "$(id -u)" = 0 ]; then o=$("$me" tunnel new "$new" ${keep:+--keep "$keep"} 2>&1)
+        elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null; then o=$(pkexec "$me" tunnel new "$new" ${keep:+--keep "$keep"} 2>&1)
+        else o=$(sudo -- "$me" tunnel new "$new" ${keep:+--keep "$keep"} 2>&1); fi
+        rc=$?
+        printf '%s\n' "$o" >&2
+        [ $rc = 0 ] || exit $rc
+        t=$(sed -n 's/^hydra-vpn: new connection: \([a-z0-9_-]*\)$/\1/p' <<<"$o" | tail -1)
+        valid_tunnel "$t" || die "the new connection gave no name"
+    fi
     valid_tunnel "$t" && [ $# -gt 0 ] || die "usage: hydra-vpn run --via TUNNEL [--] PROGRAM [ARGS]"
     # (review 2: for the user who asked, also under sudo/pkexec)
     local u home args=("$@") pi prog
@@ -501,7 +725,6 @@ cmd_run() {
     local e=(); mapfile -t e < <(env_args)
     # (review 1, 4: the program starts in the caller's folder, not root's)
     e+=(--cwd "$PWD")
-    local me=/usr/local/bin/hydra-vpn; [ -x "$me" ] || me=$(readlink -f "$0")
     if [ "$(id -u)" = 0 ]; then
         cmd_enter --via "$t" "${e[@]}" -- "$@"
     elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null; then
@@ -565,6 +788,7 @@ cmd_enter() {
             --cwd) [[ ${2:-} == /* && ${2:-} != *$'\n'* ]] || die "bad --cwd"; cwd=$2; shift 2 ;;
             --env) [[ ${2:-} =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "bad --env"; envs+=("$2"); shift 2 ;;
             --) shift; break ;;
+            # (w30-p: a new connection is "tunnel new", never part of "enter")
             *) die "usage: hydra-vpn enter --via TUNNEL [--env K=V]... -- PROGRAM [ARGS]" ;;
         esac
     done
@@ -577,6 +801,13 @@ cmd_enter() {
         tunnel_up_p "$t" || ( tunnel_up "$t" ) >&2 || exit $?
         apply_policy >/dev/null 2>&1
         flock -u 9; exec 9>&-
+    fi
+    # (w30-p: a new connection: a start under way counts as a program for its reaper, which
+    # runs (again) if it is not there)
+    if tunnel_is_new "$t"; then
+        : > "$NEWDIR/$t/starting"
+        local me=/usr/local/bin/hydra-vpn; [ -x "$me" ] || me=$(readlink -f "$0")
+        setsid "$me" reap "$t" </dev/null >/dev/null 2>&1 9>&- &
     fi
     [ -n "${HYDRA_VPN_QUIET:-}" ] || say "running $1 through tunnel $t$([ "$uid" != 0 ] && echo " as $(id -un "$uid")")" >&2
     exec 9>&-

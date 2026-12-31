@@ -1869,3 +1869,31 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
   rename back and at activation (activation refused while a matching forget runs); the copy's
   owner in vpn_name_blocker only with the same type and kept name.
+
+## w30-p
+
+Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel bugs; docs/vpn.md
+"Start menu, new connections, NEWNYM (wave 30, group 30-P)").
+- Tools: `tools/vpn/hydra-vpn-run` rewritten (the chooser: an active tunnel or a new
+  connection; `--exec-of` reads an entry by the Desktop Entry Specification: field codes,
+  Flatpak/Snap, Terminal=true, refusals); new `tools/vpn/hydra-vpn-run-kickeraction.desktop`
+  (installed to `/usr/share/plasma/kickeractions/`: Kickoff, Kicker, Dashboard and their search
+  results; no KDE package patched); `hydra-vpn-tunnels`: `tunnel new|keep|newnym`, `run --new
+  SPEC [--keep NAME]`, the reaper (`hydra-vpn reap NAME`), `$RUN/new/NAME`, a stuck per-app
+  OpenVPN counted as broken (`HYDRA_VPN_OVPN_STUCK`, 90 s), daemons revived in the same
+  namespace; `hydra-vpn tor newnym`; `hydra-vpn-switch` "New Tor identity" and "Keep it";
+  `install-vpn.sh` (kickeraction, polkit: `tunnel newnym` and `tor newnym` password-free, the
+  login note), `nuc-install-vpn.sh` (NUC-VPN-NOTE line).
+- Shared file: vfs-server `notify/logic.rs` + `notify/mod.rs` (`/* w30-p */`-marked): after the
+  kernel's notes ring lost records (`lost_events`), an inotify instance gets `IN_Q_OVERFLOW`
+  only if one of its events could come through the ring and its watched pool inodes do not
+  look as they did (`Inotify::loss_check`/`may_have_lost`, `Loss`, `Look`); before, every
+  instance got one, which ends wireguard-go's UAPI listener (and its per-app tunnel). The
+  log line `[vfs-server] notify: kernel records lost; ...` says how many were spared.
+- net-server: new `src/tcpseq.rs` (RFC 6528 initial sequence numbers, the RFC 9293 SYN-SENT
+  reset of an ACK not for our SYN, a random first ephemeral port per new stack), used in
+  `stack.rs` (`tcp_connect_hint`, the listener's SYN-ACK, `Input` SYN-SENT, `alloc_port`,
+  `Saved::fresh`, `iss_secret`). Cause: docs/vpn.md (bug 4).
+- Tests: host `tests/host-w30-p` (tcpseq.rs), `tests/host-w9-n` (+2: ring loss checks); VM
+  `tests/vpn/vm-vpn.sh w30rep w30` (vm-guest.sh `phase_w30rep`, `phase_w30`; host captures
+  `w30_capture`/`w30_check`).

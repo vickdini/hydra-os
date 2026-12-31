@@ -49,6 +49,8 @@ At the last start: $bootfail."
 # (review 2, W6: while blocked, OK alone must not open the network: "Check" is preselected)
 sel_off=$([ -z "$mode" ] || [ "$mode" = off ] && echo on || echo off)
 sel_check=$([ "$mode" = blocked ] && echo on || echo off)
+# (w30-p: Tor mode's new identity)
+newnym=(); [ "$mode" = tor ] && newnym=(newnym "New Tor identity - new circuits and exit for new connections" off)
 choice=$(K --radiolist "$now
 
 How should this computer reach the internet?
@@ -57,6 +59,7 @@ After a restart, Hydra connects to your last choice again. With the kill switch 
     off "Off - directly (no VPN, no Tor)" "$sel_off" \
     vpn "Private VPN - WireGuard or OpenVPN (your provider's configuration file)" "$vpn_on" \
     tor "Tor - all connections through the Tor network; .onion sites work" "$(on tor)" \
+    "${newnym[@]}" \
     check "Check my address (what websites see)" "$sel_check" \
     killswitch "Kill switch: $([ "$ks" = off ] && echo "off - turn it on" || echo "$ks - turn it off")" off \
     apps "Per-app tunnels - one application (or a few) through its own VPN or Tor... (w29-p)" off) || exit 0
@@ -76,7 +79,11 @@ $(sed 's/^/  /' <<<"$list")" "${args[@]}") || return 0
         case "$pick" in
             tun:*)
                 t=${pick#tun:}
-                d=$(K --radiolist "Tunnel $t" up "Connect it now" on down "Disconnect it (its programs lose their network)" off remove "Remove it" off) || continue
+                # (w30-p: a Tor tunnel's new identity; a new connection can be kept)
+                local more=()
+                grep -q "^tunnel $t: tor .* - up" <<<"$list" && more+=(newnym "New Tor identity (new circuits and exit for new connections)" off)
+                grep -A1 "^tunnel $t: " <<<"$list" | grep -q '^  new connection:' && more+=(keep "Keep it (it stays after its programs end; asks for an administrator's password)" off)
+                d=$(K --radiolist "Tunnel $t" up "Connect it now" on down "Disconnect it (its programs lose their network)" off "${more[@]}" remove "Remove it" off) || continue
                 run tunnel "$d" "$t"; show $? ;;
             add)
                 t=$(K --inputbox "Name of the new tunnel (a-z, 0-9, - and _; up to 11):" "tor") || continue
@@ -114,6 +121,7 @@ $(sed 's/^/  /' <<<"$list")" "${args[@]}") || return 0
 
 case "$choice" in
     apps) per_app ;; # w29-p
+    newnym) run tor newnym; show $? ;; # w30-p
     off) run off; show $? ;;
     check)
         out=$($HV status --check 2>&1)

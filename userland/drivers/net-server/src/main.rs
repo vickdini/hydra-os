@@ -41,6 +41,7 @@ mod route; // wave16 GN: which card a packet leaves by
 mod rtable; // w23-r: the routing table
 mod rtrec; // w23-r: a route record
 mod stack;
+mod tcpseq; // w30-p: initial sequence numbers, SYN-SENT resets, the first ephemeral port
 // wave13 GFX: one stack per network namespace, virtual links
 mod netns;
 #[allow(dead_code)] // (w28-v: out_link and source_for are the host tests' now)

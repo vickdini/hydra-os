@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# w30-p (docs/vpn.md "Per-app VPNs"): "Run through VPN..." in the right-click menu of every
+# application in Plasma's launchers (Kickoff, Application Menu, Application Dashboard, their
+# search results). Plasma's kicker reads plasma/kickeractions/*.desktop (since Plasma 5.27)
+# and starts the action with the application's own .desktop file as %f. Installed as
+# /usr/share/plasma/kickeractions/hydra-vpn-run.desktop; plasmashell finds the folder at its
+# start (the entry shows after the next login). hydra-vpn's own tools refuse it themselves
+# (X-KDE-ExcludeAppIds is newer than some Plasma releases).
+[Desktop Entry]
+Type=Service
+Name=Run through VPN
+X-KDE-ExcludeAppIds=hydra-vpn-run;hydra-vpn;
+Actions=hydravpnrun;
+
+[Desktop Action hydravpnrun]
+Name=Run through VPN...
+Icon=network-vpn
+Exec=/usr/local/bin/hydra-vpn-run %f

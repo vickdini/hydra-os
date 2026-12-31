@@ -38,6 +38,12 @@
 #   hydra-vpn tunnel list                         the tunnels, their programs and apps
 #   hydra-vpn run --via NAME [--] PROGRAM [ARGS]  PROGRAM (and its children) through NAME
 #                                                 only (no network while NAME is down)
+# w30-p: new connections, made on the spot and removed when their last program ends:
+#   hydra-vpn tunnel new tor[:CC|any]|wg:CONFIG|openvpn:CONFIG [--keep NAME]
+#   hydra-vpn run --new tor[:CC]|wg:CONFIG|openvpn:CONFIG [--keep NAME] [--] PROGRAM [ARGS]
+#   hydra-vpn tunnel keep NAME                    a new connection stays (as "tunnel add")
+#   hydra-vpn tunnel newnym NAME                  a Tor tunnel's new identity (new circuits)
+#   hydra-vpn tor newnym                          the same for Tor mode (all programs)
 #   hydra-vpn apps add APP.desktop NAME [--user]  the menu entry starts APP through NAME
 #   hydra-vpn apps remove APP.desktop [--user] | apps list | apps sync [--user]
 #
@@ -716,6 +722,11 @@ case "${1:-status} ${2:-}" in
     "tor on") shift 2; cmd_tor_on "$@" ;;
     "tor country") shift 2; cmd_tor_country "$@" ;;
     "tor exits") hydra-tor-ctl exits ;;
+    "tor newnym")
+        # (w30-p: Tor mode's new identity: new circuits for new connections)
+        [ "$(state mode)" = tor ] || die "Tor mode is not on"
+        hydra-tor-ctl newnym || die "Tor did not take the new identity (its control port)"
+        say "a new Tor identity: new connections go through new circuits (Tor allows one change in 10 s); connections already open keep theirs" ;;
     "tor off")
         [ "$(state mode)" = tor ] || [ "$LAST" = tor ] || { say "Tor mode is not on"; exit 0; }
         stop_tunnel; LAST=; save_settings
@@ -745,6 +756,7 @@ case "${1:-status} ${2:-}" in
     "tunnel "*) shift; [ "${1:-}" = list ] || take_lock; cmd_tunnel "$@" ;;
     "run "*) shift; cmd_run "$@" ;;
     "enter "*) shift; cmd_enter "$@" ;;
+    "reap "*) shift; cmd_reap "$@" ;;
     "apps "*) shift; cmd_apps "$@" ;;
     *) sed -n '2,/^set -u/p' "$0" | sed 's/^# \{0,1\}//; /^set -u/d'; exit 1 ;;
 esac

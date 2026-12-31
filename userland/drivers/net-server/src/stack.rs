@@ -350,7 +350,7 @@ static STACK: Mutex<Stack> = Mutex::new(Stack {
     icmp: BTreeMap::new(),
     udp: BTreeMap::new(),
     next_gen: 1,
-    next_port: EPHEMERAL_FIRST,
+    next_port: 0, // w30-p: 0 = not chosen yet (alloc_port picks a random start)
 });
 
 /// Returns the current 100 Hz PIT tick counter.
@@ -360,6 +360,23 @@ static STACK: Mutex<Stack> = Mutex::new(Stack {
 /// Current PIT timer tick value.
 fn now() -> u64 {
     hydra_rt::sys::uptime_ticks()
+}
+
+/// w30-p: the per-boot key of the initial sequence numbers and port starts (tcpseq.rs).
+fn iss_secret() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static KEY: AtomicU64 = AtomicU64::new(0);
+    let k = KEY.load(Ordering::Relaxed);
+    if k != 0 {
+        return k;
+    }
+    // SAFETY: rdtsc only reads the time-stamp counter
+    let t = unsafe { core::arch::x86_64::_rdtsc() };
+    let n = (t ^ 0x6A09_E667_F3BC_C908).rotate_left(17).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    match KEY.compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => n,
+        Err(v) => v,
+    }
 }
 
 /// Returns `true` if `a < b` in 32-bit modular TCP sequence space (RFC 1982).
@@ -427,7 +444,7 @@ impl Saved {
     /// start handles from).
     pub fn fresh(seed: u32) -> Saved {
         Saved {
-            stack: Stack { tcp: BTreeMap::new(), listeners: BTreeMap::new(), binds: BTreeMap::new(), icmp: BTreeMap::new(), udp: BTreeMap::new(), next_gen: seed, next_port: EPHEMERAL_FIRST },
+            stack: Stack { tcp: BTreeMap::new(), listeners: BTreeMap::new(), binds: BTreeMap::new(), icmp: BTreeMap::new(), udp: BTreeMap::new(), next_gen: seed, next_port: 0 },
             loopback: VecDeque::new(),
             iface: crate::iface::Interface::new(),
         }
@@ -705,6 +722,11 @@ impl Stack {
     ///
     /// An unallocated ephemeral port number.
     fn alloc_port(&mut self) -> u16 {
+        if self.next_port < EPHEMERAL_FIRST {
+            // w30-p (tcpseq.rs): a new stack (a new namespace) starts at a random port, not
+            // at 49152 again towards a server that still holds the last one in TIME-WAIT
+            self.next_port = crate::tcpseq::first_port(iss_secret() ^ now() ^ (self.next_gen as u64) << 40, EPHEMERAL_FIRST);
+        }
         loop {
             let p = self.next_port;
             self.next_port = if self.next_port == u16::MAX { EPHEMERAL_FIRST } else { self.next_port + 1 };
@@ -838,6 +860,13 @@ impl TcpConn {
             return;
         }
         if self.state == TcpState::SynSent {
+            // w30-p (tcpseq.rs): an ACK that is not for our SYN (a server's TIME-WAIT
+            // answering for the old connection of this 4-tuple) gets the RST RFC 9293 asks for
+            if let Some(rseq) = crate::tcpseq::syn_sent_reset(flags & TcpFlags::ACK != 0, false, seg.ack_num, self.iss, self.snd_nxt) {
+                stat(ST_RST_OUT);
+                self.send_segment(TcpFlags::RST, rseq, &[]);
+                return;
+            }
             if flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK != 0 && seg.ack_num == self.iss.wrapping_add(1) {
                 stat(ST_SYNACK);
                 stat(ST_EST);
@@ -1235,7 +1264,7 @@ pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: 
                         return; // full: the peer retries its SYN
                     }
                     let id = stack.alloc_id();
-                    let iss = (now() as u32).wrapping_mul(2_654_435_761) ^ ((seg.src_port as u32) << 16) ^ id;
+                    let iss = crate::tcpseq::iss(now(), iss_secret(), dst, seg.dst_port, src, seg.src_port); // w30-p: RFC 6528
                     let mut c = TcpConn {
                         local_ip: dst,
                         local_port: seg.dst_port,
@@ -1415,7 +1444,7 @@ pub fn tcp_connect_hint(ip: [u8; 4], port: u16, local_port: Option<u16>, hint: H
         None => stack.alloc_port(),
     };
     let id = stack.alloc_id();
-    let iss = (now() as u32).wrapping_mul(2_654_435_761) ^ (lport as u32) << 16;
+    let iss = crate::tcpseq::iss(now(), iss_secret(), src, lport, ip, port); // w30-p: RFC 6528
     let mut c = TcpConn {
         local_ip: src,
         local_port: lport,

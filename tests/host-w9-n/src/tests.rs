@@ -466,3 +466,68 @@ fn in_open_from_file_events() {
     assert_eq!(out, in_record(wd_dir, IN_OPEN, 0, b"notes.txt"));
     let _ = wd_file;
 }
+
+// w30-p: a lost ring record reaches only instances whose events travel through the ring
+#[test]
+fn ring_loss_spares_instances_without_ring_events() {
+    let tmpfs_sock: u64 = (1 << 62) | (3 << 40) | 77; // a socket in /run (tmpfs stand-in)
+    let fuse_file: u64 = (1 << 62) | (1 << 40) | 5;
+    let path_stand_in = stand_in_ino(0, b"/proc/self/mounts");
+    let mut wg = Inotify::new();
+    wg.add_watch(tmpfs_sock, false, IN_ATTRIB | IN_DELETE_SELF | 0x200).unwrap();
+    assert!(!wg.ring_fed(), "wireguard-go's watch on its UAPI socket gets no ring events");
+    let mut other = Inotify::new();
+    other.add_watch(fuse_file, false, IN_MODIFY).unwrap();
+    other.add_watch(path_stand_in, false, IN_MODIFY).unwrap();
+    assert!(!other.ring_fed());
+    // an open watch on the same kind of inode: the kernel's open events come by the ring
+    let mut opens = Inotify::new();
+    opens.add_watch(fuse_file, false, IN_OPEN).unwrap();
+    assert!(opens.ring_fed());
+    // a pool object: zfs-server's events come by the ring
+    let mut pool = Inotify::new();
+    pool.add_watch(1234, true, IN_MODIFY).unwrap();
+    assert!(pool.ring_fed());
+    assert!(!Inotify::new().ring_fed(), "no watch, nothing to lose");
+}
+
+// w30-p: after a ring loss, an instance whose inodes look as they did lost nothing
+#[test]
+fn ring_loss_checked_by_looks() {
+    let look = |c: u64| -> Look { [c, 0, c, 0, 1, 0o140755, 0, 0] };
+    // wireguard-go's UAPI socket in /run (a pool object): IN_ATTRIB|IN_DELETE|IN_DELETE_SELF
+    let sock = 4321u64;
+    let mut wg = Inotify::new();
+    wg.add_watch(sock, false, IN_ATTRIB | 0x200 | IN_DELETE_SELF).unwrap();
+    wg.note_look(sock, Some(look(10)));
+    assert_eq!(wg.loss_inos(), alloc::vec![sock]);
+    assert!(!wg.may_have_lost(&|_| Some(look(10))), "unchanged: nothing lost, no overflow");
+    assert!(wg.may_have_lost(&|_| Some(look(11))), "changed (a chmod): its event may be lost");
+    assert!(!wg.may_have_lost(&|_| Some(look(11))), "the new look is kept for the next check");
+    assert!(wg.may_have_lost(&|_| None), "gone (deleted): lost");
+    // a watch wanting opens, or a directory's watch wanting its files' changes: no look clears it
+    let mut kd = Inotify::new();
+    kd.add_watch(77, true, IN_MODIFY | IN_ATTRIB | 0x100).unwrap();
+    kd.note_look(77, Some(look(1)));
+    assert!(kd.loss_inos().is_empty() && kd.may_have_lost(&|_| Some(look(1))));
+    let mut op = Inotify::new();
+    op.add_watch(78, false, IN_OPEN).unwrap();
+    assert!(op.may_have_lost(&|_| Some(look(1))));
+    // a directory watched for its entries only (create/delete): its look clears it
+    let mut d = Inotify::new();
+    d.add_watch(79, true, 0x100 | 0x200).unwrap();
+    d.note_look(79, Some(look(5)));
+    assert!(!d.may_have_lost(&|_| Some(look(5))));
+    // tmpfs/FUSE inodes (bit 62) without open events: never through the ring
+    let mut t = Inotify::new();
+    t.add_watch((1 << 62) | 9, false, IN_ATTRIB).unwrap();
+    assert!(!t.may_have_lost(&|_| None));
+    // a watch made without a look (taken back after a restart): counted as changed
+    let mut r = Inotify::new();
+    r.restore_watch(1, Watch { ino: 80, mask: IN_ATTRIB });
+    assert!(r.may_have_lost(&|_| Some(look(1))));
+    // a removed watch's look goes with it
+    let (wd, _) = wg.add_watch(sock, false, IN_ATTRIB).unwrap();
+    wg.rm_watch(wd);
+    assert!(wg.looks.is_empty() && !wg.may_have_lost(&|_| None));
+}

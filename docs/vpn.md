@@ -352,6 +352,153 @@ in the tunnel). The **Network Privacy** window has **Per-app tunnels**: the tunn
 their state, add (Tor + country, or a kept WireGuard/OpenVPN), connect/disconnect/remove,
 bind/unbind an application, run one now.
 
+## Start menu, new connections, NEWNYM (wave 30, group 30-P)
+
+### "Run through VPN..." on every program in the start menu
+
+Plasma's launchers (Kickoff, the classic Kicker menu, Application Dashboard, and their search
+results) add the actions of every `plasma/kickeractions/*.desktop` file (a `Type=Service` file
+with `Actions=`, optional `X-KDE-OnlyForAppIds`/`X-KDE-ExcludeAppIds`) to the right-click menu
+of each application (plasma-workspace `applets/kicker/plugin/actionlist.cpp`
+`additionalActions`, since Plasma 5.27). No KDE package is patched and no plugin is built:
+`install-vpn.sh` puts `tools/vpn/hydra-vpn-run-kickeraction.desktop` into
+`/usr/share/plasma/kickeractions/hydra-vpn-run.desktop`. Plasma starts the action through
+`KIO::ApplicationLauncherJob` with the application's `.desktop` path as `%f`, so
+`hydra-vpn-run FILE` runs (the chooser); the chooser then reads `Exec=` itself, as before (no
+shell, no KIO/systemd scope: the program stays a child in the tunnel). plasmashell looks for
+kickeractions folders once, at its start (`QStandardPaths::locateAll` in a static): when the
+folder is new, the entry shows after the next login, and `install-vpn.sh` /
+`nuc-install-vpn.sh` say so (`NUC-VPN-NOTE: ...`). The scripts never restart plasmashell.
+The chooser's own entry and hydra-vpn's (`hydra-vpn-run`, `hydra-vpn`) are excluded.
+
+How the chooser reads an entry (`hydra-vpn-run --exec-of FILE`, the Desktop Entry
+Specification): the value's escapes (`\s \n \t \r \\`) first, then the `Exec` quoting rules;
+`%f %F %u %U %d %D %n %N %v %m` dropped (no files or URLs are given from the menu), `%i` gives
+`--icon ICON`, `%c` the name, `%k` the entry's path, `%%` a `%`; `Path=` becomes the working
+folder. Refused with the reason in a message box: no `Exec=` (D-Bus activation only), a
+missing `TryExec`, not `Type=Application`, hydra-vpn's own entries and tools. `Terminal=true`:
+the program runs in a terminal of its own (`konsole --separate -e`, else
+`x-terminal-emulator -e`; `--separate` so it is not a tab of a Konsole outside the tunnel).
+Flatpak (`flatpak run ... APPID`, the `@@`/`@@u` markers dropped) and Snap (`/snap/bin/NAME`)
+work when the app is not running yet; when it is, the new start would only hand its request to
+the running instance outside the tunnel, so it is refused ("... is already running outside the
+tunnel: close it first"). An entry bound with `apps add` gives its own command and preselects
+its tunnel.
+
+**Not covered (open)**: the task manager's right-click menu and KRunner (Alt+Space) read only
+an application's own `[Desktop Action]` entries; Plasma has no global hook there. Options,
+none built this wave:
+- A: copies of every application's entry with an added `[Desktop Action]` (in
+  `/usr/local/share/applications`, rewritten after package changes by a dpkg hook, as
+  `apps sync` does): no KDE changes, but Kickoff would then show the action twice (its own
+  kickeraction and the entry's action), KRunner lists every application's "Run through VPN..."
+  as a match, and every package update needs the copies rewritten.
+- B: a patched plasma-desktop (task manager) and plasma-workspace (servicerunner) reading
+  kickeractions too: clean for the user, but patched KDE packages to keep across every Ubuntu
+  update.
+- C: a KRunner D-Bus runner (`org.kde.krunner1`, a small program of our own; no KDE patch)
+  offering "Run NAME through VPN..." for typed names: covers KRunner only, not the task
+  manager.
+
+### The chooser: an active tunnel or a new connection
+
+`hydra-vpn-run` (menu, Dolphin, the start menu) shows the tunnels (connected, not connected:
+it connects first, broken) and two more choices: **New Tor connection** (then the exit
+country: any, or one from `hydra-vpn tor exits`) and **New VPN connection** (then one of the
+kept WireGuard/OpenVPN configurations), then **Only for this program** or **Keep it as a
+tunnel** (a name). Underneath: `hydra-vpn run --new SPEC [--keep NAME] -- PROGRAM`,
+`hydra-vpn tunnel new SPEC [--keep NAME]` with SPEC `tor[:CC]`, `wg:CONFIG`, `openvpn:CONFIG`.
+
+Decisions:
+- **Kept or not**: a new connection is removed when its last program ends (a reaper,
+  `hydra-vpn reap NAME`, checks every 3 s and removes it after two checks with no program; it
+  waits up to 60 s for the first program, and a program being started counts for 20 s).
+  Removed with it: the namespace, the daemon, its Tor data folder and the owner's per-tunnel
+  browser profiles. `hydra-vpn tunnel keep NAME` (or "Keep it as a tunnel" / `--keep NAME`)
+  makes it an ordinary tunnel in `vpn-tunnels.conf`. `tunnel list` marks the new ones
+  ("new connection: removed when its last program ends").
+- **Names**: `tor-CC-N` (`tor-any-1`, `tor-de-2`), `wg-N`, `ovpn-N` (N the first number not
+  in use); kept ones take the name given.
+- **Who may make one**: the same polkit rule as `tunnel add` (an administrator's password;
+  `run --new` asks through pkexec, or runs directly as root). `tunnel up/down/newnym` of an
+  existing tunnel stay password-free, as `tunnel up/down` were. `enter` never takes `--new`.
+- **A new Tor connection** is a Tor instance of its own (own namespace, veth, data folder): a
+  fresh client, no guards (`state`) copied from another Tor; only the public directory caches
+  (consensus, microdescriptors, certificates) are seeded from the newest Tor folder, so it
+  bootstraps in seconds. Two new Tor connections exit at different addresses (VM check).
+- **A new WireGuard/OpenVPN connection** uses a kept configuration. One WireGuard key is one
+  connection at a time: a new connection with a key the all-programs mode or a live tunnel
+  uses is refused ("already used by tunnel X"; the server would otherwise move its one
+  endpoint between the two).
+
+**New Tor identity**: `hydra-vpn tunnel newnym NAME` (a per-app Tor tunnel that is up) and
+`hydra-vpn tor newnym` (Tor mode) send NEWNYM through Tor's control port (cookie
+authentication); new connections use new circuits. In **Network Privacy**: the Tor mode's main
+menu and each per-app Tor tunnel's menu have "New Tor identity"; a new connection's menu has
+"Keep it".
+
+### Daemons that end: revived in the same namespace
+
+`tunnel up` (and so `run --via`) of a WireGuard or OpenVPN tunnel whose holder is alive but
+whose daemon is gone (or, for OpenVPN, stuck) starts only the daemon again, inside the same
+namespace: the holder, the namespace and the programs already in it stay, the device is made
+again there, and those programs get their network back ("tunnel NAME: ...; the daemon starts
+again (the namespace and its programs stay)"). If that fails the daemon is stopped and the
+tunnel stays down (fails closed).
+
+**A per-app OpenVPN stuck reconnecting**: OpenVPN's log (`/run/hydra-vpn/apps/NAME/openvpn.log`,
+timestamps kept) is read: a tunnel whose OpenVPN has been restarting (`process restarting`,
+`Restart pause`, `AUTH_FAILED`) for longer than `HYDRA_VPN_OVPN_STUCK` seconds (90) without a
+later `Initialization Sequence Completed` counts as broken ("broken: its OpenVPN has been
+reconnecting for N s"); the next `tunnel up`/`run --via` starts OpenVPN again with the kept
+file read again (a new address resolved) in the same namespace. Before that time it counts as
+up (a short reconnect does not tear the tunnel down); in either state its programs have no
+network outside the tunnel.
+
+### Two wave-29 bugs: causes and fixes (VM-proven)
+
+**A per-app wireguard-go ending itself** ("Device closed", "Shutting down", wave 29's wgns
+flake). wireguard-go's UAPI listener watches its socket (`/var/run/wireguard/hv-NAME.sock`)
+with inotify (`IN_ATTRIB|IN_DELETE|IN_DELETE_SELF`) and reads with a 0-byte buffer: any
+queued event makes that read fail with EINVAL, and wireguard-go shuts the device down. The
+`w30rep` loop (a real Tor tunnel brought up, its Tor killed, down, up, 8 times, next to the
+WireGuard tunnel ta, with an inotify monitor on ta's socket and strace on its daemon) caught
+it in cycle 1 of three runs: the monitor got `IN_Q_OVERFLOW` (0x4000) 20-190 ms before wireguard-go removed its
+socket (`IN_DELETE_SELF`) and exited 0, with no signal from outside. The overflow came from
+vfs-server: when the kernel's ring of file notes (4096 entries) drops records (it does during
+a Tor start's file churn), `notify::lost_events` gave `IN_Q_OVERFLOW` to every inotify
+instance (Linux gives it only to an instance whose own queue overflowed). The probe in the
+same phase showed read(0) with an event queued gives errno 22 on Hydra too, and 300 such
+watches with file churn elsewhere got no false events (only the ring loss does it). Fix
+(vfs-server, `notify/logic.rs` `Inotify::loss_check`): after a ring loss an instance gets the
+overflow only if one of its events could come through the ring and a watched pool inode does
+not look as it did (ctime, mtime, links, mode, owner, size, taken from zfs-server at
+`inotify_add_watch` and at each check); watches wanting events a look cannot rule out
+(`IN_ACCESS`, `IN_OPEN`, `IN_CLOSE_*`, and on directories also modify/attrib of their
+entries) still get it. VM after the fix: 8 of 8 cycles kept ta's wireguard-go, and the log
+shows the ring losses with every instance spared (`[vfs-server] notify: kernel records lost;
+0 inotify instances get an overflow event (0 unchecked), 3 lost none (...)`). Besides that,
+a daemon that ends anyway is started again in the same namespace by the next `run --via` /
+`tunnel up` (above).
+
+**The first connection through a WireGuard tunnel brought back up timed out** ("run --via tb
+while tb is down", 2-5 of 10 runs). Not WireGuard: the captures on peer B's WireGuard device
+(decrypted) showed the handshake done and the SYN through, answered by the server with a bare
+ACK of the previous connection (`ack 85`) instead of a SYN-ACK, for every retransmission
+until curl gave up (32 s). `tunnel down`/`up` makes a new namespace, and its new TCP stack
+(net-server) took port 49152 again, to the same server and port as the connection just
+before, which the server still held in TIME-WAIT; our initial sequence number was a hash of
+the clock, lower than the old connection's about half of the time, so Linux took the SYN
+for an old duplicate and answered with its TIME-WAIT ACK, and our stack ignored that ACK in
+SYN-SENT without the RST RFC 9293 asks for, so the server never left TIME-WAIT. Fix
+(net-server `src/tcpseq.rs`): (1) such an ACK in SYN-SENT gets `<SEQ=SEG.ACK><CTL=RST>`
+(ends the server's TIME-WAIT; the next SYN goes through), (2) initial sequence numbers by
+RFC 6528 (a 4 µs clock plus a keyed hash of the 4-tuple: a later connection on the same
+4-tuple starts higher, which Linux's TIME-WAIT accepts), (3) a new stack starts its
+ephemeral ports at a random place (RFC 6056) rather than 49152. VM after the fix: 10 of 10
+runs connected at the first SYN after the handshake (time_connect 0.77-0.91 s; before: 2-5
+of 10 failed after 32 s, and some took 24-28 s).
+
 ## KDE network settings and nmcli (hydra-nm, wave 29)
 
 WireGuard and OpenVPN connections can be imported, shown and switched from KDE's network
