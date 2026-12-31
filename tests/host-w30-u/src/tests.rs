@@ -1013,3 +1013,96 @@ fn fractions() {
     assert_eq!(v4l2::nearest_frame(fmt, 1, 1).width, 160);
     assert_eq!(v4l2::nearest_frame(fmt, 352, 288).width, 320);
 }
+
+// ------------------------------------------------------------------------------------
+// Review round 1
+// ------------------------------------------------------------------------------------
+
+#[test]
+fn ext_ctrls_and_next_compound() {
+    let mut d = dev();
+    let mut c = fake();
+    // NEXT_CTRL | NEXT_COMPOUND (v4l2-ctl's enumeration): the same first control
+    let mut q = rec(v4l2::VIDIOC_QUERYCTRL);
+    put(&mut q, 0, 0xC000_0000);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_QUERYCTRL, &mut q, &mut c), Ok(0));
+    assert_eq!(get(&q, 0), 0x0098_0900);
+    let ctl = |id: u32, v: i64| {
+        let mut r = vec![0u8; v4l2::EXT_CTRL_LEN];
+        put(&mut r, 0, id);
+        r[12..20].copy_from_slice(&v.to_le_bytes());
+        r
+    };
+    // G: brightness and contrast
+    let mut arr = [ctl(0x0098_0900, 0), ctl(0x0098_0901, 0)].concat();
+    assert_eq!(d.ext_ctrls(v4l2::VIDIOC_G_EXT_CTRLS, &mut arr, &mut c), Ok(()));
+    assert_eq!(i64::from_le_bytes(arr[12..20].try_into().unwrap()), 0);
+    assert_eq!(i64::from_le_bytes(arr[32..40].try_into().unwrap()), 32);
+    // S with one out of range: nothing set, error_idx = count
+    let mut arr = [ctl(0x0098_0900, 10), ctl(0x0098_0901, 500)].concat();
+    assert_eq!(d.ext_ctrls(v4l2::VIDIOC_S_EXT_CTRLS, &mut arr, &mut c), Err((v4l2::ERANGE, 2)));
+    assert!(c.sets.is_empty());
+    let mut arr = [ctl(0x0098_0900, 10), ctl(0x0098_0901, 50)].concat();
+    assert_eq!(d.ext_ctrls(v4l2::VIDIOC_TRY_EXT_CTRLS, &mut arr, &mut c), Ok(()));
+    assert!(c.sets.is_empty());
+    assert_eq!(d.ext_ctrls(v4l2::VIDIOC_S_EXT_CTRLS, &mut arr, &mut c), Ok(()));
+    assert_eq!(c.sets, vec![(2, 0x02, 10i16.to_le_bytes().to_vec()), (2, 0x03, 50i16.to_le_bytes().to_vec())]);
+    // an unknown control in G: its index
+    let mut arr = [ctl(0x0098_0900, 0), ctl(0x0098_09ff, 0)].concat();
+    assert_eq!(d.ext_ctrls(v4l2::VIDIOC_G_EXT_CTRLS, &mut arr, &mut c), Err((v4l2::EINVAL, 1)));
+}
+
+#[test]
+fn damaged_and_aborted_frames_are_bad() {
+    let frames: Vec<Vec<u8>> = (0..4).map(|k| pattern(3000, k as u8)).collect();
+    let pk = iso_stream(&frames, 1000, 2, true, 0);
+    let mut s = TestSink::new(2, 4096);
+    let mut a = Assembler::new(0);
+    for (i, p) in pk.iter().enumerate() {
+        a.packet(p, &mut s);
+        // a lost packet inside frame 2 (MJPEG: any size would pass)
+        if i == 9 {
+            a.damage();
+        }
+    }
+    assert_eq!(s.done.iter().map(|d| d.1.clone()).collect::<Vec<_>>(), vec![frames[1].clone(), frames[3].clone()]);
+    // bulk: a failed transfer in the middle of a payload ends it, the frame is bad
+    let mut s = TestSink::new(2, 8192);
+    let mut a = Assembler::new(0);
+    let mut fid = false;
+    for k in 0..4u8 {
+        let mut p = vec![2, 0x80 | uvc::HDR_EOF | fid as u8];
+        p.extend(pattern(5000, k));
+        a.bulk(&p[..4096], 4096, 8192, &mut s);
+        if k == 2 {
+            a.bulk_abort();
+        } else {
+            a.bulk(&p[4096..], 4096, 8192, &mut s);
+        }
+        fid = !fid;
+    }
+    assert_eq!(s.done.len(), 2);
+    assert_eq!(s.bad.len(), 1);
+}
+
+#[test]
+fn failed_stream_tells_waiters() {
+    let mut d = dev();
+    let mut c = fake();
+    let mut r = rec(v4l2::VIDIOC_REQBUFS);
+    put(&mut r, 0, 2);
+    put(&mut r, 4, 1);
+    put(&mut r, 8, 1);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+    let mut on = 1u32.to_le_bytes().to_vec();
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_STREAMON, &mut on, &mut c), Ok(0));
+    d.failed = true;
+    assert_eq!(d.poll_bits(), v4l2::POLLERR);
+    let mut b = rec(v4l2::VIDIOC_DQBUF);
+    put(&mut b, 4, 1);
+    put(&mut b, 60, 1);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_DQBUF, &mut b, &mut c), Err(v4l2::EIO));
+    let mut off = 1u32.to_le_bytes().to_vec();
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_STREAMOFF, &mut off, &mut c), Ok(0));
+    assert!(!d.failed);
+}

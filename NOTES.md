@@ -1886,8 +1886,16 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   `sound_entries` in the tree; `v4l2dev::announce` in `announce`), `userland/drivers/Cargo.toml`
   (member). New kernel file `src/compat/linux/v4l2dev.rs` (node 0660 root:video + udev record
   `c81:0` with seat/uaccess, `ID_V4L_CAPABILITIES=:capture:`, sysfs video4linux, uevents).
-- Tests: host crate `tests/host-w30-u` (24); `tests/linux/v4l2_test.c` -> `esp/bin/v4l2.elf`
+- Tests: host crate `tests/host-w30-u` (27); `tests/linux/v4l2_test.c` -> `esp/bin/v4l2.elf`
   (`v4l2 list|capture N FILE [DEV] [FMT] [WxH]|absent`; not in run_suite.py: QEMU has no UVC
   device). Install/check on the NUC: `tools/camera/install-camera.sh [--check] [--ffmpeg]`.
 - Not proven anywhere but on a real camera: the stream (transfers, bandwidth, probe answers,
   frame timing). The host tests prove the parsing, assembly and ioctl logic only.
+- Other crates' tests updated for the new service: `tests/host-t30/unit/lx_svc.rs` (id 13 has
+  a host now), `tests/host-t31` (stand-in `video-server` ELF in build.rs, `video_server` in
+  the supervisor's list).
+- Review 1 (Sonnet): pump on `NOTIFY_USB_XFER` (the thread's 1 ms sleep is a 10 ms tick);
+  `NEXT_CTRL|NEXT_COMPOUND`; `G/S/TRY_EXT_CTRLS`; a lost iso packet or failed bulk transfer
+  makes the frame bad; bulk transfers sized to the payload's rest; bulk stop by CLEAR_HALT;
+  a stream usb-driver stops taking fails `DQBUF` with `EIO`. Open: usb-driver's 4096-byte
+  configuration descriptor cap.

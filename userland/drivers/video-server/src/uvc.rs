@@ -729,6 +729,19 @@ impl Assembler {
         self.bulk_mid = false;
     }
 
+    /// A payload of the frame being filled was lost (a USB error): the frame is bad.
+    pub fn damage(&mut self) {
+        if let Some(c) = self.cur.as_mut() {
+            c.err = true;
+        }
+    }
+
+    /// A bulk transfer failed: the payload it was part of ends, the frame is bad.
+    pub fn bulk_abort(&mut self) {
+        self.damage();
+        self.bulk_mid = false;
+    }
+
     /// Whether a frame is being filled.
     pub fn busy(&self) -> bool {
         self.cur.is_some()

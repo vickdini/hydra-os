@@ -52,6 +52,8 @@ pub struct State {
     /// The alternate setting streaming now (iso), and the committed payload size.
     alt: Option<Alt>,
     payload: usize,
+    /// Bulk: bytes of the current payload the queued transfers ask for so far.
+    bulk_pos: usize,
     running: bool,
     /// Transfers in flight: tag, bytes asked, packets (0: bulk).
     inflight: VecDeque<(u32, usize, usize)>,
@@ -77,6 +79,7 @@ pub static STATE: crate::lock::YLock<State> = crate::lock::YLock::new(State {
     claimed: false,
     alt: None,
     payload: 0,
+    bulk_pos: 0,
     running: false,
     inflight: VecDeque::new(),
     next_tag: 1,
@@ -296,7 +299,11 @@ impl State {
                 if self.inflight.len() >= BULK_DEPTH {
                     return;
                 }
-                let len = self.payload.clamp(512, USBDEV_XFER_MAX);
+                // (review 1 F6: a payload longer than one transfer is asked in parts that
+                // end where it ends, so a transfer never runs into the next payload)
+                let pl = self.payload.max(512);
+                let len = (pl - self.bulk_pos % pl).min(USBDEV_XFER_MAX);
+                self.bulk_pos = (self.bulk_pos + len) % pl;
                 (XferReq { handle: d.handle, ep, kind: 2, flags: 0, tag: self.next_tag, len, off: 0, packets: 0 }, len, 0)
             } else {
                 return;
@@ -353,19 +360,31 @@ impl State {
                     let each = asked / packets;
                     for (k, (len, st)) in r.packets.iter().enumerate() {
                         let at = k * each;
-                        // (a packet with an error is skipped; the assembler sees the frame
-                        // cut and its size is wrong for uncompressed formats)
-                        if *st != 0 || *len == 0 || at + *len as usize > r.data.len() {
+                        // (a packet with an error: its frame is bad, review 1 F4: a cut MJPEG
+                        // frame must not reach the program as good)
+                        if *st != 0 && *st != isoch::ECONNRESET {
+                            dev.damaged();
+                            continue;
+                        }
+                        if *len == 0 || at + *len as usize > r.data.len() {
                             continue;
                         }
                         dev.packet(&r.data[at..at + *len as usize], mem, now);
                     }
                 } else if r.status == 0 {
                     let n = (r.actual as usize).min(r.data.len());
+                    if n < asked {
+                        // (a short transfer ends the payload: the next queued sizes count
+                        // from a payload's start again)
+                        self.bulk_pos = 0;
+                    }
                     dev.bulk(&r.data[..n], asked, self.payload, mem, now);
+                } else if r.status != isoch::ECONNRESET {
+                    // a failed bulk transfer: its payload and frame are bad (review 1 F5);
+                    // a stalled endpoint is cleared by usb-driver at the reap
+                    dev.bulk_abort();
+                    self.bulk_pos = 0;
                 }
-                // (a failed bulk transfer is dropped: a stalled endpoint is cleared by
-                // usb-driver at the reap; the frame it was part of comes out cut)
             }
             if a[2] == 0 {
                 break;
@@ -428,10 +447,15 @@ pub fn mem_handle() -> u32 {
 }
 
 /// The stream's step: reaps, feeds `dev`, queues again; a stream whose transfers stopped
-/// finishing for 200 ms asks whether the camera is still there.
+/// finishing for 200 ms asks whether the camera is still there. A stream that ended
+/// without the camera going (usb-driver took no transfer) makes `dev` failed (review 1 F8:
+/// waiting `DQBUF`s get `EIO`, poll says `POLLERR`).
 pub fn pump(dev: &mut Dev) {
     let mut s = STATE.lock();
     if !s.running {
+        if dev.streaming && s.dev.is_some() && s.payload != 0 {
+            dev.failed = true;
+        }
         return;
     }
     if let Err(ENODEV) = s.reap_into(Some(dev)) {
@@ -445,6 +469,9 @@ pub fn pump(dev: &mut Dev) {
         }
     }
     s.refill();
+    if !s.running && s.dev.is_some() {
+        dev.failed = true;
+    }
 }
 
 /// Whether a stream runs (the thread's pace).
@@ -522,6 +549,7 @@ impl Cam for UsbCam {
             }
         );
         s.inflight.clear();
+        s.bulk_pos = 0;
         s.done = 0;
         s.failed = 0;
         s.logged_fail = false;
@@ -541,12 +569,17 @@ impl Cam for UsbCam {
         if done > 0 {
             println!("[video-server] stream stopped: {} transfers, {} with errors", done, failed);
         }
-        // back to alternate 0 (no bandwidth held)
-        if s.alt.take().is_some() {
-            if let Some(d) = s.dev.clone() {
+        // back to alternate 0 (no bandwidth held); a bulk camera is told by a cleared
+        // endpoint halt (UVC 1.5, 2.4.3.2.2: CLEAR_FEATURE(ENDPOINT_HALT) stops it)
+        let iso = s.alt.take().is_some();
+        if let Some(d) = s.dev.clone() {
+            if iso {
                 let _ = s.call(MSG_USBDEV_CLAIM, [d.handle as u64, d.cam.config as u64, d.cam.vs_iface as u64, 0]);
+            } else if let Some((ep, _)) = d.cam.bulk.filter(|_| done > 0 || s.payload != 0) {
+                let _ = s.call(MSG_USBDEV_CLEAR_HALT, [d.handle as u64, ep as u64, 0, 0]);
             }
         }
+        s.payload = 0;
     }
 
     fn ctrl_get(&mut self, unit: u8, cs: u8, req: u8, len: usize) -> Result<Vec<u8>, i64> {

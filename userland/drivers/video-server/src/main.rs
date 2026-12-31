@@ -124,6 +124,20 @@ fn main(args: &[&str]) {
                 if bits & NOTIFY_USB_PLUG != 0 {
                     PLUG.store(true, Ordering::Release);
                 }
+                // (review 1 F1: the stream thread's sleep is a 10 ms tick; a transfer that
+                // finished is reaped and the queue refilled at once, unless the device is
+                // busy: its holder or the thread pumps soon)
+                if bits & NOTIFY_USB_XFER != 0 {
+                    if let Some(mut d) = DEV.try_lock() {
+                        if let Some(dev) = d.as_mut() {
+                            if dev.streaming {
+                                usbcam::pump(dev);
+                                update_ready(dev);
+                            }
+                        }
+                    }
+                    run_waiters_try();
+                }
             }
             Event::Idle => {}
         }
@@ -251,6 +265,16 @@ fn run_waiters() {
     }
 }
 
+/// [`run_waiters`] from the main thread: only when the device is free.
+fn run_waiters_try() {
+    if WAITERS.lock().is_empty() {
+        return;
+    }
+    if DEV.try_lock().is_some() {
+        run_waiters();
+    }
+}
+
 /// A signal for a waiting call: it ends with `ERESTARTSYS`.
 fn interrupted(id: u64) {
     let found = {
@@ -369,6 +393,9 @@ fn ioctl(cx: &Cx) -> Answer {
     } else {
         alloc::vec![0u8; size]
     };
+    if matches!(cmd, v4l2::VIDIOC_G_EXT_CTRLS | v4l2::VIDIOC_S_EXT_CTRLS | v4l2::VIDIOC_TRY_EXT_CTRLS) {
+        return (ext_ctrls(cx, cmd, arg, &mut rec), 0);
+    }
     let r = {
         let mut d = DEV.lock();
         let Some(dev) = d.as_mut() else { return (ENODEV, 0) };
@@ -395,6 +422,45 @@ fn ioctl(cx: &Cx) -> Answer {
             (v, 0)
         }
     }
+}
+
+/// `G/S/TRY_EXT_CTRLS` (review 1 F3: `v4l2-ctl --get-ctrl/--set-ctrl` use them): the
+/// record, then its array of controls at the record's pointer.
+fn ext_ctrls(cx: &Cx, cmd: u32, arg: u64, rec: &mut [u8]) -> i64 {
+    let count = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+    let ptr = u64::from_le_bytes(rec[24..32].try_into().unwrap_or([0; 8]));
+    if count == 0 {
+        return 0;
+    }
+    if count > 64 {
+        return -7; // E2BIG
+    }
+    let mut arr = match cx.copy_in(ptr, count * v4l2::EXT_CTRL_LEN) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let r = {
+        let mut d = DEV.lock();
+        let Some(dev) = d.as_mut() else { return ENODEV };
+        if dev.gone {
+            return ENODEV;
+        }
+        dev.ext_ctrls(cmd, &mut arr, &mut usbcam::UsbCam)
+    };
+    let (res, idx) = match r {
+        Ok(()) => (0, count as u32),
+        Err((e, i)) => (e, i),
+    };
+    rec[8..12].copy_from_slice(&idx.to_le_bytes());
+    if let Err(e) = cx.copy_out(arg, rec) {
+        return e;
+    }
+    if res == 0 && cmd == v4l2::VIDIOC_G_EXT_CTRLS {
+        if let Err(e) = cx.copy_out(ptr, &arr) {
+            return e;
+        }
+    }
+    res
 }
 
 /// `mmap` of a buffer: its pages of the buffers' memory object (the offset `QUERYBUF`

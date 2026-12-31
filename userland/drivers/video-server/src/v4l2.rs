@@ -84,8 +84,16 @@ pub const CAP_TIMEPERFRAME: u32 = 0x1000;
 pub const BUF_CAP_MMAP: u32 = 0x1;
 /// `V4L2_FMT_FLAG_COMPRESSED`.
 pub const FMT_FLAG_COMPRESSED: u32 = 0x1;
-/// `V4L2_CTRL_FLAG_NEXT_CTRL`.
+/// `V4L2_CTRL_FLAG_NEXT_CTRL`, `V4L2_CTRL_ID_MASK`.
 pub const CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
+pub const CTRL_ID_MASK: u32 = 0x0FFF_FFFF;
+/// `VIDIOC_G/S/TRY_EXT_CTRLS` (`struct v4l2_ext_controls`, 32 bytes; its array of
+/// `struct v4l2_ext_control`, 20 bytes each, is at the pointer at offset 24).
+pub const VIDIOC_G_EXT_CTRLS: u32 = 0xC020_5647;
+pub const VIDIOC_S_EXT_CTRLS: u32 = 0xC020_5648;
+pub const VIDIOC_TRY_EXT_CTRLS: u32 = 0xC020_5649;
+/// Bytes of one `struct v4l2_ext_control`.
+pub const EXT_CTRL_LEN: usize = 20;
 /// The kernel version programs are told (`KERNEL_VERSION(6, 8, 0)`).
 pub const VERSION: u32 = 0x0006_0800;
 /// Most buffers of a queue.
@@ -163,6 +171,9 @@ pub struct Dev {
     pub done: VecDeque<usize>,
     pub seq: u32,
     pub gone: bool,
+    /// The stream ended by itself (the USB side took no transfer): `EIO`, `POLLERR` until
+    /// `STREAMOFF`.
+    pub failed: bool,
     pub committed: Option<Probe>,
     pub asm: uvc::Assembler,
     ranges: Vec<(u32, Option<Range>)>,
@@ -234,6 +245,7 @@ impl Dev {
             done: VecDeque::new(),
             seq: 0,
             gone: false,
+            failed: false,
             committed: None,
             asm: uvc::Assembler::new(0),
             ranges: Vec::new(),
@@ -266,7 +278,7 @@ impl Dev {
         if self.gone {
             return POLLERR | POLLHUP;
         }
-        if !self.streaming {
+        if !self.streaming || (self.failed && self.done.is_empty()) {
             return POLLERR;
         }
         if self.done.is_empty() {
@@ -304,6 +316,7 @@ impl Dev {
             cam.stop();
         }
         self.streaming = false;
+        self.failed = false;
         self.committed = None;
         let mut s = Sinkless;
         self.asm.reset(&mut s);
@@ -539,7 +552,7 @@ impl Dev {
                 if !self.streaming {
                     return Err(EINVAL);
                 }
-                let Some(i) = self.done.pop_front() else { return Err(EAGAIN) };
+                let Some(i) = self.done.pop_front() else { return Err(if self.failed { EIO } else { EAGAIN }) };
                 self.bufs[i].state = BufState::Dequeued;
                 self.buf_out(arg, i);
                 Ok(0)
@@ -767,7 +780,8 @@ impl Dev {
         let mut cands: Vec<CtrlDef> = CTRLS.iter().filter(|c| c.present(&self.cam)).copied().collect();
         cands.sort_by_key(|c| c.cid);
         let def = if id & CTRL_FLAG_NEXT_CTRL != 0 {
-            let after = id & !CTRL_FLAG_NEXT_CTRL;
+            // (review 1 F2: the ID part only, NEXT_COMPOUND masked off as Linux does)
+            let after = id & CTRL_ID_MASK;
             let mut found = None;
             for c in cands {
                 if c.cid > after && self.range(&c, cam).is_some() {
@@ -791,6 +805,55 @@ impl Dev {
         put_u32(arg, 48, r.step as u32);
         put_u32(arg, 52, r.def as u32);
         Ok(0)
+    }
+
+    /// `G/S/TRY_EXT_CTRLS` on the array `ctrls` (`count` records of [`EXT_CTRL_LEN`]):
+    /// `Err((errno, index))` names the record that failed (`error_idx`; `count` when the
+    /// check before any change failed, as Linux).
+    pub fn ext_ctrls(&mut self, cmd: u32, ctrls: &mut [u8], cam: &mut dyn Cam) -> Result<(), (i64, u32)> {
+        let n = ctrls.len() / EXT_CTRL_LEN;
+        // every control is checked first (TRY: only that)
+        for k in 0..n {
+            let r = &ctrls[k * EXT_CTRL_LEN..(k + 1) * EXT_CTRL_LEN];
+            let (id, v) = (get_u32(r, 0), get_u32(r, 12) as i32);
+            let def = self.usable_ctrl(id, cam).ok_or((EINVAL, if cmd == VIDIOC_G_EXT_CTRLS { k as u32 } else { n as u32 }))?;
+            if cmd != VIDIOC_G_EXT_CTRLS {
+                let rg = self.range(&def, cam).ok_or((EIO, n as u32))?;
+                let bad = if def.kind == uvc::CTRL_MENU { v < 0 || v as usize >= def.menu.len() || !self.menu_valid(&def, v as usize, cam) } else { v < rg.min || v > rg.max };
+                if bad {
+                    return Err((if def.kind == uvc::CTRL_MENU { EINVAL } else { ERANGE }, n as u32));
+                }
+            }
+        }
+        if cmd == VIDIOC_TRY_EXT_CTRLS {
+            return Ok(());
+        }
+        for k in 0..n {
+            let r = &mut ctrls[k * EXT_CTRL_LEN..(k + 1) * EXT_CTRL_LEN];
+            let id = get_u32(r, 0);
+            let Some(def) = self.usable_ctrl(id, cam) else { return Err((EINVAL, k as u32)) };
+            let unit = def.unit_id(&self.cam);
+            let io = |e: i64| (if e == ENODEV { ENODEV } else { EIO }, k as u32);
+            if cmd == VIDIOC_G_EXT_CTRLS {
+                let raw = cam.ctrl_get(unit, def.cs, uvc::GET_CUR, def.size as usize).map_err(io)?;
+                let v = def.from_raw(&raw);
+                r[12..20].copy_from_slice(&(v as i64).to_le_bytes());
+            } else {
+                let v = get_u32(r, 12) as i32;
+                cam.ctrl_set(unit, def.cs, &def.to_raw(v)).map_err(io)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A packet of the frame being filled was lost (a USB error): the frame is bad.
+    pub fn damaged(&mut self) {
+        self.asm.damage();
+    }
+
+    /// A bulk transfer failed: its payload is dropped and the frame is bad.
+    pub fn bulk_abort(&mut self) {
+        self.asm.bulk_abort();
     }
 
     /// The frames' sink for the assembler, over the buffers' memory `mem`.

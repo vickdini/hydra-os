@@ -98,11 +98,17 @@ and the last close select alternate 0 again (no bandwidth held).
 endpoint), each `n` packets of the alternate's size with `n` = at most 32, at most 32 KiB,
 and two reaped records in the service's 64 KiB part of the window (high speed, 3 x 1020
 bytes: 10 packets = 1.25 ms a transfer, 10 ms queued; 1 x 944 bytes: 32 packets = 4 ms).
-Bulk: 4 transfers of `min(dwMaxPayloadTransferSize, 32 KiB)`. The stream thread reaps
-every 1 ms while streaming (and on usb-driver's doorbell), feeds each packet's actual bytes
-to the assembler, and queues again. A packet with an error status is skipped (its frame
-then comes out short: uncompressed frames are dropped for their size). No transfer
-finishing for 200 ms: the device is asked for its descriptor (`ENODEV` = gone).
+Bulk: 4 transfers, each the rest of the current payload up to 32 KiB (a payload longer
+than one transfer is asked in parts that end where it ends, so a transfer never runs into
+the next payload's header; a short transfer starts the count again). The service reaps on
+usb-driver's doorbell (`NOTIFY_USB_XFER`, the main thread, when the device is not busy)
+and on the stream thread's steps (its sleep is a 10 ms tick), feeds each packet's actual
+bytes to the assembler, and queues again. A packet or bulk transfer with an error status
+makes its frame bad (a cut MJPEG frame never reaches the program). No transfer finishing
+for 200 ms: the device is asked for its descriptor (`ENODEV` = gone). usb-driver taking
+no transfer (not an unplug) fails the stream: `DQBUF` says `EIO`, poll `POLLERR`, until
+`STREAMOFF`. Stopping a bulk camera: `CLEAR_FEATURE(ENDPOINT_HALT)` on its endpoint
+(UVC 1.5, 2.4.3.2.2; iso cameras: alternate 0).
 
 **Frame assembly** (`uvc::Assembler`; payload header: `bHeaderLength`, `bmHeaderInfo`
 FID/EOF/PTS/SCR/ERR/EOH, then PTS 4 and SCR 6 bytes):
@@ -140,8 +146,10 @@ frees or closes), `QUERYBUF` (`m.offset` = index x buffer size), `QBUF`, `DQBUF`
 done buffer; `EAGAIN` with `O_NONBLOCK`, else the call waits; `EINVAL` when not streaming;
 `ENODEV` after an unplug), `STREAMON`, `STREAMOFF` (every buffer the program's again),
 `QUERYCTRL` (with `V4L2_CTRL_FLAG_NEXT_CTRL`), `QUERYMENU`, `G_CTRL`, `S_CTRL` (`ERANGE`
-out of range). Others: `ENOTTY` (programs fall back: `QUERY_EXT_CTRL` -> `QUERYCTRL`,
-`EXPBUF`/`CREATE_BUFS` -> `REQBUFS`).
+out of range), `G/S/TRY_EXT_CTRLS` (the array checked before anything is set; `error_idx`
+as Linux). `NEXT_CTRL` enumeration masks the ID (`V4L2_CTRL_ID_MASK`, so `NEXT_CTRL |
+NEXT_COMPOUND` works). Others: `ENOTTY` (programs fall back: `QUERY_EXT_CTRL` ->
+`QUERYCTRL`, `EXPBUF`/`CREATE_BUFS` -> `REQBUFS`).
 
 `mmap` at a buffer's offset maps that buffer's pages of the service's memory object (the
 same pages the assembler writes). `read`/`write`: `EINVAL` (no `READWRITE` capability, as
@@ -179,7 +187,7 @@ interfaces (libusb programs get `EBUSY`); after the last close they go back.
 
 ## 6. Tests
 
-- Host (`tests/host-w30-u`, 24 tests): descriptor sets built from the UVC 1.1/1.5 layouts
+- Host (`tests/host-w30-u`, 27 tests): descriptor sets built from the UVC 1.1/1.5 layouts
   with the shapes of public `lsusb -v` dumps (a high-speed UVC 1.0 webcam with a
   microphone and eleven alternates up to 3 x 1020 bytes, modelled on a Logitech C270; a
   SuperSpeed UVC 1.5 camera with stepwise intervals and endpoint companions; a bulk UVC 1.1
@@ -193,7 +201,8 @@ interfaces (libusb programs get `EBUSY`); after the last close they go back.
   fake camera and a fake USB device sending frames as isochronous packets (30 frames
   byte-exact, sequence 0..29, owner rules, `EBUSY`/`EINVAL` cases, `STREAMOFF`,
   `REQBUFS 0`); PipeWire's sequence with MJPEG and a close without `STREAMOFF`; a failing
-  `STREAMON`, unplug while streaming.
+  `STREAMON`, unplug while streaming; review round 1: `EXT_CTRLS`, `NEXT_COMPOUND`,
+  frames with a lost packet or a failed bulk transfer, a stream that fails by itself.
 - Linux side (`tests/linux/v4l2_test.c`, `esp/bin/v4l2.elf`): `v4l2 list`, `v4l2 capture N
   FILE [DEV] [FMT] [WxH]` (MMAP streaming with poll, checks sizes, MJPEG markers, error
   flags, sequence gaps; prints fps), `v4l2 absent`. Lines start with `V4L2 `.
@@ -206,10 +215,14 @@ interfaces (libusb programs get `EBUSY`); after the last close they go back.
   metadata node (`/dev/video1`, `V4L2_BUF_TYPE_META_CAPTURE`, which uvcvideo adds).
 - Frame-based formats (H.264/H.265 cameras: they usually offer MJPEG too), still image
   capture, the interrupt endpoint's button and control-change events, extension units,
-  focus/zoom/pan/tilt controls, `QUERY_EXT_CTRL`/`G/S_EXT_CTRLS` (programs fall back to the
-  old calls; libcamera-based programs may want them), `EXPBUF` (DMA-BUF sharing),
+  focus/zoom/pan/tilt controls, `QUERY_EXT_CTRL` (programs fall back to `QUERYCTRL`),
+  `EXPBUF` (DMA-BUF sharing),
   `USERPTR`, the PTS/SCR clock recovery (timestamps are the time a frame finished).
 - 32-bit (ia32) programs' V4L2 record layouts.
+- usb-driver reads at most 4096 bytes of a configuration descriptor: a camera with a
+  longer one (many formats and frames) loses its last descriptors (its alternates: then
+  no camera). Not seen yet; the NUC test's log shows it (`no camera` with a UVC device in
+  `lsusb`).
 - The `uvcvideo` quirks Linux keeps per device (bandwidth fixes for cameras that ask for
   more than they use, probe minimum/maximum workarounds): only the generic fixes above. A
   camera that needs one is found on the NUC (the service logs the probe answer and the
