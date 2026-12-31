@@ -283,3 +283,38 @@ pub fn headset() -> Vec<u8> {
     ];
     config(3, &body)
 }
+
+/// Review 2 of w30-u: a camera whose configuration runs past 4 KiB (YUYV and MJPEG with 30
+/// frame sizes each, 30 discrete intervals a frame: as some 4K webcams list them), its
+/// alternates last.
+pub fn big_camera() -> Vec<u8> {
+    let ivs: Vec<u32> = (1..=30).map(|k| 10_000_000 / (31 - k)).collect();
+    let sizes: Vec<(u16, u16)> = (1..=30u16).map(|k| (64 * k, 48 * k)).collect();
+    let mut vs: Vec<Vec<u8>> = Vec::new();
+    vs.push(vs_input_header(2, 0, 0x81, 2));
+    vs.push(fmt_uncompressed(1, sizes.len() as u8, b"YUY2", 16, 1));
+    for (k, (w, h)) in sizes.iter().enumerate() {
+        vs.push(frame(5, k as u8 + 1, *w, *h, *w as u32 * *h as u32 * 2, ivs[0], &ivs));
+    }
+    vs.push(fmt_mjpeg(2, sizes.len() as u8, 1));
+    for (k, (w, h)) in sizes.iter().enumerate() {
+        vs.push(frame(7, k as u8 + 1, *w, *h, *w as u32 * *h as u32 * 2, ivs[0], &ivs));
+    }
+    vs.push(color_matching());
+    let mut body = vec![
+        iad(0, 2),
+        iface(0, 0, 1, 0x0E, 1, 0, 0),
+        vc_header(0x0110, 0x4D, 48_000_000, &[1]),
+        output_terminal(4, 3),
+        camera_terminal(1, &[0x0A, 0x00, 0x00]),
+        processing_unit(2, 1, &[0x5B, 0x16]),
+        int_ep(0x87),
+        iface(1, 0, 0, 0x0E, 2, 0, 0),
+    ];
+    body.extend(vs);
+    for (k, raw) in C270_ALTS.iter().enumerate() {
+        body.push(iface(1, k as u8 + 1, 1, 0x0E, 2, 0, 0));
+        body.push(iso_ep(0x81, *raw, 1));
+    }
+    config(2, &body)
+}

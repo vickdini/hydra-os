@@ -25,7 +25,6 @@ const ENODEV: i64 = -19;
 const EIO: i64 = -5;
 const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
-const ENOSPC: i64 = -28;
 
 /// Isochronous transfers kept queued (usb-driver keeps up to `USBDEV_XFER_SLOTS`).
 pub const DEPTH: usize = USBDEV_XFER_SLOTS;
@@ -68,6 +67,8 @@ pub struct State {
     done: u64,
     failed: u64,
     logged_fail: bool,
+    /// Review 2: usb-driver's epoch when the camera was found (0: not known).
+    epoch: u64,
 }
 
 // SAFETY: the pointers name mappings of this process; STATE's lock serializes their uses
@@ -90,6 +91,7 @@ pub static STATE: crate::lock::YLock<State> = crate::lock::YLock::new(State {
     done: 0,
     failed: 0,
     logged_fail: false,
+    epoch: 0,
 });
 
 fn region_of(win: *mut u8) -> &'static mut [u8] {
@@ -124,7 +126,8 @@ impl State {
 
     fn descriptor(&self, h: u32, ty: u8, index: u8) -> Option<Vec<u8>> {
         let n = self.call(MSG_USBDEV_DESCRIPTOR, [h as u64, (ty as u64) << 8 | index as u64, 0, 0]).ok()?[0] as usize;
-        Some(self.region()[..n.min(4096)].to_vec())
+        // (review 2: usb-driver gives a whole configuration now, up to its 64 KiB)
+        Some(self.region()[..n.min(USBDEV_REGION)].to_vec())
     }
 
     fn string(&self, h: u32, index: u8) -> String {
@@ -145,11 +148,18 @@ impl State {
         Ok(if setup[0] & 0x80 != 0 { self.region()[..n.min(len)].to_vec() } else { Vec::new() })
     }
 
+    /// Review 2: usb-driver's epoch (`MSG_USBDEV_EVENTS` asked for no records), `None`
+    /// when it does not answer.
+    fn driver_epoch(&self) -> Option<u64> {
+        self.call(MSG_USBDEV_EVENTS, [0, 0, 0, 0]).ok().map(|a| a[2])
+    }
+
     /// Looks for the camera in usb-driver's list (the lowest handle with a usable camera).
     fn find(&mut self) -> Option<Found> {
         if !self.attach() {
             return None;
         }
+        self.epoch = self.driver_epoch().unwrap_or(0);
         let n = self.call(MSG_USBDEV_LIST, [0, (USBDEV_REGION / USBDEV_RECORD) as u64, 0, 0]).ok()?[0] as usize;
         let recs: Vec<[u8; USBDEV_RECORD]> = {
             let w = self.region();
@@ -204,18 +214,18 @@ impl State {
         Some(f)
     }
 
-    /// Whether usb-driver still has the camera (`false` only when it says it has not).
+    /// Whether usb-driver still has the camera (`false` only when it says it has not, or
+    /// when it is another instance: review 2, a restarted usb-driver's handles are new and
+    /// the old transfers never finish).
     fn present(&self) -> bool {
         let Some(d) = self.dev.as_ref() else { return false };
-        match self.call(MSG_USBDEV_DESCRIPTOR, [d.handle as u64, 1 << 8, 0, 0]) {
-            Err(ENODEV) => false,
-            Ok(a) => {
-                let w = self.region();
-                let n = (a[0] as usize).min(w.len());
-                !(n >= 12 && (u16::from_le_bytes([w[8], w[9]]) != d.vendor || u16::from_le_bytes([w[10], w[11]]) != d.product))
-            }
-            Err(_) => true,
-        }
+        let now = self.driver_epoch();
+        let ids = self.call(MSG_USBDEV_DESCRIPTOR, [d.handle as u64, 1 << 8, 0, 0]).map(|a| {
+            let w = self.region();
+            let n = (a[0] as usize).min(w.len());
+            (n >= 12).then(|| (u16::from_le_bytes([w[8], w[9]]), u16::from_le_bytes([w[10], w[11]])))
+        });
+        uvc::still_there(self.epoch, now, ids, (d.vendor, d.product))
     }
 
     fn claim(&mut self) -> Result<(), i64> {
@@ -303,13 +313,17 @@ impl State {
                 // end where it ends, so a transfer never runs into the next payload)
                 let pl = self.payload.max(512);
                 let len = (pl - self.bulk_pos % pl).min(USBDEV_XFER_MAX);
-                self.bulk_pos = (self.bulk_pos + len) % pl;
                 (XferReq { handle: d.handle, ep, kind: 2, flags: 0, tag: self.next_tag, len, off: 0, packets: 0 }, len, 0)
             } else {
                 return;
             };
             match self.call(MSG_USBDEV_XFER, isoch::xfer_args(&req)) {
                 Ok(_) => {
+                    // (review 2: the payload position moves only for a transfer taken)
+                    if packets == 0 {
+                        let pl = self.payload.max(512);
+                        self.bulk_pos = (self.bulk_pos + asked) % pl;
+                    }
                     self.inflight.push_back((req.tag, asked, packets));
                     self.next_tag = self.next_tag.wrapping_add(1).max(1);
                 }
@@ -510,27 +524,31 @@ impl Cam for UsbCam {
             // one transfer: a SuperSpeed alternate of 48 KiB an interval would not fit
             // usb-driver's 32 KiB transfers.)
             let alts: Vec<Alt> = d.cam.alts.iter().copied().filter(|a| a.bytes as usize <= USBDEV_XFER_MAX / 2).collect();
-            let mut a = uvc::pick_alt(&alts, p.max_payload);
-            let mut last = 0;
-            while let Some(alt) = a {
-                match s.call(MSG_USBDEV_CLAIM, [d.handle as u64, d.cam.config as u64, d.cam.vs_iface as u64 | (alt.alt as u64) << 8, 0]) {
-                    Ok(_) => {
-                        s.alt = Some(alt);
-                        break;
+            // (review 2: usb-driver gives the old claim up before it tries a new one, so all
+            // refused leaves the streaming interface unclaimed: claim_alt claims alternate
+            // 0 again; if even that fails, the control interface goes too and the next
+            // request claims both afresh)
+            let (h, cfg, vs) = (d.handle as u64, d.cam.config as u64, d.cam.vs_iface as u64);
+            let got = uvc::claim_alt(&alts, p.max_payload, |alt| {
+                s.call(MSG_USBDEV_CLAIM, [h, cfg, vs | (alt as u64) << 8, 0]).map(|_| ()).inspect_err(|e| {
+                    if alt != 0 {
+                        println!("[video-server] alternate {} refused: {}", alt, e)
                     }
-                    Err(e) => {
-                        println!("[video-server] alternate {} ({} bytes) refused: {}", alt.alt, alt.bytes, e);
-                        last = e;
-                        if e == ENODEV {
-                            s.lost();
-                            return Err(ENODEV);
-                        }
-                        a = uvc::next_alt(&alts, &alt);
-                    }
+                })
+            });
+            match got {
+                Ok(alt) => s.alt = Some(alt),
+                Err((ENODEV, _)) => {
+                    s.lost();
+                    return Err(ENODEV);
                 }
-            }
-            if s.alt.is_none() {
-                return Err(if last == 0 { EIO } else { ENOSPC });
+                Err((e, held)) => {
+                    if !held {
+                        println!("[video-server] streaming interface {} lost its claim: the interfaces are claimed again at the next request", d.cam.vs_iface);
+                        s.release();
+                    }
+                    return Err(e);
+                }
             }
             if p.max_payload > s.alt.map_or(0, |a| a.bytes) {
                 println!("[video-server] the camera wants {} bytes a packet, the largest alternate takes {}", p.max_payload, s.alt.map_or(0, |a| a.bytes));

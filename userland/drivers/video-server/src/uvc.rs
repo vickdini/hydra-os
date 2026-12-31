@@ -155,19 +155,26 @@ impl Format {
 
     /// Bytes of one frame of `f` (uncompressed: exact; MJPEG: the descriptor's buffer size,
     /// or two bytes a pixel when it gives none).
+    /// (Review 2: counted in u64 and kept to [`FRAME_MAX`]: a descriptor's 65535x65535 frame
+    /// overflowed u32.)
     pub fn image_size(&self, f: &Frame) -> u32 {
-        let (w, h) = (f.width as u32, f.height as u32);
-        if self.compressed {
+        let (w, h) = (f.width as u64, f.height as u64);
+        let n = if self.compressed {
             if f.max_buf != 0 {
-                f.max_buf
+                f.max_buf as u64
             } else {
                 w * h * 2
             }
         } else {
-            w * h * self.bpp as u32 / 8
-        }
+            w * h * self.bpp as u64 / 8
+        };
+        n.min(FRAME_MAX as u64) as u32
     }
 }
+
+/// The largest frame (bytes) a buffer is made for: a device's or a descriptor's larger
+/// size is taken as this (review 2; 4K YUYV is 16 MiB).
+pub const FRAME_MAX: u32 = 64 << 20;
 
 /// One isochronous alternate setting of the streaming interface.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -578,9 +585,11 @@ impl Probe {
         if self.max_frame == 0 || (self.max_frame < size && !cam.format(self.format).is_some_and(|f| f.compressed)) {
             self.max_frame = size;
         }
+        self.max_frame = self.max_frame.min(FRAME_MAX);
         if self.max_payload == 0 {
             self.max_payload = if cam.is_bulk() { self.max_frame } else { cam.alts.last().map_or(0, |a| a.bytes) };
         }
+        self.max_payload = self.max_payload.min(FRAME_MAX);
         self
     }
 }
@@ -610,6 +619,55 @@ pub fn pick_alt(alts: &[Alt], payload: u32) -> Option<Alt> {
 /// next: `None` when there is none).
 pub fn next_alt(alts: &[Alt], a: &Alt) -> Option<Alt> {
     alts.iter().copied().filter(|x| x.bytes > a.bytes).min_by_key(|x| (x.bytes, x.alt))
+}
+
+/// Review 2: the alternate setting of a stream, claimed through `claim` (usb-driver's
+/// `MSG_USBDEV_CLAIM` of the streaming interface in that alternate: it gives the old claim
+/// up first and keeps none when it refuses the new one). The smallest alternate holding
+/// `payload` first, then the next larger ones. When all are refused, alternate 0 is
+/// claimed again: `Err((errno, held))`, `held` telling whether the interface is still
+/// claimed (`ENOSPC`: no bandwidth; the refusal's own errno when none was tried;
+/// `ENODEV`: the camera went, nothing more is tried).
+pub fn claim_alt(alts: &[Alt], payload: u32, mut claim: impl FnMut(u8) -> Result<(), i64>) -> Result<Alt, (i64, bool)> {
+    const ENODEV: i64 = -19;
+    const EIO: i64 = -5;
+    const ENOSPC: i64 = -28;
+    let mut a = pick_alt(alts, payload);
+    let mut last = 0;
+    while let Some(alt) = a {
+        match claim(alt.alt) {
+            Ok(()) => return Ok(alt),
+            Err(ENODEV) => return Err((ENODEV, false)),
+            Err(e) => {
+                last = e;
+                a = next_alt(alts, &alt);
+            }
+        }
+    }
+    let held = match claim(0) {
+        Ok(()) => true,
+        Err(ENODEV) => return Err((ENODEV, false)),
+        Err(_) => false,
+    };
+    Err((if last == 0 { EIO } else { ENOSPC }, held))
+}
+
+/// Review 2: whether usb-driver still has the camera found in its instance `epoch` (0: not
+/// known): `now` is its epoch as `MSG_USBDEV_EVENTS` tells it (`None`: no answer), `ids`
+/// the vendor and product of the camera's handle (`Ok(None)`: too short an answer). A
+/// restarted usb-driver (another epoch) gives handles anew: the same handle may name
+/// another device, or the same one with none of the old claims and transfers, so the
+/// camera counts as gone. Only a sure answer says gone.
+pub fn still_there(epoch: u64, now: Option<u64>, ids: Result<Option<(u16, u16)>, i64>, want: (u16, u16)) -> bool {
+    const ENODEV: i64 = -19;
+    if epoch != 0 && now.is_some_and(|n| n != epoch) {
+        return false;
+    }
+    match ids {
+        Err(ENODEV) => false,
+        Ok(Some(ids)) => ids == want,
+        _ => true,
+    }
 }
 
 // ------------------------------------------------------------------------------------

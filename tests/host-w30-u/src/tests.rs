@@ -457,16 +457,27 @@ struct FakeCam {
     sets: Vec<(u8, u8, Vec<u8>)>,
     mem: usize,
     fail_start: Option<i64>,
+    /// Review 2: the payload the probe answers per frame index (empty: `payload`), and
+    /// the largest payload a start takes (more: `ENOSPC`, as all alternates refused).
+    payload_by_frame: Vec<u32>,
+    start_max: Option<u32>,
+    starts: u32,
+    fail_alloc: bool,
 }
 
 impl Cam for FakeCam {
     fn probe(&mut self, ask: &Probe) -> Result<Probe, i64> {
         self.probes.push(*ask);
-        Ok(Probe { max_frame: self.max_frame, max_payload: self.payload, hint: 0, ..*ask })
+        let payload = self.payload_by_frame.get(ask.frame as usize).copied().unwrap_or(self.payload);
+        Ok(Probe { max_frame: self.max_frame, max_payload: payload, hint: 0, ..*ask })
     }
     fn start(&mut self, p: &Probe) -> Result<(), i64> {
+        self.starts += 1;
         if let Some(e) = self.fail_start {
             return Err(e);
+        }
+        if self.start_max.is_some_and(|m| p.max_payload > m) {
+            return Err(-28);
         }
         self.started = Some(*p);
         Ok(())
@@ -487,6 +498,10 @@ impl Cam for FakeCam {
         Ok(())
     }
     fn alloc(&mut self, bytes: usize) -> Result<(), i64> {
+        if self.fail_alloc && bytes != 0 {
+            self.mem = 0;
+            return Err(v4l2::ENOMEM);
+        }
         self.mem = bytes;
         Ok(())
     }
@@ -1105,4 +1120,189 @@ fn failed_stream_tells_waiters() {
     let mut off = 1u32.to_le_bytes().to_vec();
     assert_eq!(d.ioctl(1, v4l2::VIDIOC_STREAMOFF, &mut off, &mut c), Ok(0));
     assert!(!d.failed);
+}
+
+// ------------------------------------------------------------------------------------
+// Review round 2
+// ------------------------------------------------------------------------------------
+
+/// usb-driver's streaming interface as `MSG_USBDEV_CLAIM` treats it: a claim again gives
+/// the old one up first, a refused one leaves none.
+struct FakeClaims {
+    held: Option<u8>,
+    /// Alternates refused (bandwidth).
+    refuse: Vec<u8>,
+    tried: Vec<u8>,
+    gone: bool,
+}
+
+impl FakeClaims {
+    fn claim(&mut self, alt: u8) -> Result<(), i64> {
+        self.tried.push(alt);
+        self.held = None;
+        if self.gone {
+            return Err(-19);
+        }
+        if self.refuse.contains(&alt) {
+            return Err(-28);
+        }
+        self.held = Some(alt);
+        Ok(())
+    }
+}
+
+#[test]
+fn all_alternates_refused_keeps_the_interface_claimed() {
+    let c = uvc::parse(&c270_like()).unwrap();
+    // every streaming alternate refused: alternate 0 is claimed again
+    let mut u = FakeClaims { held: Some(0), refuse: (1..=11).collect(), tried: Vec::new(), gone: false };
+    assert_eq!(uvc::claim_alt(&c.alts, 2000, |a| u.claim(a)), Err((-28, true)));
+    assert_eq!(u.tried, vec![10, 11, 0]); // (2000 bytes: alternate 10, 2688, first)
+    assert_eq!(u.held, Some(0));
+    // a smaller size on the same interface: alternate 5 is taken
+    u.refuse = vec![9, 10, 11];
+    u.tried.clear();
+    assert_eq!(uvc::claim_alt(&c.alts, 800, |a| u.claim(a)).map(|a| a.alt), Ok(5));
+    assert_eq!(u.held, Some(5));
+    // even alternate 0 refused: not held (the service gives the control interface up and
+    // claims both again at the next request)
+    u.refuse = (0..=11).collect();
+    assert_eq!(uvc::claim_alt(&c.alts, 3060, |a| u.claim(a)), Err((-28, false)));
+    assert_eq!(u.held, None);
+    // the camera went: nothing more tried
+    u.gone = true;
+    u.tried.clear();
+    assert_eq!(uvc::claim_alt(&c.alts, 800, |a| u.claim(a)), Err((-19, false)));
+    assert_eq!(u.tried, vec![5]);
+    // no alternate fits: EIO, alternate 0 again
+    u.gone = false;
+    u.refuse.clear();
+    u.tried.clear();
+    assert_eq!(uvc::claim_alt(&[], 800, |a| u.claim(a)), Err((-5, true)));
+    assert_eq!(u.tried, vec![0]);
+}
+
+#[test]
+fn streamon_refused_then_a_smaller_size_on_the_same_fd() {
+    let mut d = dev();
+    let mut c = fake();
+    // frames 1..4: 640x480, 160x120, 320x240, 1280x960; the bus takes 1000 bytes a packet
+    c.payload_by_frame = vec![0, 3060, 384, 800, 3060];
+    c.start_max = Some(1000);
+    let req = |d: &mut Dev, c: &mut FakeCam, n: u32| {
+        let mut r = rec(v4l2::VIDIOC_REQBUFS);
+        put(&mut r, 0, n);
+        put(&mut r, 4, 1);
+        put(&mut r, 8, 1);
+        d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, c)
+    };
+    let fmt = |d: &mut Dev, c: &mut FakeCam, w: u32, h: u32| {
+        let mut f = rec(v4l2::VIDIOC_S_FMT);
+        put(&mut f, 0, 1);
+        put(&mut f, 8, w);
+        put(&mut f, 12, h);
+        put(&mut f, 16, uvc::PIX_YUYV);
+        d.ioctl(1, v4l2::VIDIOC_S_FMT, &mut f, c)
+    };
+    let mut on = 1u32.to_le_bytes().to_vec();
+    assert_eq!(fmt(&mut d, &mut c, 640, 480), Ok(0));
+    assert_eq!(req(&mut d, &mut c, 3), Ok(0));
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_STREAMON, &mut on, &mut c), Err(-28));
+    assert!(!d.streaming);
+    assert!(c.started.is_none());
+    // the program frees its buffers, asks for 320x240 and starts again
+    assert_eq!(req(&mut d, &mut c, 0), Ok(0));
+    assert_eq!(fmt(&mut d, &mut c, 320, 240), Ok(0));
+    assert_eq!(req(&mut d, &mut c, 3), Ok(0));
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_STREAMON, &mut on, &mut c), Ok(0));
+    assert!(d.streaming);
+    assert_eq!(c.started.map(|p| (p.frame, p.max_payload)), Some((3, 800)));
+    assert_eq!(c.starts, 2);
+}
+
+#[test]
+fn a_restarted_usb_driver_means_the_camera_is_gone() {
+    let want = (0x046D, 0x0825);
+    // the same instance, the same device
+    assert!(uvc::still_there(77, Some(77), Ok(Some(want)), want));
+    // usb-driver restarted: its handle 1 may be the same camera, but its claims and
+    // transfers are gone (DQBUF would wait for ever)
+    assert!(!uvc::still_there(77, Some(78), Ok(Some(want)), want));
+    // another device behind the handle; no such handle
+    assert!(!uvc::still_there(77, Some(77), Ok(Some((0x046D, 0x0826))), want));
+    assert!(!uvc::still_there(77, Some(77), Err(-19), want));
+    // no sure answer: still there (asked again at the next stall)
+    assert!(uvc::still_there(77, None, Err(-110), want));
+    assert!(uvc::still_there(77, Some(77), Ok(None), want));
+    // an epoch never known is not compared
+    assert!(uvc::still_there(0, Some(78), Ok(Some(want)), want));
+}
+
+#[test]
+fn reqbufs_failing_allocation_leaves_no_queue() {
+    let mut d = dev();
+    let mut c = fake();
+    let mut r = rec(v4l2::VIDIOC_REQBUFS);
+    put(&mut r, 0, 4);
+    put(&mut r, 4, 1);
+    put(&mut r, 8, 1);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+    assert_eq!(d.bufs.len(), 4);
+    c.fail_alloc = true;
+    put(&mut r, 0, 4);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Err(v4l2::ENOMEM));
+    assert!(d.bufs.is_empty());
+    assert_eq!((d.buf_size, d.owner), (0, None));
+    let mut q = rec(v4l2::VIDIOC_QUERYBUF);
+    put(&mut q, 4, 1);
+    assert_eq!(d.ioctl(1, v4l2::VIDIOC_QUERYBUF, &mut q, &mut c), Err(v4l2::EINVAL));
+    // another file may have the queue now
+    c.fail_alloc = false;
+    put(&mut r, 0, 2);
+    assert_eq!(d.ioctl(2, v4l2::VIDIOC_REQBUFS, &mut r, &mut c), Ok(0));
+}
+
+#[test]
+fn frame_sizes_do_not_overflow() {
+    let huge = uvc::Frame { width: 65535, height: 65535, ..uvc::Frame::default() };
+    let c = uvc::parse(&c270_like()).unwrap();
+    let (y, m) = (&c.formats[0], &c.formats[1]);
+    assert_eq!(y.image_size(&huge), uvc::FRAME_MAX);
+    assert_eq!(m.image_size(&huge), uvc::FRAME_MAX);
+    assert_eq!(m.image_size(&uvc::Frame { max_buf: u32::MAX, ..huge.clone() }), uvc::FRAME_MAX);
+    assert_eq!(y.image_size(&y.frames[0]), 640 * 480 * 2);
+    // a device answering 4 GiB frames and payloads
+    let ask = Probe { format: 2, frame: 1, interval: 333_333, ..Probe::default() };
+    let p = Probe { max_frame: u32::MAX, max_payload: u32::MAX, ..ask }.fixed(&ask, &c);
+    assert_eq!((p.max_frame, p.max_payload), (uvc::FRAME_MAX, uvc::FRAME_MAX));
+}
+
+#[test]
+fn configurations_past_4k_are_read_whole() {
+    let conf = big_camera();
+    assert!(conf.len() > 8192, "{}", conf.len());
+    assert_eq!(crate::udesc::config_total(&conf), conf.len());
+    assert_eq!(crate::udesc::config_total(&conf[..3]), 0);
+    assert_eq!(crate::udesc::config_total(&[9, 4, 0, 0x10]), 0);
+    let c = uvc::parse(&conf).expect("a camera");
+    assert_eq!(c.formats.len(), 2);
+    assert!(c.formats.iter().all(|f| f.frames.len() == 30 && f.frames.iter().all(|fr| fr.intervals.len() == 30)));
+    assert_eq!(c.alts.len(), 11);
+    assert_eq!(c.alts.last().map(|a| (a.alt, a.bytes)), Some((11, 3060)));
+    // usb-driver's own look at the interface finds the last alternate (its claims)
+    assert!(crate::udesc::find_alt(&conf, 1, 11).is_some());
+    // cut at 4096 bytes, as it was: the alternates were lost, so no camera
+    assert!(uvc::parse(&conf[..4096]).is_none_or(|c| c.alts.is_empty()));
+    // the long buffer: a part crossing no 64 KiB boundary
+    let size = crate::udesc::LONG_PAGES * 4096;
+    for phys in [0x10_0000u64, 0x10_F000, 0x10_8000, 0x1F_FFF0 & !0xFFF, 0x12_3000] {
+        for len in [conf.len(), 4097, 65535] {
+            let off = crate::udesc::long_at(phys, size, len).unwrap();
+            let start = phys + off as u64;
+            assert_eq!(start >> 16, (start + len as u64 - 1) >> 16, "{:#x} {}", phys, len);
+            assert!(off + len <= size);
+        }
+    }
+    assert_eq!(crate::udesc::long_at(0x10_F000, 8192, 8192), None);
+    assert_eq!(crate::udesc::long_at(0x10_0000, 8192, 8192), Some(0));
 }

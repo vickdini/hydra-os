@@ -442,6 +442,9 @@ struct Xhci {
     // wave15 GU end
     /// wave16 GN: the USB device protocol's state (`usbdev.rs`).
     udev: usbdev::UsbDevState,
+    /// w30-u: the buffer of configuration descriptors longer than the control buffer's
+    /// page ([`udesc::LONG_PAGES`], made at the first such device and kept).
+    long_buf: Option<Dma>,
     // wave16 GM begin
     /// Serving requests (start-up is over): port changes are logged, the ports are looked at
     /// periodically.
@@ -1104,9 +1107,17 @@ impl Xhci {
     /// lights' SET_REPORT runs inside an input request and must not stall input for long).
     #[allow(clippy::too_many_arguments)]
     fn control_ms(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, len: u16, ms: u64) -> Result<usize, &'static str> {
+        let buf = self.devices[di].mem.phys + DEV_CTL_BUF as u64;
+        self.control_buf(di, req_type, req, value, index, len, ms, buf)
+    }
+
+    /// w30-u: [`Xhci::control_ms`] with the data stage at physical address `buf` (`len`
+    /// bytes there, crossing no 64 KiB boundary: one TRB).
+    #[allow(clippy::too_many_arguments)]
+    fn control_buf(&mut self, di: usize, req_type: u8, req: u8, value: u16, index: u16, len: u16, ms: u64, buf: u64) -> Result<usize, &'static str> {
         let setup = req_type as u64 | (req as u64) << 8 | (value as u64) << 16 | (index as u64) << 32 | (len as u64) << 48;
         let input = req_type & 0x80 != 0;
-        let (slot, buf) = (self.devices[di].slot, self.devices[di].mem.phys + DEV_CTL_BUF as u64);
+        let slot = self.devices[di].slot;
         let ep0 = &mut self.devices[di].ep0;
         // Transfer type: 3 IN data stage, 2 OUT data stage, 0 none
         let trt = if len == 0 { 0 } else if input { 3 } else { 2 };
@@ -1148,6 +1159,30 @@ impl Xhci {
             self.pause();
         }
     }
+
+    // w30-u begin
+    /// Configuration descriptor `index` of device `di`, whole (up to `wTotalLength`, 64 KiB:
+    /// review 2 of w30-u, a webcam's runs past the control buffer's page). One page or less
+    /// is read into the control buffer as before; longer ones into [`Xhci::long_buf`].
+    fn read_config(&mut self, di: usize, index: u16) -> Result<Vec<u8>, &'static str> {
+        self.control(di, 0x80, 6, 0x0200 | index, 0, 9)?;
+        let total = udesc::config_total(self.devices[di].mem.bytes(DEV_CTL_BUF, 4)).max(9);
+        if total <= PAGE {
+            let got = self.control(di, 0x80, 6, 0x0200 | index, 0, total as u16)?;
+            return Ok(self.devices[di].mem.bytes(DEV_CTL_BUF, got).to_vec());
+        }
+        if self.long_buf.is_none() {
+            self.long_buf = Some(Dma::alloc(udesc::LONG_PAGES)?);
+        }
+        let (virt, phys) = self.long_buf.as_ref().map(|b| (b.virt, b.phys)).ok_or("no DMA memory")?;
+        let off = udesc::long_at(phys, udesc::LONG_PAGES * PAGE, total).ok_or("configuration too long")?;
+        let got = self.control_buf(di, 0x80, 6, 0x0200 | index, 0, total as u16, 2000, phys + off as u64)?;
+        // SAFETY: the buffer is this driver's DMA memory of LONG_PAGES pages, `off + got`
+        // within it (got <= total, long_at checked off + total), written by the controller
+        // and complete once the transfer finished
+        Ok(unsafe { core::slice::from_raw_parts(virt.add(off), got.min(total)) }.to_vec())
+    }
+    // w30-u end
 
     /// The ring of endpoint `dci` of device `di`.
     fn ring_of(&self, di: usize, dci: u32) -> Option<&Ring> {
@@ -1691,12 +1726,8 @@ impl Xhci {
         self.devices[di].num_configs = dd[17];
         // wave16 GN end
         let class = dd[4];
-        // The first configuration
-        self.control(di, 0x80, 6, 0x0200, 0, 9)?;
-        let head = self.devices[di].mem.bytes(DEV_CTL_BUF, 4);
-        let total = (u16::from_le_bytes([head[2], head[3]]) as usize).min(PAGE);
-        let got = self.control(di, 0x80, 6, 0x0200, 0, total as u16)?;
-        let conf: Vec<u8> = self.devices[di].mem.bytes(DEV_CTL_BUF, got).to_vec();
+        // The first configuration (w30-u: whole, past a page too)
+        let conf: Vec<u8> = self.read_config(di, 0)?;
         self.devices[di].funcs = udesc::functions(&conf); // w24-t
         let found = hid::interfaces(&conf);
         let msd = storage::find_interface(&conf);
@@ -2274,6 +2305,7 @@ fn main(args: &[&str]) {
         // wave15 GU end
         // wave16 GN: the epoch tells clients a restarted driver's handles apart
         udev: usbdev::UsbDevState::new(unsafe { core::arch::x86_64::_rdtsc() } | 1),
+        long_buf: None, // w30-u
         // wave16 GM begin
         ready: false,
         port_poll: Deadline(0, 0),

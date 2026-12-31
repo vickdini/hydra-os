@@ -673,6 +673,13 @@ impl Dev {
         let n = count.clamp(2, MAX_BUFFERS);
         let size = (self.sizeimage as usize).max(1).div_ceil(PAGE) * PAGE;
         self.stream_off(cam);
+        // (review 2: the old queue goes first, so a failed allocation leaves none behind
+        // whose memory is gone)
+        self.bufs.clear();
+        self.queued.clear();
+        self.done.clear();
+        self.buf_size = 0;
+        self.owner = None;
         cam.alloc(n * size).map_err(|e| if e == ENOMEM { ENOMEM } else { e })?;
         self.bufs = (0..n).map(|_| Buf { state: BufState::Dequeued, used: 0, seq: 0, ts_ns: 0, mapped: false }).collect();
         self.buf_size = size;

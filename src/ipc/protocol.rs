@@ -676,9 +676,9 @@ pub const USBDEV_EVENT_RECORD: usize = 16;
 pub const USBDEV_EV_ADD: u32 = 1;
 /// Event kind: a device went away (its claims went with it).
 pub const USBDEV_EV_REMOVE: u32 = 2;
-/// A descriptor of device `[handle, type << 8 | index, offset]` (`GET_DESCRIPTOR`, at most
-/// 4096 bytes: the device descriptor, a whole configuration, a string in language 0x0409)
-/// -> bytes written.
+/// A descriptor of device `[handle, type << 8 | index, offset]` (`GET_DESCRIPTOR`: the device
+/// descriptor, a whole configuration (w30-u: up to `wTotalLength`, 64 KiB; it was cut at
+/// 4096 bytes), a string in language 0x0409) -> bytes written.
 pub const MSG_USBDEV_DESCRIPTOR: u32 = 0xB103;
 /// Claims interface `[handle, configuration value, interface | alternate << 8]`: the first
 /// claim of a device selects the configuration (`SET_CONFIGURATION`); the interface's
