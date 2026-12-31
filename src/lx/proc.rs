@@ -162,13 +162,11 @@ pub fn pgrp_in_session(pgid: u64, sid: u64) -> Option<bool> {
 }
 
 /// w27-f: whether group `pgid` is orphaned (POSIX): no live member has a parent in another
-/// group of the same session. A job-control stop of such a group is not done (Linux: the
+/// group of the same session (init, pid 1, does not count). A job-control stop of such a group is not done (Linux: the
 /// terminal answers EIO instead of `SIGTTIN`/`SIGTTOU`).
 pub fn pgrp_orphaned(pgid: u64) -> bool {
-    let procs = PROCS.lock();
-    !procs.values().filter(|p| p.pgid == pgid && !p.zombie).any(|p| {
-        procs.get(&p.ppid).is_some_and(|q| !q.zombie && q.pgid != pgid && q.sid == p.sid)
-    })
+    // (w30-k: the process table's rule, which leaves init out as Linux does)
+    crate::compat::linux::proc::group_orphaned_in(&PROCS.lock(), pgid, 0)
 }
 
 /// Whether a process other than `except` (zombies too) is in group `pgid`.

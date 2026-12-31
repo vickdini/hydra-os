@@ -1001,6 +1001,16 @@ fn groups_this_exit_may_orphan(procs: &BTreeMap<u64, alloc::boxed::Box<Process>>
     out
 }
 
+/// w30-k: whether group `pgid` is orphaned (POSIX; Linux will_become_orphaned_pgrp): no live
+/// member other than `gone` has a live parent, other than `gone` and init (pid 1), in another
+/// group of its session. `gone` 0: none left out. (The terminal's background-read EIO,
+/// `lx::proc::pgrp_orphaned`, and the hang-up at an exit use this one rule.)
+pub fn group_orphaned_in(procs: &BTreeMap<u64, alloc::boxed::Box<Process>>, pgid: u64, gone: u64) -> bool {
+    !procs.values().filter(|p| p.pgid == pgid && !p.zombie && (gone == 0 || p.pid != gone)).any(|p| {
+        p.ppid != 1 && (gone == 0 || p.ppid != gone) && procs.get(&p.ppid).is_some_and(|q| !q.zombie && q.pgid != pgid && q.sid == p.sid)
+    })
+}
+
 /// w30-k: Linux's kill_orphaned_pgrp: each of `groups` that the exit of `gone` left orphaned
 /// (no live member has a live parent, other than init, in another group of its session) and
 /// that has a stopped member gets `SIGHUP` and then `SIGCONT`. Without it such a member
@@ -1011,11 +1021,7 @@ fn hup_orphaned_stopped_groups(procs: &mut BTreeMap<u64, alloc::boxed::Box<Proce
     const SIGHUP: u32 = 1;
     for &pgid in groups {
         let members: Vec<u64> = procs.values().filter(|p| p.pgid == pgid && !p.zombie && p.pid != gone).map(|p| p.pid).collect();
-        let linked = members.iter().any(|m| {
-            let p = &procs[m];
-            p.ppid != 1 && p.ppid != gone && procs.get(&p.ppid).is_some_and(|q| !q.zombie && q.pgid != pgid && q.sid == p.sid)
-        });
-        if linked || !members.iter().any(|m| procs[m].stopped) {
+        if !group_orphaned_in(procs, pgid, gone) || !members.iter().any(|m| procs[m].stopped) {
             continue;
         }
         if super::TRACE_SYSCALLS.load(core::sync::atomic::Ordering::Relaxed) {
@@ -1029,6 +1035,9 @@ fn hup_orphaned_stopped_groups(procs: &mut BTreeMap<u64, alloc::boxed::Box<Proce
                 t.pending &= !STOP_MASK;
             }
             p.pending |= bit(SIGHUP) | bit(SIGCONT);
+            // (from the kernel, as Linux's SEND_SIG_PRIV: si_code SI_KERNEL, no sender)
+            p.senders[SIGHUP as usize] = SigSender { code: 0x80, ..SigSender::default() };
+            p.senders[SIGCONT as usize] = SigSender { code: 0x80, ..SigSender::default() };
             if p.stopped {
                 p.stopped = false;
                 p.continued = true;
@@ -1043,6 +1052,11 @@ fn hup_orphaned_stopped_groups(procs: &mut BTreeMap<u64, alloc::boxed::Box<Proce
         }
         for (ppid, m) in resumed {
             notify_parent_stop(procs, ppid, Some((6, m, SIGCONT as i32))); // CLD_CONTINUED
+        }
+        // (as post_process: a traced member's listening stop ends too; its wait queue
+        // only defers the wakeups)
+        for m in &members {
+            super::ptrace::on_sigcont(*m);
         }
     }
 }

@@ -663,8 +663,10 @@ pub fn exception_handler(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
     // w30-k: the lock order (task::scheduler::SchedLock): the kernel lock comes before the
     // scheduler lock. A trap from kernel code that holds the scheduler lock without the
     // kernel lock (the lock-free forwarding path's direct switch) must not wait for the
-    // kernel lock: its holder may be waiting for the scheduler lock (`reap_retired`), the
-    // ABBA deadlock 29-A saw. What such a trap can do without it, it does here.
+    // kernel lock: its holder may be waiting for the scheduler lock (`reap_retired`), an
+    // ABBA deadlock (29-A's hang had this shape; which trap it took is not known). What
+    // such a trap can do without the kernel lock, it does here; a fault stops the CPU with
+    // a `[lockorder] FATAL` line instead of hanging the machine silently.
     if (ctx.cs & 3) == 0 && ctx.vector != 32 && ctx.vector != LAPIC_TIMER_VECTOR && crate::task::SCHEDULER.held_here() && !crate::arch::smp::bkl_held() && sched_held_trap(ctx) {
         return;
     }
@@ -1477,6 +1479,8 @@ pub fn lockorder_report(what: &str, vector: u64, rip: u64, rsp: u64) {
         ),
     );
     crate::console::serial_write(b.as_str());
+    // (also to the kernel log, `dmesg`: a fixed ring, only tried)
+    crate::compat::linux::admin::klog(format_args!("{}", b.as_str()));
     if rsp > 0x1000 && rsp >> 47 != 0 {
         let mut b = crate::console::FixedBuf::new();
         let _ = core::fmt::Write::write_str(&mut b, "[lockorder]   stack:");
@@ -1492,15 +1496,22 @@ pub fn lockorder_report(what: &str, vector: u64, rip: u64, rsp: u64) {
         }
         let _ = core::fmt::Write::write_str(&mut b, "\n");
         crate::console::serial_write(b.as_str());
+        crate::compat::linux::admin::klog(format_args!("{}", b.as_str()));
     }
 }
 
 /// A trap from kernel code on a CPU that holds the scheduler lock but not the kernel lock
-/// (see [`exception_handler`]). Reported; what needs no kernel lock is done here.
+/// (see [`exception_handler`]). Reported; it never waits for the kernel lock.
+///
+/// Code holding the scheduler lock mostly runs with interrupts off, so what arrives here is
+/// mostly a synchronous fault (#PF, #GP, #UD...) in that code: fatal. Waiting for the kernel
+/// lock would deadlock (its holder may wait for the scheduler lock), and so would the fault
+/// path after it (it takes the scheduler lock itself): the fault is printed on the serial
+/// port and boot log (vector, error code, rip, cr2, the stack's code addresses) and this CPU
+/// stops, interrupts off, its scheduler lock held: the others stop at it, the message stays.
 ///
 /// # Returns
-/// Whether the trap is done (`false`: the ordinary path, which waits for the kernel lock:
-/// a kernel fault there is fatal anyway, and the report above says where it came from).
+/// `true`: the trap is done (an interrupt or #DB); a fault does not return.
 fn sched_held_trap(ctx: &mut ExceptionContext) -> bool {
     lockorder_report("trap under the scheduler lock without the kernel lock", ctx.vector, ctx.rip, ctx.rsp);
     match ctx.vector {
@@ -1519,7 +1530,34 @@ fn sched_held_trap(ctx: &mut ExceptionContext) -> bool {
             dispatch_exception(ctx);
             true
         }
-        _ => false,
+        // The APIC's spurious vector needs no acknowledgement; any other local APIC vector
+        // is acknowledged and dropped (a lost wakeup IPI costs one tick; waiting, the machine)
+        0xFF => true,
+        v if v >= 48 => {
+            crate::arch::smp::lapic_eoi();
+            true
+        }
+        _ => {
+            // (always printed: the reports above stop after LOCKORDER_SHOWN)
+            let mut b = crate::console::FixedBuf::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut b,
+                format_args!(
+                    "[lockorder] FATAL: kernel fault {} (error {:#x}) on cpu {} under the scheduler lock: rip {:#x} cr2 {:#x} rsp {:#x}; cpu stopped\n",
+                    ctx.vector,
+                    ctx.error_code,
+                    crate::arch::percpu::cpu(),
+                    ctx.rip,
+                    Cr2::read_raw(),
+                    ctx.rsp
+                ),
+            );
+            crate::console::serial_write(b.as_str());
+            x86_64::instructions::interrupts::disable();
+            loop {
+                x86_64::instructions::hlt();
+            }
+        }
     }
 }
 // w30-k end

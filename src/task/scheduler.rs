@@ -301,15 +301,6 @@ impl<T> SchedLock<T> {
     pub fn held_here(&self) -> bool {
         self.inner.is_locked() && self.owner.load(core::sync::atomic::Ordering::Relaxed) == crate::arch::percpu::cpu()
     }
-
-    /// The CPU holding the lock (`usize::MAX`: none or unknown), for the task dump.
-    pub fn owner(&self) -> usize {
-        if self.inner.is_locked() {
-            self.owner.load(core::sync::atomic::Ordering::Relaxed)
-        } else {
-            usize::MAX
-        }
-    }
 }
 
 /// Kinds of CPU time per CPU in [`CPU_TIMES`].
@@ -2664,6 +2655,12 @@ impl Scheduler {
     /// Whether task `idx` may run on CPU `me` now: ready, not another CPU's idle task, and
     /// its address space not loaded on another CPU (one CPU per address space).
     fn can_run(&self, idx: usize, me: usize) -> bool {
+        self.can_run_as(idx, me, true)
+    }
+
+    /// [`can_run`](Self::can_run); `note` false: without its side effects (the held-back
+    /// marks `call_ended` reads), for the task dump.
+    fn can_run_as(&self, idx: usize, me: usize, note: bool) -> bool {
         let t = &self.tasks[idx];
         if t.state != TaskState::Ready {
             return false;
@@ -2721,10 +2718,12 @@ impl Scheduler {
             // kernel locks and make no driver calls without entering the kernel: they run
             // meanwhile (entering it, they wait: `wait_out_handoff`); Hydra's driver and
             // service tasks do not (their calls rely on the server running alone)
-            CALL_DEFERRED.store(true, core::sync::atomic::Ordering::Relaxed);
-            // w17-e: an urgent one gets its turn when the exclusion ends (`call_ended`)
-            if is_urgent(t.priority, t.personality.is_posix()) {
-                note_urgent_deferred(t.priority as u8);
+            if note {
+                CALL_DEFERRED.store(true, core::sync::atomic::Ordering::Relaxed);
+                // w17-e: an urgent one gets its turn when the exclusion ends (`call_ended`)
+                if is_urgent(t.priority, t.personality.is_posix()) {
+                    note_urgent_deferred(t.priority as u8);
+                }
             }
             return false;
         }
@@ -3564,11 +3563,12 @@ impl Scheduler {
         for (e, t) in crate::ipc::service::window_holders() {
             crate::console::serial_write(&alloc::format!("[window] endpoint {:#x} held by task {}\n", e, t));
         }
-        // w30-k: the ready tasks no CPU may run now, and why the scheduler lock's owner
+        // w30-k: the ready tasks no CPU may run now ("w": it holds a service window), and
+        // how many lock-order reports there were
         let mut b = crate::console::FixedBuf::new();
         let _ = core::fmt::Write::write_str(&mut b, "[sched] ready, held back:");
         for (i, task) in self.tasks.iter().enumerate() {
-            if task.state == TaskState::Ready && !(0..crate::arch::smp::MAX_CPUS).any(|c| self.idle_of[c].is_some() && self.can_run(i, c)) {
+            if task.state == TaskState::Ready && !(0..crate::arch::smp::MAX_CPUS).any(|c| self.idle_of[c].is_some() && self.can_run_as(i, c, false)) {
                 let _ = core::fmt::Write::write_fmt(&mut b, format_args!(" {}{}", task.id.0, if crate::ipc::service::holds_window(task.id.0) { "w" } else { "" }));
             }
         }

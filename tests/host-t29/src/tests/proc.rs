@@ -530,6 +530,14 @@ fn an_exit_that_orphans_a_stopped_group_hangs_it_up() {
     with_proc(3191, |p| p.stopped = true);
     thread_exited(3190, 3190, 0, 0, (0, 0));
     assert!(!hup(3191) && is_stopped(3191));
+    // The one orphaned-group rule (also the terminals' background-read EIO): a parent in
+    // another group of the session links the group; init (pid 1) does not, as on Linux
+    spawn(3192, 3180);
+    grp(3192, 3192, 3180);
+    assert!(!group_orphaned_in(&PROCS.lock(), 3192, 0));
+    assert!(group_orphaned_in(&PROCS.lock(), 3192, 3180), "left out: its parent's exit");
+    with_proc(3192, |p| p.ppid = 1);
+    assert!(group_orphaned_in(&PROCS.lock(), 3192, 0), "a reader adopted by init is orphaned");
 }
 
 // ------------------------------------------------------------- dispositions

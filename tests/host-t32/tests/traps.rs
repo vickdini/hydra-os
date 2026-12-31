@@ -537,7 +537,7 @@ fn traps_under_the_scheduler_lock_never_wait_for_the_kernel_lock() {
         stubs::answer("svc::irq_raised", 1);
         // CPU 0 in the lock-free direct switch: the scheduler lock, no kernel lock
         let held = task::SCHEDULER.lock();
-        for v in [43u64, idt::MSI_VECTOR_BASE + 3, 1] {
+        for v in [43u64, idt::MSI_VECTOR_BASE + 3, 1, 0xFF, 0x70] {
             let mut c = ctx(v, false);
             let mut fpu = FpuState::new();
             unsafe { hydra_exception_handler(&mut c, &mut fpu) };
@@ -552,7 +552,7 @@ fn traps_under_the_scheduler_lock_never_wait_for_the_kernel_lock() {
     t.join().unwrap();
     assert!(has(&k, "svc::irq_raised 11") && has(&k, "svc::irq_raised 19"), "{k:?}");
     assert!(!has(&k, "sched::schedule_now"), "{k:?}");
-    assert_eq!(idt::LOCKORDER_SEEN.load(SeqCst), before + 3);
+    assert_eq!(idt::LOCKORDER_SEEN.load(SeqCst), before + 5);
     host::set_cpu(1);
     smp::bkl_exit();
     host::set_cpu(0);

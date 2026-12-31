@@ -7,7 +7,7 @@
 #     sudo's prompt under timeout -s KILL (hydra-lab's sudo needs no password: it just ends)
 #   2 sigthreads as root (TUN read and the Go-like TUN epoll registration included)
 #   3 wireguard-go (if installed): SIGTERM to exit time, 5 rounds (the 30-K item 4 probe)
-#   4 the kernel's lock-order reports ([lockorder], none expected) and orphaned-group hang-ups
+#   4 the kernel's lock-order reports ([lockorder] in dmesg; any one fails the run)
 # Last line: W30K OK or W30K FAIL.
 set -u
 TREE=$(cd "$(dirname "$0")/../.." && pwd)
@@ -27,18 +27,30 @@ echo "== 2 sigthreads (root)"
 $RUN "$H" "cd ~/w30k && sudo timeout 300 ./sigthreads 3 2>&1 | grep -aE '^(FAIL|sigthreads:|ok   tun-epoll)|SIGTHREADS'" | tee /tmp/w30k_st.txt
 grep -q "SIGTHREADS PASS" /tmp/w30k_st.txt || fail=1
 echo "== 3 wireguard-go SIGTERM"
-$RUN "$H" 'W=$(command -v wireguard-go) || { echo "wireguard-go not installed: skip"; exit 0; }
+# (as root throughout: $! is the probe's own wireguard-go, never another one already running)
+$RUN "$H" "cat > ~/w30k/wg.sh" <<'WG'
+W=$(command -v wireguard-go) || { echo "wireguard-go not installed: SKIP"; exit 0; }
+started=0
 for r in 1 2 3 4 5; do
-  sudo env WG_PROCESS_FOREGROUND=1 LOG_LEVEL=error $W -f w30k$r >/tmp/w30k-wg.out 2>&1 & sleep 3
-  p=$(pgrep -nx wireguard-go); [ -n "$p" ] || { echo "round $r: did not start"; tail -3 /tmp/w30k-wg.out; continue; }
-  th=$(ls /proc/$p/task | wc -l); s=$(date +%s%N); sudo kill -TERM $p
+  WG_PROCESS_FOREGROUND=1 LOG_LEVEL=error $W -f w30k$r >/tmp/w30k-wg.out 2>&1 & p=$!
+  sleep 3
+  if ! kill -0 $p 2>/dev/null; then echo "round $r: did not start"; tail -3 /tmp/w30k-wg.out; continue; fi
+  started=$((started + 1))
+  th=$(ls /proc/$p/task | wc -l); s=$(date +%s%N); kill -TERM $p
   for i in $(seq 1 200); do st=$(cut -d" " -f3 /proc/$p/stat 2>/dev/null); [ -z "$st" -o "$st" = Z ] && break; sleep 0.05; done
   e=$(date +%s%N); echo "round $r: SIGTERM to exit $(( (e-s)/1000000 )) ms, threads $th, state ${st:-gone}"
-  [ -n "$st" -a "$st" != Z ] && { sudo cat /proc/$p/syscall 2>/dev/null; sudo kill -KILL $p; }
-  wait 2>/dev/null
-done' | tee /tmp/w30k_wg.txt
-grep -qE "ms, .*state [RSDT]" /tmp/w30k_wg.txt && fail=1
+  if [ -n "$st" ] && [ "$st" != Z ]; then
+    for t in /proc/$p/task/*; do echo "  thread ${t##*/}: $(cut -d' ' -f3 $t/stat 2>/dev/null) syscall $(cat $t/syscall 2>/dev/null)"; done
+    kill -KILL $p
+  fi
+  wait $p 2>/dev/null
+done
+[ $started -gt 0 ] || echo "wireguard-go never started: FAIL"
+WG
+$RUN "$H" "sudo bash ~/w30k/wg.sh" | tee /tmp/w30k_wg.txt
+grep -qE "ms, .*state [RSDT]|never started: FAIL" /tmp/w30k_wg.txt && fail=1
 echo "== 4 kernel log"
-$RUN "$H" "sudo dmesg 2>/dev/null | grep -aE '\[lockorder\]|orphaned by the exit' | tail -20; echo \"lockorder reports: \$(sudo dmesg 2>/dev/null | grep -ac '\[lockorder\]')\""
+$RUN "$H" "sudo dmesg 2>/dev/null | grep -aE '\[lockorder\]' | tail -20; echo \"lockorder reports: \$(sudo dmesg 2>/dev/null | grep -ac '\[lockorder\]')\"" | tee /tmp/w30k_lo.txt
+grep -q "^lockorder reports: 0$" /tmp/w30k_lo.txt || fail=1
 $RUN "$H" "rm -rf ~/w30k"
 [ $fail -eq 0 ] && echo "W30K OK" || echo "W30K FAIL"
