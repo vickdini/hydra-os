@@ -244,7 +244,7 @@ refusals are logged:
 | at boot | `_REG(space, 1)` for SystemMemory, SystemIO, PCI_Config, then EmbeddedControl; `\_SB._INI`; each device's `_INI` when its `_STA` says present (children of a device neither present nor functioning are skipped) | `aml.ini` (and `aml.pts`) |
 | before S3 (sleep path, before SLP_TYP) | `\_TTS(3)`, `\_PTS(3)`, `\_SST(3)` | `aml.pts`, **default off** until the NUC test |
 | after the wake (after the PCI restore) | `\_SST(2)`, `\_WAK(3)`, `\_SST(1)`, `\_TTS(0)` (only after a `_PTS`) | `aml.pts` |
-| the power button | fixed-feature PM1 PWRBTN_STS, or PNP0C0C's `_PRW` GPE (its `_Lxx`/`_Exx`, then the `Notify(…, 0x80)`); the status bit is cleared once before the first poll and the event enabled (PWRBTN_EN or the GPE's enable bit: QEMU, and some chipsets, latch the status only then; the SCI's line stays masked, so no interrupt comes of it), and a firmware still in legacy mode (SCI_EN clear in PM1a_CNT) is not polled (`[aml] the firmware is in legacy mode (SCI_EN clear in PM1a control …): power button not watched`) | default on (`aml.button=off`) |
+| the power button | fixed-feature PM1 PWRBTN_STS, or PNP0C0C's `_PRW` GPE (its `_Lxx`/`_Exx`, then the `Notify(…, 0x80)`); the status bit (PM1a's and PM1b's) is cleared once before the first poll and the event kept enabled at every poll (PWRBTN_EN or the GPE's enable bit: QEMU, and some chipsets, latch the status only then, and a wake may clear the enable; the SCI's line stays masked, so no interrupt comes of it; while a driver has registered the SCI's line the enable is cleared instead, as a held level SCI would wake that driver for a whole poll period), and a firmware still in legacy mode (SCI_EN clear in PM1a_CNT) is not polled (`[aml] the firmware is in legacy mode (SCI_EN clear in PM1a control …): power button not watched`) | default on (`aml.button=off`) |
 
 Sleep: in the acpi task `Sleep` is `task::sleep_ms`; only on the sleep path (other
 processors stopped) does it spin. After the wake no `kprintln` runs before the display is
@@ -398,3 +398,9 @@ The NUC's DSDT goes in `tables/nuc` at the next NUC session.
   cycle (QEMU has none of them: "none"), `_REG`/`_INI` run with no failure. With `aml.ini`
   one read is refused: QEMU's HPET `_STA` reads the HPET's registers (`refused: read mem
   0xfed00000/4 (the HPET)`), so that `_STA` fails and the HPET device counts as absent.
+- Power button after a wake (review 3), q35 with S3 offered, shell boot: QMP
+  `system_powerdown` → `power button pressed`; shell `suspend` → `RESUMED 1` after QMP
+  `system_wakeup`; QMP `system_powerdown` again → `power button pressed`. The shell has no
+  Linux session, so the line ends "(no Linux session takes input: not passed on)"; in a
+  session the same detection sends KEY_POWER (above). The enable bit is set again at every
+  poll, so a wake that clears PWRBTN_EN no longer silences the button.

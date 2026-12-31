@@ -441,6 +441,19 @@ pub fn gpe_status_bit(gpe0: u16, len: u8, n: u8) -> Option<(u16, u8)> {
     Some((gpe0 + n as u16 / 8, 1 << (n % 8)))
 }
 
+/// What to do with the button's event enable at a poll: Some(true) set it, Some(false)
+/// clear it, None leave it. It is kept set (a wake may clear it), except while a driver
+/// has the SCI's interrupt line: then a held level SCI would wake that driver for a whole
+/// poll period, so the enable is cleared (chipsets that latch the status without it,
+/// Intel's, still report presses).
+pub fn button_enable(set_now: bool, sci_claimed: bool) -> Option<bool> {
+    match (set_now, sci_claimed) {
+        (false, false) => Some(true),
+        (true, true) => Some(false),
+        _ => None,
+    }
+}
+
 /// The enable port of a GPE whose status port is `status` (GPE0's enable half follows its
 /// status half: GPE0_BLK + GPE0_BLK_LEN / 2).
 pub fn gpe_enable_port(status: u16, gpe0_len: u8) -> u16 {

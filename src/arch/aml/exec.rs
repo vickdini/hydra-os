@@ -2282,6 +2282,10 @@ impl<'a> Interp<'a> {
     fn field_check(&mut self, f: &FieldUnit, w: u8) -> R<()> {
         let bytes = usize::try_from(f.len.div_ceil(8)).map_err(|_| Error::SizeLimit)?.max(1);
         self.sized(bytes)?;
+        if f.len == 0 {
+            // (no access: a zero-length unit may sit at its region's very end)
+            return Ok(());
+        }
         let r = match f.kind {
             FieldKind::Region(r) | FieldKind::Bank { region: r, .. } => r,
             FieldKind::Index { .. } => return Ok(()),

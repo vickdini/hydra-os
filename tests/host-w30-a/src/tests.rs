@@ -764,6 +764,10 @@ fn huge_fields_are_refused_before_any_access() {
     // Field (RIO_, ByteAcc) { HUGE, 0x0FFFFFF0 } / { MEDM, 0x80000 } / { IDX0, 8, DAT0, 8 }
     b.extend(field_op(b"RIO_", 0x01, &unit(b"HUGE", 0x0FFF_FFF0)));
     b.extend(field_op(b"RIO_", 0x01, &unit(b"MEDM", 0x8_0000)));
+    // Field (RIO_, ByteAcc) { Offset (16), ZERO, 0 }: a zero-length unit at the region's end
+    let mut zl = skip(128);
+    zl.extend(unit(b"ZERO", 0));
+    b.extend(field_op(b"RIO_", 0x01, &zl));
     let mut l = unit(b"IDX0", 8);
     l.extend(unit(b"DAT0", 8));
     b.extend(field_op(b"RIO_", 0x01, &l));
@@ -787,6 +791,7 @@ fn huge_fields_are_refused_before_any_access() {
     // 64 KiB of field over a 16-byte region: refused before the first access
     assert!(matches!(a.eval("\\MEDM", &[], &mut f), Err(Error::BadRegion(_))));
     assert!(matches!(a.eval("\\WMED", &[], &mut f), Err(Error::BadRegion(_))));
+    assert_eq!(int(a.eval("\\ZERO", &[], &mut f)), 0, "a zero-length unit at the end: no access, no error");
     assert!(f.log.is_empty(), "{:?}", f.text());
     // The units are an iterator: a long field's units cost nothing until walked
     assert_eq!(field_units_count(0, 0x0FFF_FFF0, 4), 0x0FFF_FFF0u64.div_ceil(32));
@@ -1531,6 +1536,11 @@ mod policy {
         assert_eq!(gpe_status_bit(0x1820, 16, 64), None);
         assert_eq!(gpe_status_bit(0, 16, 1), None);
         assert_eq!(gpe_enable_port(0x1823, 16), 0x182B);
+        // the button's event enable: kept set (a wake may clear it), off while a driver has the SCI line
+        assert_eq!(button_enable(false, false), Some(true));
+        assert_eq!(button_enable(true, false), None);
+        assert_eq!(button_enable(true, true), Some(false));
+        assert_eq!(button_enable(false, true), None);
     }
 
     #[test]

@@ -412,8 +412,8 @@ fn load() -> Option<()> {
 /// The power button to watch.
 enum Watch {
     None,
-    /// PM1 status port, PM1 enable port.
-    Fixed(u16, u16),
+    /// PM1a and PM1b status ports, PM1a and PM1b enable ports (0: no PM1b block).
+    Fixed([u16; 2], [u16; 2]),
     /// A control-method button on a GPE: its status port and bit, the GPE number, its
     /// enable port.
     Gpe(u16, u8, u8, u16),
@@ -425,8 +425,9 @@ fn button_watch() -> Watch {
     let Some((_, _, regs, _)) = super::power::sleep_acpi() else { return Watch::None };
     if policy::fixed_power_button(fadt) {
         if let Some((sts, en)) = super::acpi_s5::pm1_status_enable(regs.pm1a_evt, regs.pm1_evt_len) {
-            crate::kprintln!("[aml] power button: fixed feature (PM1 status {:#x}), looked at every 200 ms", sts);
-            return Watch::Fixed(sts, en);
+            let (sb, eb) = super::acpi_s5::pm1_status_enable(regs.pm1b_evt, regs.pm1_evt_len).unwrap_or((0, 0));
+            crate::kprintln!("[aml] power button: fixed feature (PM1 status {:#x}{}), looked at every 200 ms", sts, if sb != 0 { alloc::format!(", PM1b {:#x}", sb) } else { String::new() });
+            return Watch::Fixed([sts, sb], [en, eb]);
         }
     }
     let mut g = AML.lock();
@@ -519,30 +520,16 @@ fn acpi_task() {
     // SAFETY: the status bit of the watched button; write-1-to-clear
     unsafe {
         match watch {
-            Watch::Fixed(sts, _) => Port::<u16>::new(sts).write(super::acpi_s5::PM1_PWRBTN),
+            Watch::Fixed(sts, _) => {
+                for p in sts.into_iter().filter(|&p| p != 0) {
+                    Port::<u16>::new(p).write(super::acpi_s5::PM1_PWRBTN);
+                }
+            }
             Watch::Gpe(port, bit, _, _) => Port::<u8>::new(port).write(bit),
             Watch::None => {}
         }
     }
-    // The button's event enabled (PWRBTN_EN, or the GPE's enable bit): some chipsets, and
-    // QEMU, latch the status only when it is. The SCI's interrupt line stays masked (no
-    // AML answers it), so this raises no interrupt: the status is polled.
-    // SAFETY: the FADT's PM1a enable register / the GPE0 enable byte of this GPE
-    unsafe {
-        match watch {
-            Watch::Fixed(_, en) => {
-                let mut p = Port::<u16>::new(en);
-                let e = p.read();
-                p.write(e | super::acpi_s5::PM1_PWRBTN);
-            }
-            Watch::Gpe(_, bit, _, en) => {
-                let mut p = Port::<u8>::new(en);
-                let e = p.read();
-                p.write(e | bit);
-            }
-            Watch::None => {}
-        }
-    }
+    enable_event(&watch);
     let mut btn = Button::default();
     loop {
         crate::task::sleep_ms(200);
@@ -550,15 +537,22 @@ fn acpi_task() {
         if !btn.may_poll() {
             continue;
         }
+        // (firmware may clear the enables at a wake, as Linux's acpi_hw_legacy_wake knows)
+        enable_event(&watch);
         match watch {
             Watch::Fixed(sts, _) => {
-                // SAFETY: the FADT's PM1a status register; PWRBTN_STS is write-1-to-clear
-                let s = unsafe { Port::<u16>::new(sts).read() };
-                if s & super::acpi_s5::PM1_PWRBTN != 0 {
-                    unsafe { Port::<u16>::new(sts).write(super::acpi_s5::PM1_PWRBTN) };
-                    if btn.press(now_ms()) {
-                        power_key();
+                // (the status is the OR of PM1a's and PM1b's, as ACPI's split blocks say)
+                let mut pressed = false;
+                for p in sts.into_iter().filter(|&p| p != 0) {
+                    // SAFETY: the FADT's PM1a/PM1b status register; PWRBTN_STS is write-1-to-clear
+                    let s = unsafe { Port::<u16>::new(p).read() };
+                    if s & super::acpi_s5::PM1_PWRBTN != 0 {
+                        unsafe { Port::<u16>::new(p).write(super::acpi_s5::PM1_PWRBTN) };
+                        pressed = true;
                     }
+                }
+                if pressed && btn.press(now_ms()) {
+                    power_key();
                 }
             }
             Watch::Gpe(port, bit, n, _) => {
@@ -570,6 +564,52 @@ fn acpi_task() {
                 }
             }
             Watch::None => {}
+        }
+    }
+}
+
+/// Keeps the button's event enable (PWRBTN_EN, or the GPE's enable bit) set: some
+/// chipsets, and QEMU, latch the status only when it is, and a wake may clear it (as
+/// Linux's acpi_hw_legacy_wake knows). The SCI's interrupt line stays masked unless a
+/// driver shares it; while one does, the enable is cleared ([`policy::button_enable`]).
+/// Called before the first poll and at every poll.
+fn enable_event(watch: &Watch) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let sci = super::power::sleep_acpi().map_or(u16::MAX, |(_, _, r, _)| r.sci_int);
+    let claimed = crate::ipc::service::irq_line_claimed(sci);
+    // SAFETY: the FADT's PM1a enable register / the GPE0 enable byte of this GPE
+    unsafe {
+        let decision = match *watch {
+            Watch::Fixed(_, en) => {
+                let mut last = None;
+                for port in en.into_iter().filter(|&p| p != 0) {
+                    let mut p = Port::<u16>::new(port);
+                    let e = p.read();
+                    let d = policy::button_enable(e & super::acpi_s5::PM1_PWRBTN != 0, claimed);
+                    match d {
+                        Some(true) => p.write(e | super::acpi_s5::PM1_PWRBTN),
+                        Some(false) => p.write(e & !super::acpi_s5::PM1_PWRBTN),
+                        None => {}
+                    }
+                    last = last.or(d);
+                }
+                last
+            }
+            Watch::Gpe(_, bit, _, en) => {
+                let mut p = Port::<u8>::new(en);
+                let e = p.read();
+                let d = policy::button_enable(e & bit != 0, claimed);
+                match d {
+                    Some(true) => p.write(e | bit),
+                    Some(false) => p.write(e & !bit),
+                    None => {}
+                }
+                d
+            }
+            Watch::None => return,
+        };
+        if decision == Some(false) && !SAID.swap(true, Ordering::Relaxed) {
+            crate::kprintln!("[aml] the SCI's line {} is a driver's: the power button's event is not enabled (presses are seen only where the chipset latches them anyway)", sci);
         }
     }
 }

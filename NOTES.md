@@ -1896,5 +1896,14 @@ ACPI AML interpreter (wave 30, group 30-A; design `docs/aml.md`).
 - Review round 2: ECAM (MCFG) memory accesses under the PCI rules, SLP_EN for a PM1 block in
   memory space, field sizes and region bounds checked before access, every maker paid from the
   budget, packages dropped without recursion (`value::PkgRef` is a newtype now).
+- Review round 3: the power button's event enable is set again at every poll (a wake may
+  clear it), and cleared while a driver has the SCI's line (`ipc::service::irq_line_claimed`,
+  a small addition to `src/ipc/service.rs` between w30-a markers; irq_register is unchanged:
+  refusing the line could break a device whose only interrupt shares it); PM1b's button
+  status read too; a zero-length field at a region's end allowed.
+- Known limits (hostile firmware only, all bounded by the step/time limits): string copies
+  and Match's operand copies are not charged to the budget; a package literal is charged
+  after its elements are built (each element is bounded by the 1 MiB size cap); a package
+  that holds a reference to itself (Index self-reference) is an Rc cycle and leaks.
 - Boot words: `aml=off`, `aml.ini`, `aml.pts` (implies `aml.ini`; default off), `aml.log`,
   `aml.button=off`.
