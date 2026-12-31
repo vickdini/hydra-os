@@ -29,9 +29,11 @@ Following the pedagogical tradition of Tanenbaum, this textbook is structured to
 
 \begin{itemize}
     \item \textbf{Part I: Foundations \& Microkernel Architecture} (Chapters 1--3) explores the philosophy of operating systems, microkernel versus monolithic designs, x86\_64 bootstrap, preemptive process scheduling, thread control blocks, IPC rendezvous mechanics, and 4-level PML4 virtual memory management.
-    \item \textbf{Part II: Storage, I/O \& Networking} (Chapters 4--6) examines the design of modern file systems with a complete dissection of Hydra's OpenZFS pool and transaction subsystem, followed by driver isolation principles, bus-master DMA, and the network protocol pipeline.
-    \item \textbf{Part III: Subsystems, Compatibility \& Security} (Chapters 7--9) covers the Linux binary compatibility layer, dynamic ELF loading, the Wayland graphics pipeline, capability-based security, Rust-enforced guarantees, and an annotated walkthrough of the entire Hydra codebase.
-    \item \textbf{Appendices} provide practical guides for compiling Hydra with Cargo, setting up bootable UEFI media in VirtualBox and QEMU, and a complete system call and hardware reference.
+    \item \textbf{Part II: Storage, I/O \& Networking} (Chapters 4--6) examines the design of modern file systems with a complete dissection of Hydra's OpenZFS pool and transaction subsystem, followed by driver isolation principles, bus-master DMA, the drivers Hydra has (USB, disks and encrypted drives, sound, Bluetooth, printers, graphics), and the network subsystem from the protocol pipeline to several cards, Wi-Fi, network namespaces and VPNs.
+    \item \textbf{Part III: Subsystems, Compatibility \& Security} (Chapters 7--9) covers the Linux binary compatibility layer and the services it runs on, the stand-ins for systemd, the FreeBSD, macOS and Windows personalities, containers, capability-based security together with Linux's own security interfaces, and power management, boot robustness and updates (suspend to RAM, trial boots, the updater).
+    \item \textbf{Part IV: The Hydra Source Code} (Chapters 10--14) is an annotated walkthrough of the kernel core, the storage engine, the Linux layer and the drivers.
+    \item \textbf{Part V: Laboratory Projects} (Chapter 15) proposes projects that extend Hydra.
+    \item \textbf{Appendices} provide practical guides for compiling and testing Hydra, booting it in VirtualBox and QEMU, a system call and hardware reference, the console shell's commands, and a comparison with MINIX~3.
 \end{itemize}
 
 This book is intended for undergraduate and graduate computer science students, operating system developers, embedded systems engineers, and curious Rust enthusiasts who want to understand how a modern computer system really works from the hardware up.

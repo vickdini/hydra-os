@@ -1,8 +1,52 @@
-# Group G - Installer app & first boot (branch i-setup)
-Current step: done; final report sent (regression suite 73/73 rc=0, host tests all pass)
-Works so far:
-- Decision: our own installer window in Python + PyQt6 (like Hydra Apps), NOT Calamares (its disk page needs KPMcore/libparted/udev and filesystems it knows; its install steps mount the new system, which our design forbids; ~30 extra libraries).
-- END TO END (VM, merged with Group E's disk branch, Group F's clean image): the installer window in KDE erased a blank 32 GB second disk, made the two partitions, wrote and checked the 5.7 GB clean image (about 4 minutes), copied the start-up files and the settings, and added "Hydra" first in the computer's start-up list. Then the VM started from that disk ALONE (no CD): the first start created the account Anna Schmidt (anna, uid 1000, administrator), computer name anna-pc, Europe/Berlin, German keyboard and formats, a new machine id, deleted the settings from the start-up partition; logging in as anna with the password chosen in the installer reached the desktop. Pictures: scratch/g-e2e (installer pages and progress), scratch/g-e2e2 and g-e2e2b (desktop of the new user).
-- Error handling checked: damaged image, bad user name, too-small disk, mkfs refusing, folder already there: each gives a plain message and never "installed".
-- Not yet: German translations of Plasma are fetched in the background at the first start; this failed in the test (the clean image has no package lists); fixed (apt-get update first) but not re-tested.
-Next: nothing; waiting for the merge
+# Hydra status
+
+State of the tree at wave 29 (merge `3acc3620`, 2026-12-29). For the details of each
+subsystem see its design note in `docs/`; for what is missing against a standard Linux
+desktop, ranked by user impact, see `docs/feature-gaps.md`.
+
+## Works
+
+| Area | State | Notes |
+|---|---|---|
+| Kernel | SMP microkernel, UEFI boot, IOMMU, quiet boot screen | `src/` |
+| Desktop | KDE Plasma 6 on Wayland, SDDM, Firefox, Chromium, VS Code | `docs/apps-probe-w29.md` |
+| Linux layer | ring-3 services: vfs-server, lx-proc, lx-ipc, lx-net, lx-sec, tty-server | `docs/linux-services-design.md` |
+| systemd parts | hydra-logind, hydra-systemd-user (user + system units), hydra-power, hydra-udev-control | `docs/systemd-system-units.md` |
+| Storage | ZFS pool, AHCI with NCQ, NVMe, USB sticks (hot plug, eject), FUSE file systems | `docs/usb-drives.md` |
+| Encryption | BitLocker drives (device mapper, dm-crypt, cryptsetup, udisks2) | `docs/bitlocker.md` |
+| Graphics | Haswell display driver (on by default), render engine opt-in (`intelrender`), virtio-gpu | `docs/intel-render-design.md` |
+| Sound | HDA analog output and capture; USB audio playback (card 1); Bluetooth A2DP | `docs/usbfs.md` |
+| USB | xHCI, HID, mass storage, usbfs/libusb, printers, USB networking | `docs/usbfs.md`, `docs/printing.md` |
+| Network | e1000/e1000e incl. I217-I219, several cards, routing table, mDNS/DNS-SD | `docs/net-routing.md`, `docs/net-discovery.md` |
+| Wi-Fi | RTL8821CU: WPA2, WPA3-SAE, PMF, roaming; KDE network applet via hydra-nm | `docs/wifi-plan.md` |
+| Bluetooth | RTL8821CU: BlueZ, A2DP, OBEX, LE HID | `docs/bluetooth-plan.md` |
+| VPN | WireGuard, OpenVPN, Tor; kill switch; per-app tunnels ("Run through VPN...") | `docs/vpn.md` |
+| Containers | namespaces, cgroup v2 controllers, seccomp-bpf, nf_tables, runc, Docker | `docs/containers-step2.md` |
+| Personalities | i386 Linux (part 1), FreeBSD (Capsicum, jails, Wine), macOS CLI programs | `docs/personality-design.md` |
+| Power | suspend to RAM (S3), restart, power-off | `docs/sleep-power.md` |
+| Updates | signed APT packages, trial boots with TCO watchdog and fallback, rollback | `docs/updater.md` |
+| Live stick | installer, copy-to-RAM, diagnostics tools | `docs/live-toram.md` |
+| Remote | SSH (keys only, private addresses), RDP via KRdp | `docs/remote-access.md`, `docs/remote-desktop.md` |
+
+## Missing or partial (main items)
+
+- Hardware beyond the NUC: GPUs other than Haswell, Wi-Fi chips other than the RTL8821CU,
+  Ethernet other than Intel.
+- ACPI AML interpreter: no power button or lid while running, no battery, no backlight;
+  no hibernation or s2idle; no CPU frequency scaling.
+- GPU rendering by default, hardware Vulkan, video decoding; several monitors.
+- Webcams (UVC), game controllers, SCO Bluetooth audio (headset microphones), HDMI audio.
+- Encrypted system disk, TPM, Secure Boot; AppArmor/SELinux.
+- Pool snapshots or boot environments for rollback; swap; a system journal.
+- IPv6 beyond link-local; WPA-Enterprise.
+
+## Build and test
+
+```bash
+cargo build --release                 # kernel + ring-3 drivers (Windows or Linux)
+make build                            # in WSL/Linux: C userland, boot image, ISO
+python tools/host_tests_all.py        # all host unit-test crates
+python tools/hydra_run.py --help      # boot in QEMU, type commands, read the serial log
+```
+
+The regression suite and the subsystem VM tests are described in `docs/testing.md`.

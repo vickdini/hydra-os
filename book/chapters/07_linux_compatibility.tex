@@ -5,7 +5,7 @@ Historically, experimental and educational microkernels suffered from an insurmo
 
 Porting complex, multi-million-line applications---such as the **KDE Plasma 6** desktop environment, the **KWin Wayland** compositor, the **Firefox** web browser, Python 3, and Qt 6---by hand is an engineering impossibility for a small research or academic team.
 
-To bridge this chasm, Hydra introduces a high-performance **Linux Binary Compatibility Subsystem** (\texttt{src/compat/linux/}). Hydra does not run Linux inside a virtual machine or container; instead, it executes unmodified upstream Linux x86\_64 ELF binaries directly on the bare-metal microkernel by providing an in-kernel emulation of the Linux Application Binary Interface (ABI).
+To bridge this chasm, Hydra introduces a high-performance **Linux Binary Compatibility Subsystem** (\texttt{src/compat/linux/}). Hydra does not run Linux inside a virtual machine or container; instead, it executes unmodified upstream Linux x86\_64 ELF binaries directly on the bare-metal microkernel. The kernel takes the system call and keeps process identity; most of the Linux Application Binary Interface (ABI) is then served by ring-3 services (Section~\ref{sec:linux_layer_split}).
 
 In this chapter, we explore how Hydra implements hardware-accelerated system call dispatching, POSIX process and credential emulation, dynamic ELF linking, virtual filesystems (\texttt{/proc}, \texttt{/sys}, \texttt{/dev}), the Wayland graphical stack, and the infrastructure required to host modern web browsers.
 
@@ -24,6 +24,20 @@ Operating systems architects have historically approached compatibility through 
 \end{enumerate}
 
 Hydra implements this third approach, combining the modularity and safety of a microkernel with the vast software library of Linux.
+
+% ==============================================================================
+\section{Where the Linux Layer Lives}
+\label{sec:linux_layer_split}
+% ==============================================================================
+
+The first versions of Hydra implemented the Linux ABI inside the kernel. Since the microkernel waves (\texttt{docs/microkernel-plan.md}), most of it runs as ring-3 services, and the kernel keeps only what has to be atomic or fast. The rule is ``identity in the kernel, objects in the services'' (\texttt{docs/linux-services-design.md}):
+\begin{itemize}
+    \item \textbf{The kernel} (\texttt{src/compat/linux}, \texttt{src/lx}) keeps credentials, process and thread IDs, the process tree, namespace identities, the current and root directories, signal state, futexes, memory management, the back half of \texttt{execve}, the \texttt{io\_uring} rings, and each process's descriptor table, which is a table of \emph{handles} to objects held by services.
+    \item \textbf{The services} own the objects and the policy for them: \texttt{vfs-server} (names, mounts, permissions, FUSE, inotify, overlayfs), \texttt{lx-proc} (\texttt{/proc} and the ptrace and perf permission rules), \texttt{lx-ipc} (pipes, Unix sockets, System~V IPC), \texttt{lx-net} (Internet, netlink, packet, TUN and Bluetooth sockets), \texttt{lx-sec} (keyrings and seccomp programs), \texttt{tty-server}, and the device services of Chapter~\ref{chap:io}. \texttt{zfs-server} is the file system below \texttt{vfs-server}.
+\end{itemize}
+A system call that needs a service is forwarded to it with the caller's identity; the answer comes back through the kernel. Each service has a restart class (Section~\ref{sec:service_restart_architecture}), so a crashed \texttt{lx-ipc}, for example, comes back with its pipes' contents kept.
+
+Forwarding costs time, so the kernel keeps a \emph{path and attribute cache} in front of \texttt{vfs-server} (\texttt{src/lx/pcache.rs}, \texttt{docs/path-cache-design.md}). \texttt{vfs-server} fills it and tells it what to forget; \texttt{stat}, \texttt{access} and \texttt{readlink} on cached names are answered without a service call (a \texttt{stat("/")} fell from 3.6 to 0.67~\textmu s). Directory listings fetch the entries' attributes in the same request (\emph{readdir-plus}), which makes cold tree walks such as \texttt{find} about 1.7 times faster.
 
 % ==============================================================================
 \section{Hardware System Call Dispatching: \texttt{SYSCALL} and \texttt{SYSRET}}
@@ -167,7 +181,7 @@ Modern desktop applications, dynamic linkers, and system libraries do not intera
 \label{tab:vfs_nodes}
 \end{table}
 
-In Hydra, these files are synthesized in memory on demand through \texttt{src/compat/linux/proc.rs} and \texttt{src/compat/linux/vfs.rs}. When an application reads \texttt{/proc/self/maps}, the kernel traverses the task's active memory mappings and formats human-readable text into the caller's read buffer.
+In Hydra, \texttt{/proc} is served by the \texttt{lx-proc} service: when an application opens \texttt{/proc/self/maps}, the kernel hands \texttt{lx-proc} a snapshot of the task's memory mappings, and the service formats the text the caller reads. \texttt{/dev} and \texttt{/sys} are walked by \texttt{vfs-server}, which redirects device opens to the service or driver that owns the device; the kernel writes the device tree and the udev database itself.
 
 % ==============================================================================
 \section{Hosting Modern Desktop Environments (SDDM, KWin, KDE Plasma 6)}
@@ -235,11 +249,11 @@ Hydra runs Mozilla's unmodified Firefox build from Mozilla's own APT repository 
 Hydra writes \texttt{/etc/firefox/policies/policies.json} once when Firefox is installed: it turns off the built-in updater (\texttt{apt} updates Firefox), telemetry, and the questions a new profile asks first.
 
 % ==============================================================================
-\section{Hosting Chromium and Brave: Multi-Process Architecture and Sandboxing}
+\section{Hosting Chromium: Multi-Process Architecture and Sandboxing}
 \label{sec:hosting_brave}
 % ==============================================================================
 
-While Firefox implements its own multi-process architecture (e10s) and internal crypto bundles, the Chromium project—which underpins Google Chrome, Brave, Microsoft Edge, and Electron—relies on an even more demanding combination of Linux kernel interfaces. Hosting **Brave Browser** natively on Hydra requires satisfying four distinct subsystem requirements:
+While Firefox implements its own multi-process architecture (e10s) and internal crypto bundles, the Chromium project—which underpins Google Chrome, Brave, Microsoft Edge, and Electron applications such as VS Code—relies on an even more demanding combination of Linux kernel interfaces. Hosting Chromium natively on Hydra requires satisfying four distinct subsystem requirements:
 
 \subsection{Process Hierarchy and Privilege Separation}
 Chromium structures execution across specialized process types:
@@ -253,8 +267,8 @@ Chromium structures execution across specialized process types:
 \subsection{POSIX Shared Memory and Zero-Copy Compositing}
 High-throughput graphics between the unprivileged Renderer processes and the GPU Compositor cannot afford data copying through the kernel. Chromium allocates memory frames via \texttt{memfd\_create(2)} or by opening anonymous temporary files in \texttt{/dev/shm}. 
 
-Hydra guarantees that \texttt{/dev/shm} is mounted with POSIX sticky permissions (\texttt{01777}):
-\begin{lstlisting}[language=Rust, caption={Hydra POSIX Shared Memory Initialization}]
+Hydra guarantees that \texttt{/dev/shm} is mounted with POSIX sticky permissions (\texttt{01777}); its file data lives in kernel memory objects (\texttt{src/fs/tmem.rs}):
+\begin{lstlisting}[language=Rust, caption={Hydra POSIX Shared Memory Initialization (\texttt{src/compat/linux/devices.rs})}]
 // Ensure /dev/shm exists with mode 1777 (world-writable + sticky)
 let shm = t.dir(s, "/dev/shm")?;
 let _ = s.setattr(shm, crate::fs::zfs::zpl::SetAttr {
@@ -270,10 +284,10 @@ Unlike standalone command-line tools that poll network status on demand, Chromiu
 \begin{equation}
 \text{fd} = \text{socket}(\text{AF\_NETLINK}, \text{SOCK\_RAW}, \text{NETLINK\_ROUTE});
 \end{equation}
-The socket subscribes to \texttt{RTMGRP\_IPV4\_IFADDR} and \texttt{RTMGRP\_LINK} multicast groups to detect when network adapters connect or disconnect. In Hydra's compatibility subsystem, \texttt{NETLINK\_ROUTE} sockets dump the link and address configuration of loopback (\texttt{lo}) and the Intel e1000 Gigabit adapter (\texttt{eth0}). If a process is executing inside a sandboxed network namespace, Hydra filters the dump to present only \texttt{lo}, faithfully reflecting the sandbox boundary.
+The socket subscribes to \texttt{RTMGRP\_IPV4\_IFADDR} and \texttt{RTMGRP\_LINK} multicast groups to detect when network adapters connect or disconnect. In Hydra, \texttt{lx-net} serves \texttt{NETLINK\_ROUTE} sockets: they dump the links, addresses and routes of the caller's network namespace (\texttt{lo}, \texttt{eth0}, \texttt{usb0}, \texttt{wlan0} in the first one) and deliver change events. A sandboxed renderer in a fresh network namespace has a stack of its own with only \texttt{lo}, so it sees exactly the sandbox boundary.
 
 \subsection{Cryptographic NSS Database Initialization}
-Brave uses Mozilla Network Security Services (NSS) for PKI certificate validation and HTTPS session management. NSS stores security tokens in an on-disk SQLite database (\texttt{sql:/home/hydra/.local/share/pki/nssdb}). 
+Chromium uses Mozilla Network Security Services (NSS) for PKI certificate validation and HTTPS session management. NSS stores security tokens in an on-disk SQLite database (\texttt{sql:/home/hydra/.local/share/pki/nssdb}). 
 
 During startup, NSS initializes its internal softoken cryptographic module (\texttt{libsoftokn3.so}), which dynamically loads \texttt{libfreeblpriv3.so} and verifies matching \texttt{.chk} cryptographic checksum signatures. Hydra ensures that user database directories are created with strict permissions (\texttt{0700}, owned by UID/GID 1000) and provides native POSIX byte-range file locking via \texttt{fcntl(F\_SETLK)}:
 \begin{equation}
@@ -283,7 +297,67 @@ During startup, NSS initializes its internal softoken cryptographic module (\tex
 \end{cases}
 \end{equation}
 
-By providing genuine POSIX shared memory, routing netlink dumps, and transactional record locking, Hydra enables modern Chromium-based browsers like Brave to execute seamlessly under the Wayland display compositor.
+By providing genuine POSIX shared memory, routing netlink dumps, and transactional record locking, Hydra lets Chromium 162 run on the KDE desktop and report itself as adequately sandboxed (\texttt{docs/apps-probe-w29.md}).
+
+% ==============================================================================
+\section{Standing In for systemd}
+\label{sec:systemd_standins}
+% ==============================================================================
+
+Ubuntu's packages assume systemd: logind for seats and sessions, units for daemons, \texttt{systemctl} for power. Hydra's process~1 is not systemd, and the parts a desktop needs are provided by stand-ins in \texttt{userland/hydra-logind}:
+\begin{itemize}
+    \item \textbf{\texttt{hydra-logind}} implements the parts of \texttt{org.freedesktop.login1} that SDDM, PAM, KWin and KDE use: sessions on \texttt{seat0}, device access (\texttt{TakeDevice}), inhibitors, sleep and power (Chapter~\ref{chap:power_updates}), and cgroup delegation for the user's session.
+    \item \textbf{\texttt{hydra-systemd-user}} runs user units at login (\texttt{systemctl --user}, with dependencies, restart rules, notify-type services, drop-ins and templates) and, started with \texttt{--system}, system units on the system bus: \texttt{systemctl start}, \texttt{stop}, \texttt{enable} and \texttt{status}, with polkit for non-root callers. Sandbox directives such as \texttt{ProtectSystem}, \texttt{PrivateTmp} and \texttt{NoNewPrivileges} are enforced; those it cannot enforce are logged (\texttt{docs/systemd-system-units.md}). There are no timers, path units or socket activation through the manager.
+    \item \textbf{\texttt{hydra-power}} serves \texttt{reboot}, \texttt{poweroff} and \texttt{shutdown}; \textbf{\texttt{hydra-udev-control}} answers udev's control socket, while the kernel itself writes the device tree and the udev database.
+\end{itemize}
+With these, daemons such as CUPS, avahi, chrony and Docker start from their own unit files (\texttt{tools/services/install-services.sh}).
+
+% ==============================================================================
+\section{Other Personalities: 32-bit Linux, FreeBSD, macOS, and Windows}
+\label{sec:personalities}
+% ==============================================================================
+
+A \emph{personality} is the system call interface a process sees. It is chosen at \texttt{execve} from the program's file (the ELF OS/ABI byte or ABI note, or the Mach-O magic) and kept per process; each personality has its own system call table (\texttt{src/personality}, \texttt{docs/personality-design.md}).
+\begin{itemize}
+    \item \textbf{32-bit Linux (i386)} is a flag of the Linux personality rather than a personality of its own: an ELF32 loader (\texttt{src/task/elf32.rs}), the \texttt{int~\$0x80} entry, an i386 system call table that widens arguments and translates structures, i386 signal frames, and seccomp's \texttt{AUDIT\_ARCH\_I386} (\texttt{docs/ia32-design.md}). \texttt{sysenter}, a 32-bit vDSO and 32-bit ioctl translation for DRM, input and sound are not done yet.
+    \item \textbf{FreeBSD} programs run with FreeBSD's system call numbers and structure layouts, served partly in the kernel and partly by the same services as Linux programs: kqueue, FreeBSD sockets and sysctls, \texttt{rfork} and process descriptors, \textbf{Capsicum} capability mode and per-descriptor rights, and \textbf{jails} built on Hydra's namespaces, each with its own network stack (VNET). FreeBSD's \texttt{pkg}, Qt~6 programs on the KDE desktop, and FreeBSD's Wine with 32-bit programs run. FreeBSD's own test suite (kyua) is used to measure coverage.
+    \item \textbf{macOS} programs are loaded from Mach-O files by the kernel (\texttt{src/personality/macho.rs}). The BSD half of XNU's system call interface is served like FreeBSD's; Mach IPC (ports, rights, messages, semaphores, notifications) is a ring-3 service, \texttt{mach-server}. Darling's \texttt{dyld} and \texttt{libSystem}, rebuilt on XNU's own system call stubs, load dynamic programs; command-line tools such as \texttt{sh} and \texttt{ls} run. There is no launchd and no graphics.
+    \item \textbf{Windows} programs run through Wine on the Linux personality, built as ``new WoW64'' so 32-bit Windows programs need no 32-bit Linux libraries (\texttt{tools/build-wine.sh}). \texttt{hydra-wine-run} opens \texttt{.exe}, \texttt{.msi} and \texttt{.lnk} files from Dolphin and turns Wine's failures into notifications.
+\end{itemize}
+
+One rule answers which processes a caller can see and by which numbers, for Linux PID namespaces and FreeBSD jails alike: the \emph{process view} (\texttt{src/lx/procview.rs}). An ID shown to the caller (a parent, a sender) that lies outside its PID namespace is shown as 0; an ID the caller gives (to \texttt{kill}, \texttt{wait4}, \texttt{/proc/N}) that lies outside its view is not found (\texttt{ESRCH}).
+
+% ==============================================================================
+\section{Containers}
+\label{sec:containers}
+% ==============================================================================
+
+Docker and browser sandboxes need the Linux namespace, cgroup and seccomp interfaces. Hydra has them as follows (\texttt{docs/containers-step1.md}, \texttt{docs/containers-step2.md}):
+\begin{itemize}
+    \item \textbf{Namespaces:} user, PID (the namespace's init is PID~1), network (a separate stack in \texttt{net-server}, Section~\ref{sec:netns_nft}), mount, UTS, IPC and cgroup. \texttt{setns} and \texttt{unshare} work per thread where Linux allows it.
+    \item \textbf{cgroup v2} with the \texttt{memory}, \texttt{pids} and \texttt{cpu} controllers; \texttt{docker run --memory 64m} ends a process that goes over the limit. \texttt{memory.high} and \texttt{cpu.max} are accepted but only accounted, not enforced.
+    \item \textbf{seccomp-bpf} with Linux's checks for classic BPF programs, thread synchronisation (\texttt{TSYNC}) and the \texttt{KILL\_THREAD} action; Docker's default profile loads, and the Firefox and Chromium sandboxes engage.
+    \item \textbf{overlayfs} inside \texttt{vfs-server}, with copy-up, whiteouts and opaque directories. It is not yet used by default: Docker keeps its native snapshotter.
+\end{itemize}
+\texttt{runc} and Docker (\texttt{docker run hello-world}, a container fetching through NAT) work in a VM. A user namespace's root keeps its capabilities across \texttt{execve} with Linux's rules, and every capability check is classed as either a \emph{machine} check (only the first user namespace's root passes) or a \emph{namespace} check (Section~\ref{sec:userns_caps}).
+
+% ==============================================================================
+\section{Remote Access}
+\label{sec:remote_access}
+% ==============================================================================
+
+Two ways in exist, both off until an administrator turns them on (\texttt{docs/remote-access.md}, \texttt{docs/remote-desktop.md}):
+\begin{itemize}
+    \item \textbf{SSH:} Ubuntu's OpenSSH with Hydra's own configuration: public keys only, no root login, no forwarding, and logins only from private, link-local and loopback addresses.
+    \item \textbf{Remote desktop:} KDE's RDP server KRdp, patched to inject input through libei, listens only on the loopback interface; \texttt{hydra-rdp-gate} relays port 3389 to it, admits only private addresses, and limits connection rates. Windows' \texttt{mstsc} reaches the KDE desktop with the user's password over TLS. There is no NLA, no sound and only one client at a time.
+\end{itemize}
+
+% ==============================================================================
+\section{What Runs Today}
+\label{sec:apps_today}
+% ==============================================================================
+
+Beyond KDE Plasma and its applications, the application probes (\texttt{docs/apps-probe.md}, \texttt{docs/apps-probe-w29.md}) record: Firefox with its seccomp sandbox; Chromium and VS Code with their sandboxes on; Android SDK builds; rclone FUSE mounts; Steam's first stage on software Vulkan (lavapipe). The Android emulator needs \texttt{/dev/kvm}, which Hydra does not have, and graphics run on the CPU unless the opt-in Haswell render engine is used. \texttt{docs/feature-gaps.md} lists, by user impact, what a standard Linux desktop offers that Hydra still lacks.
 
 % ==============================================================================
 \section{Summary}
@@ -292,11 +366,12 @@ By providing genuine POSIX shared memory, routing netlink dumps, and transaction
 
 In this chapter, we explored how Hydra resolves the historical dilemma of microkernel software isolation:
 \begin{itemize}
-    \item Direct bare-metal ABI emulation avoids the severe performance penalties of virtual machines while providing 100\% binary compatibility.
+    \item Direct bare-metal ABI emulation avoids the cost of a virtual machine; the kernel keeps identity, and ring-3 services own files, sockets, \texttt{/proc} and devices.
     \item Fast \texttt{syscall}/\texttt{sysret} MSR configuration delivers microsecond system call dispatching.
     \item Comprehensive POSIX emulation supports multithreaded process trees (\texttt{clone}), Thread-Local Storage (\texttt{FS\_BASE}), and signal delivery frames.
     \item Dynamic virtual filesystems (\texttt{/proc}, \texttt{/sys}, \texttt{/dev}, \texttt{/dev/shm}) provide standard Linux kernel introspection and memory sharing.
-    \item Hydra successfully runs complete, unmodified upstream software stacks, from D-Bus and SDDM to KWin Wayland, KDE Plasma 6, and modern Chromium-based web browsers.
+    \item Hydra successfully runs complete, unmodified upstream software stacks, from D-Bus and SDDM to KWin Wayland, KDE Plasma 6, Firefox and Chromium, with stand-ins for systemd's parts.
+    \item 32-bit Linux, FreeBSD and macOS programs run under their own personalities; Windows programs run through Wine; Docker runs on Hydra's namespaces, cgroups, seccomp and nf\_tables.
 \end{itemize}
 
 % ==============================================================================

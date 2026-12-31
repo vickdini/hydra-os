@@ -312,6 +312,29 @@ impl CapabilityTable {
 \end{lstlisting}
 
 % ==============================================================================
+\section{Linux Security Interfaces on Hydra}
+\label{sec:linux_security}
+% ==============================================================================
+
+The capability model above protects Hydra's own services from each other. Linux programs bring their own security model, and they expect it to hold. Hydra implements it with the same rules as Linux, and adds a policy layer of its own.
+
+\subsection{Capabilities and User Namespaces}
+\label{sec:userns_caps}
+Linux splits root's power into about forty \emph{capabilities} (\texttt{CAP\_NET\_ADMIN}, \texttt{CAP\_SYS\_ADMIN}, \ldots). A user namespace gives its creator a full set of capabilities, but only over objects that belong to that namespace: an unprivileged user can be ``root'' inside a sandbox without gaining anything outside. Getting this right means deciding, for every capability check in the system, whether it guards the \emph{machine} (raising resource limits, loading firmware variables, real-time priority, locking memory) or something the namespace owns (its network stack, its mounts, its hostname). Hydra's audit (\texttt{docs/userns-caps-audit.md}) classes each check one way or the other; machine checks pass only for the first namespace's root. Namespace owners are recorded, \texttt{setns} needs \texttt{CAP\_SYS\_ADMIN} over the target's owner, and a namespace's root keeps its capabilities across \texttt{execve} with Linux's rules for set-ID programs and file capabilities. This is what lets the Chromium and VS Code sandboxes run with their protections on.
+
+\subsection{seccomp and Landlock}
+A process can restrict itself further. \textbf{seccomp-bpf} filters run classic BPF programs on each system call, with Linux's verifier rules; the filter programs are kept by the \texttt{lx-sec} service so that they survive its restart. \textbf{Landlock} (ABI~4: file access and TCP ports, up to 16 layers) lets a program confine its own file system access; \texttt{vfs-server} applies the rules during its path walk.
+
+\subsection{Attribute-Based Access Control (ABAC)}
+Hydra adds one policy engine of its own (\texttt{docs/abac.md}), shown to users as family controls (Home), work rules (Pro) or central policy (Enterprise). A policy can only take rights \emph{away} after the normal permission bits and ACLs have allowed an access; it never grants anything, and root is not restricted. Users get attributes at sign-in from \texttt{hydra-logind}; files carry labels in the extended attribute \texttt{security.hydra.labels}. The kernel evaluates the rules, and \texttt{vfs-server} asks it for file accesses. The Enterprise level adds application control at \texttt{execve}: programs can be allowed or blocked by path, name or SHA-256. polkit decisions are routed through the same engine (\texttt{60-hydra-access.rules}), and sign-in hours are checked through PAM. Programs started through an interpreter or by calling \texttt{ld.so} directly are not yet covered by application control.
+
+\subsection{Capsicum and Jails for FreeBSD Programs}
+FreeBSD programs get FreeBSD's own tools: \textbf{Capsicum} capability mode, in which a process can no longer name global objects and works only with the descriptors it holds, each limited to a set of rights; and \textbf{jails}, which Hydra builds from its namespaces, each with its own root, process view, host name, IPC objects and network stack. Both are reached through FreeBSD's system calls and are a natural fit for Hydra's own capability design: a Capsicum descriptor is a capability in the sense of Section~\ref{sec:access_control_models}.
+
+\subsection{What Linux Has That Hydra Lacks}
+There is no AppArmor or SELinux, so Ubuntu's AppArmor profiles are not enforced; there is no Yama \texttt{ptrace\_scope}; the system disk is not encrypted (only external drives can be, Section~\ref{sec:storage_drivers}); and Hydra is not signed for Secure Boot.
+
+% ==============================================================================
 \section{Summary}
 \label{sec:summary_chap8}
 % ==============================================================================
@@ -323,6 +346,7 @@ Operating system security requires synthesizing organizational principles with b
     \item Partitioning drivers into isolated Ring~3 processes enforces the Principle of Least Privilege, reducing the catastrophic blast radius of hardware faults.
     \item Developing the operating system in Rust mathematically guarantees spatial and temporal memory safety across 95\% of the kernel codebase.
     \item Modern hardware hardening techniques (KPTI and canonical address sanitization) protect against microarchitectural speculative execution side-channel attacks.
+    \item Linux programs keep Linux's own model: capabilities scoped by user namespaces, seccomp and Landlock; Hydra's ABAC engine can only take rights away; FreeBSD programs get Capsicum and jails.
 \end{itemize}
 
 % ==============================================================================

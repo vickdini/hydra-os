@@ -11,53 +11,42 @@ This appendix provides a practical, comprehensive engineering guide for compilin
 Hydra is written in modern Rust and targets the bare-metal 64-bit UEFI environment (\texttt{x86\_64-unknown-uefi}). Unlike traditional operating system builds that require complex cross-compiler toolchain bootstraps (such as building custom GCC/binutils cross-targets), Rust natively incorporates the LLVM compiler infrastructure.
 
 \subsection{Installing the Rust Bare-Metal Target}
-The host machine requires a stable or nightly Rust toolchain with the UEFI target installed:
+The host machine requires a Rust toolchain with two bare-metal targets: \texttt{x86\_64-unknown-uefi} for the kernel and \texttt{x86\_64-unknown-none} for the ring-3 drivers and services:
 
 \begin{lstlisting}[language=bash, caption={Installing Rust Bare-Metal Targets}]
-# Install the x86_64 UEFI target library
-rustup target add x86_64-unknown-uefi
-
-# Verify the toolchain installation
+rustup target add x86_64-unknown-uefi x86_64-unknown-none
 rustc --version
 cargo --version
 \end{lstlisting}
 
+Packaging runs in a Linux or WSL shell and needs \texttt{make}, \texttt{gcc} with \texttt{libdbus-1-dev} (for the C programs installed into the Ubuntu root), \texttt{mtools}, \texttt{dosfstools}, \texttt{xorriso} and Python~3.
+
 \subsection{Cargo Configuration (\texttt{.cargo/config.toml})}
-Hydra configures its build flags to enforce freestanding bare-metal machine code generation:
-\begin{lstlisting}[caption={Cargo Configuration for Hydra (\texttt{.cargo/config.toml})}]
+The kernel's Cargo configuration selects the UEFI target. The kernel is built without SSE (soft float), so a configuration flag tells the AES crate used by dm-crypt to use its constant-time software implementation:
+\begin{lstlisting}[caption={Cargo Configuration for Hydra (\texttt{.cargo/config.toml}, comment shortened)}]
 [build]
 target = "x86_64-unknown-uefi"
 
+# the kernel target has no SSE: the aes crate must use its software AES
 [target.x86_64-unknown-uefi]
-rustflags = [
-    "-C", "link-arg=/ENTRY:efi_main",
-    "-C", "link-arg=/SUBSYSTEM:EFI_APPLICATION",
-    "-C", "panic=abort",
-    "-C", "code-model=large",
-]
+rustflags = ["--cfg", "aes_force_soft"]
 \end{lstlisting}
-\begin{itemize}
-    \item \texttt{/SUBSYSTEM:EFI\_APPLICATION}: Generates a standard PE32+ executable header recognized by UEFI firmware.
-    \item \texttt{panic=abort}: Eliminates stack-unwinding landing pads, producing compact and deterministic kernel machine code.
-    \item \texttt{code-model=large}: Ensures that 64-bit absolute addresses can span the entire canonical higher-half address space.
-\end{itemize}
+The drivers' workspace (\texttt{userland/drivers/.cargo/config.toml}) targets \texttt{x86\_64-unknown-none} with non-relocatable executables at a fixed address (\texttt{relocation-model=static}, image base \texttt{0x400000}), which the kernel's loader maps as they are.
 
 % ==============================================================================
 \section{Compiling the Microkernel and Userland Servers}
 \label{sec:compiling_deep}
 % ==============================================================================
 
-Compiling the entire operating system is orchestrated through the root build automation:
-
 \begin{lstlisting}[language=bash, caption={Building the Operating System from Source}]
-# 1. Compile the Ring 0 Microkernel
-cargo build --release --target x86_64-unknown-uefi
+# 1. The ring-3 drivers and the kernel (build_drivers.rs builds userland/drivers first)
+cargo build --release
 
-# 2. Stage the UEFI Boot Binary
-mkdir -p dist/x86_64 esp/EFI/BOOT
-cp target/x86_64-unknown-uefi/release/hydra.efi dist/x86_64/bootx64.efi
-cp target/x86_64-unknown-uefi/release/hydra.efi esp/EFI/BOOT/BOOTX64.EFI
+# 2. In Linux/WSL: the C userland, the boot-file list and the boot media
+make build
 \end{lstlisting}
+
+The build script \texttt{build\_drivers.rs} runs \texttt{cargo build --release} in \texttt{userland/drivers} with the kernel build's settings removed from the environment, and the kernel embeds the resulting programs as boot modules (\texttt{include\_bytes!} in \texttt{src/task/supervisor.rs}). The kernel is \texttt{target/x86\_64-unknown-uefi/release/hydra.efi} (\texttt{docs/build.md}).
 
 % ==============================================================================
 \section{Packaging the Bootable FAT32 and Hybrid ISO Media}
@@ -75,28 +64,24 @@ make build
 
 The build recipe executes the following discrete operations:
 \begin{enumerate}
-    \item \textbf{Allocating the Virtual Disk:} Creates a 32~MiB image filled with zeros:
+    \item \textbf{Building the C userland} into \texttt{esp/bin}: \texttt{hydra-logind}, \texttt{hydra-systemd-user}, \texttt{hydra-nm}, \texttt{hydra-udev-control}, \texttt{hydra-vpnctl} and smaller helpers.
+    \item \textbf{Sizing the boot image} from its contents: the kernel, \texttt{README.TXT} and \texttt{esp/bin}, plus a sixteenth for the file system and 32~MiB of headroom, never under 128~MiB (\texttt{BOOTIMG\_MIN\_MB}, \texttt{BOOTIMG\_HEADROOM\_MB}). A full image stops the build with a clear message.
+    \item \textbf{Writing the boot-file list} \texttt{esp/bin/FILES.TXT} (\texttt{tools/bootfiles/files\_txt.py}; Section~\ref{sec:boot_files}).
+    \item \textbf{Populating the FAT image} with \texttt{mtools}, without loopback mounts:
     \begin{verbatim}
-    dd if=/dev/zero of=dist/x86_64/hydra.img bs=1M count=32
-    \end{verbatim}
-    \item \textbf{Formatting the EFI System Partition (ESP):} Formats the disk image as FAT32:
-    \begin{verbatim}
-    mkfs.vfat -F 32 -n "HYDRA_ESP" dist/x86_64/hydra.img
-    \end{verbatim}
-    \item \textbf{Populating the Executable Payload:} Uses \texttt{mtools} to copy the bootloader and Ring~3 driver ELF binaries without requiring root loopback mounts:
-    \begin{verbatim}
-    mmd -i dist/x86_64/hydra.img ::/EFI ::/EFI/BOOT ::/bin
-    mcopy -i dist/x86_64/hydra.img dist/x86_64/bootx64.efi ::/EFI/BOOT/BOOTX64.EFI
+    mmd -i dist/x86_64/hydra.img ::/EFI ::/EFI/BOOT ::/bin ::/apps
+    mcopy -i dist/x86_64/hydra.img dist/x86_64/bootx64.efi \
+          ::/EFI/BOOT/BOOTX64.EFI
     mcopy -i dist/x86_64/hydra.img esp/bin/* ::/bin/
     \end{verbatim}
-    \item \textbf{Constructing the El Torito Hybrid ISO:} Uses \texttt{xorriso} to generate a bootable hybrid ISO:
+    \item \textbf{Constructing the El Torito ISO} with the FAT image as its EFI boot image:
     \begin{verbatim}
-    xorriso -as mkisofs -R -f \
-        -e EFI/BOOT/BOOTX64.EFI -no-emul-boot \
-        -isohybrid-gpt-basdat \
-        -o dist/x86_64/kernel.iso esp/
+    xorriso -as mkisofs -V "HYDRA" -e efiboot.img -no-emul-boot \
+        -isohybrid-gpt-basdat -o dist/x86_64/kernel.iso dist/x86_64/iso_root
     \end{verbatim}
 \end{enumerate}
+
+The live USB stick and the clean install image are built separately from an existing pool by \texttt{tools/build-image/build-image.sh}.
 
 % ==============================================================================
 \section{Running Hydra in VirtualBox: The Automated Pipeline}
@@ -245,15 +230,19 @@ echo [*] Synchronizing VirtualBox Media Registry UUIDs...
 \label{sec:ci_test_harness}
 % ==============================================================================
 
-Hydra features a completely headless test automation pipeline executed via \texttt{make test}. The pipeline launches QEMU with the \texttt{-display none -serial stdio} flags, redirecting microkernel serial logs to a python test runner. The test runner monitors serial output for milestone markers:
-\begin{enumerate}
-    \item \texttt{[+] Milestone 1: Paging and Intrusive Frame Allocator OK}
-    \item \texttt{[+] Milestone 2: Preemptive Multitasking and Context Switch OK}
-    \item \texttt{[+] Milestone 3: OpenZFS Storage Pool Imported (Uberblock Ring Verified)}
-    \item \texttt{[+] Milestone 4: Isolated Ring 3 Drivers Online (ATA, e1000, Display)}
-    \item \texttt{[+] Milestone 5: Linux Compatibility ABI Operational (glibc/musl)}
-\end{enumerate}
-If all milestones are reached within a 30-second timeout, the test runner signals success (exit code 0) and issues an ACPI poweroff command via the serial port.
+Hydra's system tests boot the real kernel in QEMU without a display. The harness is \texttt{tools/hydra\_run.py}: it starts QEMU with OVMF (under KVM inside WSL or Linux when available), optionally with an IOMMU, a chosen GPU model, more processors or memory, types commands into the Hydra shell, waits until a given text appears in the serial log or a time runs out, prints the log and stops the VM.
+
+\begin{lstlisting}[language=bash, caption={Booting Hydra headless and running shell commands}]
+python tools/hydra_run.py --wait 60 --until "hydra:" "service status" "zpool status"
+python tools/hydra_run.py --help        # all VM options
+\end{lstlisting}
+
+On top of it sit:
+\begin{itemize}
+    \item \textbf{The regression suite:} the C test programs of \texttt{tests/linux/} (built for Linux, run inside the Ubuntu root) on a throwaway qcow2 overlay of a pool disk, so the pool itself is never written. It also runs with the IOMMU (VT-d) on.
+    \item \textbf{Subsystem tests} for what a single boot cannot show: sleep and wake cycles (\texttt{tests/sleep/vm-sleep.sh}), VPN modes and per-app tunnels (\texttt{tests/vpn/vm-vpn.sh}), Docker (\texttt{tests/containers/vm-docker.sh}), network discovery with a peer VM (\texttt{tests/discovery/vm-discovery.sh}), and login sessions with KDE's Restart and Shut Down (\texttt{tools/test\_session.py}).
+\end{itemize}
+\texttt{docs/testing.md} describes each of them. Real-hardware tests on the NUC are run over SSH with the trial-boot mechanism of Section~\ref{sec:trial_boots}, so a kernel that fails falls back by itself.
 
 % ==============================================================================
 \section{Host-Based Unit Testing and LLVM Source Line Coverage}
@@ -263,7 +252,7 @@ If all milestones are reached within a 30-second timeout, the test runner signal
 While full integration tests inside QEMU and VirtualBox validate end-to-end hardware interaction, running hypervisors for every incremental change introduces substantial testing latency. To achieve rapid feedback, Hydra implements a comprehensive **Host Unit Testing Framework**:
 
 \subsection{Testing Microkernel Logic on the Host}
-Subsystem logic that does not depend directly on physical CPU control registers (such as OpenZFS Merkle tree traversal, Fletcher-4 checksum algorithms, capability token validation, scheduler stride arithmetic, and ELF binary parsing) is isolated into host-compilable unit test crates located under \texttt{tests/host/} and \texttt{tests/host-*}.
+Subsystem logic that does not depend directly on physical CPU control registers (such as OpenZFS Merkle tree traversal, Fletcher-4 checksum algorithms, capability token validation, scheduler stride arithmetic, and ELF binary parsing) is isolated into host-compilable unit test crates located under \texttt{tests/host/} and \texttt{tests/host-*} (about a hundred crates; \texttt{python tools/host\_tests\_all.py} runs them all). Each crate includes kernel or driver source files with \texttt{\#[path]} and replaces what they call outside themselves (other modules, hardware) with fakes; privileged instructions act on a per-thread fake CPU.
 
 These tests compile against the host machine's native target (e.g., \texttt{x86\_64-pc-windows-msvc} or \texttt{x86\_64-unknown-linux-gnu}), executing in fractions of a second.
 

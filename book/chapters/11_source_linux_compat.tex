@@ -90,13 +90,17 @@ pub const SYS_MEMFD_CREATE: u64 = 319;
 \end{lstlisting}
 
 % ==============================================================================
-\section{The Synthetic \texttt{/proc} File System (\texttt{src/compat/linux/proc.rs})}
+\section{The Synthetic \texttt{/proc} File System}
 \label{sec:code_proc_fs}
 % ==============================================================================
 
+\begin{tanenbaumnote}[Where this code lives now]
+The listing below shows the idea in the form of the first, in-kernel implementation. Since the microkernel waves, \texttt{/proc} is served by the ring-3 service \texttt{lx-proc} (\texttt{userland/drivers/lx-proc/src/procfs}): the kernel hands it read-only snapshots of process state, and the service formats the text. The kernel file \texttt{src/compat/linux/proc.rs} now holds the process table and signal delivery.
+\end{tanenbaumnote}
+
 The \texttt{/proc} filesystem synthesizes dynamic runtime status in memory:
 
-\begin{lstlisting}[language=Rust, caption={Synthetic \texttt{/proc} Introspection (\texttt{src/compat/linux/proc.rs})}]
+\begin{lstlisting}[language=Rust, caption={Synthetic \texttt{/proc} Introspection (illustration of the first, in-kernel version)}]
 pub fn generate_proc_maps(task_id: TaskId) -> alloc::string::String {
     use core::fmt::Write;
     let mut out = alloc::string::String::new();
@@ -318,13 +322,17 @@ int main(int argc, char **argv) {
 \end{lstlisting}
 
 % ==============================================================================
-\section{Unix Domain Sockets and Wayland IPC (\texttt{src/compat/linux/socket.rs})}
+\section{Unix Domain Sockets and Wayland IPC}
 \label{sec:code_unix_sockets}
 % ==============================================================================
 
+\begin{tanenbaumnote}[Where this code lives now]
+The in-kernel socket code shown here was the first implementation. Unix domain sockets (stream and datagram, with \texttt{SCM\_RIGHTS} and \texttt{SCM\_CREDENTIALS}) are now served by the ring-3 service \texttt{lx-ipc} (\texttt{userland/drivers/lx-ipc/src/unix.rs}), which keeps socket data in a kept arena so that a restart of the service is invisible to programs.
+\end{tanenbaumnote}
+
 Modern graphical desktop protocols (including Wayland, D-Bus, and PipeWire) depend upon bidirectional Unix domain sockets (\texttt{AF\_UNIX}, \texttt{SOCK\_STREAM}) paired with ancillary file descriptor passing (\texttt{SCM\_RIGHTS}). Hydra provides in-kernel emulation of Unix domain sockets in \texttt{src/compat/linux/socket.rs}:
 
-\begin{lstlisting}[language=Rust, caption={Unix Domain Socket State Machine (\texttt{src/compat/linux/socket.rs})}]
+\begin{lstlisting}[language=Rust, caption={Unix Domain Socket State Machine (first, in-kernel version)}]
 //! # Linux Compatibility: Unix Domain Sockets Subsystem (`AF_UNIX` / `SOCK_STREAM`)
 //!
 //! Powers the Wayland display server IPC channel (`/run/user/1000/wayland-0`).

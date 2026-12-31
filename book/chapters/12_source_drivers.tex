@@ -449,11 +449,67 @@ fn main(args: &[&str]) {
 \end{lstlisting}
 
 % ==============================================================================
-\section{Graphics After the Display Server}
+\section{The Receive-Path Watchdog (\texttt{e1000-driver/src/rxwatch.rs})}
+\label{sec:code_rxwatch}
+% ==============================================================================
+
+The descriptor rings above describe how a working card behaves. Real hardware also fails in ways no datasheet lists. After a wake from S3, the I218 controller of the development machine sometimes kept its link up and kept sending, but never received another frame: the ring's head register stayed where it was and no error counter moved (Section~\ref{sec:e1000_pch}). The driver's answer is a small watchdog written as pure logic on uptime ticks, so that host tests can drive it without hardware (\texttt{tests/host-w28-f}).
+
+\begin{lstlisting}[language=Rust, caption={Deciding that the receive path is dead (\texttt{userland/drivers/e1000-driver/src/rxwatch.rs}, abridged)}]
+pub const SILENT_TICKS: u64 = 15 * HZ;   // 15 s with nothing in...
+pub const MIN_TX: u64 = 12;              // ...while at least 12 frames went out
+pub const BACKOFF_TICKS: [u64; 4] = [30 * HZ, 120 * HZ, 600 * HZ, 1800 * HZ];
+pub const MAX_ATTEMPTS: u32 = 6;
+
+pub fn check(&mut self, now: u64, link_up: bool, rx_enabled: bool, head: u32) -> Action {
+    // The hardware stored frames the driver has not fetched yet: the path works
+    if head != self.last_head {
+        self.last_head = head;
+        let a = self.received(1, now);
+        self.link = link_up;
+        return if a != 0 { Action::Back(a) } else { Action::Fine };
+    }
+    if !link_up {
+        // No carrier: nothing to expect; the clock starts when it comes back
+        self.link = false;
+        self.last_rx = now;
+        self.tx_since = 0;
+        return Action::Fine;
+    }
+    ...
+    let silent = now.saturating_sub(self.last_rx);
+    let busy = self.tx_since >= MIN_TX
+        && self.tx_since.saturating_mul(RATE_TICKS) >= MIN_TX.saturating_mul(silent);
+    let dead = !rx_enabled || (silent >= SILENT_TICKS && busy);
+    if !dead || now < self.not_before {
+        return Action::Fine;
+    }
+    ...
+    self.attempts += 1;
+    let i = (self.attempts as usize - 1).min(BACKOFF_TICKS.len() - 1);
+    self.not_before = now + BACKOFF_TICKS[i];
+    let a = Action::Reinit { attempt: self.attempts,
+        phy_cycle: (PHY_CYCLE_FROM..=PHY_CYCLE_TO).contains(&self.attempts),
+        silent_ticks: silent, tx: self.tx_since, rx_off: !rx_enabled };
+    self.restart(now, 0);
+    a
+}
+\end{lstlisting}
+
+Three design points are worth noting:
+\begin{itemize}
+    \item \textbf{Evidence, not timeouts.} Silence alone proves nothing: a quiet network is silent too. The watchdog only acts when the driver itself sent enough frames (ARP, DHCP and TCP retries all expect answers) and none came back, and it requires that rate over the whole silence, so a card that sends one frame a minute to a peer that never answers is not declared dead.
+    \item \textbf{Bounded repair.} Each re-init is followed by a longer pause; tries 2 and 3 also power-cycle the PHY, and after six fruitless tries the watchdog stops until a frame arrives. A healthy but silent cable therefore never has its carrier dropped forever.
+    \item \textbf{A pure state machine.} The function reads no registers and sleeps on nothing; the driver feeds it the link bit, the receiver's enable bit and the ring head, and carries out the returned \texttt{Action}. That is what makes the logic testable on a development host.
+\end{itemize}
+
+% ==============================================================================
+\section{The Display Service Today}
 \label{sec:code_display_annotated}
 % ==============================================================================
 
-Earlier versions of Hydra shipped a Ring~3 display server (\texttt{userland/drivers/display-server/}) with its own 2D compositor and Wayland surface manager, plus a second Wayland compositor inside the kernel. Both were removed in the first microkernel wave (2026): the real desktop, KDE Plasma~6, draws with KWin on the Linux-compatible DRM device (\texttt{/dev/dri/card0}), and the kernel keeps only the boot splash and a minimal emergency text console on the UEFI GOP framebuffer.
+Earlier versions of Hydra shipped a Ring~3 display server with its own 2D compositor and Wayland surface manager, plus a second Wayland compositor inside the kernel. Both were removed in the first microkernel wave: the real desktop, KDE Plasma~6, draws with KWin on the Linux-compatible DRM device (\texttt{/dev/dri/card0}). The DRM device then moved out of the kernel into a new service under the old name, \texttt{userland/drivers/display-server}. Its native core (\texttt{native.rs}) holds the screen the kernel lends it (\texttt{SYS\_SCREEN}); its DRM layer (\texttt{kms.rs}) is the code that used to be the kernel's \texttt{src/compat/linux/drm.rs}, which remains only as the fallback behind the boot word \texttt{lx.display=kernel}. Through \texttt{gpu.rs} the service drives either \texttt{intel-gpu} or \texttt{virtio-gpu} with the same \texttt{MSG\_GPU\_*} protocol; with neither, it copies frames into the firmware framebuffer (Section~\ref{sec:graphics_subsystem}).
+
 
 % ==============================================================================
 \section{Summary and Review Exercises}
@@ -464,7 +520,8 @@ In this chapter, we reviewed the implementation of isolated device drivers and g
 \begin{itemize}
     \item We analyzed the Intel 82540EM PCIe network controller, its register interface, and circular DMA descriptor rings.
     \item We stepped through the frame transmission and reception loops, observing how hardware status bits (\texttt{DD}) and interrupt lines interact.
-    \item We saw that desktop graphics now go through the DRM device and KWin, and the kernel keeps only a boot splash and an emergency console.
+    \item We read the receive-path watchdog, a pure state machine that repairs a dead receive path from evidence the driver itself collects.
+    \item We saw that desktop graphics go through the DRM device served by \texttt{display-server}, in front of a GPU driver or the firmware framebuffer, and the kernel keeps only a boot splash and an emergency console.
 \end{itemize}
 
 \subsection*{Review Questions}
@@ -474,4 +531,5 @@ In this chapter, we reviewed the implementation of isolated device drivers and g
     \item Explain how the microkernel prevents an untrusted or buggy userland network driver from accessing arbitrary physical memory.
     \item Contrast double buffering in user space with direct hardware blitting. Under what circumstances can Write-Combining (WC) page table caching improve display blit throughput?
     \item In the Wayland compositing model, why is client-side rendering with shared-memory buffers (\texttt{wl\_shm}) more secure than X11's shared display connection?
+    \item The receive-path watchdog requires both a minimum number of frames sent and a minimum sending rate over the silence. Construct a traffic pattern that the first condition alone would wrongly declare dead.
 \end{enumerate}
