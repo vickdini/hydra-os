@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w30_a"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 30-A's host unit tests: the ACPI AML interpreter (src/arch/aml) against ASL test programs compiled with iasl and firmware tables, with fake regions"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

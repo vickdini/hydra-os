@@ -1869,3 +1869,22 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
   rename back and at activation (activation refused while a matching forget runs); the copy's
   owner in vpn_name_blocker only with the same type and kept name.
+
+## w30-a
+
+ACPI AML interpreter (wave 30, group 30-A; design `docs/aml.md`).
+- New: `src/arch/aml/` (the interpreter, plain logic behind `aml::Host`),
+  `src/arch/acpi_aml_policy.rs` (the region policy, boot words, button decisions),
+  `src/arch/acpi_aml.rs` (the kernel's "acpi" task, `KHost`, `before_sleep`/`after_wake`),
+  `tests/host-w30-a` (ASL programs compiled with iasl, committed `.aml`; firmware dumps in the
+  ignored `tables/NAME/`, `fetch-tables.sh`).
+- Shared files, small additions in their own functions: `src/main.rs` (one line,
+  `arch::acpi_aml::start()` after `igfx_probe::start()`); `src/arch/mod.rs` (the three modules
+  and a host stub); `src/arch/power.rs` (`set_s5_types`, `set_s3_types`: the interpreter's
+  `\_S5`/`\_S3` replace the byte search's); `src/arch/sleep.rs` (`busy()`, and two calls:
+  `acpi_aml::before_sleep(3)` just before `hydra_s3_save`, `acpi_aml::after_wake(3)` after
+  `pci_restore`; both do nothing without `aml.pts`); `src/memory/frame_allocator.rs`
+  (`PhysicalMemoryManager::owns`); `src/compat/linux/evdev.rs` and input-server `xlate.rs`
+  (E0 5E -> KEY_POWER 116, advertised on the keyboard).
+- Boot words: `aml=off`, `aml.ini`, `aml.pts` (implies `aml.ini`; default off), `aml.log`,
+  `aml.button=off`.

@@ -261,6 +261,12 @@ impl PhysicalMemoryManager {
         regions.max(self.refcount_entries * PAGE_SIZE)
     }
 
+    /// w30-a: whether physical address `pa` is in a region this allocator manages (the AML
+    /// interpreter's firmware methods may not touch it).
+    pub fn owns(&self, pa: u64) -> bool {
+        self.regions[..self.region_count].iter().flatten().any(|r| pa >= r.start.as_u64() && pa < r.start.as_u64() + r.page_count * PAGE_SIZE)
+    }
+
     /// Returns the total usable physical memory registered in bytes.
     ///
     /// # Returns
