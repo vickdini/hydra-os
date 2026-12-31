@@ -31,6 +31,8 @@ members = ["hydra-rt", "ata-driver", "ahci-driver", "e1000-driver", "net-server"
     "bt-hci",
     # w26-d: the USB printer class driver
     "usb-printer",
+    # w30-u: the video service (USB webcams, V4L2)
+    "video-server",
     ]
 
 [workspace.dependencies]

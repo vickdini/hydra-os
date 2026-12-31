@@ -1869,3 +1869,25 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
   rename back and at activation (activation refused while a matching forget runs); the copy's
   owner in vpn_name_blocker only with the same type and kept name.
+
+## w30-u (wave 30, group 30-U: USB webcams, UVC + V4L2 `/dev/video0`; docs/uvc.md)
+
+- New service `userland/drivers/video-server` (uvc.rs, v4l2.rs pure; usbcam.rs, main.rs;
+  intr.rs/lock.rs copies of the sound service's): Linux service `LXS_VIDEO` = 13 (`LXS_NAMES[13]`
+  "video", was "s13"), endpoint `ENDPOINT_LX_VIDEO` = 0x3F, object kind `LX_OBJ_KIND_V4L2` = 90,
+  usb-driver window part 6 (`usbdev_region`), character major 81. FailObjects restart class.
+- Shared files touched (small, in `w30-u` lines/blocks): `src/ipc/protocol.rs` (the constants
+  above), `src/ipc/service.rs` (one Service entry, table 27 -> 28), `src/lx/svc.rs`
+  (DEFAULT_ENDPOINTS 12 -> 13), `src/lx/dcall.rs` (rank 3 for LXS_VIDEO),
+  `src/task/supervisor.rs` (VIDEO_SERVER_ELF, `video_server_args`, descriptor after the sound
+  service, `allow_client(USB_DEV, LX_VIDEO)`, signal hook), `src/compat/linux/mod.rs` (`pub mod
+  v4l2dev`), `src/compat/linux/usbgen.rs` (`#[path] mod uvc`, GETDRIVER "uvcvideo"),
+  `src/compat/linux/usbdevfs.rs` (doorbell notifies the video service; `v4l2dev::entries` after
+  `sound_entries` in the tree; `v4l2dev::announce` in `announce`), `userland/drivers/Cargo.toml`
+  (member). New kernel file `src/compat/linux/v4l2dev.rs` (node 0660 root:video + udev record
+  `c81:0` with seat/uaccess, `ID_V4L_CAPABILITIES=:capture:`, sysfs video4linux, uevents).
+- Tests: host crate `tests/host-w30-u` (24); `tests/linux/v4l2_test.c` -> `esp/bin/v4l2.elf`
+  (`v4l2 list|capture N FILE [DEV] [FMT] [WxH]|absent`; not in run_suite.py: QEMU has no UVC
+  device). Install/check on the NUC: `tools/camera/install-camera.sh [--check] [--ffmpeg]`.
+- Not proven anywhere but on a real camera: the stream (transfers, bandwidth, probe answers,
+  frame timing). The host tests prove the parsing, assembly and ioctl logic only.

@@ -1,0 +1,15 @@
+[package]
+name = "hydra_hosttests_w30_u"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 30-U's host unit tests (wave 30): video-server's UVC camera parsing, probe/commit, payload headers and frame assembly (uvc.rs) and the V4L2 device (v4l2.rs) driven like v4l2-ctl and PipeWire against a fake camera"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]

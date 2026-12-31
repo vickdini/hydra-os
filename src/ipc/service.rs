@@ -536,7 +536,7 @@ pub fn usbdev_stamp(arg3: u64, caller: u32) -> u64 {
 // wave16 GN end
 
 /// The services, one per system endpoint.
-static SERVICES: [Service; 27] = [
+static SERVICES: [Service; 28] = [
     Service::new(ENDPOINT_ZFS_SERVER),
     Service::new(ENDPOINT_BLOCK_DEV),
     Service::new(ENDPOINT_NET_DEV),
@@ -583,6 +583,7 @@ static SERVICES: [Service; 27] = [
     // w24-t: the Bluetooth service
     Service::new(crate::ipc::protocol::ENDPOINT_BT),
     Service::new(crate::ipc::protocol::ENDPOINT_USB_LP), // w26-d
+    Service::new(crate::ipc::protocol::ENDPOINT_LX_VIDEO), // w30-u: the video service
 ];
 
 /// The service whose server takes `svc`'s requests (itself, or its primary).

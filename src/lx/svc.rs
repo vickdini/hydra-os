@@ -59,7 +59,7 @@ pub static SVC: [SvcEntry; LXS_MAX] = [const { SvcEntry { endpoint: AtomicU32::n
 /// linux-server (co-located); vfs-server and the device services have endpoints of their
 /// own (nothing serves them yet).
 // wave6: a group that splits a piece out changes its line here (Group 24: LXS_SEC -> 0x31)
-const DEFAULT_ENDPOINTS: [(SvcId, u32); 12] = [
+const DEFAULT_ENDPOINTS: [(SvcId, u32); 13] = [
     (LXS_LINUX, ENDPOINT_LINUX_SERVER),
     (LXS_VFS, ENDPOINT_VFS_SERVER),
     // wave8 GX2 begin: sockets and IPC objects in their own services, lx-net and lx-ipc
@@ -79,6 +79,8 @@ const DEFAULT_ENDPOINTS: [(SvcId, u32); 12] = [
     (LXS_TEST, ENDPOINT_SVC_TEST),
     // wave15 GO: mach-server, the macOS Mach IPC service
     (crate::ipc::protocol::LXS_MACH, crate::ipc::protocol::ENDPOINT_MACH_SERVER),
+    // w30-u: video-server, the V4L2 cameras
+    (crate::ipc::protocol::LXS_VIDEO, crate::ipc::protocol::ENDPOINT_LX_VIDEO),
 ];
 
 /// Fills the registry (once, at boot, before the services start). The boot words `words`

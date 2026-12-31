@@ -270,6 +270,7 @@ pub fn on_signal(bits: u64) {
         URB_EVENTS.fetch_add(1, Ordering::AcqRel);
         WQ.wake_all();
         crate::ipc::service::notify(ENDPOINT_LX_SOUND, NOTIFY_USB_XFER);
+        crate::ipc::service::notify(ENDPOINT_LX_VIDEO, NOTIFY_USB_XFER); // w30-u
     }
     if bits & USBDEV_SIGNAL_PLUG != 0 {
         plug_changed();
@@ -282,6 +283,7 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 fn plug_changed() {
     // (review 1, A4: the sound service checks card 1's device at once)
     crate::ipc::service::notify(ENDPOINT_LX_SOUND, NOTIFY_USB_PLUG);
+    crate::ipc::service::notify(ENDPOINT_LX_VIDEO, NOTIFY_USB_PLUG); // w30-u: the camera
     STALE_LIST.store(true, Ordering::Release);
     PENDING.store(true, Ordering::Release);
     if !TASK.swap(true, Ordering::AcqRel) {
@@ -1303,6 +1305,7 @@ pub fn usb_generic_entries(controllers: &[String]) -> (Vec<Entry>, Vec<(u32, Vec
     }
     stale.push(Stale { dir: String::from("/run/udev/data"), prefix: String::from("c189:"), keep: records });
     sound_entries(&list, slot, &mut out, &mut stale);
+    super::v4l2dev::entries(&list, slot, &mut out, &mut stale); // w30-u
     (out, nodes, keep, stale)
 }
 
@@ -1487,8 +1490,10 @@ fn announce(old: &[GenDev], new_list: &[GenDev], added: &[GenDev], removed: &[Ge
     let usec = crate::arch::pit::ticks() * 10_000;
     let (was, now) = (audio_card(old), audio_card(new_list));
     let same = matches!((&was, &now), (Some((a, _)), Some((b, _))) if a.handle == b.handle && a.gen == b.gen);
-    // (w28-s: card 1's records go before its device, and come after it)
-    let mut gone: Vec<_> = Vec::new();
+    // (w28-s: card 1's records go before its device, and come after it; w30-u: the
+    // camera's video0 too)
+    let (video_gone, video_new) = super::v4l2dev::announce(old, new_list, &slot, usec);
+    let mut gone: Vec<_> = video_gone;
     if let (false, Some((d, o))) = (same, was.as_ref()) {
         let mut recs = sound_records(d, o, &slot, usec);
         recs.reverse();
@@ -1502,6 +1507,7 @@ fn announce(old: &[GenDev], new_list: &[GenDev], added: &[GenDev], removed: &[Ge
     if let (false, Some((d, o))) = (same, now.as_ref()) {
         new.extend(sound_records(d, o, &slot, usec));
     }
+    new.extend(video_new);
     if !new.is_empty() {
         crate::lx::hotplug::announce_now("add", &new);
     }

@@ -92,6 +92,8 @@ pub fn rank(svc: SvcId) -> u8 {
         LXS_TEST => 1,
         LXS_VFS => 2,
         LXS_IPC | LXS_NET | LXS_DISPLAY | LXS_INPUT | LXS_SOUND | LXS_TTY | LXS_SEC => 3,
+        // w30-u: the video service
+        crate::ipc::protocol::LXS_VIDEO => 3,
         LXS_PROC => 4,
         LXS_LINUX => 5,
         _ => 0,

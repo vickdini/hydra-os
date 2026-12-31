@@ -40,6 +40,10 @@ pub mod isoch;
 #[allow(dead_code, missing_docs, clippy::all)]
 #[path = "../../../userland/drivers/sound-server/src/uac.rs"]
 pub mod uac;
+// w30-u: USB cameras (video-server's pure part: the kernel picks the camera it announces)
+#[allow(dead_code, missing_docs, clippy::all)]
+#[path = "../../../userland/drivers/video-server/src/uvc.rs"]
+pub mod uvc;
 
 pub use isoch::Reaped;
 
@@ -1045,6 +1049,7 @@ pub fn driver_name(owner: u32, internal: bool, class: u8) -> &'static str {
         ENDPOINT_BT => "btusb",
         ENDPOINT_USB_LP => "usblp",
         ENDPOINT_LX_SOUND => "snd-usb-audio",
+        ENDPOINT_LX_VIDEO => "uvcvideo", // w30-u
         _ => "hydra",
     }
 }
