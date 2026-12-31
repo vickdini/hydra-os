@@ -10,9 +10,10 @@
 //! the kernel owns, no RAM the kernel manages, no PCI command/BAR writes; the embedded
 //! controller only after its `_REG`. See `docs/aml.md`.
 
-use super::acpi_aml_policy::{self as policy, Button, Deny, Words};
+use super::acpi_aml_policy::{self as policy, Button, Deny, Policy, Words};
 use super::aml::{self, Access, Aml, Error, Host, Limits, NodeId, Refused, Value, SPACE_EC, SPACE_IO, SPACE_MEMORY, SPACE_PCI};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::instructions::port::Port;
@@ -25,6 +26,7 @@ unsafe impl Send for Shared {}
 
 struct State {
     aml: Aml,
+    policy: Arc<Policy>,
     words: Words,
     ec: (u16, u16),
     ec_on: bool,
@@ -33,6 +35,31 @@ struct State {
 }
 
 static AML: spin::Mutex<Shared> = spin::Mutex::new(Shared(None));
+
+/// The UEFI memory map's entries (type, start, pages),
+/// noted once after `ExitBootServices` (`boot_services::leave_firmware`).
+static BOOT_MAP: spin::Mutex<Option<Vec<(u32, u64, u64)>>> = spin::Mutex::new(None);
+
+/// Notes the final UEFI memory map for [`Policy`] (w30-a).
+pub fn note_boot_map(entries: impl Iterator<Item = (u32, u64, u64)>) {
+    *BOOT_MAP.lock() = Some(entries.collect());
+}
+
+/// The region policy, built once before loading: the firmware's memory of the boot map
+/// less the APICs, HPET, IOMMUs and framebuffer; the PM1 control ports.
+fn build_policy(tables: &[([u8; 4], Vec<u8>)]) -> Policy {
+    let map = BOOT_MAP.lock().clone().unwrap_or_default();
+    let fb = crate::video::get_video_info().map(|i| (i.base_ptr as u64, i.size as u64));
+    let mut mem = policy::MemMap::from_uefi(map.into_iter());
+    for (s, l, why) in policy::device_ranges(tables.iter().map(|(s, t)| (s, t.as_slice()))) {
+        mem.deny(s, l, why);
+    }
+    if let Some((base, size)) = fb {
+        mem.deny(base, size, "the framebuffer");
+    }
+    let pm1_cnt = super::power::sleep_acpi().map_or([0, 0], |(f, _, _, _)| [f.pm1a_cnt, f.pm1b_cnt]);
+    Policy { mem, pm1_cnt }
+}
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
@@ -53,6 +80,9 @@ fn spin_us(us: u64) {
 
 /// The interpreter's view of the machine.
 struct KHost {
+    policy: Arc<Policy>,
+    /// In the "acpi" task (Sleep may give the processor away), not the sleep path.
+    in_task: bool,
     log: bool,
     ec: (u16, u16),
     ec_on: bool,
@@ -63,24 +93,22 @@ struct KHost {
 
 impl KHost {
     fn new(s: &State) -> KHost {
-        KHost { log: s.words.log, ec: s.ec, ec_on: s.ec_on, refused: 0, notes: Vec::new() }
+        KHost { policy: s.policy.clone(), in_task: true, log: s.words.log, ec: s.ec, ec_on: s.ec_on, refused: 0, notes: Vec::new() }
     }
 
-    fn check(&mut self, a: &Access, write: bool) -> Result<(), Refused> {
+    fn check(&mut self, a: &Access, write: Option<u64>) -> Result<(), Refused> {
         if a.space == SPACE_EC && !self.ec_on {
             return Err(Refused::NoHandler);
         }
         if !matches!(a.space, SPACE_IO | SPACE_MEMORY | SPACE_PCI | SPACE_EC) {
             return Err(Refused::NoHandler);
         }
-        // (never waits: the sleep path runs AML with the other processors stopped)
-        let ram = |pa: u64| crate::memory::frame_allocator::FRAME_ALLOCATOR.try_lock().map_or(true, |a| a.owns(pa));
-        match policy::allowed(a, write, ram) {
+        match self.policy.check(a, write) {
             Ok(()) => Ok(()),
             Err(d) => {
                 self.refused += 1;
                 if self.refused <= 16 {
-                    crate::kprintln!("[aml] refused: {} {} {:#x}/{} ({})", if write { "write" } else { "read" }, space_name(a.space), a.addr, a.width, deny_text(d));
+                    crate::kprintln!("[aml] refused: {} {} {:#x}/{} ({})", if write.is_some() { "write" } else { "read" }, space_name(a.space), a.addr, a.width, deny_text(d));
                 }
                 Err(Refused::Denied)
             }
@@ -154,7 +182,7 @@ impl KHost {
     }
 
     fn io(&mut self, a: &Access, write: Option<u64>) -> Result<u64, Refused> {
-        self.check(a, write.is_some())?;
+        self.check(a, write)?;
         let v = match a.space {
             SPACE_IO => {
                 let port = a.addr as u16;
@@ -231,8 +259,11 @@ fn space_name(s: u8) -> &'static str {
 fn deny_text(d: Deny) -> &'static str {
     match d {
         Deny::KernelPort => "a port the kernel owns",
-        Deny::Ram => "RAM the kernel manages, or above 4 GiB",
+        Deny::SleepEnable => "SLP_EN: only the kernel starts a sleep",
+        Deny::NotFirmware => "not firmware memory in the UEFI map, or above 4 GiB",
+        Deny::Device(why) => why,
         Deny::PciRegister => "a PCI register the kernel owns",
+        Deny::Unaligned => "not aligned to its width",
         Deny::Width => "an unsupported width or space",
     }
 }
@@ -247,7 +278,11 @@ impl Host for KHost {
     }
 
     fn sleep_ms(&mut self, ms: u64) {
-        spin_us(ms.saturating_mul(1000));
+        if self.in_task {
+            crate::task::sleep_ms(ms);
+        } else {
+            spin_us(ms.saturating_mul(1000));
+        }
     }
 
     fn stall_us(&mut self, us: u64) {
@@ -287,7 +322,8 @@ fn load() -> Option<()> {
     let words = Words::parse(super::bootopts::words().text());
     let tables = super::hwsnap::acpi_tables();
     let mut aml = Aml::new(Limits::default());
-    let mut st = State { aml: Aml::new(Limits::default()), words, ec: (0x62, 0x66), ec_on: false, pts_ran: false };
+    let policy = Arc::new(build_policy(&tables));
+    let mut st = State { aml: Aml::new(Limits::default()), policy, words, ec: (0x62, 0x66), ec_on: false, pts_ran: false };
     let mut host = KHost::new(&st);
     let (mut n, mut objects, mut methods, mut errors) = (0usize, 0usize, 0usize, 0usize);
     let defs = tables.iter().filter(|(s, _)| s == b"DSDT").chain(tables.iter().filter(|(s, _)| s == b"SSDT"));
@@ -317,11 +353,18 @@ fn load() -> Option<()> {
         let label = core::str::from_utf8(&name[..3]).unwrap_or("?");
         match &got {
             Ok(t) => {
-                crate::kprintln!("[aml] \\{} sleep types {}/{} (byte search {})", label, t.0, t.1, search.map_or(String::from("none"), |s| alloc::format!("{}/{}", s.0, s.1)));
-                if name == b"_S5_" {
-                    super::power::set_s5_types(*t);
-                } else {
-                    super::power::set_s3_types(*t);
+                let bs = search.map_or(String::from("none"), |s| alloc::format!("{}/{}", s.0, s.1));
+                match policy::choose_sleep_types(*t, search) {
+                    policy::SleepTypes::Same => crate::kprintln!("[aml] \\{} sleep types {}/{} (the byte search agrees)", label, t.0, t.1),
+                    policy::SleepTypes::Differ => crate::kprintln!("[aml] \\{} sleep types {}/{} DIFFER from the byte search's {}: the byte search's kept (until a NUC test)", label, t.0, t.1, bs),
+                    policy::SleepTypes::OnlyAml => {
+                        crate::kprintln!("[aml] \\{} sleep types {}/{} (the byte search found none: these used)", label, t.0, t.1);
+                        if name == b"_S5_" {
+                            super::power::set_s5_types(*t);
+                        } else {
+                            super::power::set_s3_types(*t);
+                        }
+                    }
                 }
             }
             Err(e) => crate::kprintln!("[aml] \\{}: {} (byte search {} kept)", label, err_text(e), search.map_or(String::from("none"), |s| alloc::format!("{}/{}", s.0, s.1))),
@@ -460,6 +503,23 @@ fn acpi_task() {
     if let Watch::None = watch {
         crate::task::exit();
     }
+    // The firmware must be in ACPI mode (SCI_EN) for the button's status to mean a press
+    let pm1a_cnt = super::power::sleep_acpi().map_or(0, |(f, _, _, _)| f.pm1a_cnt);
+    // SAFETY: the FADT's PM1a control register, read only
+    let cnt = if pm1a_cnt == 0 { 0 } else { unsafe { Port::<u16>::new(pm1a_cnt).read() } };
+    if !policy::sci_enabled(cnt) {
+        crate::kprintln!("[aml] the firmware is in legacy mode (SCI_EN clear in PM1a control {:#x} = {:#x}): power button not watched", pm1a_cnt, cnt);
+        crate::task::exit();
+    }
+    // A press left from power-on (or before the watch) does not count
+    // SAFETY: the status bit of the watched button; write-1-to-clear
+    unsafe {
+        match watch {
+            Watch::Fixed(sts) => Port::<u16>::new(sts).write(super::acpi_s5::PM1_PWRBTN),
+            Watch::Gpe(port, bit, _) => Port::<u8>::new(port).write(bit),
+            Watch::None => {}
+        }
+    }
     let mut btn = Button::default();
     loop {
         crate::task::sleep_ms(200);
@@ -493,6 +553,8 @@ fn acpi_task() {
 
 fn sleep_call(path: &str, arg: u64, st: &mut State) {
     let mut host = KHost::new(st);
+    // (the sleep path: the other processors are stopped, Sleep spins)
+    host.in_task = false;
     let before = st.aml.accesses;
     match st.aml.eval_opt(path, &[Value::Int(arg)], &mut host) {
         None => crate::kprintln!("[aml] {}: none", path),

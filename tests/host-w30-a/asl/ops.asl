@@ -239,4 +239,53 @@ DefinitionBlock ("", "DSDT", 2, "HYDRA", "OPS", 1)
         If ((Local0 >> 32) != 0x12345678) { Return (1) }
         Return (0)
     }
+
+    Name (PKG2, Package () { 1, 2, 3 })
+    Method (T11, 0) // a package stored into its own element (no double borrow)
+    {
+        Store (PKG2, Index (PKG2, 0))
+        Local0 = DerefOf (PKG2 [0])
+        If (SizeOf (Local0) != 3) { Return (1) }
+        Local1 = Package () { 7 }
+        Local1 [0] = Local1
+        If (SizeOf (DerefOf (Local1 [0])) != 1) { Return (2) }
+        Return (0)
+    }
+
+    Method (GROW, 0) // a buffer that doubles until the size bound stops it
+    {
+        Local0 = Buffer (1024) {}
+        While (1) { Local0 = Concatenate (Local0, Local0) }
+    }
+
+    Method (NST2, 0) // the same through Store into an element
+    {
+        Local0 = Package () { 0 }
+        While (1)
+        {
+            Local1 = Package () { 0 }
+            Local1 [0] = Local0
+            Local0 = Local1
+        }
+    }
+
+    Method (BIGF, 0) // CreateField with a bit index and length that wrap around
+    {
+        Local0 = Buffer (8) {}
+        CreateField (Local0, 0xFFFFFFFFFFFFFFF0, 0x20, FLDX)
+        Return (FLDX)
+    }
+
+    Method (BIGW, 0) // CreateDWordField with a byte index whose bit index wraps
+    {
+        Local0 = Buffer (8) {}
+        CreateDWordField (Local0, 0x2000000000000001, DWX)
+        Return (DWX)
+    }
+
+    Method (HEXB, 0) // a buffer whose text would pass the size bound
+    {
+        Local0 = Buffer (0x80000) {}
+        Return (ToHexString (Local0))
+    }
 }

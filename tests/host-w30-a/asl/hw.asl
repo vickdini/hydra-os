@@ -203,6 +203,18 @@ DefinitionBlock ("", "DSDT", 2, "HYDRA", "HW", 1)
             }
         }
 
+        Device (PCI1)
+        {
+            Name (_HID, EisaId ("PNP0A03"))
+            Method (_BBN, 0) { Return (\_SB.NONE.X) }   // fails: the bus is not guessed
+            Device (DEV1)
+            {
+                Name (_ADR, 0x00010000)
+                OperationRegion (PR1, PCI_Config, 0, 4)
+                Field (PR1, AnyAcc, NoLock, Preserve) { PV1, 16 }
+            }
+        }
+
         Device (BAD)
         {
             Name (_HID, "HYD0003")
@@ -227,6 +239,10 @@ DefinitionBlock ("", "DSDT", 2, "HYDRA", "HW", 1)
     Method (RBIG, 0) { Return (BIGF) }
     Method (RBAT, 0) { Return (\_SB.PCI0.LPCB.EC0.BTRC) }
     Method (RDID, 0) { Return (\_SB.PCI0.DID0) }
+    Method (RPV1, 0) { Return (\_SB.PCI1.DEV1.PV1) }
+    OperationRegion (UNAL, PCI_Config, 0x06, 4)   // in \: no device, but unaligned dwords
+    Field (UNAL, DWordAcc, NoLock, Preserve) { UNA0, 32 }
+    Method (WUNA, 1) { UNA0 = Arg0 }
     Method (REC, 1)
     {
         If (Arg0 == 0)

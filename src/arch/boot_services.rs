@@ -271,6 +271,8 @@ pub fn leave_firmware() -> Result<(), &'static str> {
     // The firmware's free memory is Hydra's now: the frame allocator takes it
     crate::memory::frame_allocator::add_after_firmware(memory_map.entries().map(|d| (d.ty, d.phys_start, d.page_count)));
     mark(3, "the final map's free memory added to the frame allocator");
+    // w30-a: the map's (type, start, pages), for the AML interpreter's memory policy
+    crate::arch::acpi_aml::note_boot_map(memory_map.entries().map(|d| (d.ty.0, d.phys_start, d.page_count)));
     *FINAL_MAP.lock() = Some(FinalMap(memory_map));
     Ok(())
 }

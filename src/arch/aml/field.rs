@@ -13,7 +13,11 @@ pub enum FieldKind {
     /// written.
     Index { index: NodeId, data: NodeId },
     /// `BankField`: `value` is written to `bank`, then the region is accessed.
-    Bank { region: NodeId, bank: NodeId, value: u64 },
+    Bank {
+        region: NodeId,
+        bank: NodeId,
+        value: u64,
+    },
 }
 
 /// One named field.
@@ -41,7 +45,7 @@ pub fn flags(f: u8) -> (u8, bool, u8) {
 /// aligned unit holds the whole field, else a byte; BufferAcc is a byte. The embedded
 /// controller is always bytes.
 pub fn access_bytes(access: u8, bit: u64, len: u64, space: Option<u8>) -> u8 {
-    if space == Some(super::SPACE_EC) {
+    if space == Some(super::SPACE_EC) || len == 0 {
         return 1;
     }
     match access {
@@ -56,12 +60,12 @@ pub fn access_bytes(access: u8, bit: u64, len: u64, space: Option<u8>) -> u8 {
                     break;
                 }
                 let wb = w * 8;
-                if len <= wb && bit / wb == (bit + len - 1) / wb {
+                if len <= wb && bit / wb == bit.saturating_add(len - 1) / wb {
                     return w as u8;
                 }
             }
             1
-        }
+        },
         _ => 1,
     }
 }
@@ -74,12 +78,16 @@ pub fn units(bit: u64, len: u64, width: u8) -> Vec<(u64, u32, u32, u64)> {
     if len == 0 {
         return out;
     }
+    let end = bit.saturating_add(len);
     let mut u = bit / wb * wb;
-    while u < bit + len {
+    while u < end {
         let lo = bit.max(u);
-        let hi = (bit + len).min(u + wb);
+        let hi = end.min(u.saturating_add(wb));
         out.push((u / 8, (lo - u) as u32, (hi - lo) as u32, lo - bit));
-        u += wb;
+        u = match u.checked_add(wb) {
+            Some(n) => n,
+            None => break,
+        };
     }
     out
 }

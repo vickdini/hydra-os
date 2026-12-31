@@ -46,19 +46,33 @@ pub enum Object {
     Method(Method),
     Native(Native),
     Device,
-    Processor { id: u8, pblk: u32, plen: u8 },
-    PowerResource { level: u8, order: u16 },
+    Processor {
+        id: u8,
+        pblk: u32,
+        plen: u8,
+    },
+    PowerResource {
+        level: u8,
+        order: u16,
+    },
     ThermalZone,
     Region(Region),
     Field(FieldUnit),
-    BufferField { buf: BufRef, bit: u64, len: u64 },
+    BufferField {
+        buf: BufRef,
+        bit: u64,
+        len: u64,
+    },
     /// A mutex (its sync level); acquired and released at once (one interpreter thread).
     Mutex(u8),
     /// An event: the count of signals not yet waited for.
     Event(u64),
     Alias(NodeId),
     /// Declared by `External` only: (object type, argument count).
-    External { kind: u8, args: u8 },
+    External {
+        kind: u8,
+        args: u8,
+    },
     /// Deleted (a method's temporary object after the method returned).
     Removed,
 }
@@ -84,7 +98,15 @@ impl Default for Namespace {
 
 impl Namespace {
     pub fn new() -> Namespace {
-        Namespace { nodes: alloc::vec![Node { name: *b"\\___", parent: ROOT, children: Vec::new(), obj: Object::Scope }], live: 1 }
+        Namespace {
+            nodes: alloc::vec![Node {
+                name: *b"\\___",
+                parent: ROOT,
+                children: Vec::new(),
+                obj: Object::Scope
+            }],
+            live: 1,
+        }
     }
 
     /// Live nodes.
@@ -98,7 +120,10 @@ impl Namespace {
 
     /// Live methods.
     pub fn methods(&self) -> usize {
-        self.nodes.iter().filter(|n| matches!(n.obj, Object::Method(_))).count()
+        self.nodes
+            .iter()
+            .filter(|n| matches!(n.obj, Object::Method(_)))
+            .count()
     }
 
     pub fn obj(&self, id: NodeId) -> &Object {
@@ -126,7 +151,11 @@ impl Namespace {
     }
 
     pub fn child(&self, id: NodeId, name: &[u8; 4]) -> Option<NodeId> {
-        self.nodes[id].children.iter().copied().find(|&c| self.nodes[c].name == *name)
+        self.nodes[id]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| self.nodes[c].name == *name)
     }
 
     /// Whether `id` is `top` or below it.
@@ -151,7 +180,12 @@ impl Namespace {
             self.nodes[c].obj = obj;
             return (c, dup);
         }
-        self.nodes.push(Node { name, parent, children: Vec::new(), obj });
+        self.nodes.push(Node {
+            name,
+            parent,
+            children: Vec::new(),
+            obj,
+        });
         let id = self.nodes.len() - 1;
         self.nodes[parent].children.push(id);
         self.live += 1;

@@ -1881,10 +1881,17 @@ ACPI AML interpreter (wave 30, group 30-A; design `docs/aml.md`).
 - Shared files, small additions in their own functions: `src/main.rs` (one line,
   `arch::acpi_aml::start()` after `igfx_probe::start()`); `src/arch/mod.rs` (the three modules
   and a host stub); `src/arch/power.rs` (`set_s5_types`, `set_s3_types`: the interpreter's
-  `\_S5`/`\_S3` replace the byte search's); `src/arch/sleep.rs` (`busy()`, and two calls:
-  `acpi_aml::before_sleep(3)` just before `hydra_s3_save`, `acpi_aml::after_wake(3)` after
-  `pci_restore`; both do nothing without `aml.pts`); `src/memory/frame_allocator.rs`
-  (`PhysicalMemoryManager::owns`); `src/compat/linux/evdev.rs` and input-server `xlate.rs`
-  (E0 5E -> KEY_POWER 116, advertised on the keyboard).
+  `\_S5`/`\_S3`, used when the byte search found none; when they differ the byte search's
+  are kept and both logged); `src/arch/sleep.rs` (`busy()`, and two calls:
+  `acpi_aml::before_sleep(3)` just before `hydra_s3_save`, `acpi_aml::after_wake(3)` in the
+  `if slept` block after `mouse::after_sleep()`, i.e. after `bochs_restore`; both do nothing
+  without `aml.pts`); `src/arch/boot_services.rs` (one call after the memory-map mark:
+  `acpi_aml::note_boot_map(...)`, the UEFI map's (type, start, pages),
+  copied for the memory policy); `src/compat/linux/evdev.rs` and input-server `xlate.rs`
+  (E0 5E -> KEY_POWER 116, advertised on the keyboard); `tests/host-t34` (stub
+  `acpi_aml::start`), `tests/host-t28` (key capability string with 116).
+- Review round 1: `frame_allocator.rs` is no longer touched (memory is allowed by UEFI type,
+  not by asking the allocator); ports 0x64/0x92 and SLP_EN writes refused; aligned accesses
+  only; a 40 KiB stack bound in the interpreter.
 - Boot words: `aml=off`, `aml.ini`, `aml.pts` (implies `aml.ini`; default off), `aml.log`,
   `aml.button=off`.

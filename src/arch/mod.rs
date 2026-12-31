@@ -45,6 +45,7 @@ pub mod acpi_aml {
     pub fn before_sleep(_state: u64) {}
     pub fn after_wake(_state: u64) {}
     pub fn start() {}
+    pub fn note_boot_map(_entries: impl Iterator<Item = (u32, u64, u64)>) {}
 }
 // w30-a end
 /// The boot log on the EFI partition.

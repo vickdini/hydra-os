@@ -1219,9 +1219,6 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
     }
     let lost = pci_restore(&pci, iommu_ok);
     if slept {
-        super::acpi_aml::after_wake(3); // w30-a: \_WAK(3) etc. (aml.pts only)
-    }
-    if slept {
         if let Some(r) = &dispi {
             bochs_restore(r);
             let now = [dispi_read(1), dispi_read(2), dispi_read(3), dispi_read(4)];
@@ -1232,6 +1229,8 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
         super::ehci::quiesce_all();
         super::keyboard::init();
         super::mouse::after_sleep();
+        // w30-a: \_WAK(3) etc. (aml.pts only), after the display's mode is back (it logs)
+        super::acpi_aml::after_wake(3);
     }
     // w27-a: the alarm off again (RTC_EN cleared, the clock's alarm interrupt off)
     let mut alarm_fired = false;

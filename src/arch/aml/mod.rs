@@ -123,6 +123,11 @@ pub enum Error {
     DepthLimit,
     /// A `While` loop ran more than the iteration bound.
     LoopLimit,
+    /// The call's allocation budget is spent ([`Limits::memory`]).
+    MemoryLimit,
+    /// An object over the size bound (1 MiB buffers and strings, packages nested more
+    /// than 16 deep).
+    SizeLimit,
     /// The host refused a region access.
     Region(Refused, Access),
     /// An access outside its region, or a region the interpreter cannot address.
@@ -154,11 +159,25 @@ pub struct Limits {
     pub loops: u64,
     /// Milliseconds of `Sleep` per top-level call; more is skipped.
     pub sleep_ms: u64,
+    /// Bytes a top-level call may create (buffers, strings, copies of packages).
+    pub memory: u64,
+    /// Bytes of stack a top-level call may use below its entry (measured at each nested
+    /// term, call and field access): the depth bound that holds whatever a frame costs.
+    pub stack: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { steps: 2_000_000, time_ns: 2_000_000_000, calls: 12, nesting: 64, loops: 100_000, sleep_ms: 2_000 }
+        Limits {
+            steps: 2_000_000,
+            time_ns: 2_000_000_000,
+            calls: 12,
+            nesting: 64,
+            loops: 100_000,
+            sleep_ms: 2_000,
+            memory: 16 << 20,
+            stack: 40 << 10,
+        }
     }
 }
 
@@ -212,12 +231,23 @@ impl Aml {
             ns.add(ROOT, *s, Object::Scope);
         }
         ns.add(ROOT, *b"_OSI", Object::Native(ns::Native::Osi));
-        ns.add(ROOT, *b"_OS_", Object::Value(Value::Str(Vec::from(&b"Microsoft Windows NT"[..]))));
+        ns.add(
+            ROOT,
+            *b"_OS_",
+            Object::Value(Value::Str(Vec::from(&b"Microsoft Windows NT"[..]))),
+        );
         // As Linux: 2 (ACPICA limits the predefined _REV to 2, firmware checked it for
         // "Linux" when it was 5)
         ns.add(ROOT, *b"_REV", Object::Value(Value::Int(2)));
         ns.add(ROOT, *b"_GL_", Object::Mutex(0));
-        Aml { tables: Vec::new(), ns, limits, accesses: 0, steps: 0, pci_cache: BTreeMap::new() }
+        Aml {
+            tables: Vec::new(),
+            ns,
+            limits,
+            accesses: 0,
+            steps: 0,
+            pci_cache: BTreeMap::new(),
+        }
     }
 
     /// Loads one definition block (DSDT or SSDT): its top-level terms run, creating the
@@ -234,14 +264,20 @@ impl Aml {
         oem.copy_from_slice(&bytes[10..16]);
         let mut oem_table = [0u8; 8];
         oem_table.copy_from_slice(&bytes[16..24]);
-        let t = Table { bytes: Rc::new(bytes[..len].to_vec()), sig: [bytes[0], bytes[1], bytes[2], bytes[3]], oem, oem_table, int64: bytes[8] >= 2 };
+        let t = Table {
+            bytes: Rc::new(bytes[..len].to_vec()),
+            sig: [bytes[0], bytes[1], bytes[2], bytes[3]],
+            oem,
+            oem_table,
+            int64: bytes[8] >= 2,
+        };
         self.tables.push(t);
         let ti = self.tables.len() - 1;
         let before = (self.ns.len(), self.ns.methods());
         let mut stats = LoadStats::default();
         exec::Interp::new(self, host).load(ti, &mut stats);
-        stats.objects = self.ns.len() - before.0;
-        stats.methods = self.ns.methods() - before.1;
+        stats.objects = self.ns.len().saturating_sub(before.0);
+        stats.methods = self.ns.methods().saturating_sub(before.1);
         Ok(stats)
     }
 
@@ -249,7 +285,10 @@ impl Aml {
     /// single name relative to the root) with `args`. A name that is a plain value
     /// (`Name(_S5, Package...)`) gives its value.
     pub fn eval(&mut self, path: &str, args: &[Value], host: &mut dyn Host) -> Result<Value, Error> {
-        let id = self.ns.lookup_path(ROOT, path).ok_or_else(|| Error::NotFound(String::from(path)))?;
+        let id = self
+            .ns
+            .lookup_path(ROOT, path)
+            .ok_or_else(|| Error::NotFound(String::from(path)))?;
         self.eval_node(id, args, host)
     }
 
@@ -259,13 +298,24 @@ impl Aml {
     }
 
     /// Runs `path` if it exists: None when it does not.
-    pub fn eval_opt(&mut self, path: &str, args: &[Value], host: &mut dyn Host) -> Option<Result<Value, Error>> {
+    pub fn eval_opt(
+        &mut self,
+        path: &str,
+        args: &[Value],
+        host: &mut dyn Host,
+    ) -> Option<Result<Value, Error>> {
         let id = self.ns.lookup_path(ROOT, path)?;
         Some(self.eval_node(id, args, host))
     }
 
     /// The child `name` of `id` evaluated, if there is one.
-    pub fn eval_child(&mut self, id: NodeId, name: &[u8; 4], args: &[Value], host: &mut dyn Host) -> Option<Result<Value, Error>> {
+    pub fn eval_child(
+        &mut self,
+        id: NodeId,
+        name: &[u8; 4],
+        args: &[Value],
+        host: &mut dyn Host,
+    ) -> Option<Result<Value, Error>> {
         let c = self.ns.child(id, name)?;
         Some(self.eval_node(c, args, host))
     }
@@ -273,9 +323,14 @@ impl Aml {
     /// The `\_Sx` sleep types (SLP_TYPa, SLP_TYPb) of sleep state `name` (`_S5_`): the
     /// first two integers of its package.
     pub fn sleep_types(&mut self, name: &[u8; 4], host: &mut dyn Host) -> Result<(u8, u8), Error> {
-        let id = self.ns.child(ROOT, name).ok_or_else(|| Error::NotFound(String::from_utf8_lossy(name).into()))?;
+        let id = self
+            .ns
+            .child(ROOT, name)
+            .ok_or_else(|| Error::NotFound(String::from_utf8_lossy(name).into()))?;
         let v = self.eval_node(id, &[], host)?;
-        let Value::Pkg(p) = v else { return Err(Error::Type("sleep state is not a package")) };
+        let Value::Pkg(p) = v else {
+            return Err(Error::Type("sleep state is not a package"));
+        };
         let p = p.borrow();
         let int = |v: Option<&Value>| match v {
             Some(Value::Int(i)) => Some(*i as u8 & 7),
@@ -287,7 +342,19 @@ impl Aml {
 
     /// Every Device, Processor, ThermalZone and PowerResource node, in namespace order.
     pub fn devices(&self) -> Vec<NodeId> {
-        self.ns.walk().into_iter().filter(|&n| matches!(self.ns.obj(n), Object::Device | Object::Processor { .. } | Object::ThermalZone | Object::PowerResource { .. })).collect()
+        self.ns
+            .walk()
+            .into_iter()
+            .filter(|&n| {
+                matches!(
+                    self.ns.obj(n),
+                    Object::Device
+                        | Object::Processor { .. }
+                        | Object::ThermalZone
+                        | Object::PowerResource { .. }
+                )
+            })
+            .collect()
     }
 
     /// A device's `_HID` (or first `_CID`) as text: an EISA id (`PNP0C0C`) or a string.
@@ -330,7 +397,11 @@ impl Aml {
     /// `_INI` as an OS runs it: `\_SB._INI` first, then for every device whose `_STA` says
     /// present (or functioning), its `_INI`, parents before children; the children of a
     /// device that is neither present nor functioning are skipped. Returns (run, failed).
-    pub fn run_ini(&mut self, host: &mut dyn Host, mut log: impl FnMut(&str, &Result<Value, Error>)) -> (usize, usize) {
+    pub fn run_ini(
+        &mut self,
+        host: &mut dyn Host,
+        mut log: impl FnMut(&str, &Result<Value, Error>),
+    ) -> (usize, usize) {
         let (mut run, mut failed) = (0, 0);
         if let Some(sb) = self.ns.child(ROOT, b"_SB_") {
             if let Some(r) = self.eval_child(sb, b"_INI", &[], host) {
@@ -365,13 +436,24 @@ impl Aml {
     /// `space` (as an OS does when it installs the space's handler).
     pub fn run_reg(&mut self, space: u8, host: &mut dyn Host) -> (usize, usize) {
         let (mut run, mut failed) = (0, 0);
-        let regs: Vec<NodeId> = self.ns.walk().into_iter().filter(|&n| self.ns.name(n) == *b"_REG").collect();
+        let regs: Vec<NodeId> = self
+            .ns
+            .walk()
+            .into_iter()
+            .filter(|&n| self.ns.name(n) == *b"_REG")
+            .collect();
         for r in regs {
             let parent = self.ns.parent(r);
-            let has = self.ns.children(parent).iter().any(|&c| matches!(self.ns.obj(c), Object::Region(reg) if reg.space == space));
+            let has = self
+                .ns
+                .children(parent)
+                .iter()
+                .any(|&c| matches!(self.ns.obj(c), Object::Region(reg) if reg.space == space));
             if has {
                 run += 1;
-                failed += self.eval_node(r, &[Value::Int(space as u64), Value::Int(1)], host).is_err() as usize;
+                failed += self
+                    .eval_node(r, &[Value::Int(space as u64), Value::Int(1)], host)
+                    .is_err() as usize;
             }
         }
         (run, failed)

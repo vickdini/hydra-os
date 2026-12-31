@@ -64,16 +64,6 @@ impl Value {
         }
     }
 
-    /// A copy that shares nothing with `self` (what `Store` and `CopyObject` put in their
-    /// target).
-    pub fn deep(&self) -> Value {
-        match self {
-            Value::Buf(b) => Value::buf(b.borrow().clone()),
-            Value::Pkg(p) => Value::pkg(p.borrow().iter().map(|e| e.deep()).collect()),
-            v => v.clone(),
-        }
-    }
-
     /// The ACPI object type number (`ObjectType`).
     pub fn type_number(&self) -> u64 {
         match self {
@@ -96,7 +86,7 @@ impl Value {
                 let b = b.borrow();
                 let n = b.len().min(if int64 { 8 } else { 4 });
                 Some(b[..n].iter().rev().fold(0u64, |a, &x| a << 8 | x as u64))
-            }
+            },
             Value::Str(s) => Some(parse_hex(s) & mask),
             _ => None,
         }
@@ -114,7 +104,7 @@ impl Value {
                     v.push(0);
                 }
                 Some(v)
-            }
+            },
             _ => None,
         }
     }
@@ -126,6 +116,10 @@ impl Value {
             Value::Str(s) => Some(s.clone()),
             Value::Buf(b) => {
                 let b = b.borrow();
+                // (three characters a byte: bounded like any made string, 1 MiB)
+                if b.len() > (1 << 20) / 3 {
+                    return None;
+                }
                 let mut out = Vec::new();
                 for (i, x) in b.iter().enumerate() {
                     if i > 0 {
@@ -134,7 +128,7 @@ impl Value {
                     out.extend_from_slice(&hex_digits(*x as u64, 2));
                 }
                 Some(out)
-            }
+            },
             _ => None,
         }
     }
@@ -142,12 +136,19 @@ impl Value {
 
 /// `n` uppercase hexadecimal digits of `v`.
 pub fn hex_digits(v: u64, n: usize) -> Vec<u8> {
-    (0..n).rev().map(|i| b"0123456789ABCDEF"[(v >> (i * 4) & 0xF) as usize]).collect()
+    (0..n)
+        .rev()
+        .map(|i| b"0123456789ABCDEF"[(v >> (i * 4) & 0xF) as usize])
+        .collect()
 }
 
 /// Hexadecimal digits up to the first other character (an optional "0x" before them).
 pub fn parse_hex(s: &[u8]) -> u64 {
-    let s = if s.len() >= 2 && s[0] == b'0' && (s[1] | 0x20) == b'x' { &s[2..] } else { s };
+    let s = if s.len() >= 2 && s[0] == b'0' && (s[1] | 0x20) == b'x' {
+        &s[2..]
+    } else {
+        s
+    };
     let mut v = 0u64;
     for &c in s {
         let d = match c {

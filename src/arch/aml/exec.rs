@@ -45,7 +45,10 @@ impl Cur {
         if self.pos + n > self.end {
             return Err(Error::Truncated);
         }
-        let v = self.code[self.pos..self.pos + n].iter().rev().fold(0u64, |a, &b| a << 8 | b as u64);
+        let v = self.code[self.pos..self.pos + n]
+            .iter()
+            .rev()
+            .fold(0u64, |a, &b| a << 8 | b as u64);
         self.pos += n;
         Ok(v)
     }
@@ -81,7 +84,11 @@ impl Cur {
         }
         let mut s = [0u8; 4];
         s.copy_from_slice(&self.code[self.pos..self.pos + 4]);
-        if !(s[0].is_ascii_uppercase() || s[0] == b'_') || !s[1..].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_') {
+        if !(s[0].is_ascii_uppercase() || s[0] == b'_')
+            || !s[1..]
+                .iter()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+        {
             return Err(Error::BadOpcode(s[0] as u16));
         }
         self.pos += 4;
@@ -95,14 +102,14 @@ impl Cur {
             Some(b'\\') => {
                 n.root = true;
                 self.pos += 1;
-            }
+            },
             Some(b'^') => {
                 while self.peek() == Some(b'^') {
                     n.carets += 1;
                     self.pos += 1;
                 }
-            }
-            _ => {}
+            },
+            _ => {},
         }
         match self.peek() {
             Some(0x00) => self.pos += 1,
@@ -110,14 +117,14 @@ impl Cur {
                 self.pos += 1;
                 n.segs.push(self.name_seg()?);
                 n.segs.push(self.name_seg()?);
-            }
+            },
             Some(0x2F) => {
                 self.pos += 1;
                 let count = self.byte()?;
                 for _ in 0..count {
                     n.segs.push(self.name_seg()?);
                 }
-            }
+            },
             _ => n.segs.push(self.name_seg()?),
         }
         Ok(n)
@@ -198,18 +205,54 @@ pub struct Interp<'a> {
     errors: Vec<String>,
     n_errors: usize,
     dups: usize,
+    /// Bytes this call may still create (buffers, strings, package copies).
+    budget: u64,
+    /// The stack address at the top-level call's entry.
+    stack_top: usize,
 }
+
+/// An address in the current stack frame (the stack grows down).
+#[inline(never)]
+fn stack_address() -> usize {
+    let marker = 0u8;
+    core::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// The largest buffer or string an operator may make.
+pub const MAX_OBJ: usize = 1 << 20;
+/// How deep packages may nest inside packages (copies are refused past it): bounds the
+/// recursion of copying and dropping them.
+pub const MAX_PKG_DEPTH: u32 = 16;
 
 impl<'a> Interp<'a> {
     pub fn new(aml: &'a mut Aml, host: &'a mut dyn Host) -> Interp<'a> {
-        Interp { aml, host, frames: Vec::new(), steps: 0, deadline: 0, nesting: 0, slept: 0, errors: Vec::new(), n_errors: 0, dups: 0 }
+        Interp {
+            aml,
+            host,
+            frames: Vec::new(),
+            steps: 0,
+            deadline: 0,
+            nesting: 0,
+            slept: 0,
+            errors: Vec::new(),
+            n_errors: 0,
+            dups: 0,
+            budget: 0,
+            stack_top: 0,
+        }
     }
 
     fn start(&mut self) {
         self.steps = 0;
         self.slept = 0;
         self.nesting = 0;
-        self.deadline = if self.aml.limits.time_ns == 0 { 0 } else { self.host.now_ns().saturating_add(self.aml.limits.time_ns) };
+        self.budget = self.aml.limits.memory;
+        self.stack_top = stack_address();
+        self.deadline = if self.aml.limits.time_ns == 0 {
+            0
+        } else {
+            self.host.now_ns().saturating_add(self.aml.limits.time_ns)
+        };
     }
 
     /// Loads table `ti` (already in `aml.tables`).
@@ -218,7 +261,15 @@ impl<'a> Interp<'a> {
         let code = self.aml.tables[ti].bytes.clone();
         let int64 = self.aml.tables[ti].int64;
         let end = code.len();
-        self.frames.push(Frame { locals: Default::default(), args: Default::default(), scope: ROOT, table: ti, int64, temps: Vec::new(), load: true });
+        self.frames.push(Frame {
+            locals: Default::default(),
+            args: Default::default(),
+            scope: ROOT,
+            table: ti,
+            int64,
+            temps: Vec::new(),
+            load: true,
+        });
         let mut c = Cur { code, pos: 36, end };
         let _ = self.term_list(&mut c, end);
         self.frames.pop();
@@ -248,7 +299,11 @@ impl<'a> Interp<'a> {
     }
 
     fn ones(&self) -> u64 {
-        if self.int64() { u64::MAX } else { 0xFFFF_FFFF }
+        if self.int64() {
+            u64::MAX
+        } else {
+            0xFFFF_FFFF
+        }
     }
 
     fn mask(&self, v: u64) -> u64 {
@@ -269,10 +324,61 @@ impl<'a> Interp<'a> {
         }
         Ok(())
     }
+    /// Takes `bytes` from this call's allocation budget.
+    fn charge(&mut self, bytes: usize) -> R<()> {
+        let b = bytes as u64 + 16;
+        if b > self.budget {
+            return Err(Error::MemoryLimit);
+        }
+        self.budget -= b;
+        Ok(())
+    }
+
+    /// A buffer or string of `n` bytes: within [`MAX_OBJ`] and the budget.
+    fn sized(&mut self, n: usize) -> R<()> {
+        if n > MAX_OBJ {
+            return Err(Error::SizeLimit);
+        }
+        self.charge(n)
+    }
+
+    /// A copy that shares nothing with `v` (what Store and CopyObject put in their target),
+    /// paid from the budget, packages at most [`MAX_PKG_DEPTH`] deep.
+    fn copy(&mut self, v: &Value) -> R<Value> {
+        self.copy_at(v, 0)
+    }
+
+    fn copy_at(&mut self, v: &Value, depth: u32) -> R<Value> {
+        match v {
+            Value::Buf(b) => {
+                let b = b.borrow().clone();
+                self.charge(b.len())?;
+                Ok(Value::buf(b))
+            },
+            Value::Str(s) => {
+                self.charge(s.len())?;
+                Ok(Value::Str(s.clone()))
+            },
+            Value::Pkg(p) => {
+                if depth >= MAX_PKG_DEPTH {
+                    return Err(Error::SizeLimit);
+                }
+                let elems: Vec<Value> = p.borrow().clone();
+                self.charge(elems.len().saturating_mul(32))?;
+                let mut out = Vec::with_capacity(elems.len());
+                for e in &elems {
+                    out.push(self.copy_at(e, depth + 1)?);
+                }
+                Ok(Value::pkg(out))
+            },
+            v => Ok(v.clone()),
+        }
+    }
 
     fn enter(&mut self) -> R<()> {
         self.nesting += 1;
-        if self.nesting > self.aml.limits.nesting {
+        let used = self.stack_top.saturating_sub(stack_address()) as u64;
+        if self.nesting > self.aml.limits.nesting || used > self.aml.limits.stack {
             self.nesting -= 1;
             return Err(Error::DepthLimit);
         }
@@ -288,7 +394,7 @@ impl<'a> Interp<'a> {
                 let s = args.first().and_then(|a| a.to_str(true)).unwrap_or_default();
                 let yes = super::osi::supported(&s);
                 Ok(Value::Int(if yes { self.ones() } else { 0 }))
-            }
+            },
             Object::External { .. } => Err(Error::NotFound(self.aml.ns.path(id))),
             _ => self.read_named(id),
         }
@@ -302,12 +408,24 @@ impl<'a> Interp<'a> {
         let t = &self.aml.tables[m.table];
         let code = t.bytes.clone();
         let int64 = t.int64;
-        let mut f = Frame { locals: Default::default(), args: Default::default(), scope: id, table: m.table, int64, temps: Vec::new(), load: false };
+        let mut f = Frame {
+            locals: Default::default(),
+            args: Default::default(),
+            scope: id,
+            table: m.table,
+            int64,
+            temps: Vec::new(),
+            load: false,
+        };
         for (i, a) in args.into_iter().take(7).enumerate() {
             f.args[i] = a;
         }
         self.frames.push(f);
-        let mut c = Cur { code, pos: m.start, end: m.end };
+        let mut c = Cur {
+            code,
+            pos: m.start,
+            end: m.end,
+        };
         let r = self.term_list(&mut c, m.end);
         let f = self.frames.pop().expect("the method's frame");
         for t in f.temps.into_iter().rev() {
@@ -329,23 +447,28 @@ impl<'a> Interp<'a> {
         while c.pos < end {
             let start = c.pos;
             match self.term(c) {
-                Ok(Flow::Next) => {}
+                Ok(Flow::Next) => {},
                 Ok(f) => {
                     c.end = saved;
                     return Ok(f);
-                }
+                },
                 Err(e) if self.frame().load => {
                     self.n_errors += 1;
                     if self.errors.len() < 16 {
-                        let at = format!("{:?} at {:#x} in {}", e, start, self.aml.ns.path(self.frame().scope));
+                        let at = format!(
+                            "{:?} at {:#x} in {}",
+                            e,
+                            start,
+                            self.aml.ns.path(self.frame().scope)
+                        );
                         self.errors.push(at);
                     }
                     c.pos = skip_extent(&c.code, start, end);
-                }
+                },
                 Err(e) => {
                     c.end = saved;
                     return Err(e);
-                }
+                },
             }
         }
         c.pos = end;
@@ -386,11 +509,11 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_1(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let src = c.name()?;
-                    let alias = c.name()?;
-                    let t = self.resolve(&src).ok_or_else(|| Error::NotFound(src.text()))?;
-                    self.define(&alias, Object::Alias(t))?;
+        c.pos += 1;
+        let src = c.name()?;
+        let alias = c.name()?;
+        let t = self.resolve(&src).ok_or_else(|| Error::NotFound(src.text()))?;
+        self.define(&alias, Object::Alias(t))?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -398,10 +521,11 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_2(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let n = c.name()?;
-                    let v = self.eval(c)?;
-                    self.define(&n, Object::Value(v.deep()))?;
+        c.pos += 1;
+        let n = c.name()?;
+        let v = self.eval(c)?;
+        let v = self.copy(&v)?;
+        self.define(&n, Object::Value(v))?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -409,14 +533,14 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_3(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let end = c.pkg_end()?;
-                    let n = c.name()?;
-                    let Some(s) = self.resolve(&n) else {
-                        c.pos = end;
-                        return Err(Error::NotFound(n.text()));
-                    };
-                    return self.in_scope(c, s, end);
+        c.pos += 1;
+        let end = c.pkg_end()?;
+        let n = c.name()?;
+        let Some(s) = self.resolve(&n) else {
+            c.pos = end;
+            return Err(Error::NotFound(n.text()));
+        };
+        return self.in_scope(c, s, end);
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -424,13 +548,19 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_4(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let end = c.pkg_end()?;
-                    let n = c.name()?;
-                    let flags = c.byte()?;
-                    let m = Method { table: self.frame().table, start: c.pos, end, args: flags & 7, serialized: flags & 8 != 0 };
-                    c.pos = end;
-                    self.define(&n, Object::Method(m))?;
+        c.pos += 1;
+        let end = c.pkg_end()?;
+        let n = c.name()?;
+        let flags = c.byte()?;
+        let m = Method {
+            table: self.frame().table,
+            start: c.pos,
+            end,
+            args: flags & 7,
+            serialized: flags & 8 != 0,
+        };
+        c.pos = end;
+        self.define(&n, Object::Method(m))?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -438,13 +568,13 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_5(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let n = c.name()?;
-                    let kind = c.byte()?;
-                    let args = c.byte()?;
-                    if self.resolve_exact(&n).is_none() {
-                        self.define_path(&n, Object::External { kind, args })?;
-                    }
+        c.pos += 1;
+        let n = c.name()?;
+        let kind = c.byte()?;
+        let args = c.byte()?;
+        if self.resolve_exact(&n).is_none() {
+            self.define_path(&n, Object::External { kind, args })?;
+        }
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -452,19 +582,19 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_6(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let t = self.target(c)?;
-                    let v = self.int_arg(c)?;
-                    let id = match t {
-                        Target::Node(id) => id,
-                        Target::Ref(r) => match &*r {
-                            Reference::Node(id) => *id,
-                            _ => return Err(Error::Type("Notify of a non-object")),
-                        },
-                        _ => return Err(Error::Type("Notify of a non-object")),
-                    };
-                    let p = self.aml.ns.path(id);
-                    self.host.notify(&p, v);
+        c.pos += 1;
+        let t = self.target(c)?;
+        let v = self.int_arg(c)?;
+        let id = match t {
+            Target::Node(id) => id,
+            Target::Ref(r) => match &*r {
+                Reference::Node(id) => *id,
+                _ => return Err(Error::Type("Notify of a non-object")),
+            },
+            _ => return Err(Error::Type("Notify of a non-object")),
+        };
+        let p = self.aml.ns.path(id);
+        self.host.notify(&p, v);
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -472,21 +602,24 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_7(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let buf = self.buf_arg(c)?;
-                    let idx = self.int_arg(c)?;
-                    let n = c.name()?;
-                    let (bit, len) = match op {
-                        0x8A => (idx * 8, 32),
-                        0x8B => (idx * 8, 16),
-                        0x8C => (idx * 8, 8),
-                        0x8D => (idx, 1),
-                        _ => (idx * 8, 64),
-                    };
-                    if bit + len > buf.borrow().len() as u64 * 8 {
-                        return Err(Error::Index);
-                    }
-                    self.define(&n, Object::BufferField { buf, bit, len })?;
+        c.pos += 1;
+        let buf = self.buf_arg(c)?;
+        let idx = self.int_arg(c)?;
+        let n = c.name()?;
+        let (bit, len) = match op {
+            0x8A => (idx.checked_mul(8).ok_or(Error::Index)?, 32),
+            0x8B => (idx.checked_mul(8).ok_or(Error::Index)?, 16),
+            0x8C => (idx.checked_mul(8).ok_or(Error::Index)?, 8),
+            0x8D => (idx, 1),
+            _ => (idx.checked_mul(8).ok_or(Error::Index)?, 64),
+        };
+        if bit
+            .checked_add(len)
+            .is_none_or(|e| e > buf.borrow().len() as u64 * 8)
+        {
+            return Err(Error::Index);
+        }
+        self.define(&n, Object::BufferField { buf, bit, len })?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -494,8 +627,8 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_8(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    return Ok(Flow::Continue);
+        c.pos += 1;
+        return Ok(Flow::Continue);
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -503,27 +636,27 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_9(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let end = c.pkg_end()?;
-                    let pred = self.int_arg(c)?;
-                    if pred != 0 {
-                        let f = self.term_list(c, end)?;
-                        c.pos = end;
-                        if c.peek() == Some(0xA1) {
-                            c.pos += 1;
-                            let e = c.pkg_end()?;
-                            c.pos = e;
-                        }
-                        return Ok(f);
-                    }
-                    c.pos = end;
-                    if c.peek() == Some(0xA1) {
-                        c.pos += 1;
-                        let e = c.pkg_end()?;
-                        let f = self.term_list(c, e)?;
-                        c.pos = e;
-                        return Ok(f);
-                    }
+        c.pos += 1;
+        let end = c.pkg_end()?;
+        let pred = self.int_arg(c)?;
+        if pred != 0 {
+            let f = self.term_list(c, end)?;
+            c.pos = end;
+            if c.peek() == Some(0xA1) {
+                c.pos += 1;
+                let e = c.pkg_end()?;
+                c.pos = e;
+            }
+            return Ok(f);
+        }
+        c.pos = end;
+        if c.peek() == Some(0xA1) {
+            c.pos += 1;
+            let e = c.pkg_end()?;
+            let f = self.term_list(c, e)?;
+            c.pos = e;
+            return Ok(f);
+        }
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -531,10 +664,10 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_10(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    // An Else whose If was not just run (the If's own handling consumes it)
-                    c.pos += 1;
-                    let e = c.pkg_end()?;
-                    c.pos = e;
+        // An Else whose If was not just run (the If's own handling consumes it)
+        c.pos += 1;
+        let e = c.pkg_end()?;
+        c.pos = e;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -542,26 +675,26 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_11(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let end = c.pkg_end()?;
-                    let start = c.pos;
-                    let mut n = 0u64;
-                    loop {
-                        c.pos = start;
-                        if self.int_arg(c)? == 0 {
-                            break;
-                        }
-                        n += 1;
-                        if n > self.aml.limits.loops {
-                            return Err(Error::LoopLimit);
-                        }
-                        match self.term_list(c, end)? {
-                            Flow::Break => break,
-                            Flow::Return(v) => return Ok(Flow::Return(v)),
-                            _ => {}
-                        }
-                    }
-                    c.pos = end;
+        c.pos += 1;
+        let end = c.pkg_end()?;
+        let start = c.pos;
+        let mut n = 0u64;
+        loop {
+            c.pos = start;
+            if self.int_arg(c)? == 0 {
+                break;
+            }
+            n += 1;
+            if n > self.aml.limits.loops {
+                return Err(Error::LoopLimit);
+            }
+            match self.term_list(c, end)? {
+                Flow::Break => break,
+                Flow::Return(v) => return Ok(Flow::Return(v)),
+                _ => {},
+            }
+        }
+        c.pos = end;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -569,9 +702,13 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_12(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    let v = if c.pos < c.end { self.eval(c)? } else { Value::Int(0) };
-                    return Ok(Flow::Return(v));
+        c.pos += 1;
+        let v = if c.pos < c.end {
+            self.eval(c)?
+        } else {
+            Value::Int(0)
+        };
+        return Ok(Flow::Return(v));
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -579,8 +716,8 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_13(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 1;
-                    return Ok(Flow::Break);
+        c.pos += 1;
+        return Ok(Flow::Break);
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -588,7 +725,7 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn st_14(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    self.eval(c)?;
+        self.eval(c)?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -626,10 +763,10 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_1(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let n = c.name()?;
-                    let sync = c.byte()?;
-                    self.define(&n, Object::Mutex(sync & 0x0F))?;
+        c.pos += 2;
+        let n = c.name()?;
+        let sync = c.byte()?;
+        self.define(&n, Object::Mutex(sync & 0x0F))?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -637,9 +774,9 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_2(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let n = c.name()?;
-                    self.define(&n, Object::Event(0))?;
+        c.pos += 2;
+        let n = c.name()?;
+        self.define(&n, Object::Event(0))?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -647,15 +784,19 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_3(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let buf = self.buf_arg(c)?;
-                    let bit = self.int_arg(c)?;
-                    let len = self.int_arg(c)?;
-                    let n = c.name()?;
-                    if len == 0 || bit + len > buf.borrow().len() as u64 * 8 {
-                        return Err(Error::Index);
-                    }
-                    self.define(&n, Object::BufferField { buf, bit, len })?;
+        c.pos += 2;
+        let buf = self.buf_arg(c)?;
+        let bit = self.int_arg(c)?;
+        let len = self.int_arg(c)?;
+        let n = c.name()?;
+        if len == 0
+            || bit
+                .checked_add(len)
+                .is_none_or(|e| e > buf.borrow().len() as u64 * 8)
+        {
+            return Err(Error::Index);
+        }
+        self.define(&n, Object::BufferField { buf, bit, len })?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -663,9 +804,9 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_4(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let us = self.int_arg(c)?;
-                    self.host.stall_us(us.min(100));
+        c.pos += 2;
+        let us = self.int_arg(c)?;
+        self.host.stall_us(us.min(100));
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -673,14 +814,14 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_5(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let ms = self.int_arg(c)?;
-                    let left = self.aml.limits.sleep_ms.saturating_sub(self.slept);
-                    let ms = ms.min(left);
-                    self.slept += ms;
-                    if ms > 0 {
-                        self.host.sleep_ms(ms);
-                    }
+        c.pos += 2;
+        let ms = self.int_arg(c)?;
+        let left = self.aml.limits.sleep_ms.saturating_sub(self.slept);
+        let ms = ms.min(left);
+        self.slept += ms;
+        if ms > 0 {
+            self.host.sleep_ms(ms);
+        }
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -688,14 +829,20 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_6(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    // Signal, Reset, Release
-                    c.pos += 2;
-                    let t = self.target(c)?;
-                    if let Target::Node(id) = t {
-                        if let Object::Event(n) = self.aml.ns.obj_mut(id) {
-                            *n = if op == 0x24 { n.saturating_add(1) } else if op == 0x26 { 0 } else { *n };
-                        }
-                    }
+        // Signal, Reset, Release
+        c.pos += 2;
+        let t = self.target(c)?;
+        if let Target::Node(id) = t {
+            if let Object::Event(n) = self.aml.ns.obj_mut(id) {
+                *n = if op == 0x24 {
+                    n.saturating_add(1)
+                } else if op == 0x26 {
+                    0
+                } else {
+                    *n
+                };
+            }
+        }
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -703,12 +850,13 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_7(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let ty = c.byte()?;
-                    let code = c.le(4)?;
-                    let arg = self.int_arg(c)?;
-                    self.host.debug(&format!("Fatal type {:#x} code {:#x} arg {:#x}", ty, code, arg));
-                    return Err(Error::Fatal(code));
+        c.pos += 2;
+        let ty = c.byte()?;
+        let code = c.le(4)?;
+        let arg = self.int_arg(c)?;
+        self.host
+            .debug(&format!("Fatal type {:#x} code {:#x} arg {:#x}", ty, code, arg));
+        return Err(Error::Fatal(code));
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -716,12 +864,15 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_8(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let n = c.name()?;
-                    let space = c.byte()?;
-                    let offset = self.int_arg(c)?;
-                    let len = self.int_arg(c)?;
-                    self.define(&n, Object::Region(Region { space, offset, len }))?;
+        c.pos += 2;
+        let n = c.name()?;
+        let space = c.byte()?;
+        let offset = self.int_arg(c)?;
+        let len = self.int_arg(c)?;
+        if space == SPACE_TABLE {
+            return Err(Error::BadRegion("address space 0xF0 (reserved)"));
+        }
+        self.define(&n, Object::Region(Region { space, offset, len }))?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -729,24 +880,35 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_9(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let n = c.name()?;
-                    let sig = self.str_arg(c)?;
-                    let oem = self.str_arg(c)?;
-                    let oemt = self.str_arg(c)?;
-                    let pad = |s: &[u8], n: usize| -> Vec<u8> {
-                        let mut v = s.to_vec();
-                        v.resize(n, 0);
-                        v
-                    };
-                    let ti = self
-                        .aml
-                        .tables
-                        .iter()
-                        .position(|t| t.sig[..] == pad(&sig, 4)[..] && (oem.is_empty() || t.oem[..] == pad(&oem, 6)[..]) && (oemt.is_empty() || t.oem_table[..] == pad(&oemt, 8)[..]))
-                        .ok_or(Error::NotFound(String::from("DataRegion's table")))?;
-                    let len = self.aml.tables[ti].bytes.len() as u64;
-                    self.define(&n, Object::Region(Region { space: SPACE_TABLE, offset: (ti as u64) << 32, len }))?;
+        c.pos += 2;
+        let n = c.name()?;
+        let sig = self.str_arg(c)?;
+        let oem = self.str_arg(c)?;
+        let oemt = self.str_arg(c)?;
+        let pad = |s: &[u8], n: usize| -> Vec<u8> {
+            let mut v = s.to_vec();
+            v.resize(n, 0);
+            v
+        };
+        let ti = self
+            .aml
+            .tables
+            .iter()
+            .position(|t| {
+                t.sig[..] == pad(&sig, 4)[..]
+                    && (oem.is_empty() || t.oem[..] == pad(&oem, 6)[..])
+                    && (oemt.is_empty() || t.oem_table[..] == pad(&oemt, 8)[..])
+            })
+            .ok_or(Error::NotFound(String::from("DataRegion's table")))?;
+        let len = self.aml.tables[ti].bytes.len() as u64;
+        self.define(
+            &n,
+            Object::Region(Region {
+                space: SPACE_TABLE,
+                offset: (ti as u64) << 32,
+                len,
+            }),
+        )?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -754,12 +916,12 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_10(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let end = c.pkg_end()?;
-                    let rn = c.name()?;
-                    let r = self.resolve(&rn).ok_or_else(|| Error::NotFound(rn.text()))?;
-                    let flags = c.byte()?;
-                    self.field_list(c, end, FieldKind::Region(r), flags)?;
+        c.pos += 2;
+        let end = c.pkg_end()?;
+        let rn = c.name()?;
+        let r = self.resolve(&rn).ok_or_else(|| Error::NotFound(rn.text()))?;
+        let flags = c.byte()?;
+        self.field_list(c, end, FieldKind::Region(r), flags)?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -767,14 +929,18 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_11(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let end = c.pkg_end()?;
-                    let iname = c.name()?;
-                    let dname = c.name()?;
-                    let index = self.resolve(&iname).ok_or_else(|| Error::NotFound(iname.text()))?;
-                    let data = self.resolve(&dname).ok_or_else(|| Error::NotFound(dname.text()))?;
-                    let flags = c.byte()?;
-                    self.field_list(c, end, FieldKind::Index { index, data }, flags)?;
+        c.pos += 2;
+        let end = c.pkg_end()?;
+        let iname = c.name()?;
+        let dname = c.name()?;
+        let index = self
+            .resolve(&iname)
+            .ok_or_else(|| Error::NotFound(iname.text()))?;
+        let data = self
+            .resolve(&dname)
+            .ok_or_else(|| Error::NotFound(dname.text()))?;
+        let flags = c.byte()?;
+        self.field_list(c, end, FieldKind::Index { index, data }, flags)?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -782,19 +948,19 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_12(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let end = c.pkg_end()?;
-                    let rn = c.name()?;
-                    let bn = c.name()?;
-                    let region = self.resolve(&rn).ok_or_else(|| Error::NotFound(rn.text()))?;
-                    let bank = self.resolve(&bn).ok_or_else(|| Error::NotFound(bn.text()))?;
-                    let saved = c.end;
-                    c.end = end;
-                    let value = self.int_arg(c);
-                    c.end = saved;
-                    let value = value?;
-                    let flags = c.byte()?;
-                    self.field_list(c, end, FieldKind::Bank { region, bank, value }, flags)?;
+        c.pos += 2;
+        let end = c.pkg_end()?;
+        let rn = c.name()?;
+        let bn = c.name()?;
+        let region = self.resolve(&rn).ok_or_else(|| Error::NotFound(rn.text()))?;
+        let bank = self.resolve(&bn).ok_or_else(|| Error::NotFound(bn.text()))?;
+        let saved = c.end;
+        c.end = end;
+        let value = self.int_arg(c);
+        c.end = saved;
+        let value = value?;
+        let flags = c.byte()?;
+        self.field_list(c, end, FieldKind::Bank { region, bank, value }, flags)?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -802,20 +968,31 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_13(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    c.pos += 2;
-                    let end = c.pkg_end()?;
-                    let n = c.name()?;
-                    let saved = c.end;
-                    c.end = end;
-                    let obj = match op {
-                        0x82 => Ok(Object::Device),
-                        0x83 => (|| -> R<Object> { Ok(Object::Processor { id: c.byte()?, pblk: c.le(4)? as u32, plen: c.byte()? }) })(),
-                        0x84 => (|| -> R<Object> { Ok(Object::PowerResource { level: c.byte()?, order: c.le(2)? as u16 }) })(),
-                        _ => Ok(Object::ThermalZone),
-                    };
-                    c.end = saved;
-                    let id = self.define(&n, obj?)?;
-                    return self.in_scope(c, id, end);
+        c.pos += 2;
+        let end = c.pkg_end()?;
+        let n = c.name()?;
+        let saved = c.end;
+        c.end = end;
+        let obj = match op {
+            0x82 => Ok(Object::Device),
+            0x83 => (|| -> R<Object> {
+                Ok(Object::Processor {
+                    id: c.byte()?,
+                    pblk: c.le(4)? as u32,
+                    plen: c.byte()?,
+                })
+            })(),
+            0x84 => (|| -> R<Object> {
+                Ok(Object::PowerResource {
+                    level: c.byte()?,
+                    order: c.le(2)? as u16,
+                })
+            })(),
+            _ => Ok(Object::ThermalZone),
+        };
+        c.end = saved;
+        let id = self.define(&n, obj?)?;
+        return self.in_scope(c, id, end);
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -823,7 +1000,7 @@ impl<'a> Interp<'a> {
     #[inline(never)]
     fn xst_14(&mut self, c: &mut Cur, op: u8) -> R<Flow> {
         let _ = op;
-                    self.eval(c)?;
+        self.eval(c)?;
         #[allow(unreachable_code)]
         Ok(Flow::Next)
     }
@@ -839,12 +1016,12 @@ impl<'a> Interp<'a> {
                     0x00 => {
                         c.pos += 1;
                         bit += c.pkg_len()? as u64;
-                    }
+                    },
                     0x01 => {
                         c.pos += 1;
                         access = c.byte()? & 0x0F;
                         c.byte()?;
-                    }
+                    },
                     0x02 => {
                         // ConnectField (GPIO, serial buses): read past it
                         c.pos += 1;
@@ -853,21 +1030,32 @@ impl<'a> Interp<'a> {
                         } else {
                             c.name()?;
                         }
-                    }
+                    },
                     0x03 => {
                         c.pos += 1;
                         access = c.byte()? & 0x0F;
                         c.byte()?;
                         c.byte()?;
-                    }
+                    },
                     _ => {
                         let seg = c.name_seg()?;
                         let len = c.pkg_len()? as u64;
-                        let f = FieldUnit { kind: kind.clone(), bit, len, access, lock, update };
-                        let n = Name { root: false, carets: 0, segs: alloc::vec![seg] };
+                        let f = FieldUnit {
+                            kind: kind.clone(),
+                            bit,
+                            len,
+                            access,
+                            lock,
+                            update,
+                        };
+                        let n = Name {
+                            root: false,
+                            carets: 0,
+                            segs: alloc::vec![seg],
+                        };
                         self.define(&n, Object::Field(f))?;
                         bit += len;
-                    }
+                    },
                 }
             }
             Ok(())
@@ -886,7 +1074,11 @@ impl<'a> Interp<'a> {
     /// As [`Self::resolve`], without the upward search: whether this very name exists.
     fn resolve_exact(&self, n: &Name) -> Option<NodeId> {
         let ns = &self.aml.ns;
-        let mut base = if n.root { ROOT } else { ns.up(self.frame().scope, n.carets) };
+        let mut base = if n.root {
+            ROOT
+        } else {
+            ns.up(self.frame().scope, n.carets)
+        };
         for s in &n.segs {
             base = ns.child(base, s)?;
         }
@@ -896,11 +1088,21 @@ impl<'a> Interp<'a> {
     /// Creates (or replaces) the object `n` names: its last segment in the scope its other
     /// segments name.
     fn define(&mut self, n: &Name, obj: Object) -> R<NodeId> {
-        let (last, parents) = n.segs.split_last().ok_or(Error::Type("a definition without a name"))?;
+        let (last, parents) = n
+            .segs
+            .split_last()
+            .ok_or(Error::Type("a definition without a name"))?;
         let ns = &self.aml.ns;
-        let mut base = if n.root { ROOT } else { ns.up(self.frame().scope, n.carets) };
+        let mut base = if n.root {
+            ROOT
+        } else {
+            ns.up(self.frame().scope, n.carets)
+        };
         for s in parents {
-            base = ns.child(base, s).map(|c| ns.follow(c)).ok_or_else(|| Error::NotFound(n.text()))?;
+            base = ns
+                .child(base, s)
+                .map(|c| ns.follow(c))
+                .ok_or_else(|| Error::NotFound(n.text()))?;
         }
         let (id, dup) = self.aml.ns.add(base, *last, obj);
         let f = self.frame_mut();
@@ -913,8 +1115,15 @@ impl<'a> Interp<'a> {
 
     /// As [`Self::define`], creating missing parent scopes (External).
     fn define_path(&mut self, n: &Name, obj: Object) -> R<NodeId> {
-        let (last, parents) = n.segs.split_last().ok_or(Error::Type("a definition without a name"))?;
-        let mut base = if n.root { ROOT } else { self.aml.ns.up(self.frame().scope, n.carets) };
+        let (last, parents) = n
+            .segs
+            .split_last()
+            .ok_or(Error::Type("a definition without a name"))?;
+        let mut base = if n.root {
+            ROOT
+        } else {
+            self.aml.ns.up(self.frame().scope, n.carets)
+        };
         for s in parents {
             base = match self.aml.ns.child(base, s) {
                 Some(c) => self.aml.ns.follow(c),
@@ -949,7 +1158,7 @@ impl<'a> Interp<'a> {
                     return Err(Error::Type("an object where an integer is needed"));
                 }
                 self.to_int(&v)
-            }
+            },
             Value::Ref(_) => Err(Error::Type("a reference where an integer is needed")),
             v => v.to_int(i64).ok_or(Error::Type("not an integer")),
         }
@@ -961,7 +1170,7 @@ impl<'a> Interp<'a> {
             v => {
                 let b = v.to_buf(self.int64()).ok_or(Error::Type("not a buffer"))?;
                 Ok(Rc::new(core::cell::RefCell::new(b)))
-            }
+            },
         }
     }
 
@@ -991,15 +1200,17 @@ impl<'a> Interp<'a> {
             0x71 => {
                 let t = self.target(c)?;
                 Value::Ref(self.target_ref(t)?)
-            }
-            0x72 | 0x74 | 0x77 | 0x79 | 0x7A | 0x7B | 0x7C | 0x7D | 0x7E | 0x7F | 0x85 => return self.ev_6(c, op),
+            },
+            0x72 | 0x74 | 0x77 | 0x79 | 0x7A | 0x7B | 0x7C | 0x7D | 0x7E | 0x7F | 0x85 => {
+                return self.ev_6(c, op)
+            },
             0x73 => return self.ev_7(c, op),
             0x75 | 0x76 => return self.ev_8(c, op),
             0x78 => return self.ev_9(c, op),
             0x80 => {
                 let a = self.int_arg(c)?;
                 self.result(c, Value::Int(self.mask(!a)))?
-            }
+            },
             0x81 | 0x82 => return self.ev_10(c, op),
             0x83 => return self.ev_11(c, op),
             0x84 => return self.ev_12(c, op),
@@ -1009,12 +1220,12 @@ impl<'a> Interp<'a> {
             0x8E => {
                 let t = self.target(c)?;
                 Value::Int(self.object_type(&t))
-            }
+            },
             0x90 | 0x91 => return self.ev_16(c, op),
             0x92 => {
                 let a = self.int_arg(c)?;
                 self.truth(a == 0)
-            }
+            },
             0x93..=0x95 => return self.ev_17(c, op),
             0x96 => return self.ev_18(c, op),
             0x97 | 0x98 => return self.ev_19(c, op),
@@ -1032,9 +1243,10 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let start = c.pos;
-                    while c.byte()? != 0 {}
-                    Value::Str(c.code[start..c.pos - 1].to_vec())
+            let start = c.pos;
+            while c.byte()? != 0 {}
+            self.charge(c.pos - start)?;
+            Value::Str(c.code[start..c.pos - 1].to_vec())
         })
     }
 
@@ -1044,20 +1256,19 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let end = c.pkg_end()?;
-                    let saved = c.end;
-                    c.end = end;
-                    let size = self.int_arg(c);
-                    c.end = saved;
-                    let size = size? as usize;
-                    if size > 1 << 20 {
-                        return Err(Error::Type("a buffer of more than 1 MiB"));
-                    }
-                    let init = &c.code[c.pos..end];
-                    let mut b = alloc::vec![0u8; size.max(init.len())];
-                    b[..init.len()].copy_from_slice(init);
-                    c.pos = end;
-                    Value::buf(b)
+            let end = c.pkg_end()?;
+            let saved = c.end;
+            c.end = end;
+            let size = self.int_arg(c);
+            c.end = saved;
+            let size = size? as usize;
+            let init_len = end - c.pos;
+            self.sized(size.max(init_len))?;
+            let init = &c.code[c.pos..end];
+            let mut b = alloc::vec![0u8; size.max(init.len())];
+            b[..init.len()].copy_from_slice(init);
+            c.pos = end;
+            Value::buf(b)
         })
     }
 
@@ -1067,35 +1278,43 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let end = c.pkg_end()?;
-                    let saved = c.end;
-                    c.end = end;
-                    let r = (|| -> R<Value> {
-                        let count = if op == 0x12 { c.byte()? as usize } else { self.int_arg(c)? as usize };
-                        if count > 1 << 16 {
-                            return Err(Error::Type("a package of more than 65536 elements"));
-                        }
-                        let mut v = Vec::new();
-                        while c.pos < end {
-                            let b = c.peek().ok_or(Error::Truncated)?;
-                            if is_name_start(b) {
-                                let n = c.name()?;
-                                v.push(match self.resolve(&n) {
-                                    Some(id) => Value::Node(id),
-                                    None => Value::Name(n.text().into_bytes()),
-                                });
-                            } else {
-                                v.push(self.eval(c)?);
-                            }
-                        }
-                        if v.len() < count {
-                            v.resize(count, Value::Uninit);
-                        }
-                        Ok(Value::pkg(v))
-                    })();
-                    c.end = saved;
-                    c.pos = end;
-                    r?
+            let end = c.pkg_end()?;
+            let saved = c.end;
+            c.end = end;
+            let r = (|| -> R<Value> {
+                let count = if op == 0x12 {
+                    c.byte()? as usize
+                } else {
+                    self.int_arg(c)? as usize
+                };
+                if count > 1 << 16 {
+                    return Err(Error::Type("a package of more than 65536 elements"));
+                }
+                let mut v = Vec::new();
+                while c.pos < end {
+                    let b = c.peek().ok_or(Error::Truncated)?;
+                    if is_name_start(b) {
+                        let n = c.name()?;
+                        v.push(match self.resolve(&n) {
+                            Some(id) => Value::Node(id),
+                            None => Value::Name(n.text().into_bytes()),
+                        });
+                    } else {
+                        let e = self.eval(c)?;
+                        // (a package in a package is a copy: its depth stays bounded)
+                        let e = if let Value::Pkg(_) = e { self.copy(&e)? } else { e };
+                        v.push(e);
+                    }
+                }
+                self.charge(v.len().max(count).saturating_mul(32))?;
+                if v.len() < count {
+                    v.resize(count, Value::Uninit);
+                }
+                Ok(Value::pkg(v))
+            })();
+            c.end = saved;
+            c.pos = end;
+            r?
         })
     }
 
@@ -1105,20 +1324,20 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    c.pos -= 1;
-                    let n = c.name()?;
-                    let id = self.resolve(&n).ok_or_else(|| Error::NotFound(n.text()))?;
-                    let argc = match self.aml.ns.obj(id) {
-                        Object::Method(m) => m.args,
-                        Object::Native(_) => 1,
-                        Object::External { kind: 8, args } => *args,
-                        _ => return self.read_named(id),
-                    };
-                    let mut args = Vec::new();
-                    for _ in 0..argc {
-                        args.push(self.eval(c)?);
-                    }
-                    self.call(id, args)?
+            c.pos -= 1;
+            let n = c.name()?;
+            let id = self.resolve(&n).ok_or_else(|| Error::NotFound(n.text()))?;
+            let argc = match self.aml.ns.obj(id) {
+                Object::Method(m) => m.args,
+                Object::Native(_) => 1,
+                Object::External { kind: 8, args } => *args,
+                _ => return self.read_named(id),
+            };
+            let mut args = Vec::new();
+            for _ in 0..argc {
+                args.push(self.eval(c)?);
+            }
+            self.call(id, args)?
         })
     }
 
@@ -1128,10 +1347,10 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let v = self.eval(c)?;
-                    let t = self.target(c)?;
-                    self.store(&t, v.clone())?;
-                    v
+            let v = self.eval(c)?;
+            let t = self.target(c)?;
+            self.store(&t, v.clone())?;
+            v
         })
     }
 
@@ -1141,39 +1360,39 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.int_arg(c)?;
-                    let b = self.int_arg(c)?;
-                    let r = match op {
-                        0x72 => a.wrapping_add(b),
-                        0x74 => a.wrapping_sub(b),
-                        0x77 => a.wrapping_mul(b),
-                        0x79 => {
-                            if b >= 64 {
-                                0
-                            } else {
-                                a << b
-                            }
-                        }
-                        0x7A => {
-                            if b >= 64 {
-                                0
-                            } else {
-                                a >> b
-                            }
-                        }
-                        0x7B => a & b,
-                        0x7C => !(a & b),
-                        0x7D => a | b,
-                        0x7E => !(a | b),
-                        0x7F => a ^ b,
-                        _ => {
-                            if b == 0 {
-                                return Err(Error::DivZero);
-                            }
-                            a % b
-                        }
-                    };
-                    self.result(c, Value::Int(self.mask(r)))?
+            let a = self.int_arg(c)?;
+            let b = self.int_arg(c)?;
+            let r = match op {
+                0x72 => a.wrapping_add(b),
+                0x74 => a.wrapping_sub(b),
+                0x77 => a.wrapping_mul(b),
+                0x79 => {
+                    if b >= 64 {
+                        0
+                    } else {
+                        a << b
+                    }
+                },
+                0x7A => {
+                    if b >= 64 {
+                        0
+                    } else {
+                        a >> b
+                    }
+                },
+                0x7B => a & b,
+                0x7C => !(a & b),
+                0x7D => a | b,
+                0x7E => !(a | b),
+                0x7F => a ^ b,
+                _ => {
+                    if b == 0 {
+                        return Err(Error::DivZero);
+                    }
+                    a % b
+                },
+            };
+            self.result(c, Value::Int(self.mask(r)))?
         })
     }
 
@@ -1183,30 +1402,35 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.eval(c)?;
-                    let b = self.eval(c)?;
-                    let a = self.deref_node(a)?;
-                    let b = self.deref_node(b)?;
-                    let r = match &a {
-                        Value::Int(x) => {
-                            let mut v = Value::Int(*x).to_buf(i64).unwrap_or_default();
-                            let y = self.to_int(&b)?;
-                            v.extend(Value::Int(y).to_buf(i64).unwrap_or_default());
-                            Value::buf(v)
-                        }
-                        Value::Str(s) => {
-                            let mut v = s.clone();
-                            v.extend(b.to_str(i64).ok_or(Error::Type("Concatenate"))?);
-                            Value::Str(v)
-                        }
-                        Value::Buf(x) => {
-                            let mut v = x.borrow().clone();
-                            v.extend(b.to_buf(i64).ok_or(Error::Type("Concatenate"))?);
-                            Value::buf(v)
-                        }
-                        _ => return Err(Error::Type("Concatenate")),
-                    };
-                    self.result(c, r)?
+            let a = self.eval(c)?;
+            let b = self.eval(c)?;
+            let a = self.deref_node(a)?;
+            let b = self.deref_node(b)?;
+            let r = match &a {
+                Value::Int(x) => {
+                    let mut v = Value::Int(*x).to_buf(i64).unwrap_or_default();
+                    let y = self.to_int(&b)?;
+                    v.extend(Value::Int(y).to_buf(i64).unwrap_or_default());
+                    self.sized(v.len())?;
+                    Value::buf(v)
+                },
+                Value::Str(s) => {
+                    let mut v = s.clone();
+                    let t = b.to_str(i64).ok_or(Error::Type("Concatenate"))?;
+                    self.sized(v.len().saturating_add(t.len()))?;
+                    v.extend(t);
+                    Value::Str(v)
+                },
+                Value::Buf(x) => {
+                    let mut v = x.borrow().clone();
+                    let t = b.to_buf(i64).ok_or(Error::Type("Concatenate"))?;
+                    self.sized(v.len().saturating_add(t.len()))?;
+                    v.extend(t);
+                    Value::buf(v)
+                },
+                _ => return Err(Error::Type("Concatenate")),
+            };
+            self.result(c, r)?
         })
     }
 
@@ -1216,12 +1440,16 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let t = self.target(c)?;
-                    let v = self.read_target(&t)?;
-                    let v = self.to_int(&v)?;
-                    let r = self.mask(if op == 0x75 { v.wrapping_add(1) } else { v.wrapping_sub(1) });
-                    self.store(&t, Value::Int(r))?;
-                    Value::Int(r)
+            let t = self.target(c)?;
+            let v = self.read_target(&t)?;
+            let v = self.to_int(&v)?;
+            let r = self.mask(if op == 0x75 {
+                v.wrapping_add(1)
+            } else {
+                v.wrapping_sub(1)
+            });
+            self.store(&t, Value::Int(r))?;
+            Value::Int(r)
         })
     }
 
@@ -1231,16 +1459,16 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.int_arg(c)?;
-                    let b = self.int_arg(c)?;
-                    if b == 0 {
-                        return Err(Error::DivZero);
-                    }
-                    let rem = self.target(c)?;
-                    self.store(&rem, Value::Int(a % b))?;
-                    let quo = self.target(c)?;
-                    self.store(&quo, Value::Int(a / b))?;
-                    Value::Int(a / b)
+            let a = self.int_arg(c)?;
+            let b = self.int_arg(c)?;
+            if b == 0 {
+                return Err(Error::DivZero);
+            }
+            let rem = self.target(c)?;
+            self.store(&rem, Value::Int(a % b))?;
+            let quo = self.target(c)?;
+            self.store(&quo, Value::Int(a / b))?;
+            Value::Int(a / b)
         })
     }
 
@@ -1250,15 +1478,15 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.int_arg(c)?;
-                    let r = if a == 0 {
-                        0
-                    } else if op == 0x81 {
-                        64 - a.leading_zeros() as u64
-                    } else {
-                        a.trailing_zeros() as u64 + 1
-                    };
-                    self.result(c, Value::Int(r))?
+            let a = self.int_arg(c)?;
+            let r = if a == 0 {
+                0
+            } else if op == 0x81 {
+                64 - a.leading_zeros() as u64
+            } else {
+                a.trailing_zeros() as u64 + 1
+            };
+            self.result(c, Value::Int(r))?
         })
     }
 
@@ -1268,16 +1496,20 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let v = self.eval(c)?;
-                    match v {
-                        Value::Ref(r) => self.read_ref(&r)?,
-                        Value::Str(s) => {
-                            let id = self.aml.ns.lookup_path(self.frame().scope, core::str::from_utf8(&s).unwrap_or("")).ok_or_else(|| Error::NotFound(String::from_utf8_lossy(&s).into()))?;
-                            self.read_named(id)?
-                        }
-                        Value::Node(id) => self.read_named(id)?,
-                        _ => return Err(Error::Type("DerefOf of a non-reference")),
-                    }
+            let v = self.eval(c)?;
+            match v {
+                Value::Ref(r) => self.read_ref(&r)?,
+                Value::Str(s) => {
+                    let id = self
+                        .aml
+                        .ns
+                        .lookup_path(self.frame().scope, core::str::from_utf8(&s).unwrap_or(""))
+                        .ok_or_else(|| Error::NotFound(String::from_utf8_lossy(&s).into()))?;
+                    self.read_named(id)?
+                },
+                Value::Node(id) => self.read_named(id)?,
+                _ => return Err(Error::Type("DerefOf of a non-reference")),
+            }
         })
     }
 
@@ -1287,19 +1519,20 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.buf_arg(c)?;
-                    let b = self.buf_arg(c)?;
-                    let strip = |v: &[u8]| -> Vec<u8> {
-                        let mut v = v.to_vec();
-                        if v.len() >= 2 && v[v.len() - 2] == 0x79 {
-                            v.truncate(v.len() - 2);
-                        }
-                        v
-                    };
-                    let mut r = strip(&a.borrow());
-                    r.extend(strip(&b.borrow()));
-                    r.extend([0x79, 0x00]);
-                    self.result(c, Value::buf(r))?
+            let a = self.buf_arg(c)?;
+            let b = self.buf_arg(c)?;
+            let strip = |v: &[u8]| -> Vec<u8> {
+                let mut v = v.to_vec();
+                if v.len() >= 2 && v[v.len() - 2] == 0x79 {
+                    v.truncate(v.len() - 2);
+                }
+                v
+            };
+            let mut r = strip(&a.borrow());
+            r.extend(strip(&b.borrow()));
+            r.extend([0x79, 0x00]);
+            self.sized(r.len())?;
+            self.result(c, Value::buf(r))?
         })
     }
 
@@ -1309,15 +1542,15 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let t = self.target(c)?;
-                    let v = self.read_target(&t)?;
-                    let v = self.deref_node(v)?;
-                    Value::Int(match v {
-                        Value::Str(s) => s.len() as u64,
-                        Value::Buf(b) => b.borrow().len() as u64,
-                        Value::Pkg(p) => p.borrow().len() as u64,
-                        _ => return Err(Error::Type("SizeOf")),
-                    })
+            let t = self.target(c)?;
+            let v = self.read_target(&t)?;
+            let v = self.deref_node(v)?;
+            Value::Int(match v {
+                Value::Str(s) => s.len() as u64,
+                Value::Buf(b) => b.borrow().len() as u64,
+                Value::Pkg(p) => p.borrow().len() as u64,
+                _ => return Err(Error::Type("SizeOf")),
+            })
         })
     }
 
@@ -1327,32 +1560,33 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let src = self.eval(c)?;
-                    let src = self.deref_node(src)?;
-                    let i = self.int_arg(c)? as usize;
-                    let r = match src {
-                        Value::Pkg(p) => {
-                            if i >= p.borrow().len() {
-                                return Err(Error::Index);
-                            }
-                            Reference::Elem(p, i)
-                        }
-                        Value::Buf(b) => {
-                            if i >= b.borrow().len() {
-                                return Err(Error::Index);
-                            }
-                            Reference::Byte(b, i)
-                        }
-                        Value::Str(s) => {
-                            if i >= s.len() {
-                                return Err(Error::Index);
-                            }
-                            Reference::Byte(Rc::new(core::cell::RefCell::new(s)), i)
-                        }
-                        _ => return Err(Error::Type("Index of a non-container")),
-                    };
-                    let r = Value::Ref(Rc::new(r));
-                    self.result(c, r)?
+            let src = self.eval(c)?;
+            let src = self.deref_node(src)?;
+            let i = self.int_arg(c)? as usize;
+            let r = match src {
+                Value::Pkg(p) => {
+                    if i >= p.borrow().len() {
+                        return Err(Error::Index);
+                    }
+                    Reference::Elem(p, i)
+                },
+                Value::Buf(b) => {
+                    if i >= b.borrow().len() {
+                        return Err(Error::Index);
+                    }
+                    Reference::Byte(b, i)
+                },
+                Value::Str(s) => {
+                    if i >= s.len() {
+                        return Err(Error::Index);
+                    }
+                    self.charge(s.len())?;
+                    Reference::Byte(Rc::new(core::cell::RefCell::new(s)), i)
+                },
+                _ => return Err(Error::Type("Index of a non-container")),
+            };
+            let r = Value::Ref(Rc::new(r));
+            self.result(c, r)?
         })
     }
 
@@ -1362,26 +1596,28 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let p = self.eval(c)?;
-                    let Value::Pkg(p) = self.deref_node(p)? else { return Err(Error::Type("Match of a non-package")) };
-                    let op1 = c.byte()?;
-                    let v1 = self.eval(c)?;
-                    let op2 = c.byte()?;
-                    let v2 = self.eval(c)?;
-                    let start = self.int_arg(c)? as usize;
-                    let elems: Vec<Value> = p.borrow().clone();
-                    let mut found = self.ones();
-                    for (i, e) in elems.iter().enumerate().skip(start) {
-                        let e = self.deref_node(e.clone())?;
-                        if matches!(e, Value::Uninit | Value::Pkg(_)) {
-                            continue;
-                        }
-                        if self.match_op(op1, &e, &v1)? && self.match_op(op2, &e, &v2)? {
-                            found = i as u64;
-                            break;
-                        }
-                    }
-                    Value::Int(found)
+            let p = self.eval(c)?;
+            let Value::Pkg(p) = self.deref_node(p)? else {
+                return Err(Error::Type("Match of a non-package"));
+            };
+            let op1 = c.byte()?;
+            let v1 = self.eval(c)?;
+            let op2 = c.byte()?;
+            let v2 = self.eval(c)?;
+            let start = self.int_arg(c)? as usize;
+            let elems: Vec<Value> = p.borrow().clone();
+            let mut found = self.ones();
+            for (i, e) in elems.iter().enumerate().skip(start) {
+                let e = self.deref_node(e.clone())?;
+                if matches!(e, Value::Uninit | Value::Pkg(_)) {
+                    continue;
+                }
+                if self.match_op(op1, &e, &v1)? && self.match_op(op2, &e, &v2)? {
+                    found = i as u64;
+                    break;
+                }
+            }
+            Value::Int(found)
         })
     }
 
@@ -1391,9 +1627,13 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.int_arg(c)?;
-                    let b = self.int_arg(c)?;
-                    self.truth(if op == 0x90 { a != 0 && b != 0 } else { a != 0 || b != 0 })
+            let a = self.int_arg(c)?;
+            let b = self.int_arg(c)?;
+            self.truth(if op == 0x90 {
+                a != 0 && b != 0
+            } else {
+                a != 0 || b != 0
+            })
         })
     }
 
@@ -1403,14 +1643,14 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.eval(c)?;
-                    let b = self.eval(c)?;
-                    let o = self.compare(&a, &b)?;
-                    self.truth(match op {
-                        0x93 => o == Ordering::Equal,
-                        0x94 => o == Ordering::Greater,
-                        _ => o == Ordering::Less,
-                    })
+            let a = self.eval(c)?;
+            let b = self.eval(c)?;
+            let o = self.compare(&a, &b)?;
+            self.truth(match op {
+                0x93 => o == Ordering::Equal,
+                0x94 => o == Ordering::Greater,
+                _ => o == Ordering::Less,
+            })
         })
     }
 
@@ -1420,10 +1660,10 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let v = self.eval(c)?;
-                    let v = self.deref_node(v)?;
-                    let b = v.to_buf(i64).ok_or(Error::Type("ToBuffer"))?;
-                    self.result(c, Value::buf(b))?
+            let v = self.eval(c)?;
+            let v = self.deref_node(v)?;
+            let b = v.to_buf(i64).ok_or(Error::Type("ToBuffer"))?;
+            self.result(c, Value::buf(b))?
         })
     }
 
@@ -1433,19 +1673,31 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let v = self.eval(c)?;
-                    let v = self.deref_node(v)?;
-                    let s = match (&v, op) {
-                        (Value::Str(s), _) => s.clone(),
-                        (Value::Int(i), 0x97) => format!("{}", i).into_bytes(),
-                        (Value::Int(i), _) => value::hex_digits(*i, if i64 { 16 } else { 8 }),
-                        (Value::Buf(b), _) => {
-                            let parts: Vec<String> = b.borrow().iter().map(|x| if op == 0x97 { format!("{}", x) } else { format!("0x{:02X}", x) }).collect();
-                            parts.join(",").into_bytes()
-                        }
-                        _ => return Err(Error::Type("ToString")),
-                    };
-                    self.result(c, Value::Str(s))?
+            let v = self.eval(c)?;
+            let v = self.deref_node(v)?;
+            let s = match (&v, op) {
+                (Value::Str(s), _) => s.clone(),
+                (Value::Int(i), 0x97) => format!("{}", i).into_bytes(),
+                (Value::Int(i), _) => value::hex_digits(*i, if i64 { 16 } else { 8 }),
+                (Value::Buf(b), _) => {
+                    let parts: Vec<String> = b
+                        .borrow()
+                        .iter()
+                        .map(|x| {
+                            if op == 0x97 {
+                                format!("{}", x)
+                            } else {
+                                format!("0x{:02X}", x)
+                            }
+                        })
+                        .collect();
+                    let t = parts.join(",").into_bytes();
+                    self.sized(t.len())?;
+                    t
+                },
+                _ => return Err(Error::Type("ToString")),
+            };
+            self.result(c, Value::Str(s))?
         })
     }
 
@@ -1455,13 +1707,13 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let v = self.eval(c)?;
-                    let v = self.deref_node(v)?;
-                    let r = match &v {
-                        Value::Str(s) => self.mask(value::parse_int_explicit(s)),
-                        v => self.to_int(v)?,
-                    };
-                    self.result(c, Value::Int(r))?
+            let v = self.eval(c)?;
+            let v = self.deref_node(v)?;
+            let r = match &v {
+                Value::Str(s) => self.mask(value::parse_int_explicit(s)),
+                v => self.to_int(v)?,
+            };
+            self.result(c, Value::Int(r))?
         })
     }
 
@@ -1471,14 +1723,14 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let b = self.buf_arg(c)?;
-                    let n = self.int_arg(c)?;
-                    let b = b.borrow().clone();
-                    let mut s: Vec<u8> = b.into_iter().take_while(|x| *x != 0).collect();
-                    if n != self.ones() && (n as usize) < s.len() {
-                        s.truncate(n as usize);
-                    }
-                    self.result(c, Value::Str(s))?
+            let b = self.buf_arg(c)?;
+            let n = self.int_arg(c)?;
+            let b = b.borrow().clone();
+            let mut s: Vec<u8> = b.into_iter().take_while(|x| *x != 0).collect();
+            if n != self.ones() && (n as usize) < s.len() {
+                s.truncate(n as usize);
+            }
+            self.result(c, Value::Str(s))?
         })
     }
 
@@ -1488,10 +1740,11 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let v = self.eval(c)?;
-                    let t = self.target(c)?;
-                    self.copy_object(&t, v.deep())?;
-                    v
+            let v = self.eval(c)?;
+            let t = self.target(c)?;
+            let cv = self.copy(&v)?;
+            self.copy_object(&t, cv)?;
+            v
         })
     }
 
@@ -1501,16 +1754,20 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let v = self.eval(c)?;
-                    let v = self.deref_node(v)?;
-                    let i = self.int_arg(c)? as usize;
-                    let n = self.int_arg(c)? as usize;
-                    let r = match v {
-                        Value::Str(s) => Value::Str(s.get(i..).map_or(Vec::new(), |t| t[..n.min(t.len())].to_vec())),
-                        Value::Buf(b) => Value::buf(b.borrow().get(i..).map_or(Vec::new(), |t| t[..n.min(t.len())].to_vec())),
-                        _ => return Err(Error::Type("Mid")),
-                    };
-                    self.result(c, r)?
+            let v = self.eval(c)?;
+            let v = self.deref_node(v)?;
+            let i = self.int_arg(c)? as usize;
+            let n = self.int_arg(c)? as usize;
+            let r = match v {
+                Value::Str(s) => Value::Str(s.get(i..).map_or(Vec::new(), |t| t[..n.min(t.len())].to_vec())),
+                Value::Buf(b) => Value::buf(
+                    b.borrow()
+                        .get(i..)
+                        .map_or(Vec::new(), |t| t[..n.min(t.len())].to_vec()),
+                ),
+                _ => return Err(Error::Type("Mid")),
+            };
+            self.result(c, r)?
         })
     }
 
@@ -1536,16 +1793,16 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let found = self.target_opt(c)?;
-                    let t = self.target(c)?;
-                    match found {
-                        Some(src) => {
-                            let r = self.target_ref(src)?;
-                            self.store(&t, Value::Ref(r))?;
-                            self.truth(true)
-                        }
-                        None => self.truth(false),
-                    }
+            let found = self.target_opt(c)?;
+            let t = self.target(c)?;
+            match found {
+                Some(src) => {
+                    let r = self.target_ref(src)?;
+                    self.store(&t, Value::Ref(r))?;
+                    self.truth(true)
+                },
+                None => self.truth(false),
+            }
         })
     }
 
@@ -1555,9 +1812,9 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let _ = self.target(c)?;
-                    c.le(2)?;
-                    Value::Int(0)
+            let _ = self.target(c)?;
+            c.le(2)?;
+            Value::Int(0)
         })
     }
 
@@ -1567,18 +1824,18 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let t = self.target(c)?;
-                    let _timeout = self.int_arg(c)?;
-                    let mut got = false;
-                    if let Target::Node(id) = t {
-                        if let Object::Event(n) = self.aml.ns.obj_mut(id) {
-                            if *n > 0 {
-                                *n -= 1;
-                                got = true;
-                            }
-                        }
+            let t = self.target(c)?;
+            let _timeout = self.int_arg(c)?;
+            let mut got = false;
+            if let Target::Node(id) = t {
+                if let Object::Event(n) = self.aml.ns.obj_mut(id) {
+                    if *n > 0 {
+                        *n -= 1;
+                        got = true;
                     }
-                    self.truth(!got)
+                }
+            }
+            self.truth(!got)
         })
     }
 
@@ -1588,14 +1845,14 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let a = self.int_arg(c)?;
-                    let mut r = 0u64;
-                    let mut m = 1u64;
-                    for i in 0..16 {
-                        r = r.wrapping_add(((a >> (i * 4)) & 0xF) * m);
-                        m = m.wrapping_mul(10);
-                    }
-                    self.result(c, Value::Int(self.mask(r)))?
+            let a = self.int_arg(c)?;
+            let mut r = 0u64;
+            let mut m = 1u64;
+            for i in 0..16 {
+                r = r.wrapping_add(((a >> (i * 4)) & 0xF) * m);
+                m = m.wrapping_mul(10);
+            }
+            self.result(c, Value::Int(self.mask(r)))?
         })
     }
 
@@ -1605,13 +1862,13 @@ impl<'a> Interp<'a> {
         #[allow(unused_variables)]
         let i64 = self.int64();
         Ok({
-                    let mut a = self.int_arg(c)?;
-                    let mut r = 0u64;
-                    for i in 0..16 {
-                        r |= (a % 10) << (i * 4);
-                        a /= 10;
-                    }
-                    self.result(c, Value::Int(self.mask(r)))?
+            let mut a = self.int_arg(c)?;
+            let mut r = 0u64;
+            for i in 0..16 {
+                r |= (a % 10) << (i * 4);
+                a /= 10;
+            }
+            self.result(c, Value::Int(self.mask(r)))?
         })
     }
 
@@ -1642,13 +1899,18 @@ impl<'a> Interp<'a> {
         let a = self.deref_node(a.clone())?;
         let b = self.deref_node(b.clone())?;
         Ok(match &a {
-            Value::Str(s) => s.as_slice().cmp(&b.to_str(i64).ok_or(Error::Type("compare"))?[..]),
-            Value::Buf(x) => x.borrow().as_slice().cmp(&b.to_buf(i64).ok_or(Error::Type("compare"))?[..]),
+            Value::Str(s) => s
+                .as_slice()
+                .cmp(&b.to_str(i64).ok_or(Error::Type("compare"))?[..]),
+            Value::Buf(x) => x
+                .borrow()
+                .as_slice()
+                .cmp(&b.to_buf(i64).ok_or(Error::Type("compare"))?[..]),
             _ => {
                 let x = self.to_int(&a)?;
                 let y = self.to_int(&b)?;
                 x.cmp(&y)
-            }
+            },
         })
     }
 
@@ -1672,23 +1934,23 @@ impl<'a> Interp<'a> {
             0x00 => {
                 c.pos += 1;
                 Target::None
-            }
+            },
             0x60..=0x67 => {
                 c.pos += 1;
                 Target::Local(b - 0x60)
-            }
+            },
             0x68..=0x6E => {
                 c.pos += 1;
                 Target::Arg(b - 0x68)
-            }
+            },
             0x5B if c.peek2() == Some(0x31) => {
                 c.pos += 2;
                 Target::Debug
-            }
+            },
             b if is_name_start(b) => {
                 let n = c.name()?;
                 Target::Node(self.resolve(&n).ok_or_else(|| Error::NotFound(n.text()))?)
-            }
+            },
             0x83 => {
                 // DerefOf as a target: what the reference points at
                 c.pos += 1;
@@ -1697,11 +1959,16 @@ impl<'a> Interp<'a> {
                     Value::Node(id) => Target::Node(id),
                     Value::Str(s) => {
                         let p = String::from_utf8_lossy(&s).into_owned();
-                        Target::Node(self.aml.ns.lookup_path(self.frame().scope, &p).ok_or(Error::NotFound(p))?)
-                    }
+                        Target::Node(
+                            self.aml
+                                .ns
+                                .lookup_path(self.frame().scope, &p)
+                                .ok_or(Error::NotFound(p))?,
+                        )
+                    },
                     _ => return Err(Error::Type("DerefOf of a non-reference")),
                 }
-            }
+            },
             0x71 | 0x88 => match self.eval(c)? {
                 Value::Ref(r) => Target::Ref(r),
                 Value::Node(id) => Target::Node(id),
@@ -1716,7 +1983,9 @@ impl<'a> Interp<'a> {
         if c.peek().is_some_and(is_name_start) {
             let n = c.name()?;
             return Ok(match self.resolve(&n) {
-                Some(id) if !matches!(self.aml.ns.obj(id), Object::External { .. } | Object::Removed) => Some(Target::Node(id)),
+                Some(id) if !matches!(self.aml.ns.obj(id), Object::External { .. } | Object::Removed) => {
+                    Some(Target::Node(id))
+                },
                 _ => None,
             });
         }
@@ -1789,9 +2058,21 @@ impl<'a> Interp<'a> {
         match r {
             Reference::Node(id) => self.read_named(*id),
             Reference::Elem(p, i) => p.borrow().get(*i).cloned().ok_or(Error::Index),
-            Reference::Byte(b, i) => b.borrow().get(*i).map(|x| Value::Int(*x as u64)).ok_or(Error::Index),
-            Reference::Local(d, i) => self.frames.get(*d).map(|f| f.locals[*i as usize].clone()).ok_or(Error::Index),
-            Reference::Arg(d, i) => self.frames.get(*d).map(|f| f.args[*i as usize].clone()).ok_or(Error::Index),
+            Reference::Byte(b, i) => b
+                .borrow()
+                .get(*i)
+                .map(|x| Value::Int(*x as u64))
+                .ok_or(Error::Index),
+            Reference::Local(d, i) => self
+                .frames
+                .get(*d)
+                .map(|f| f.locals[*i as usize].clone())
+                .ok_or(Error::Index),
+            Reference::Arg(d, i) => self
+                .frames
+                .get(*d)
+                .map(|f| f.args[*i as usize].clone())
+                .ok_or(Error::Index),
         }
     }
 
@@ -1799,21 +2080,23 @@ impl<'a> Interp<'a> {
         match t {
             Target::None => Ok(()),
             Target::Local(i) => {
-                self.frame_mut().locals[*i as usize] = v.deep();
+                let v = self.copy(&v)?;
+                self.frame_mut().locals[*i as usize] = v;
                 Ok(())
-            }
+            },
             Target::Arg(i) => match self.frame().args[*i as usize].clone() {
                 Value::Ref(r) => self.write_ref(&r, v),
                 _ => {
-                    self.frame_mut().args[*i as usize] = v.deep();
+                    let v = self.copy(&v)?;
+                    self.frame_mut().args[*i as usize] = v;
                     Ok(())
-                }
+                },
             },
             Target::Debug => {
                 let text = self.debug_text(&v);
                 self.host.debug(&text);
                 Ok(())
-            }
+            },
             Target::Node(id) => self.write_node(*id, v),
             Target::Ref(r) => self.write_ref(r, v),
         }
@@ -1824,11 +2107,11 @@ impl<'a> Interp<'a> {
             Target::Node(id) => {
                 self.aml.ns.set(*id, Object::Value(v));
                 Ok(())
-            }
+            },
             Target::Arg(i) => {
                 self.frame_mut().args[*i as usize] = v;
                 Ok(())
-            }
+            },
             t => self.store(t, v),
         }
     }
@@ -1840,7 +2123,9 @@ impl<'a> Interp<'a> {
             Value::Buf(b) => format!("buffer {:02x?}", &b.borrow()[..b.borrow().len().min(32)]),
             Value::Pkg(p) => format!("package of {}", p.borrow().len()),
             Value::Node(id) => self.aml.ns.path(*id),
-            v => format!("{:?}", v),
+            Value::Ref(_) => String::from("a reference"),
+            Value::Name(n) => String::from_utf8_lossy(n).into_owned(),
+            Value::Uninit => String::from("uninitialized"),
         }
     }
 
@@ -1848,24 +2133,28 @@ impl<'a> Interp<'a> {
         match r {
             Reference::Node(id) => self.write_node(*id, v),
             Reference::Elem(p, i) => {
+                // (the copy first: `v` may be this very package, borrowed by the copy)
+                let v = self.copy(&v)?;
                 let mut p = p.borrow_mut();
                 let e = p.get_mut(*i).ok_or(Error::Index)?;
-                *e = v.deep();
+                *e = v;
                 Ok(())
-            }
+            },
             Reference::Byte(b, i) => {
                 let x = self.to_int(&v)? as u8;
                 *b.borrow_mut().get_mut(*i).ok_or(Error::Index)? = x;
                 Ok(())
-            }
+            },
             Reference::Local(d, i) => {
-                self.frames.get_mut(*d).ok_or(Error::Index)?.locals[*i as usize] = v.deep();
+                let v = self.copy(&v)?;
+                self.frames.get_mut(*d).ok_or(Error::Index)?.locals[*i as usize] = v;
                 Ok(())
-            }
+            },
             Reference::Arg(d, i) => {
-                self.frames.get_mut(*d).ok_or(Error::Index)?.args[*i as usize] = v.deep();
+                let v = self.copy(&v)?;
+                self.frames.get_mut(*d).ok_or(Error::Index)?.args[*i as usize] = v;
                 Ok(())
-            }
+            },
         }
     }
 
@@ -1887,12 +2176,12 @@ impl<'a> Interp<'a> {
                         let k = n.min(src.len());
                         b[..k].copy_from_slice(&src[..k]);
                         return Ok(());
-                    }
-                    _ => v.deep(),
+                    },
+                    _ => self.copy(&v)?,
                 };
                 self.aml.ns.set(id, Object::Value(new));
                 Ok(())
-            }
+            },
             Object::Field(f) => self.field_write(&f, &v),
             Object::BufferField { buf, bit, len } => {
                 let src = match &v {
@@ -1905,11 +2194,12 @@ impl<'a> Interp<'a> {
                     field::put_bits(&mut b, bit + i, 1, x);
                 }
                 Ok(())
-            }
+            },
             Object::Scope | Object::External { .. } => {
-                self.aml.ns.set(id, Object::Value(v.deep()));
+                let v = self.copy(&v)?;
+                self.aml.ns.set(id, Object::Value(v));
                 Ok(())
-            }
+            },
             _ => Err(Error::Type("a store to an object that holds no data")),
         }
     }
@@ -1929,7 +2219,7 @@ impl<'a> Interp<'a> {
                     }
                     Ok(Value::buf(out))
                 }
-            }
+            },
             Object::Method(_) | Object::Native(_) => self.call(id, Vec::new()),
             Object::External { .. } | Object::Removed => Err(Error::NotFound(self.aml.ns.path(id))),
             _ => Ok(Value::Node(id)),
@@ -1950,9 +2240,20 @@ impl<'a> Interp<'a> {
     }
 
     fn field_read(&mut self, f: &FieldUnit) -> R<Value> {
+        // (an IndexField or BankField may name itself: bounded like any nested term)
+        self.enter()?;
+        let r = self.field_read_in(f);
+        self.nesting -= 1;
+        r
+    }
+
+    fn field_read_in(&mut self, f: &FieldUnit) -> R<Value> {
+        let bytes = (f.len.div_ceil(8) as usize).max(1);
+        self.sized(bytes)?;
         let w = field::access_bytes(f.access, f.bit, f.len, self.field_space(&f.kind));
-        let mut out = alloc::vec![0u8; (f.len.div_ceil(8) as usize).max(1)];
+        let mut out = alloc::vec![0u8; bytes];
         for (boff, lo, n, at) in field::units(f.bit, f.len, w) {
+            self.tick()?;
             let raw = self.unit_io(&f.kind, boff, w, None)?;
             field::put_bits(&mut out, at, n, (raw >> lo) & field::mask(0, n));
         }
@@ -1965,6 +2266,13 @@ impl<'a> Interp<'a> {
     }
 
     fn field_write(&mut self, f: &FieldUnit, v: &Value) -> R<()> {
+        self.enter()?;
+        let r = self.field_write_in(f, v);
+        self.nesting -= 1;
+        r
+    }
+
+    fn field_write_in(&mut self, f: &FieldUnit, v: &Value) -> R<()> {
         let i64 = self.int64();
         let src = match v {
             Value::Int(x) => x.to_le_bytes().to_vec(),
@@ -1973,6 +2281,7 @@ impl<'a> Interp<'a> {
         };
         let w = field::access_bytes(f.access, f.bit, f.len, self.field_space(&f.kind));
         for (boff, lo, n, at) in field::units(f.bit, f.len, w) {
+            self.tick()?;
             let bits = field::get_bits(&src, at, n);
             let m = field::mask(lo, n);
             let base = if n == w as u32 * 8 {
@@ -1985,7 +2294,11 @@ impl<'a> Interp<'a> {
                 }
             };
             let nv = (base & !m) | ((bits << lo) & m);
-            let nv = if w == 8 { nv } else { nv & field::mask(0, w as u32 * 8) };
+            let nv = if w == 8 {
+                nv
+            } else {
+                nv & field::mask(0, w as u32 * 8)
+            };
             self.unit_io(&f.kind, boff, w, Some(nv))?;
         }
         Ok(())
@@ -1998,38 +2311,56 @@ impl<'a> Interp<'a> {
             FieldKind::Bank { region, bank, value } => {
                 self.write_node(*bank, Value::Int(*value))?;
                 self.region_io(*region, boff, w, write)
-            }
+            },
             FieldKind::Index { index, data } => {
                 self.write_node(*index, Value::Int(boff))?;
                 match write {
                     Some(v) => {
                         self.write_node(*data, Value::Int(v))?;
                         Ok(0)
-                    }
+                    },
                     None => {
                         let v = self.read_named(*data)?;
                         self.to_int(&v)
-                    }
+                    },
                 }
-            }
+            },
         }
     }
 
     fn region_io(&mut self, rid: NodeId, boff: u64, w: u8, write: Option<u64>) -> R<u64> {
-        let Object::Region(r) = self.aml.ns.obj(rid).clone() else { return Err(Error::BadRegion("a field of something that is not a region")) };
-        if boff + w as u64 > r.len {
+        let Object::Region(r) = self.aml.ns.obj(rid).clone() else {
+            return Err(Error::BadRegion("a field of something that is not a region"));
+        };
+        if boff.checked_add(w as u64).is_none_or(|e| e > r.len) {
             return Err(Error::BadRegion("an access past the region's end"));
         }
         if r.space == SPACE_TABLE {
             if write.is_some() {
                 return Err(Error::BadRegion("a write to a table's DataRegion"));
             }
-            let t = &self.aml.tables[(r.offset >> 32) as usize].bytes;
-            let at = (r.offset & 0xFFFF_FFFF) as usize + boff as usize;
-            return Ok(t.get(at..at + w as usize).map_or(0, |s| s.iter().rev().fold(0u64, |a, &b| a << 8 | b as u64)));
+            let t = &self
+                .aml
+                .tables
+                .get((r.offset >> 32) as usize)
+                .ok_or(Error::BadRegion("a DataRegion's table"))?
+                .bytes;
+            let at = ((r.offset & 0xFFFF_FFFF) as usize).saturating_add(boff as usize);
+            return Ok(t
+                .get(at..at.saturating_add(w as usize))
+                .map_or(0, |s| s.iter().rev().fold(0u64, |a, &b| a << 8 | b as u64)));
         }
-        let pci = if r.space == SPACE_PCI { Some(self.pci_addr(rid)?) } else { None };
-        let a = Access { space: r.space, addr: r.offset.wrapping_add(boff), width: w, pci };
+        let pci = if r.space == SPACE_PCI {
+            Some(self.pci_addr(rid)?)
+        } else {
+            None
+        };
+        let a = Access {
+            space: r.space,
+            addr: r.offset.wrapping_add(boff),
+            width: w,
+            pci,
+        };
         self.aml.accesses += 1;
         match write {
             Some(v) => self.host.write(&a, v).map(|_| 0).map_err(|e| Error::Region(e, a)),
@@ -2039,7 +2370,9 @@ impl<'a> Interp<'a> {
 
     /// The PCI function of a PCI_Config region: `_ADR` of the device it is in, the bus
     /// from the root bridge's `_BBN` and the secondary bus numbers of the bridges between
-    /// (read from their configuration space), the segment from `_SEG`.
+    /// (read from their configuration space), the segment from `_SEG`. A failure (a
+    /// method that fails, a refused read) fails the access and is not kept: no guess of
+    /// bus 0.
     fn pci_addr(&mut self, rid: NodeId) -> R<PciAddr> {
         if let Some(p) = self.aml.pci_cache.get(&rid) {
             return Ok(*p);
@@ -2061,30 +2394,44 @@ impl<'a> Interp<'a> {
         }
         let mut p = PciAddr::default();
         if let Some(rb) = root {
-            p.bus = self.child_int(rb, b"_BBN").unwrap_or(0) as u8;
-            p.seg = self.child_int(rb, b"_SEG").unwrap_or(0) as u16;
+            p.bus = self.child_int(rb, b"_BBN")?.unwrap_or(0) as u8;
+            p.seg = self.child_int(rb, b"_SEG")?.unwrap_or(0) as u16;
         }
         chain.reverse();
-        let adr_of = |me: &mut Self, d: NodeId| me.child_int(d, b"_ADR");
         // Bridges between the root bridge and the region's device
         for (i, &d) in chain.iter().enumerate() {
-            let Some(adr) = adr_of(self, d) else { continue };
+            let Some(adr) = self.child_int(d, b"_ADR")? else {
+                continue;
+            };
             let (dev, func) = (((adr >> 16) & 0x1F) as u8, (adr & 7) as u8);
-            if i + 1 == chain.len() || chain[i + 1..].iter().all(|&x| self.aml.ns.child(x, b"_ADR").is_none()) {
+            if i + 1 == chain.len()
+                || chain[i + 1..]
+                    .iter()
+                    .all(|&x| self.aml.ns.child(x, b"_ADR").is_none())
+            {
                 p.dev = dev;
                 p.func = func;
                 break;
             }
             let here = PciAddr { dev, func, ..p };
-            let ht = self.host.read(&Access { space: SPACE_PCI, addr: 0x0E, width: 1, pci: Some(here) }).unwrap_or(0);
+            let rd = |me: &mut Self, addr: u64| {
+                let a = Access {
+                    space: SPACE_PCI,
+                    addr,
+                    width: 1,
+                    pci: Some(here),
+                };
+                me.host.read(&a).map_err(|e| Error::Region(e, a))
+            };
+            let ht = rd(self, 0x0E)?;
             if ht & 0x7F == 1 {
-                p.bus = self.host.read(&Access { space: SPACE_PCI, addr: 0x19, width: 1, pci: Some(here) }).unwrap_or(0) as u8;
+                p.bus = rd(self, 0x19)? as u8;
             }
         }
         if chain.is_empty() {
             // A region of the root bridge itself: its _ADR (0 on most machines)
             if let Some(rb) = root {
-                if let Some(adr) = adr_of(self, rb) {
+                if let Some(adr) = self.child_int(rb, b"_ADR")? {
                     p.dev = ((adr >> 16) & 0x1F) as u8;
                     p.func = (adr & 7) as u8;
                 }
@@ -2094,10 +2441,13 @@ impl<'a> Interp<'a> {
         Ok(p)
     }
 
-    fn child_int(&mut self, id: NodeId, name: &[u8; 4]) -> Option<u64> {
-        let c = self.aml.ns.child(id, name)?;
-        let v = self.call(c, Vec::new()).ok()?;
-        self.to_int(&v).ok()
+    /// The integer of child `name` of `id`: None when there is none, an error when it fails.
+    fn child_int(&mut self, id: NodeId, name: &[u8; 4]) -> R<Option<u64>> {
+        let Some(c) = self.aml.ns.child(id, name) else {
+            return Ok(None);
+        };
+        let v = self.call(c, Vec::new())?;
+        self.to_int(&v).map(Some)
     }
 
     fn is_root_bridge(&mut self, id: NodeId) -> bool {
@@ -2110,7 +2460,7 @@ impl<'a> Interp<'a> {
                 match self.call(c, Vec::new()) {
                     Ok(Value::Pkg(p)) => ids.extend(p.borrow().iter().filter_map(value::id_text)),
                     Ok(v) => ids.extend(value::id_text(&v)),
-                    Err(_) => {}
+                    Err(_) => {},
                 }
             }
         }
@@ -2127,7 +2477,11 @@ fn skip_extent(code: &[u8], start: usize, end: usize) -> usize {
         0x5B if start + 1 < end && matches!(code[start + 1], 0x81..=0x87) => start + 2,
         _ => return end,
     };
-    let mut c = Cur { code: Rc::new(Vec::new()), pos: 0, end: 0 };
+    let mut c = Cur {
+        code: Rc::new(Vec::new()),
+        pos: 0,
+        end: 0,
+    };
     // (a borrowed view: copy the few PkgLength bytes)
     let n = (end - at).min(4);
     c.code = Rc::new(code[at..at + n].to_vec());

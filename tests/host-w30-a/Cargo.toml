@@ -13,3 +13,11 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
+
+# Optimised (the stack per AML call is measured and the fuzz test runs on a 64 KiB stack,
+# as a kernel task's), with the overflow checks and debug assertions of a debug build: an
+# unchecked overflow on table values panics here.
+[profile.dev]
+opt-level = 2
+overflow-checks = true
+debug-assertions = true

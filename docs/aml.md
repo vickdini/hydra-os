@@ -151,44 +151,67 @@ The caller logs it and goes on without that method's result.
 | steps | 2,000,000 opcodes | a runaway method ends |
 | time | 2 s (clock read every 1024 steps) | the same, by time |
 | calls | 12 nested methods | stack |
-| nesting | 64 nested terms, calls included | stack: the interpreter is recursive |
+| nesting | 64 nested terms, calls and field accesses included | stack: the interpreter is recursive |
+| stack | 40 KiB below the top-level call's entry, checked at each nested term, call and field access | the bound that holds whatever a frame costs |
 | loops | 100,000 iterations of one While | a firmware loop waiting for hardware that never answers |
 | Sleep | 2 s in all, the rest skipped | Stall is capped at 100 us, as ACPI says |
+| memory | 16 MiB created per call (buffers, strings, package copies) | a doubling loop under the size bound |
+| size | 1 MiB per buffer or string; packages nested 16 deep | every operator that makes one: Buffer, Package, String, Concatenate, ConcatenateResTemplate, Mid, ToString, ToHex/DecimalString, ToBuffer, the copies of Store/CopyObject/Return |
 
-Stack: one nested AML call costs about 2.6 KiB in a release build on x86_64
-(`stack_per_nested_call`). The defaults stay under about 30 KiB of a kernel task's 64 KiB.
-The interpreter's match arms are separate `#[inline(never)]` functions for this reason:
-before that split a call cost 6.7 KiB.
+Stack: one nested AML call costs about 2.6 KiB in the kernel's release build on x86_64 and
+3.5 KiB in the test crate (overflow checks and debug assertions on;
+`stack_per_nested_call`). The interpreter's match arms are separate `#[inline(never)]`
+functions for this reason: before that split a call cost 6.7 KiB. The counted limits alone
+do not bound the stack (a term in a term in a call costs more than a call), so `enter()`
+also measures it: past 40 KiB below the entry a call ends with `DepthLimit`. That leaves
+24 KiB of a kernel task's 64 KiB for the caller, the last frames and the host's access.
+
+Arithmetic on table values is checked (field offsets and lengths, `CreateField` bit
+index + length, byte index * 8, region offsets): an overflow is `Error::Index` or
+`BadRegion`, never a wrap. Packages are copied before the target is borrowed, so
+`Store (PKG, Index (PKG, 0))` works (no double borrow of the RefCell).
 
 Errors are values (`aml::Error`), never panics. The mutated-table test runs 450 corrupted
-tables, loads them and calls every method in them.
+tables, loads them and calls every method in them; the fuzz test runs 11,000 generated and
+mutated methods on a 64 KiB stack.
 
-**Regions** (`acpi_aml_policy::allowed`, enforced by `KHost`):
+**Regions** (`acpi_aml_policy::Policy`, built once before the tables load and enforced by
+`KHost` without a lock):
 
 - **SystemIO.** Every port except those the kernel owns:
   - DMA 0x00-0x1F and 0xC0-0xDF;
   - the PICs 0x20-0x21 and 0xA0-0xA1;
   - the PIT 0x40-0x43;
   - the ELCR 0x4D0-0x4D1;
-  - PCI configuration mechanism 1, 0xCF8-0xCFF: firmware must use PCI_Config regions.
+  - the keyboard controller's command port 0x64 (0xFE resets) and port 0x92 (fast reset);
+  - PCI configuration mechanism 1, 0xCF8-0xCFF (with 0xCF9, the reset control): firmware
+    must use PCI_Config regions.
 
   Accesses are at most 4 bytes wide. The PM1/GPE blocks, 0xB2 (SMI), CMOS 0x70/0x71,
-  0x80 and the EC ports are allowed.
-- **SystemMemory.** Below 4 GiB, which the direct map covers, and in no region the frame
-  allocator manages (`PhysicalMemoryManager::owns`). That leaves ACPI NVS, reserved memory
-  and device registers.
-- **PCI_Config.** Segment 0, offsets below 0x100. Reads anywhere. Writes are refused to the
+  0x80, 0x60 and the EC ports are allowed. A write to PM1a_CNT or PM1b_CNT that sets
+  SLP_EN (bit 13) is refused: only the kernel's sleep and power-off code starts a sleep.
+- **SystemMemory.** By the UEFI memory map, snapshot at boot (`note_boot_map`): ranges of
+  type reserved (0), ACPI reclaim (9), ACPI NVS (10), MMIO (11) and MMIO port space (12),
+  below 4 GiB. Conventional memory, loader code and data (the kernel's image), boot
+  services memory and undescribed addresses are refused. Taken away from those again: the
+  local APIC and the I/O APICs (MADT), the HPET, the IOMMUs (DMAR) and the framebuffer.
+  Accesses must be aligned to their width.
+- **PCI_Config.** Segment 0, offsets below 0x100, aligned to the access width (a dword at 6
+  would write the command register at 4). Reads anywhere. Writes are refused to the
   command register (0x04-0x05), the BARs (0x10-0x27) and the ROM address (0x30-0x33): those
   belong to the kernel and the ring-3 drivers.
 
   The function comes from the device's `_ADR`. The bus comes from the root bridge's `_BBN`
   (PNP0A03/PNP0A08) and the secondary bus numbers of the bridges in between, read from
-  their configuration space. Each access is one configuration cycle of its own width, with
-  no read-modify-write of neighbouring bytes.
+  their configuration space. A `_BBN` that fails or a bridge read that is refused fails the
+  access (no guess of bus 0), and only a found bus is cached. Each access is one
+  configuration cycle of its own width, with no read-modify-write of neighbouring bytes.
 - **EmbeddedControl.** The EC (PNP0C09) at its `_CRS` ports, 0x62/0x66 if it has none. It
   is used only after `_REG(3, 1)` ran (`aml.ini`), with bounded waits (2,000 polls of 1 us
   for each byte).
-- **Anything else** (SMBus, CMOS, GPIO, GenericSerialBus, PCC, IPMI) has no handler.
+- **Anything else** (SMBus, CMOS, GPIO, GenericSerialBus, PCC, IPMI) has no handler. An
+  OperationRegion in space 0xF0 (reserved; the interpreter's own table space) is a load
+  error.
 
 A refused access ends the method with `Error::Region(Refused, Access)`. The first 16
 refusals are logged:
@@ -199,11 +222,15 @@ refusals are logged:
 
 | when | what | boot word |
 |---|---|---|
-| the "acpi" task at boot (after the boot disk is known) | load DSDT + SSDTs; `\_S5`, `\_S3` read through the interpreter (they replace the byte search's values in `power`, which stay the fallback) | default on (`aml=off`: none of this) |
+| the "acpi" task at boot (after the boot disk is known) | load DSDT + SSDTs; `\_S5`, `\_S3` read through the interpreter: used when the byte search found none; when both found them and they differ, the byte search's are kept and both are logged (`[aml] \_S3 sleep types 2/2 DIFFER from the byte search's 5/5: the byte search's kept (until a NUC test)`), until the NUC test shows which is right | default on (`aml=off`: none of this) |
 | at boot | `_REG(space, 1)` for SystemMemory, SystemIO, PCI_Config, then EmbeddedControl; `\_SB._INI`; each device's `_INI` when its `_STA` says present (children of a device neither present nor functioning are skipped) | `aml.ini` (and `aml.pts`) |
 | before S3 (sleep path, before SLP_TYP) | `\_TTS(3)`, `\_PTS(3)`, `\_SST(3)` | `aml.pts`, **default off** until the NUC test |
 | after the wake (after the PCI restore) | `\_SST(2)`, `\_WAK(3)`, `\_SST(1)`, `\_TTS(0)` (only after a `_PTS`) | `aml.pts` |
-| the power button | fixed-feature PM1 PWRBTN_STS, or PNP0C0C's `_PRW` GPE (its `_Lxx`/`_Exx`, then the `Notify(…, 0x80)`) | default on (`aml.button=off`) |
+| the power button | fixed-feature PM1 PWRBTN_STS, or PNP0C0C's `_PRW` GPE (its `_Lxx`/`_Exx`, then the `Notify(…, 0x80)`); the status bit is cleared once before the first poll, and a firmware still in legacy mode (SCI_EN clear in PM1a_CNT) is not polled (`[aml] the firmware is in legacy mode (SCI_EN clear in PM1a control …): power button not watched`) | default on (`aml.button=off`) |
+
+Sleep: in the acpi task `Sleep` is `task::sleep_ms`; only on the sleep path (other
+processors stopped) does it spin. After the wake no `kprintln` runs before the display is
+restored (`bochs_restore`): `_WAK` runs after it.
 
 The sleep path never waits for the interpreter's lock. It tries for 10 ms. If the lock is
 held (the poll task may be on a processor the sleep path stopped), the sleep methods are
@@ -255,8 +282,10 @@ come in together after a NUC test.
 
 What the crate tests:
 
-- every operator group (`T01`-`T10`) and 32-bit integers;
-- the step, loop, depth and time limits;
+- every operator group (`T01`-`T11`) and 32-bit integers;
+- the step, loop, depth, time, stack, size and memory limits (a Concatenate doubling loop,
+  packages nested through element stores, CreateField and CreateDWordField indices that
+  wrap, a hex text past 1 MiB, a chain of 100 IndexFields);
 - `_S0`/`_S3`/`_S5` against the byte search;
 - the exact region log of `_PTS(3)`/`_WAK(3)`;
 - `_INI` order, `_STA` gating and `_REG`;
@@ -264,14 +293,20 @@ What the crate tests:
 - EC and PCI addressing behind a bridge, GPE methods, Notify and `_HID`/`_CID` matching;
 - SSDT Externals, Scopes and top-level code;
 - refusals, unknown opcodes, mutated tables;
-- stack per call;
-- the policy: ports, memory, PCI registers, EC `_CRS`, FADT button flag, GPE bits, the
-  button's quiet times, the boot words.
+- stack per call, and the stack bound on a 64 KiB stack;
+- PCI: a failing `_BBN` and a refused bridge read fail the access and are not cached; an
+  unaligned dword reaches the policy as one unaligned access;
+- fuzzing: 60 generated tables of 50 methods (random terms over regions of every space
+  and fields of every kind, some bytes randomised) plus 3 mutations of each, every method
+  called, on a 64 KiB stack: no panic, no overflow, steps within the limit;
+- the policy: ports (0x64, 0x92, 0xCF9), SLP_EN writes, memory by UEFI type and device
+  ranges from MADT/HPET/DMAR, alignment, PCI registers, EC `_CRS`, FADT button flag,
+  SCI_EN, GPE bits, the sleep-type choice, the button's quiet times, the boot words.
 
 For each firmware table directory the test:
 
 - loads every table and asserts no load errors;
-- compares `_S5` with the byte search;
+- compares `_S5` and `_S3` with the byte search;
 - runs `_REG`, `_INI`, every device's `_STA`, `_PTS(3)` and `_WAK(3)`, then every method
   with zero arguments, against fake regions that read as 0x00, 0x01 and 0xFF;
 - prints the counts and the `_PTS`/`_WAK` access log.
@@ -290,5 +325,38 @@ Results so far (WSL2's Hyper-V DSDT, 123 KB):
   All of them stop at the 1 MiB buffer bound, because the fake memory gives a 0x01010101-
   or 0xFFFFFFFF-byte buffer size.
 
-QEMU's q35/pc tables and the NUC's DSDT go in `tables/qemu-q35`, `tables/qemu-pc` and
-`tables/nuc` when the lead dumps them.
+QEMU (dumped from Hydra's `/sys/firmware/acpi/tables`; QEMU has no SSDTs):
+
+| machine | DSDT | objects | methods | load errors | devices (present at 0x00/0x01/0xFF) | `_STA` failures | `_S5`, `_S3` |
+|---|---|---|---|---|---|---|---|
+| qemu-pc | 8,706 B | 346 | 105 | 0 | 55 (52/55/54) | 0 | 0/0, 1/1 = byte search |
+| qemu-q35 | 8,557 B | 259 | 75 | 0 | 38 (35/38/37) | 0 | 0/0, 1/1 = byte search |
+
+- `_INI` runs (1, none failed); QEMU has no `_PTS`/`_WAK` and no PNP0C0C (its power
+  button is the fixed one).
+- Called with zero arguments, every method but the link devices' `_SRS` returns (pc 101 of
+  105, q35 67 of 75). `_SRS` does `CreateDWordField (Arg0, 5, ...)`, and an integer 0 is
+  an 8-byte buffer, so that is an index error, as in ACPICA.
+
+The NUC's DSDT goes in `tables/nuc` at the next NUC session.
+
+## 8. The NUC test
+
+1. Dump the tables (`tests/host-w30-a/fetch-tables.sh nuc`) and run the crate: no load
+   errors, `_S5`/`_S3` equal to the byte search, the counts.
+2. Boot with no new words and read the `[aml]` lines:
+   - `loaded N tables: ... load errors` (0 expected) and the refusals. Each refusal names
+     its reason: a port the kernel owns, SLP_EN, not the firmware's memory, a device (the
+     local APIC, an I/O APIC, the HPET, an IOMMU, the framebuffer), a PCI register,
+     unaligned, width.
+   - `\_S5 sleep types` and `\_S3 sleep types`: "the byte search agrees" expected. A line
+     with "DIFFER" means the byte search's values were kept: note both.
+   - `power button: fixed feature ...` or `... on GPE ...`. A line "the firmware is in
+     legacy mode (SCI_EN clear ...)" means the button is not watched: note it (the
+     firmware did not switch to ACPI mode).
+3. Press the power button in the KDE session: Plasma's logout dialog. Press it to wake
+   from S3: no dialog after the wake.
+4. Boot with `aml.ini`: the `_REG`/`_INI` counts, no failures, and the same `_S5`/`_S3`.
+5. Boot with `aml.pts` and sleep (S3) twice: `\_PTS(3): ok (n region accesses)` and
+   `\_WAK(3): ok`, the picture back, USB, network and Wi-Fi as before. If good, `aml.pts`
+   can become the default.

@@ -35,7 +35,7 @@ fn pci(bus: u8, dev: u8, func: u8) -> Option<aml::PciAddr> {
 fn operators_control_flow_and_objects() {
     let mut f = Fake::new();
     let mut a = load(&[OPS], &mut f);
-    for t in ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10"] {
+    for t in ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10", "T11"] {
         assert_eq!(int(a.eval(&format!("\\{}", t), &[], &mut f)), 0, "{} failed at check", t);
     }
     // No region was touched
@@ -198,7 +198,7 @@ fn gpe_methods_notify_and_hids() {
     assert_eq!(a.sta(pb[0], &mut f), Ok(0x0B));
     a.eval("\\_GPE._L1D", &[], &mut f).unwrap();
     assert_eq!(f.notes, vec![("\\_SB_.PWRB".to_string(), 0x80)]);
-    assert_eq!(a.find_hid("PNP0A03", &mut f).len(), 1, "a _CID match");
+    assert_eq!(a.find_hid("PNP0A03", &mut f).len(), 2, "a _CID match (PCI0) and a _HID (PCI1)");
     // _PRW: the wake GPE
     match a.eval("\\_SB.PWRB._PRW", &[], &mut f).unwrap() {
         Value::Pkg(p) => assert_eq!(p.borrow()[0].as_int(), Some(0x1D)),
@@ -346,15 +346,34 @@ fn stack_per_nested_call() {
     let mut a = Aml::new(Limits::default());
     a.load_table(HW, &mut p).unwrap();
     assert_eq!(int(a.eval("\\REC", &[Value::Int(1)], &mut p)), 1);
-    assert_eq!(int(a.eval("\\REC", &[Value::Int(11)], &mut p)), 11);
-    let per = (p.1[0] - p.1[1]) / 10;
-    println!("stack per nested AML call: {} bytes ({} build)", per, if cfg!(debug_assertions) { "debug" } else { "release" });
+    assert_eq!(int(a.eval("\\REC", &[Value::Int(10)], &mut p)), 10);
+    let per = (p.1[0] - p.1[1]) / 9;
+    println!("stack per nested AML call: {} bytes (opt-level 2)", per);
     assert!(per > 0);
-    // The default call limit must stay well inside a 64 KiB kernel stack in a release
-    // build (measured: about 2.6 KiB a call on x86_64)
-    if !cfg!(debug_assertions) {
-        assert!(per * a.limits.calls as usize <= 36 << 10, "{} bytes a call", per);
-    }
+    // Measured: about 2.6 KiB a call in the kernel's release build, 3.5 KiB here (overflow
+    // checks and debug assertions on)
+    assert!(per <= 4 << 10, "{} bytes a call", per);
+    // Past the call and nesting limits, the stack bound stops a deep recursion first:
+    // on a 64 KiB stack (a kernel task's), with 40 KiB allowed
+    let h = std::thread::Builder::new()
+        .stack_size(KERNEL_STACK)
+        .spawn(|| {
+            let mut f = Fake::new();
+            let mut a = Aml::new(Limits { calls: 10_000, nesting: 100_000, ..Limits::default() });
+            a.load_table(HW, &mut f).unwrap();
+            let deep = a.eval("\\REC", &[Value::Int(5000)], &mut f).unwrap_err();
+            a.limits.stack = 16 << 10;
+            let mut ok = 0;
+            while a.eval("\\REC", &[Value::Int(ok + 1)], &mut f).is_ok() {
+                ok += 1;
+            }
+            (deep, ok)
+        })
+        .unwrap();
+    let (deep, ok) = h.join().expect("no stack overflow");
+    assert_eq!(deep, Error::DepthLimit);
+    println!("nested calls within 16 KiB of stack: {}", ok);
+    assert!((3..=8).contains(&ok), "{}", ok);
 }
 
 // ----- firmware tables (tables/NAME/DSDT, SSDT*: not committed) -----
@@ -401,6 +420,11 @@ fn firmware_tables_load_and_their_methods_run() {
         if let Some(bs) = crate::acpi_s5::s5_sleep_types(&dsdt) {
             assert_eq!(s5, Ok(bs), "{}: _S5 differs from the byte search", name);
         }
+        let bs3 = crate::acpi_s5::sleep_types(&dsdt, b"_S3_");
+        if let Some(bs3) = bs3 {
+            assert_eq!(s3, Ok(bs3), "{}: _S3 differs from the byte search", name);
+        }
+        println!("{}: byte search _S5 {:?}, _S3 {:?}", name, crate::acpi_s5::s5_sleep_types(&dsdt), bs3);
         // _REG for the default spaces, _INI, every device's _STA, then the sleep methods
         for sp in [SPACE_MEMORY, SPACE_IO, SPACE_PCI, SPACE_EC] {
             a.run_reg(sp, &mut f);
@@ -477,6 +501,593 @@ fn firmware_tables_load_and_their_methods_run() {
     }
 }
 
+// ----- review round 1 (w30-a) -----
+
+#[test]
+fn growth_nesting_and_wrapping_are_bounded() {
+    let mut f = Fake::new();
+    let mut a = load(&[OPS], &mut f);
+    // Concatenate doubling: stopped by the 1 MiB bound
+    assert_eq!(a.eval("\\GROW", &[], &mut f).unwrap_err(), Error::SizeLimit);
+    // Packages nested through element stores: stopped at 16 levels
+    assert_eq!(a.eval("\\NST2", &[], &mut f).unwrap_err(), Error::SizeLimit);
+    // CreateField / CreateDWordField whose bit index wraps around: an index error
+    assert_eq!(a.eval("\\BIGF", &[], &mut f).unwrap_err(), Error::Index);
+    assert_eq!(a.eval("\\BIGW", &[], &mut f).unwrap_err(), Error::Index);
+    // A buffer's hex text past the bound
+    assert_eq!(a.eval("\\HEXB", &[], &mut f).unwrap_err(), Error::SizeLimit);
+    // The allocation budget of one call
+    a.limits.memory = 64 << 10;
+    assert_eq!(a.eval("\\GROW", &[], &mut f).unwrap_err(), Error::MemoryLimit);
+    a.limits = Limits::default();
+    // Store (PKG2, Index (PKG2, 0)): a package stored into its own element (no double borrow)
+    assert_eq!(int(a.eval("\\T11", &[], &mut f)), 0);
+}
+
+/// A kernel task's stack (64 KiB), as a host thread: Rust's Windows threads keep 20 KiB of
+/// theirs for the overflow handler (`SetThreadStackGuarantee(0x5000)`), so that much more.
+const KERNEL_STACK: usize = if cfg!(windows) { (64 + 20) << 10 } else { 64 << 10 };
+
+/// A table of hand-written byte code (the header, then `body`).
+fn table(body: &[u8]) -> Vec<u8> {
+    let mut t = b"DSDT\0\0\0\0\x02\0HYDRA HANDMADE\x01\0\0\0HYDR\x01\0\0\0".to_vec();
+    t.extend_from_slice(body);
+    let n = t.len() as u32;
+    t[4..8].copy_from_slice(&n.to_le_bytes());
+    let sum = t.iter().fold(0u8, |s, b| s.wrapping_add(*b));
+    t[9] = 0u8.wrapping_sub(sum);
+    t
+}
+
+#[test]
+fn chained_index_fields_and_space_0xf0() {
+    // On a kernel task's 64 KiB stack
+    std::thread::Builder::new().stack_size(KERNEL_STACK).spawn(chained_index_fields).unwrap().join().expect("no panic, no stack overflow");
+}
+
+fn chained_index_fields() {
+    let mut f = Fake::new();
+    let mut a = Aml::new(Limits::default());
+    // OperationRegion (RIO_, SystemIO, 0x400, 2) Field (RIO_, ByteAcc) { I000, 8, D000, 8 }
+    // and 100 IndexFields, each on the one before: IndexField (Ik-1, Dk-1) { Ik, 8, Dk, 8 }.
+    // An access of D099 nests 100 field accesses before any port is touched.
+    let mut b = vec![0x5B, 0x80, b'R', b'I', b'O', b'_', 0x01, 0x0B, 0x00, 0x04, 0x0A, 0x02];
+    b.extend([0x5B, 0x81, 0x10]);
+    b.extend(b"RIO_\x01I000\x08D000\x08");
+    let nm = |c: u8, k: usize| [c, b'0' + (k / 100) as u8, b'0' + (k / 10 % 10) as u8, b'0' + (k % 10) as u8];
+    for k in 1..100 {
+        let mut body = nm(b'I', k - 1).to_vec();
+        body.extend(nm(b'D', k - 1));
+        body.push(0x01);
+        body.extend(nm(b'I', k));
+        body.push(8);
+        body.extend(nm(b'D', k));
+        body.push(8);
+        b.extend([0x5B, 0x86, (body.len() + 1) as u8]);
+        b.extend(body);
+    }
+    // OperationRegion (TBL_, 0xF0, 0, 16) and a field in it
+    b.extend([0x5B, 0x80, b'T', b'B', b'L', b'_', 0xF0, 0x00, 0x0A, 0x10]);
+    b.extend([0x5B, 0x81, 0x0B, b'T', b'B', b'L', b'_', 0x01, b'T', b'F', b'0', b'_', 0x08]);
+    let s = a.load_table(&table(&b), &mut f).unwrap();
+    // The region in space 0xF0 is refused (its Field is then skipped)
+    assert_eq!(s.errors, 1, "{:?}", s.first_errors);
+    assert!(s.first_errors[0].contains("0xF0"), "{:?}", s.first_errors);
+    assert!(a.ns.lookup_path(0, "\\TBL_").is_none());
+    // The chain: a depth error, no panic, no access; a short chain works
+    assert_eq!(a.eval("\\D099", &[], &mut f).unwrap_err(), Error::DepthLimit);
+    assert!(f.log.is_empty());
+    let d10 = a.eval("\\D010", &[], &mut f);
+    assert!(d10.is_ok(), "a chain of 11 is within the bound: {:?}", d10);
+    assert!(!f.log.is_empty());
+}
+
+#[test]
+fn pci_bus_failures_fail_the_access() {
+    let mut f = Fake::new();
+    let mut a = load(&[HW], &mut f);
+    // _BBN fails: no guess of bus 0, nothing cached (it fails again)
+    for _ in 0..2 {
+        assert!(matches!(a.eval("\\RPV1", &[], &mut f), Err(Error::NotFound(_))), "{:?}", a.eval("\\RPV1", &[], &mut f));
+    }
+    assert!(f.log.is_empty(), "{:?}", f.text());
+    // A refused read of a bridge's header: the access fails (no fallback to bus 0)
+    f.deny = vec![SPACE_PCI];
+    let px = a.ns.lookup_path(0, "\\_SB.PCI0.RP01.PXSX").unwrap();
+    assert!(matches!(a.sta(px, &mut f), Err(Error::Region(Refused::Denied, _))), "{:?}", a.sta(px, &mut f));
+    f.deny.clear();
+    f.set(SPACE_PCI, pci(0, 0x1C, 0), 0x0E, &[0x01]);
+    f.set(SPACE_PCI, pci(0, 0x1C, 0), 0x19, &[0x03]);
+    f.set(SPACE_PCI, pci(3, 0, 0), 0, &[0x86, 0x80]);
+    assert_eq!(a.sta(px, &mut f), Ok(0x0F));
+    assert!(f.text().iter().any(|l| l.starts_with("R pci 03:00.0")), "{:?}", f.text());
+}
+
+#[test]
+fn unaligned_pci_dwords_reach_the_policy_as_unaligned() {
+    // A DWordAcc field at offset 6 is one unaligned dword access: the kernel's policy
+    // refuses it (it would write the command register at 4)
+    let mut f = Fake::new();
+    let mut a = load(&[HW], &mut f);
+    f.log.clear();
+    a.eval("\\WUNA", &[Value::Int(0x1234_5678)], &mut f).unwrap();
+    let w = f.writes();
+    assert_eq!((w[0].a.addr, w[0].a.width), (6, 4), "{:?}", f.text());
+    use crate::acpi_aml_policy::{pci_allowed, Deny};
+    assert_eq!(pci_allowed(&w[0].a, true), Err(Deny::Unaligned));
+}
+
+// ----- fuzzing: random and mutated method bodies, executed -----
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn pick<'a, T>(&mut self, v: &'a [T]) -> &'a T {
+        &v[self.below(v.len() as u64) as usize]
+    }
+}
+
+/// A PkgLength that counts its own bytes too.
+fn pkg_len(body_len: usize) -> Vec<u8> {
+    for n in 1..=4usize {
+        let total = body_len + n;
+        let fits = match n {
+            1 => total < 0x40,
+            2 => total < 0x1000,
+            3 => total < 0x10_0000,
+            _ => total < 0x1000_0000,
+        };
+        if fits {
+            if n == 1 {
+                return vec![total as u8];
+            }
+            let mut v = vec![(((n - 1) as u8) << 6) | (total & 0xF) as u8];
+            for i in 0..n - 1 {
+                v.push((total >> (4 + 8 * i)) as u8);
+            }
+            return v;
+        }
+    }
+    unreachable!()
+}
+
+const NAMES: &[&[u8; 4]] =
+    &[b"NINT", b"NSTR", b"NBUF", b"NPKG", b"FIO0", b"FMEM", b"FPCI", b"FEC0", b"FIDX", b"FBNK", b"FBIG", b"EVT0", b"MTX0", b"DEV0", b"BUFF"];
+
+fn gen_const(r: &mut Rng) -> Vec<u8> {
+    let extremes = [0u64, 1, 0x7F, 0xFF, 0xFFFF, 0xFFFF_FFFF, u64::MAX, 1 << 63, 0x1000, 64, 65];
+    match r.below(6) {
+        0 => vec![0x00],
+        1 => vec![0x01],
+        2 => vec![0xFF],
+        3 => vec![0x0A, r.next() as u8],
+        4 => {
+            let mut v = vec![0x0C];
+            v.extend((*r.pick(&extremes) as u32).to_le_bytes());
+            v
+        }
+        _ => {
+            let mut v = vec![0x0E];
+            v.extend(r.pick(&extremes).to_le_bytes());
+            v
+        }
+    }
+}
+
+fn gen_target(r: &mut Rng, d: u32) -> Vec<u8> {
+    match r.below(7) {
+        0 => vec![0x00],
+        1 | 2 => vec![0x60 + r.below(8) as u8],
+        3 => vec![0x68 + r.below(3) as u8],
+        4 => r.pick(NAMES).to_vec(),
+        5 => vec![0x5B, 0x31],
+        _ => {
+            let mut v = vec![0x88];
+            v.extend(gen_arg(r, d + 1));
+            v.extend(gen_arg(r, d + 1));
+            v.push(0x00);
+            v
+        }
+    }
+}
+
+fn gen_arg(r: &mut Rng, d: u32) -> Vec<u8> {
+    if d > 5 {
+        return gen_const(r);
+    }
+    match r.below(14) {
+        0..=2 => gen_const(r),
+        3 => vec![0x60 + r.below(8) as u8],
+        4 => vec![0x68 + r.below(3) as u8],
+        5 => r.pick(NAMES).to_vec(),
+        6 => {
+            // a binary operator with a target
+            let mut v = vec![*r.pick(&[0x72u8, 0x73, 0x74, 0x77, 0x79, 0x7A, 0x7B, 0x7D, 0x7F, 0x85, 0x84])];
+            v.extend(gen_arg(r, d + 1));
+            v.extend(gen_arg(r, d + 1));
+            v.extend(gen_target(r, d + 1));
+            v
+        }
+        7 => {
+            let mut v = vec![*r.pick(&[0x93u8, 0x94, 0x95, 0x90, 0x91])];
+            v.extend(gen_arg(r, d + 1));
+            v.extend(gen_arg(r, d + 1));
+            v
+        }
+        8 => {
+            // a buffer of a random size with a few bytes
+            let mut inner = gen_arg(r, d + 1);
+            for _ in 0..r.below(4) {
+                inner.push(r.next() as u8);
+            }
+            let mut v = vec![0x11];
+            v.extend(pkg_len(inner.len()));
+            v.extend(inner);
+            v
+        }
+        9 => {
+            let n = r.below(4) as u8;
+            let mut inner = vec![n];
+            for _ in 0..n {
+                inner.extend(gen_arg(r, d + 1));
+            }
+            let mut v = vec![0x12];
+            v.extend(pkg_len(inner.len()));
+            v.extend(inner);
+            v
+        }
+        10 => {
+            let op = *r.pick(&[0x83u8, 0x87, 0x8E, 0x92, 0x80, 0x96, 0x98, 0x99]);
+            let mut v = vec![op];
+            if op == 0x87 || op == 0x8E {
+                let mut t = gen_target(r, d + 1);
+                if t == [0x00] {
+                    t = vec![0x60];
+                }
+                v.extend(t);
+            } else {
+                v.extend(gen_arg(r, d + 1));
+                if matches!(op, 0x80 | 0x96 | 0x98 | 0x99) {
+                    v.extend(gen_target(r, d + 1));
+                }
+            }
+            v
+        }
+        11 => {
+            // Index (source, index, target)
+            let mut v = vec![0x88];
+            v.extend(gen_arg(r, d + 1));
+            v.extend(gen_arg(r, d + 1));
+            v.extend(gen_target(r, d + 1));
+            v
+        }
+        12 => {
+            // a call of another method: M00k takes k % 4 arguments
+            let k = r.below(8) as u8;
+            let mut v = vec![b'M', b'0', b'0', b'0' + k];
+            for _ in 0..k % 4 {
+                v.extend(gen_arg(r, d + 1));
+            }
+            v
+        }
+        _ => match r.below(3) {
+            0 => {
+                // Mid
+                let mut v = vec![0x9E];
+                for _ in 0..3 {
+                    v.extend(gen_arg(r, d + 1));
+                }
+                v.extend(gen_target(r, d + 1));
+                v
+            }
+            1 => {
+                // ToString
+                let mut v = vec![0x9C];
+                v.extend(gen_arg(r, d + 1));
+                v.extend(gen_arg(r, d + 1));
+                v.extend(gen_target(r, d + 1));
+                v
+            }
+            _ => {
+                // Match
+                let mut v = vec![0x89];
+                v.extend(gen_arg(r, d + 1));
+                v.push(r.below(6) as u8);
+                v.extend(gen_arg(r, d + 1));
+                v.push(r.below(6) as u8);
+                v.extend(gen_arg(r, d + 1));
+                v.extend(gen_arg(r, d + 1));
+                v
+            }
+        },
+    }
+}
+
+fn gen_term(r: &mut Rng, d: u32) -> Vec<u8> {
+    let store = |r: &mut Rng| {
+        let mut v = vec![0x70];
+        v.extend(gen_arg(r, d));
+        v.extend(gen_target(r, d));
+        v
+    };
+    if d > 4 {
+        return store(r);
+    }
+    match r.below(12) {
+        0..=2 => store(r),
+        3 => {
+            // If / Else
+            let mut inner = gen_arg(r, d + 1);
+            for _ in 0..1 + r.below(3) {
+                inner.extend(gen_term(r, d + 1));
+            }
+            let mut v = vec![0xA0];
+            v.extend(pkg_len(inner.len()));
+            v.extend(inner);
+            if r.below(2) == 0 {
+                let e = gen_term(r, d + 1);
+                v.push(0xA1);
+                v.extend(pkg_len(e.len()));
+                v.extend(e);
+            }
+            v
+        }
+        4 => {
+            // While (with a Break sometimes)
+            let mut inner = gen_arg(r, d + 1);
+            for _ in 0..1 + r.below(3) {
+                inner.extend(gen_term(r, d + 1));
+            }
+            if r.below(3) == 0 {
+                inner.push(0xA5);
+            }
+            let mut v = vec![0xA2];
+            v.extend(pkg_len(inner.len()));
+            v.extend(inner);
+            v
+        }
+        5 => {
+            let mut v = vec![0xA4];
+            v.extend(gen_arg(r, d));
+            v
+        }
+        6 => {
+            // Increment / Decrement
+            let mut v = vec![*r.pick(&[0x75u8, 0x76])];
+            let mut t = gen_target(r, d);
+            if t == [0x00] {
+                t = vec![0x60];
+            }
+            v.extend(t);
+            v
+        }
+        7 => {
+            // CreateField / CreateXField into BUFF or a computed buffer
+            let op = if r.below(2) == 0 { 0x13 } else { *r.pick(&[0x8Au8, 0x8B, 0x8C, 0x8D, 0x8F]) };
+            let mut v = if op == 0x13 { vec![0x5B, 0x13] } else { vec![op] };
+            v.extend(if r.below(2) == 0 { b"BUFF".to_vec() } else { gen_arg(r, d + 1) });
+            v.extend(gen_arg(r, d + 1));
+            if op == 0x13 {
+                v.extend(gen_arg(r, d + 1));
+            }
+            v.extend(*r.pick(&[b"CF00", b"CF01", b"BUFF", b"NINT"]));
+            v
+        }
+        8 => {
+            // Name (TMPn, data) in the method
+            let mut v = vec![0x08, b'T', b'M', b'P', b'0' + r.below(4) as u8];
+            v.extend(gen_arg(r, d + 1));
+            v
+        }
+        9 => match r.below(4) {
+            0 | 1 => {
+                // Sleep / Stall
+                let mut v = vec![0x5B, if r.below(2) == 0 { 0x22 } else { 0x21 }];
+                v.extend(gen_arg(r, d + 1));
+                v
+            }
+            2 => {
+                let mut v = vec![0x86, b'D', b'E', b'V', b'0'];
+                v.extend(gen_arg(r, d + 1));
+                v
+            }
+            _ => {
+                // CopyObject
+                let mut v = vec![0x9D];
+                v.extend(gen_arg(r, d + 1));
+                let mut t = gen_target(r, d + 1);
+                if t == [0x00] || t == [0x5B, 0x31] {
+                    t = vec![0x61];
+                }
+                v.extend(t);
+                v
+            }
+        },
+        10 => {
+            // Acquire / Signal / Wait / Reset / Release
+            let op = *r.pick(&[0x23u8, 0x24, 0x25, 0x26, 0x27]);
+            let mut v = vec![0x5B, op];
+            v.extend(if matches!(op, 0x23 | 0x27) { b"MTX0" } else { b"EVT0" });
+            match op {
+                0x23 => v.extend([0xFF, 0xFF]),
+                0x25 => v.extend(gen_arg(r, d + 1)),
+                _ => {}
+            }
+            v
+        }
+        _ => gen_arg(r, d),
+    }
+}
+
+/// The fuzz table's fixed part: data, regions of every space, fields of every kind.
+fn fuzz_prelude() -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend([0x08, b'N', b'I', b'N', b'T', 0x0A, 0x05]);
+    p.extend([0x08, b'N', b'S', b'T', b'R', 0x0D, b'a', b'b', b'c', 0x00]);
+    p.extend([0x08, b'N', b'B', b'U', b'F', 0x11, 0x05, 0x0A, 0x08, 1, 2]);
+    p.extend([0x08, b'B', b'U', b'F', b'F', 0x11, 0x03, 0x0A, 0x10]);
+    p.extend([0x08, b'N', b'P', b'K', b'G', 0x12, 0x05, 0x03, 0x01, 0x0A, 0x07]);
+    p.extend([0x5B, 0x02, b'E', b'V', b'T', b'0']);
+    p.extend([0x5B, 0x01, b'M', b'T', b'X', b'0', 0x00]);
+    // Device (DEV0) { Name (_ADR, 0x00030000) OperationRegion (PCR0, PCI_Config, 0, 0x100) }
+    let mut dev = b"DEV0".to_vec();
+    dev.extend([0x08, b'_', b'A', b'D', b'R', 0x0C, 0x00, 0x00, 0x03, 0x00]);
+    dev.extend([0x5B, 0x80, b'P', b'C', b'R', b'0', 0x02, 0x00, 0x0B, 0x00, 0x01]);
+    p.extend([0x5B, 0x82]);
+    p.extend(pkg_len(dev.len()));
+    p.extend(dev);
+    for (name, space, off) in [(b"RIO0", 1u8, 0x400u32), (b"RMEM", 0, 0x7FF0_0000), (b"REC0", 3, 0)] {
+        p.extend([0x5B, 0x80]);
+        p.extend(name);
+        p.push(space);
+        p.push(0x0C);
+        p.extend(off.to_le_bytes());
+        p.extend([0x0B, 0x00, 0x01]);
+    }
+    let field = |region: &[u8], flags: u8, units: &[(&[u8; 4], u8)]| -> Vec<u8> {
+        let mut body = region.to_vec();
+        body.push(flags);
+        for (n, bits) in units {
+            body.extend(*n);
+            body.push(*bits);
+        }
+        let mut v = vec![0x5B, 0x81];
+        v.extend(pkg_len(body.len()));
+        v.extend(body);
+        v
+    };
+    p.extend(field(b"RIO0", 0x02, &[(b"FIO0", 16), (b"FIX0", 8), (b"FIX1", 8)]));
+    p.extend(field(b"RMEM", 0x00, &[(b"FMEM", 32), (b"FBIG", 0x3F)]));
+    p.extend(field(b"REC0", 0x01, &[(b"FEC0", 16)]));
+    p.extend(field(b"\x2EDEV0PCR0", 0x03, &[(b"FPCI", 32)]));
+    // IndexField (FIX0, FIX1, ByteAcc) { FIDX, 16 }
+    let mut ib = b"FIX0FIX1".to_vec();
+    ib.push(0x01);
+    ib.extend(b"FIDX\x10");
+    p.extend([0x5B, 0x86]);
+    p.extend(pkg_len(ib.len()));
+    p.extend(ib);
+    // BankField (RIO0, FIX0, 1, ByteAcc) { Offset (8), FBNK, 8 }
+    let mut bb = b"RIO0FIX0".to_vec();
+    bb.extend([0x01, 0x01, 0x00, 0x40, 0x04]);
+    bb.extend(b"FBNK\x08");
+    p.extend([0x5B, 0x87]);
+    p.extend(pkg_len(bb.len()));
+    p.extend(bb);
+    p
+}
+
+fn fuzz_table(r: &mut Rng, methods: usize) -> Vec<u8> {
+    let mut b = fuzz_prelude();
+    for k in 0..methods {
+        let mut body = Vec::new();
+        for _ in 0..1 + r.below(6) {
+            body.extend(gen_term(r, 0));
+        }
+        // Sometimes a few random bytes in the body too
+        if r.below(4) == 0 {
+            for _ in 0..1 + r.below(3) {
+                let i = r.below(body.len() as u64) as usize;
+                body[i] = r.next() as u8;
+            }
+        }
+        let name = [b'M', b'0', b'0' + (k / 10 % 10) as u8, b'0' + (k % 10) as u8];
+        let mut m = name.to_vec();
+        m.push((k % 10 % 4) as u8);
+        m.extend(body);
+        b.push(0x14);
+        b.extend(pkg_len(m.len()));
+        b.extend(m);
+    }
+    table(&b)
+}
+
+fn error_kind(e: &Error) -> String {
+    format!("{:?}", e).split(['(', ' ']).next().unwrap().to_string()
+}
+
+#[test]
+fn fuzz_methods_on_a_kernel_sized_stack() {
+    // A kernel task's stack: 64 KiB
+    let h = std::thread::Builder::new()
+        .stack_size(KERNEL_STACK)
+        .spawn(|| {
+            let mut r = Rng(0x5EED_0030_A0A0_0001);
+            let limits = Limits { steps: 20_000, loops: 300, memory: 4 << 20, ..Limits::default() };
+
+            let (mut calls, mut ok) = (0usize, 0usize);
+            let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+            let samples = [Value::Int(u64::MAX), Value::str("x"), Value::buf(vec![1, 2, 3])];
+            for round in 0..60 {
+                let trace = std::env::var("FUZZ_TRACE").is_ok();
+                if trace {
+                    eprintln!("round {} generate", round);
+                }
+                let t = fuzz_table(&mut r, 50);
+                if trace {
+                    eprintln!("round {} load", round);
+                }
+                let mut f = Fake::new();
+                f.fill = [0u8, 0xFF, 0x5A][round % 3];
+                let mut a = Aml::new(limits);
+                let s = a.load_table(&t, &mut f).unwrap();
+                assert_eq!(s.errors, 0, "the prelude and the method headers load: {:?}", s.first_errors);
+                for n in a.ns.walk() {
+                    if let Object::Method(m) = a.ns.obj(n).clone() {
+                        let args: Vec<Value> = (0..m.args as usize).map(|i| samples[i % 3].clone()).collect();
+                        let before = a.steps;
+                        if std::env::var("FUZZ_TRACE").is_ok() {
+                            eprintln!("round {} {} {:02x?}", round, a.ns.path(n), &t[m.start..m.end]);
+                        }
+                        let res = a.eval_node(n, &args, &mut f);
+                        calls += 1;
+                        assert!(a.steps - before <= limits.steps + 1, "steps past the limit");
+                        match res {
+                            Ok(_) => ok += 1,
+                            Err(e) => *kinds.entry(error_kind(&e)).or_default() += 1,
+                        }
+                    }
+                }
+                // The same table mutated: whatever loads of it runs
+                for _ in 0..3 {
+                    let mut m = t.clone();
+                    for _ in 0..1 + r.below(8) {
+                        let i = 36 + r.below((m.len() - 36) as u64) as usize;
+                        m[i] = r.next() as u8;
+                    }
+                    let mut a = Aml::new(limits);
+                    let _ = a.load_table(&m, &mut f);
+                    for n in a.ns.walk() {
+                        if let Object::Method(me) = a.ns.obj(n).clone() {
+                            let args = vec![Value::Int(0); me.args as usize];
+                            let before = a.steps;
+                            if std::env::var("FUZZ_TRACE").is_ok() {
+                                eprintln!("round {} mutated {}", round, a.ns.path(n));
+                            }
+                            let _ = a.eval_node(n, &args, &mut f);
+                            calls += 1;
+                            assert!(a.steps - before <= limits.steps + 1, "steps past the limit");
+                        }
+                    }
+                }
+            }
+            (calls, ok, kinds)
+        })
+        .unwrap();
+    let (calls, ok, kinds) = h.join().expect("no panic, no stack overflow");
+    println!("fuzz: {} method calls, {} of the generated ones returned; failures by kind {:?}", calls, ok, kinds);
+    assert!(calls >= 3000, "{} calls", calls);
+    assert!(ok >= 300, "too few methods ran through: {}", ok);
+}
+
 // ----- the kernel's policy (src/arch/acpi_aml_policy.rs) -----
 
 mod policy {
@@ -496,32 +1107,117 @@ mod policy {
     }
 
     #[test]
-    fn ports_memory_and_pci() {
-        for (port, w) in [(0xCF8, 4), (0xCFC, 1), (0x20, 1), (0x21, 1), (0x43, 1), (0xA1, 1), (0x4D0, 2), (0x1E, 4)] {
+    fn ports_resets_and_sleep_enable() {
+        for (port, w) in [(0xCF8, 4), (0xCF9, 1), (0xCFC, 1), (0x20, 1), (0x21, 1), (0x43, 1), (0x64, 1), (0x92, 1), (0xA1, 1), (0x4D0, 2), (0x1E, 4), (0x62, 4)] {
             assert_eq!(io_allowed(&acc(SPACE_IO, port, w)), Err(Deny::KernelPort), "{:#x}", port);
         }
-        for (port, w) in [(0x400, 2), (0x420, 4), (0xB2, 1), (0x70, 1), (0x71, 1), (0x80, 1), (0x62, 1), (0x1800, 4)] {
+        for (port, w) in [(0x400, 2), (0x420, 4), (0xB2, 1), (0x70, 1), (0x71, 1), (0x80, 1), (0x62, 1), (0x66, 1), (0x60, 1), (0x1800, 4)] {
             assert_eq!(io_allowed(&acc(SPACE_IO, port, w)), Ok(()), "{:#x}", port);
         }
         assert_eq!(io_allowed(&acc(SPACE_IO, 0x400, 8)), Err(Deny::Width));
         assert_eq!(io_allowed(&acc(SPACE_IO, 0xFFFF, 2)), Err(Deny::KernelPort));
-        let ram = |pa: u64| (0x10_0000..0x7000_0000).contains(&pa);
-        assert_eq!(mem_allowed(&acc(SPACE_MEMORY, 0x7FF0_0000, 4), ram), Ok(()));
-        assert_eq!(mem_allowed(&acc(SPACE_MEMORY, 0xFED1_C000, 4), ram), Ok(()));
-        assert_eq!(mem_allowed(&acc(SPACE_MEMORY, 0x20_0000, 1), ram), Err(Deny::Ram));
-        assert_eq!(mem_allowed(&acc(SPACE_MEMORY, 0x0F_FFFE, 4), ram), Err(Deny::Ram), "an access running into RAM");
-        assert_eq!(mem_allowed(&acc(SPACE_MEMORY, 0xFFFF_FFFE, 4), ram), Err(Deny::Ram), "past 4 GiB");
+        let p = Policy { pm1_cnt: [0x404, 0], ..Policy::default() };
+        assert_eq!(p.check(&acc(SPACE_IO, 0x404, 2), Some(0x3C01)), Err(Deny::SleepEnable), "SLP_TYP 7 with SLP_EN");
+        assert_eq!(p.check(&acc(SPACE_IO, 0x404, 2), Some(0x1C01)), Ok(()), "SLP_TYP without SLP_EN");
+        assert_eq!(p.check(&acc(SPACE_IO, 0x405, 1), Some(0x20)), Err(Deny::SleepEnable), "its high byte alone");
+        assert_eq!(p.check(&acc(SPACE_IO, 0x404, 1), Some(0xFF)), Ok(()), "the low byte cannot set it");
+        assert_eq!(p.check(&acc(SPACE_IO, 0x404, 4), Some(0x2000)), Err(Deny::SleepEnable));
+        assert_eq!(p.check(&acc(SPACE_IO, 0x404, 2), None), Ok(()), "reads are fine");
+        assert_eq!(p.check(&acc(SPACE_IO, 0x64, 1), Some(0xFE)), Err(Deny::KernelPort), "the 8042 reset");
+        assert!(!sets_sleep_enable(&acc(SPACE_IO, 0x404, 2), 0x2000, 0));
+    }
+
+    #[test]
+    fn memory_by_uefi_type_and_devices() {
+        // (type, start, pages): conventional, loader data (the kernel), ACPI NVS, reserved,
+        // MMIO, boot services data, ACPI reclaim
+        let map = [
+            (7u32, 0x10_0000u64, 0x1000u64),
+            (2, 0x200_0000, 0x100),
+            (10, 0x7FF0_0000, 0x10),
+            (0, 0xFED1_0000, 0x10),
+            (11, 0xFEC0_0000, 0x200),
+            (4, 0x300_0000, 0x10),
+            (9, 0x7FE0_0000, 0x10),
+        ];
+        let mut m = MemMap::from_uefi(map.into_iter());
+        m.deny(0xFEC0_0000, 0x1000, "an I/O APIC");
+        m.deny(0xFEE0_0000, 0x1000, "the local APIC");
+        m.deny(0x8000_0000, 0x10_0000, "the framebuffer");
+        let p = Policy { mem: m, ..Policy::default() };
+        let ck = |addr: u64, w: u8| p.check(&acc(SPACE_MEMORY, addr, w), None);
+        assert_eq!(ck(0x7FF0_0000, 4), Ok(()), "ACPI NVS");
+        assert_eq!(ck(0x7FF0_FFF8, 8), Ok(()), "the last qword of NVS");
+        assert_eq!(ck(0x7FE0_0010, 8), Ok(()), "ACPI reclaim");
+        assert_eq!(ck(0xFED1_0000, 4), Ok(()), "reserved");
+        assert_eq!(ck(0xFEC0_1000, 4), Ok(()), "MMIO");
+        assert_eq!(ck(0x20_0000, 1), Err(Deny::NotFirmware), "conventional RAM");
+        assert_eq!(ck(0x200_0000, 4), Err(Deny::NotFirmware), "loader data: the kernel's image");
+        assert_eq!(ck(0x300_0000, 4), Err(Deny::NotFirmware), "boot services data");
+        assert_eq!(ck(0xFEF0_0000, 4), Err(Deny::NotFirmware), "not described");
+        assert_eq!(ck(0x7FF1_0000, 4), Err(Deny::NotFirmware), "just past NVS");
+        assert_eq!(ck(0xFEC0_0000, 4), Err(Deny::Device("an I/O APIC")));
+        assert_eq!(ck(0xFEE0_0000, 4), Err(Deny::Device("the local APIC")));
+        assert_eq!(ck(0x8000_0400, 4), Err(Deny::Device("the framebuffer")));
+        assert_eq!(ck(0x7FF0_0002, 4), Err(Deny::Unaligned));
+        assert_eq!(ck(0x7FF0_FFFC, 8), Err(Deny::Unaligned));
+        assert_eq!(ck(0xFFFF_FFF8, 8), Err(Deny::NotFirmware), "nothing at the top");
+        assert_eq!(ck(0x1_0000_0000, 4), Err(Deny::NotFirmware), "nothing past 4 GiB");
+        assert_eq!(ck(u64::MAX - 3, 4), Err(Deny::NotFirmware), "no wrap");
+    }
+
+    #[test]
+    fn device_ranges_from_tables() {
+        // MADT: local APIC 0xFEE00000, an I/O APIC at 0xFEC00000, an override to 0xFEE10000
+        let mut madt = vec![0u8; 44];
+        madt[..4].copy_from_slice(b"APIC");
+        madt[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        madt.extend([1, 12, 0, 0]);
+        madt.extend(0xFEC0_0000u32.to_le_bytes());
+        madt.extend([0, 0, 0, 0]);
+        madt.extend([5, 12, 0, 0]);
+        madt.extend(0xFEE1_0000u64.to_le_bytes());
+        madt.extend([0, 0]); // a zero-length entry: the walk stops
+        let mut hpet = vec![0u8; 56];
+        hpet[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        let mut dmar = vec![0u8; 48];
+        let mut drhd = vec![0u8; 16];
+        drhd[2] = 16;
+        drhd[5] = 1; // 2 pages
+        drhd[8..16].copy_from_slice(&0xFED9_0000u64.to_le_bytes());
+        dmar.extend(drhd);
+        let t = [(b"APIC", &madt[..]), (b"HPET", &hpet[..]), (b"DMAR", &dmar[..]), (b"HPET", &hpet[..40])];
+        let r = device_ranges(t.into_iter());
+        assert_eq!(
+            r,
+            vec![
+                (0xFEE0_0000, 0x1000, "the local APIC"),
+                (0xFEC0_0000, 0x1000, "an I/O APIC"),
+                (0xFEE1_0000, 0x1000, "the local APIC"),
+                (0xFED0_0000, 0x400, "the HPET"),
+                (0xFED9_0000, 0x2000, "an IOMMU")
+            ]
+        );
+    }
+
+    #[test]
+    fn pci_registers_and_alignment() {
         assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x04, 2), false), Ok(()));
         assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x04, 2), true), Err(Deny::PciRegister));
-        assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x02, 4), true), Err(Deny::PciRegister), "a dword over the command register");
+        assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x06, 4), true), Err(Deny::Unaligned), "a dword at 6 also writes the command register");
+        assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x06, 4), false), Err(Deny::Unaligned));
+        assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x03, 2), false), Err(Deny::Unaligned));
         assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x10, 4), true), Err(Deny::PciRegister));
         assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x84, 2), true), Ok(()));
         assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x100, 1), false), Err(Deny::PciRegister));
+        assert_eq!(pci_allowed(&acc(SPACE_PCI, 0x40, 8), false), Err(Deny::Width));
         let mut a = acc(SPACE_PCI, 0x40, 1);
         a.pci = Some(PciAddr { seg: 1, ..PciAddr::default() });
         assert_eq!(pci_allowed(&a, false), Err(Deny::PciRegister));
-        assert_eq!(allowed(&acc(SPACE_EC, 0x10, 1), true, ram), Ok(()));
-        assert_eq!(allowed(&acc(4, 0, 1), false, ram), Err(Deny::Width));
+        let p = Policy::default();
+        assert_eq!(p.check(&acc(SPACE_EC, 0x10, 1), Some(1)), Ok(()));
+        assert_eq!(p.check(&acc(SPACE_EC, 0x100, 1), None), Err(Deny::Width));
+        assert_eq!(p.check(&acc(4, 0, 1), None), Err(Deny::Width));
     }
 
     #[test]
@@ -536,18 +1232,27 @@ mod policy {
     }
 
     #[test]
-    fn fadt_button_and_gpes() {
+    fn fadt_button_sci_and_gpes() {
         let mut f = vec![0u8; 244];
         f[..4].copy_from_slice(b"FACP");
         assert!(fixed_power_button(&f));
         f[112] = 1 << 4;
         assert!(!fixed_power_button(&f));
         assert!(!fixed_power_button(b"APIC"));
+        assert!(sci_enabled(0x0001));
+        assert!(!sci_enabled(0x1C00), "legacy mode: the button is not watched");
         assert_eq!(&gpe_method(0x1D, true), b"_L1D");
         assert_eq!(&gpe_method(0x05, false), b"_E05");
         assert_eq!(gpe_status_bit(0x1820, 16, 0x1D), Some((0x1823, 0x20)));
         assert_eq!(gpe_status_bit(0x1820, 16, 64), None);
         assert_eq!(gpe_status_bit(0, 16, 1), None);
+    }
+
+    #[test]
+    fn sleep_types_disagreement_keeps_the_byte_search() {
+        assert_eq!(choose_sleep_types((7, 7), Some((7, 7))), SleepTypes::Same);
+        assert_eq!(choose_sleep_types((5, 5), Some((7, 7))), SleepTypes::Differ);
+        assert_eq!(choose_sleep_types((5, 0), None), SleepTypes::OnlyAml);
     }
 
     #[test]
