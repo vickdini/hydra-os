@@ -122,7 +122,17 @@ held. docs/sleep-power.md section 2, step 2.
 **Tests.** Host: `tests/host-w8-z` (41 tests, 2 new). A hold leaves the RAM disk
 byte-identical through syncs, and the release commits as TXG N+1. A kill during a hold loses
 nothing (replay from the log). An unreleased hold expires. VM: `tests/sleep/vm-sleep.sh
-w30pool` (results below).
+w30pool` (QEMU/KVM, q35, 2 CPUs). A Linux loop appends to a pool file and fsyncs it every
+~0.1 s through 2 cycles. Cycle 1 is a normal sleep: held at TXG #N, released at #N (nothing
+pending). Cycle 2 has the disk's suspend 4 s late (`slowsuspend=ahci_driver:4000`): held at
+#102665, the writer's fsync refused 193 times (one fsync, retried every 20 ms for ~4 s),
+released as #102666 = N+1. So no TXG reached the disk in between. Run 6 gave #102655, 196
+refusals and #102656. The writer's longest gap was ~9 s (the sleep), and every line was there.
+The shell mode (2 cycles) and the suite passed as before. An earlier version of the test used
+`sync(2)`, which also flushes the block devices (`blockdev::flush_all`, a queued call to the
+disk driver). With the disk's suspend 4 s late, the writer sometimes waited there with
+nothing pending on the pool, so 0 refusals, still TXG N at the release. The test now uses
+fsync.
 
 **NUC.** Boot files: kernel + zfs-server.
 
@@ -146,5 +156,9 @@ on an old kernel asks again without the bit. `getrusage` fills `ru_minflt`/`ru_m
 `RUSAGE_SELF`/`RUSAGE_THREAD`. It also checks the thread's own `task/TID/stat`, that an
 exited thread's faults are kept, and that a waited child's 512 pages show in `cminflt` and
 `RUSAGE_CHILDREN`. majflt is info only. Host: `tests/host-w7-40` (the layout and versions).
+VM (suite and `vm-sleep.sh w30pool`): `minflt 170 -> 499` (+329 for 256 pages: the stat
+read's own faults too), RUSAGE_SELF +257, RUSAGE_THREAD +259, task stat +260, the exited
+thread's kept, `cminflt 0 -> 524` for the child's 512 pages, a 512-page file mapping gave
+minflt +480 and majflt +32 (the read-ins). `FAULTCOUNT PASS: 0 failure(s)`.
 
 **NUC.** Boot files: kernel + lx-proc (+ `faultcount.elf` in esp/bin).

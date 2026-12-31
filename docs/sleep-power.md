@@ -54,8 +54,8 @@ from `/run/hydra/sleep-words` when that file is root's and not writable by other
    task `sleep-release`, ≤ 30 s): the waited changes are committed as the next TXG. A
    hold never released ends by itself after 180 s (`SLEEP_HOLD_MAX_S`, logged). Logs:
    `[sleep] pool committed (TXG #N) and held: no pool write until the wake`,
-   `[zfs-server] sleep hold: committed TXG #N, ...`, `[zfs-server] sleep hold released: K
-   commit(s) waited, the changes meanwhile committed as TXG #N+1`, `[sleep] pool released
+   `[zfs-server] sleep hold: committed TXG #N, ...`, `[zfs-server] sleep hold released: K commit
+   request(s) refused meanwhile, the changes meanwhile committed as TXG #N+1`, `[sleep] pool released
    (TXG #M)`. Writes outside the pool (the boot log on the ESP, the next step) are not
    held. **Data written after this commit** is in RAM (and in the kept intent log) only
    until the commit after the wake: a machine that never wakes (power lost in S3, a failed

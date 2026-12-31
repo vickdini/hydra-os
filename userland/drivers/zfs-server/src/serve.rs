@@ -275,7 +275,7 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             with_server(|s| {
                 let pending = s.dmu.has_pending_changes();
                 let t = s.sync()?;
-                crate::println!("[zfs-server] sleep hold released: {} commit(s) waited{}", refused, if pending { alloc::format!(", the changes meanwhile committed as TXG #{}", t) } else { alloc::string::String::new() });
+                crate::println!("[zfs-server] sleep hold released: {} commit request(s) refused meanwhile{}", refused, if pending { alloc::format!(", the changes meanwhile committed as TXG #{}", t) } else { alloc::string::String::new() });
                 Ok((t, 0))
             })
         }

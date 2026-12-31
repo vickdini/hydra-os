@@ -29,8 +29,9 @@
 #           battery clock's alarm must wake the guest ("woken by the RTC alarm"), then the
 #           shell's checks; then hydra-sleep-test (tools/remote/root/usr/local/sbin) end to
 #           end from the Linux side: `hydra-sleep-test 6 --check 10` must PASS
-#   w30pool (w30-n) a Linux program writes+syncs a pool file through 2 cycles; each
-#           cycle's pool hold and release logged, the release's TXG = the hold's + 1
+#   w30pool (w30-n) a Linux program writes+syncs a pool file through 2 cycles (the 2nd
+#           with the disk's suspend 4 s late: syncs while held); each cycle's pool hold
+#           and release logged, the release's TXG = the hold's + 1 (2nd: >= 1 sync waited)
 #   w28net  (w28-f) the network across a sleep: (a) a sleep with Linux programs asking
 #           net-server all the time (ip link, /proc/net/dev for 25 s, through the sleep; ping)
 #           and the disk driver's suspend 4 s late (slowsuspend=ahci_driver:4000, so the
@@ -488,13 +489,18 @@ for mode in "$@"; do
         # hold (the commit before the drivers' suspend) and release (after the wake) must be
         # logged, the release's commit must be the hold's TXG + 1 (or the same: nothing
         # changed), so no TXG reached the disk in between; the waited syncs end after the
-        # wake and the file has every line
+        # wake and the file has every line. (The writer fsyncs the file: sync(2) also flushes
+        # the block devices, a call that waits for the disk driver's late suspend and the
+        # wake without reaching the pool's hold.)
         shell_boot w30pool || continue
-        step "linux chroot /ubuntu /usr/bin/bash -c 'rm -f /var/tmp/w30pool; (e=\$((\$(date +%s)+70)); while [ \$(date +%s) -lt \$e ]; do date +%s.%N >>/var/tmp/w30pool; sync; sleep 0.1; done &)'" "~2" >/dev/null
+        step "linux chroot /ubuntu /usr/bin/bash -c 'rm -f /var/tmp/w30pool; (e=\$((\$(date +%s)+70)); while [ \$(date +%s) -lt \$e ]; do date +%s.%N >>/var/tmp/w30pool; dd if=/dev/null of=/var/tmp/w30pool oflag=append conv=notrunc,fsync 2>/dev/null; sleep 0.1; done &)'" "~2" >/dev/null
         pass=0
         for c in 1 2; do
             m=$(size)
-            shell_cycle $c "" || continue
+            # cycle 2: the disk driver's suspend 4 s late, so the writer runs (and syncs) on
+            # while the pool is held: its syncs must wait for the wake
+            words=""; [ $c = 2 ] && words="slowsuspend=ahci_driver:4000"
+            shell_cycle $c "$words" || continue
             h=$(since $m | grep -a '\[sleep\] pool committed (TXG #[0-9]*) and held' | tail -1)
             rl=$(since $m | grep -a '\[zfs-server\] sleep hold released' | tail -1)
             pr=$(since $m | grep -a '\[sleep\] pool released' | tail -1)
@@ -503,8 +509,8 @@ for mode in "$@"; do
             mm=$(echo "$rl" | sed -n 's/.*committed as TXG #\([0-9]*\).*/\1/p')
             W "  hold: ${h##*\[sleep\] }"
             W "  release: ${rl##*\[zfs-server\] }; ${pr##*\[sleep\] }"
-            if [ -n "$n" ] && [ -n "$k" ] && { [ -z "$mm" ] || [ "$mm" = $((n + 1)) ]; }; then
-                W "w30pool cycle $c: held at TXG #$n, $k commit(s) waited, released as TXG #${mm:-$n}: PASS"
+            if [ -n "$n" ] && [ -n "$k" ] && { [ -z "$mm" ] || [ "$mm" = $((n + 1)) ]; } && { [ $c = 1 ] || { [ "$k" -ge 1 ] && [ -n "$mm" ]; }; }; then
+                W "w30pool cycle $c: held at TXG #$n, $k commit request(s) refused meanwhile, released as TXG #${mm:-$n}: PASS"
                 pass=$((pass + 1))
             else
                 W "w30pool cycle $c: FAIL (hold '$n', waited '$k', release TXG '$mm')"
@@ -514,8 +520,18 @@ for mode in "$@"; do
         m=$(size)
         step "linux chroot /ubuntu /usr/bin/bash -c 'echo W30POOL lines=\$(wc -l </var/tmp/w30pool) span=\$(( \$(tail -1 /var/tmp/w30pool | cut -d. -f1) - \$(head -1 /var/tmp/w30pool | cut -d. -f1) ))s'" >/dev/null
         wait_log '^W30POOL lines' 30 $m
+        m2=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'awk \"NR>1{print \\\$1-p, p} {p=\\\$1}\" /var/tmp/w30pool | sort -rn | head -3 | sed s/^/W30GAP:/'" >/dev/null
+        wait_log '^W30GAP:' 20 $m2
+        sleep 1
+        since $m2 | grep -a '^W30GAP:' | sed 's/^W30GAP:/W26P   writer gap (s, after): /' | tee -a $SUMMARY
         W "  writer: $(since $m | grep -a '^W30POOL lines' | head -1)"
         since 0 | grep -aq 'sleep hold: not released after' && W "w30pool: FAIL: a hold expired"
+        # (w30-n item 5) the page-fault counts, with their numbers (the suite only checks PASS)
+        m=$(size)
+        step "cp /bin/faultcount.elf /ubuntu/tmp/faultcount.elf" "~2" "linux chroot /ubuntu /usr/bin/bash -c 'cd /tmp; cat faultcount.elf >faultcount; chmod 755 faultcount; timeout 120 ./faultcount 2>&1 | sed s/^/W30F:/'" >/dev/null
+        wait_log '^W30F:FAULTCOUNT' 150 $m
+        since $m | grep -a '^W30F:' | sed 's/^W30F:/W26P   /' | tee -a $SUMMARY
         W "w30pool: $pass/2 cycles passed"
         ;;
     # w30-n end
