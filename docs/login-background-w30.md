@@ -32,15 +32,22 @@ same picture, nothing decoded at 5K. Idempotent (an existing `WxH.*` is left alo
 it made are listed in `/var/lib/hydra/w30d-login-background.files` for `undo`. The lock's
 security is unchanged (no setting of kscreenlocker or SDDM is touched; LockOnStart stays on).
 
-Root never follows a user's path (review 1): a package named in a user's configuration is
+Root never runs, follows or blocks on anything a user planted (reviews 1-2): the script
+leaves the caller's directory (`cd /`) and runs python3 isolated (`-I`: no working directory
+or user site-packages on its path, no PYTHON* variables); users' configuration files are read
+only when plain files (no link, FIFO or device), at most 1 MiB each and within 5 s; a package
+named in a user's configuration is
 resolved (`realpath`) and used only when it lies under `/usr/share/wallpapers` in directories
 owned by root that nobody else can write (a user's own wallpaper elsewhere is skipped, and
 the script says so); the picture is scaled into a fresh `mktemp -d` directory inside that
 root-owned package and moved into place with `mv -n` (a rename, which never writes through a
 link, and never over a file that appeared meanwhile); `undo` removes only plain files of the
 list whose real path is a `WxH.png` in a package under `/usr/share/wallpapers`. Test:
-`tests/latescreen/bg-test.sh` (WSL root, scratch tree: planted link, user path, spaces, a
-redirected list entry).
+`tests/latescreen/bg-test.sh` (WSL root, scratch tree, 20 checks: a link appearing at the
+target before the move, a user path, spaces, packages of another owner or group/other-writable,
+a linked `contents/images`, a link out of the wallpaper directory, redirected list entries,
+PyQt6 planted in the working directory and the user site-packages, a FIFO and `/dev/zero` as
+configuration).
 The desktop's wallpaper (plasmashell) gets the same picture, so the desktop after the unlock
 is cheaper too.
 

@@ -415,4 +415,8 @@ fn a_pipeline_not_on_the_kernels_framebuffer_is_not_handed_over() {
     assert_eq!(dark::adopt_show(&c2, pte0, phys as i64), None);
     // an invalid first entry
     assert_eq!(dark::adopt_show(&c, 0, phys as i64), None);
+    // the plane off (a predecessor that died in the middle of a mode set)
+    let mut c3 = c.clone();
+    c3.plane_ctl &= !DSP_ENABLE;
+    assert_eq!(dark::adopt_show(&c3, pte0, phys as i64), None);
 }

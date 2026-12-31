@@ -29,6 +29,10 @@ MODE=${1:-install}
 [ $# -gt 0 ] && shift
 SIZES=${*:-1920x1080}
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo)"; exit 1; }
+# (review 2) Out of the caller's directory (over SSH: the user's home): nothing of theirs on
+# Python's path. Every path below is absolute; python3 runs isolated (-I: no script or
+# working directory on sys.path, no user site-packages, no PYTHON* variables).
+cd / || exit 1
 
 # Only root-owned packages under /usr/share/wallpapers are touched (review 1): the paths come
 # from user-writable configuration (Image= lines), so a path is resolved (realpath) and must
@@ -50,13 +54,25 @@ root_dir() { # DIR
     return 0
 }
 
+# (review 2) Lines matching PATTERN of configuration files users may plant anything at: only
+# plain files (no link, FIFO or device: a FIFO would hang root, /dev/zero eat its memory),
+# at most 1 MiB of each, and never longer than 5 s
+conf_read() { # PATTERN FILE...
+    local pat=$1 f
+    shift
+    for f in "$@"; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        timeout 5 head -c 1048576 -- "$f" 2>/dev/null | grep -a -h -- "$pat"
+    done
+}
+
 # The wallpaper packages in use: Next (Plasma's default, the locker's when kscreenlockerrc
 # names none) and every package named in a user's kscreenlockerrc or desktop configuration;
 # one real path per line (spaces kept)
 packages() {
     {
         echo "$WP/Next"
-        grep -h '^Image=' "$HOMES"/*/.config/kscreenlockerrc "$HOMES"/*/.config/plasma-org.kde.plasma.desktop-appletsrc "$ETC"/xdg/kscreenlockerrc 2>/dev/null \
+        conf_read '^Image=' "$HOMES"/*/.config/kscreenlockerrc "$HOMES"/*/.config/plasma-org.kde.plasma.desktop-appletsrc "$ETC"/xdg/kscreenlockerrc \
             | cut -d= -f2- | sed 's|^file://||; s|/$||'
     } | while IFS= read -r p; do
         [ -n "$p" ] || continue
@@ -86,7 +102,7 @@ source_for() { # PKG W H
 scale() { # SRC OUT W H: cover-scale (keep the aspect, crop the middle) with Qt, smooth; OUT
           # is a new file in a directory only root can reach
     if [ "${W30D_FAKE_SCALE:-}" = 1 ]; then cp -- "$1" "$2" && chmod 644 "$2"; return; fi
-    QT_QPA_PLATFORM=offscreen python3 - "$@" <<'EOP'
+    QT_QPA_PLATFORM=offscreen python3 -I - "$@" <<'EOP'
 import os, sys
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QGuiApplication, QImage
@@ -106,7 +122,12 @@ EOP
 
 case $MODE in
 install)
-    [ "${W30D_FAKE_SCALE:-}" = 1 ] || python3 -c 'import PyQt6.QtGui' 2>/dev/null || { echo "python3 with PyQt6 is needed (apt-get install python3-pyqt6)"; exit 1; }
+    # (run in the tests' fake mode too, where its answer does not count: tests/latescreen/bg-test.sh
+    # checks that a planted PyQt6 is not imported)
+    if ! python3 -I -c 'import PyQt6.QtGui' 2>/dev/null && [ "${W30D_FAKE_SCALE:-}" != 1 ]; then
+        echo "python3 with PyQt6 is needed (apt-get install python3-pyqt6)"
+        exit 1
+    fi
     mkdir -p "$(dirname "$LIST")"
     touch "$LIST"
     packages | while IFS= read -r p; do
@@ -129,9 +150,16 @@ install)
             if scale "$img/$src" "$tmpd/out.png" "$w" "$h"; then
                 if [ -e "$dst" ] || [ -L "$dst" ]; then
                     echo "$dst appeared meanwhile: left alone"
-                elif mv -n -T -- "$tmpd/out.png" "$dst" && [ -f "$dst" ] && [ ! -L "$dst" ]; then
-                    echo "made $dst"
-                    grep -qxF -- "$dst" "$LIST" || printf '%s\n' "$dst" >> "$LIST"
+                else
+                    # (W30D_TEST_PLANT: the tests' stand-in for a link that appears right here)
+                    [ -n "${W30D_TEST_PLANT:-}" ] && ln -s -- "$W30D_TEST_PLANT" "$dst"
+                    mv -n -T -- "$tmpd/out.png" "$dst" 2>/dev/null
+                    if [ -f "$dst" ] && [ ! -L "$dst" ] && [ ! -e "$tmpd/out.png" ]; then
+                        echo "made $dst"
+                        grep -qxF -- "$dst" "$LIST" || printf '%s\n' "$dst" >> "$LIST"
+                    else
+                        echo "$dst appeared meanwhile: not replaced"
+                    fi
                 fi
             fi
             rm -rf -- "$tmpd"
@@ -161,7 +189,7 @@ undo)
 status)
     packages | while IFS= read -r p; do echo "$p: $(ls "$p/contents/images" | tr '\n' ' ')"; done
     echo "made by this script: $(tr '\n' ' ' < "$LIST" 2>/dev/null)"
-    grep -h -A3 -i '^\[Daemon\]' "$HOMES"/*/.config/kscreenlockerrc 2>/dev/null | sed 's/^/  kscreenlockerrc: /'
+    conf_read '' "$HOMES"/*/.config/kscreenlockerrc | grep -a -A3 -i '^\[Daemon\]' | sed 's/^/  kscreenlockerrc: /'
     ;;
 *)
     echo "usage: $0 [install|undo|status] [WxH...]"; exit 2

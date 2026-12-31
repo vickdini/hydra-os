@@ -282,12 +282,19 @@ pub fn alias_wc_late(phys: u64, len: u64) -> Option<u64> {
     // SAFETY: the kernel's own tables, LATE_LOCK held, the range unused by the others
     let r = unsafe { wc_range(pml4, base + phys, phys, pages) };
     // The pages wc_range found mapped (it checks them one by one): their lines cached
-    // through the old write-back type out (CLFLUSH works whatever the type the mapping has
-    // now, and on every processor's caches), then this processor's old TLB entries
+    // through the old write-back type go out with CLFLUSH (whatever type the mapping has
+    // now, on every processor's caches)
     let done = match r {
         Ok(()) => pages,
         Err(i) => i,
     };
+    // The SDM's order for a memory type change (vol 3, the PAT chapter): the entries, then
+    // the TLB, then the caches. The other processors' TLBs are flushed by the caller's
+    // shootdown only after this; harmless here, as no other processor touches the range
+    // before the view is installed (it was not in use: a fresh aperture range)
+    for i in 0..done {
+        x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(base + phys + i * 4096));
+    }
     #[cfg(target_os = "uefi")]
     {
         let mut a = base + phys;
@@ -298,9 +305,6 @@ pub fn alias_wc_late(phys: u64, len: u64) -> Option<u64> {
         }
         // SAFETY: a plain fence
         unsafe { core::arch::x86_64::_mm_mfence() };
-    }
-    for i in 0..done {
-        x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(base + phys + i * 4096));
     }
     r.ok()?;
     Some(base + phys)

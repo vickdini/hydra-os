@@ -92,7 +92,7 @@ local `wbinvd`, then a TLB shootdown).
 
 ### Results (2026-12-31)
 
-- Host tests (`tests/host-w30-d`): 22/22 pass (16, plus 6 of review 1: probe backoff, empty-port pace, log rate, SHOW retry, the restarted driver's hand-over and its refusals). `tests/latescreen/bg-test.sh`: 10/10.
+- Host tests (`tests/host-w30-d`): 22/22 pass (16, plus 6 of review 1: probe backoff, empty-port pace, log rate, SHOW retry, the restarted driver's hand-over and its refusals). `tests/latescreen/bg-test.sh`: 20/20.
 - QEMU (`bash tests/latescreen/vm-late.sh 40`, `--gop none`, standard VGA shown 40 s after the start):
   **10/10 checks pass**. The start runs headless (`[boot] no screen: this start runs headless`, the desktop
   held back with `[boot] the desktop starts when a monitor is lit`). 40 s later the console moves to the late

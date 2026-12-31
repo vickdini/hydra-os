@@ -347,11 +347,13 @@ pub fn show_with_retry(send: &mut dyn FnMut() -> i64, pause: &mut dyn FnMut(u64)
 /// A driver started on a start without a screen (`noscreen`) that finds a pipeline running:
 /// its predecessor lit the monitor with the kernel's framebuffer and died before the kernel
 /// took the screen. The SCREEN_LATE_SHOW argument for it when the plane shows graphics
-/// address 0, the first GTT entry (`pte0`) points at the kernel's framebuffer memory
+/// address 0 with the plane enabled, the first GTT entry (`pte0`) points at the kernel's framebuffer memory
 /// (`phys`, SCREEN_LATE_FB's answer: <= 0 when there is none, or a screen was already
 /// taken) and the mode is known; `None` otherwise.
 pub fn adopt_show(c: &modeset::Current, pte0: u32, phys: i64) -> Option<u64> {
-    if phys <= 0 || c.surface & !0xFFF != 0 || c.mode.hdisplay == 0 || c.mode.vdisplay == 0 || c.stride < c.mode.hdisplay as u32 * 4 {
+    // (the plane must be on: a predecessor that died in the middle of a mode set left a
+    // black pipeline, not a picture to hand over)
+    if phys <= 0 || c.plane_ctl & DSP_ENABLE == 0 || c.surface & !0xFFF != 0 || c.mode.hdisplay == 0 || c.mode.vdisplay == 0 || c.stride < c.mode.hdisplay as u32 * 4 {
         return None;
     }
     (crate::gtt::pte_addr(pte0) == Some(phys as u64)).then(|| show_arg(&c.mode, c.stride))
