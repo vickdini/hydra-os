@@ -541,6 +541,10 @@ pub mod task {
         pub fn is_locked(&self) -> bool {
             HELD.get()
         }
+        /// w30-k: whether this (thread's) CPU holds it.
+        pub fn held_here(&self) -> bool {
+            HELD.get()
+        }
     }
     impl Drop for SchedulerGuard {
         fn drop(&mut self) {

@@ -208,22 +208,76 @@ pub static SCHEDULER: SchedLock<Scheduler> = SchedLock::new(Scheduler::new());
 /// would never take the flush interrupt. Before, a thread making an identity call
 /// (getpid, without the kernel lock, interrupts off) while another thread of its process
 /// forked froze the system.
-pub struct SchedLock<T>(Mutex<T>);
+///
+/// # Lock order (w30-k)
+///
+/// The kernel lock (BKL, [`crate::arch::smp::bkl_enter`]) comes first, then this lock: code
+/// holding the BKL may take SCHEDULER (every system call's `reap_retired` does), and code
+/// holding SCHEDULER must never wait for the BKL. Paths that run without the BKL (the
+/// lock-free forwarding path's direct switch, identity calls, tick accounting) may hold
+/// SCHEDULER, so neither they nor anything that interrupts them (a trap taken while it is
+/// held) may then take the BKL: that is the ABBA deadlock group 29-A saw once (CPU 1 in
+/// `reap_retired` holding the BKL and spinning here, CPU 0 in a trap from
+/// `Scheduler::direct_call` holding this lock and spinning for the BKL).
+///
+/// The lock records the CPU holding it ([`Self::held_here`]): the trap handler uses that to
+/// not wait for the BKL under it, and `bkl_enter` reports a wait under it
+/// (`[lockorder]` on the serial port).
+pub struct SchedLock<T> {
+    inner: Mutex<T>,
+    /// The CPU holding the lock (`usize::MAX`: none).
+    owner: core::sync::atomic::AtomicUsize,
+}
+
+/// A held [`SchedLock`]: the lock and its owner mark go together.
+pub struct SchedGuard<'a, T> {
+    guard: spin::MutexGuard<'a, T>,
+    owner: &'a core::sync::atomic::AtomicUsize,
+}
+
+impl<T> core::ops::Deref for SchedGuard<'_, T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> core::ops::DerefMut for SchedGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for SchedGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // (before the lock itself is released, as the field drops after this)
+        self.owner.store(usize::MAX, core::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 impl<T> SchedLock<T> {
     /// A lock holding `v`.
     pub const fn new(v: T) -> Self {
-        Self(Mutex::new(v))
+        Self { inner: Mutex::new(v), owner: core::sync::atomic::AtomicUsize::new(usize::MAX) }
+    }
+
+    #[inline]
+    fn mark<'a>(&'a self, guard: spin::MutexGuard<'a, T>) -> SchedGuard<'a, T> {
+        self.owner.store(crate::arch::percpu::cpu(), core::sync::atomic::Ordering::Relaxed);
+        SchedGuard { guard, owner: &self.owner }
     }
 
     /// Takes the lock, serving TLB flush requests while waiting.
     #[inline]
-    pub fn lock(&self) -> spin::MutexGuard<'_, T> {
+    pub fn lock(&self) -> SchedGuard<'_, T> {
         loop {
-            if let Some(g) = self.0.try_lock() {
-                return g;
+            if let Some(g) = self.inner.try_lock() {
+                return self.mark(g);
             }
-            while self.0.is_locked() {
+            while self.inner.is_locked() {
                 crate::arch::smp::serve_tlb();
                 core::hint::spin_loop();
             }
@@ -232,13 +286,29 @@ impl<T> SchedLock<T> {
 
     /// Takes the lock if it is free.
     #[inline]
-    pub fn try_lock(&self) -> Option<spin::MutexGuard<'_, T>> {
-        self.0.try_lock()
+    pub fn try_lock(&self) -> Option<SchedGuard<'_, T>> {
+        self.inner.try_lock().map(|g| self.mark(g))
     }
 
     /// Whether some CPU holds the lock.
     pub fn is_locked(&self) -> bool {
-        self.0.is_locked()
+        self.inner.is_locked()
+    }
+
+    /// Whether the calling CPU holds the lock (w30-k: see the lock order above). Only the
+    /// holder writes the mark, so the answer is exact for the calling CPU.
+    #[inline]
+    pub fn held_here(&self) -> bool {
+        self.inner.is_locked() && self.owner.load(core::sync::atomic::Ordering::Relaxed) == crate::arch::percpu::cpu()
+    }
+
+    /// The CPU holding the lock (`usize::MAX`: none or unknown), for the task dump.
+    pub fn owner(&self) -> usize {
+        if self.inner.is_locked() {
+            self.owner.load(core::sync::atomic::Ordering::Relaxed)
+        } else {
+            usize::MAX
+        }
     }
 }
 
