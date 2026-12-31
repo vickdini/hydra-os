@@ -531,3 +531,21 @@ fn ring_loss_checked_by_looks() {
     wg.rm_watch(wd);
     assert!(wg.looks.is_empty() && !wg.may_have_lost(&|_| None));
 }
+
+// w30-p review 1: a directory watch taken back after a vfs-server restart (the record does
+// not say it was a directory) still overflows after a ring loss, also on later losses
+#[test]
+fn ring_loss_restored_dir_watch() {
+    let look = |c: u64| -> Look { [c, 0, c, 0, 2, 0o40755, 0, 0] };
+    let mut r = Inotify::new();
+    r.restore_watch(3, Watch { ino: 90, mask: IN_MODIFY | 0x100 });
+    assert!(r.dirs.contains(&90), "unknown counts as a directory");
+    assert!(r.may_have_lost(&|_| Some(look(1))), "first loss: no baseline");
+    assert!(r.loss_inos().is_empty(), "a directory's IN_MODIFY: no look clears it");
+    assert!(r.may_have_lost(&|_| Some(look(1))), "second loss, unchanged look: still an overflow (a child may have changed)");
+    // a restored watch for entries only: its look clears it after the first loss
+    let mut e = Inotify::new();
+    e.restore_watch(1, Watch { ino: 91, mask: 0x100 | 0x200 });
+    assert!(e.may_have_lost(&|_| Some(look(4))));
+    assert!(!e.may_have_lost(&|_| Some(look(4))));
+}

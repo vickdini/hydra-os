@@ -1012,23 +1012,49 @@ DE
     t "  its name: wg-N, and the log says it" bash -c "[[ '$nt' =~ ^wg-[0-9]+\$ ]] && grep -q 'new connection $nt: wg w29pb' /run/hydra-vpn/apps.log"
     t "  removed once its last program ended (no holder, no definition, not in the list)" bash -c "for i in \$(seq 1 30); do [ ! -e /run/hydra-vpn/apps/$nt ] && break; sleep 1; done; [ ! -e /run/hydra-vpn/apps/$nt ] && [ ! -e /run/hydra-vpn/new/$nt ] && ! pgrep -f '^hydra-vpn-hold-$nt\$' >/dev/null && ! hydra-vpn tunnel list | grep -q '^tunnel $nt:' && grep -q 'new connection $nt removed' /run/hydra-vpn/apps.log"
     show tail -4 /run/hydra-vpn/apps.log
-    hydra-vpn run --new wg:w29pb -- sleep 25 > $W/n2.out 2> $W/n2.err & local sp=$!
+    hydra-vpn run --new wg:w29pb -- sleep 50 > $W/n2.out 2> $W/n2.err & local sp=$!
     sleep 12
     nt=$(sed -n 's/^hydra-vpn: new connection: //p' $W/n2.err | tail -1)
     t "a new connection with a long program: listed as one, with its program" bash -c "hydra-vpn tunnel list | grep -A3 '^tunnel $nt: wg w29pb - up' | grep -q 'new connection: removed when its last program ends'"
     t "  a second program through it (run --via NAME) works" bash -c "via $nt curl -fsS -m 20 'http://203.0.113.82:8090/ok?$m-n2' | grep -q w28v-peer-ok"
     t "  still there after that one ended (the first runs)" bash -c "sleep 8; [ -e /run/hydra-vpn/apps/$nt/ready ]"
-    t "  fails closed: tunnel down, its program has no network (not direct)" bash -c "hydra-vpn tunnel down $nt >/dev/null; ! nsenter --net=/proc/\$(pgrep -nx sleep)/ns/net curl -fsS -m 5 -o /dev/null $U/marks"
+    # (review 1: a browser profile of the connection, under its id)
+    local hh st; hh=$(getent passwd 1000 | cut -d: -f6); st=$nt.$(cat /run/hydra-vpn/new/$nt/id)
+    t "  its own random id (store name NAME.ID)" bash -c "grep -qxE '[0-9a-f]{16}' /run/hydra-vpn/new/$nt/id"
+    runuser -u \#1000 -- mkdir -p "$hh/.mozilla/hydra-vpn/$st" 2>/dev/null || { mkdir -p "$hh/.mozilla/hydra-vpn/$st"; chown -R 1000 "$hh/.mozilla"; }
+    t "  fails closed: tunnel down, its program has no network (not direct)" bash -c "hydra-vpn tunnel down $nt >/dev/null; ! nsenter --net=/proc/\$(pgrep -fx 'sleep 50' | head -1)/ns/net curl -fsS -m 5 -o /dev/null $U/marks"
+    t "  after tunnel down its program still counts (review 1): not removed, profile kept" bash -c "sleep 15; [ -s /run/hydra-vpn/new/$nt/def ] && [ -d '$hh/.mozilla/hydra-vpn/$st' ] && pgrep -f '[h]ydra-vpn reap $nt' >/dev/null"
     wait $sp
+    t "  then its profile goes with it" bash -c "for i in \$(seq 1 30); do [ ! -e /run/hydra-vpn/new/$nt ] && break; sleep 1; done; [ ! -e '$hh/.mozilla/hydra-vpn/$st' ]"
     t "  gone after its programs ended" bash -c "for i in \$(seq 1 30); do [ ! -e /run/hydra-vpn/new/$nt ] && break; sleep 1; done; [ ! -e /run/hydra-vpn/new/$nt ] && ! hydra-vpn tunnel list | grep -q '^tunnel $nt:'"
+    # review 1: a failed revive keeps the namespace (its programs) and the connection
+    hydra-vpn run --new wg:w29pb -- sleep 70 > /dev/null 2> $W/n4.err & sp=$!
+    sleep 12; nt=$(sed -n 's/^hydra-vpn: new connection: //p' $W/n4.err | tail -1)
+    local h4 id4; h4=$(cat /run/hydra-vpn/apps/$nt/pid); id4=$(cat /run/hydra-vpn/new/$nt/id)
+    kill $(cat /run/hydra-vpn/apps/$nt/daemon.pid); sleep 2
+    mv /etc/wireguard/w29pb.conf $W/w29pb.aside
+    t "a new connection's revive that fails: refused, fails closed" bash -c "! via $nt curl -fsS -m 10 -o /dev/null http://203.0.113.82:8090/ok"
+    mv $W/w29pb.aside /etc/wireguard/w29pb.conf
+    t "  not removed meanwhile (its program in the namespace counts)" bash -c "sleep 12; [ -s /run/hydra-vpn/new/$nt/def ]"
+    t "  the next run --via revives it in the same namespace (same holder), the program has its network" bash -c "via $nt curl -fsS -m 30 http://203.0.113.82:8090/ok | grep -q w28v-peer-ok && [ \"\$(cat /run/hydra-vpn/apps/$nt/pid)\" = $h4 ] && nsenter --net=/proc/\$(pgrep -fx 'sleep 70' | head -1)/ns/net curl -fsS -m 10 http://203.0.113.82:8090/ok | grep -q w28v-peer-ok"
+    t "tunnel add with a live new connection's name: refused" bash -c "! hydra-vpn tunnel add $nt tor any 2>/dev/null && ! grep -q '^$nt ' /etc/hydra/vpn-tunnels.conf"
+    kill $sp 2>/dev/null; wait $sp 2>/dev/null
+    t "  removed after its program ended" bash -c "for i in \$(seq 1 30); do [ ! -e /run/hydra-vpn/new/$nt ] && break; sleep 1; done; [ ! -e /run/hydra-vpn/new/$nt ]"
+    hydra-vpn run --new wg:w29pb -- sleep 8 > /dev/null 2> $W/n5.err & sp=$!
+    sleep 6
+    t "the same name again later: another id (review 1: no earlier profile or Tor data)" bash -c "[ \"\$(sed -n 's/^hydra-vpn: new connection: //p' $W/n5.err | tail -1)\" = $nt ] && [ -s /run/hydra-vpn/new/$nt/id ] && [ \"\$(cat /run/hydra-vpn/new/$nt/id)\" != $id4 ]"
+    wait $sp
+    t "  removed after it (before the next checks use the same key)" bash -c "for i in \$(seq 1 30); do [ ! -e /run/hydra-vpn/new/$nt ] && break; sleep 1; done; [ ! -e /run/hydra-vpn/new/$nt ]"
     t "run --new ... --keep tk: kept as a tunnel" bash -c "hydra-vpn run --new wg:w29pb --keep tk -- curl -fsS -m 30 http://203.0.113.82:8090/ok | grep -q w28v-peer-ok && sleep 10 && grep -qx 'tk wg w29pb' /etc/hydra/vpn-tunnels.conf && [ -e /run/hydra-vpn/apps/tk/ready ]"
     t "  --keep with a name in use: refused" bash -c "! hydra-vpn tunnel new wg:w29pa --keep tk 2>/dev/null"
     hydra-vpn tunnel remove tk >/dev/null 2>&1
     hydra-vpn run --new wg:w29pb -- sleep 20 > /dev/null 2> $W/n3.err & sp=$!
     sleep 10; nt=$(sed -n 's/^hydra-vpn: new connection: //p' $W/n3.err | tail -1)
+    st=$nt.$(cat /run/hydra-vpn/new/$nt/id); mkdir -p "$hh/.mozilla/hydra-vpn/$st"; chown -R 1000 "$hh/.mozilla"
     t "tunnel keep NAME: a new connection stays after its program" bash -c "hydra-vpn tunnel keep $nt && grep -qx '$nt wg w29pb' /etc/hydra/vpn-tunnels.conf"
     wait $sp; sleep 10
     t "  still up 10 s after its program ended" bash -c "[ -e /run/hydra-vpn/apps/$nt/ready ] && hydra-vpn tunnel list | grep -q '^tunnel $nt: wg w29pb - up'"
+    t "  its id and profile stay with it (review 1: never removed by a reaper)" bash -c "[ \"\$(cat /var/lib/hydra-vpn/store/$nt)\" = '${st#*.}' ] && [ -d '$hh/.mozilla/hydra-vpn/$st' ]"
     hydra-vpn tunnel remove $nt >/dev/null 2>&1
     t "a new connection's spec checked (bad country, unknown configuration)" bash -c "! hydra-vpn tunnel new tor:xyz 2>/dev/null && ! hydra-vpn tunnel new wg:nosuch 2>/dev/null && ! hydra-vpn tunnel new bogus 2>/dev/null"
     t "enter never takes --new (the polkit rule lets 'enter --via NAME' pass)" bash -c "! hydra-vpn enter --via tb --new tor -- true 2>/dev/null"
@@ -1098,14 +1124,15 @@ for i in range(60):
         t "  each answers as Tor" bash -c "via $n2 curl -fsS -m 90 https://check.torproject.org/api/ip | tee $W/x2 | grep -q '\"IsTor\":true' && via $n3 curl -fsS -m 90 https://check.torproject.org/api/ip | tee $W/x3 | grep -q '\"IsTor\":true'"
         show cat $W/x2 $W/x3
         [ "$(sed 's/.*"IP":"\([^"]*\)".*/\1/' $W/x2)" != "$(sed 's/.*"IP":"\([^"]*\)".*/\1/' $W/x3)" ] && note "the two new Tor connections exit at different addresses" || note "the two exits were the same address this time (chance)"
-        t "  fresh: no guards copied (no state file of another Tor)" bash -c "! cmp -s /var/lib/hydra-vpn-tor/$n2/state /var/lib/hydra-vpn-tor/$n3/state"
+        local d2 d3; d2=/var/lib/hydra-vpn-tor/$n2.$(cat /run/hydra-vpn/new/$n2/id); d3=/var/lib/hydra-vpn-tor/$n3.$(cat /run/hydra-vpn/new/$n3/id)
+        t "  fresh: no guards copied (no state file of another Tor); data under the connection's id" bash -c "[ -d $d2 ] && [ -d $d3 ] && ! cmp -s $d2/state $d3/state"
         t "tunnel newnym $n2: a new identity" bash -c "hydra-vpn tunnel newnym $n2 | grep -q 'new Tor identity'"
         # (a new circuit's exit sometimes cuts check.torproject.org's TLS off: up to 3 tries)
         t "  still Tor after it" bash -c "sleep 3; for k in 1 2 3; do via $n2 curl -fsS -m 90 https://check.torproject.org/api/ip > $W/x4 2>&1 && break; sleep 5; done; grep -q '\"IsTor\":true' $W/x4"
         show cat $W/x4
         t "tunnel newnym of a WireGuard tunnel: refused" bash -c "! hydra-vpn tunnel newnym tb 2>/dev/null"
         kill $s2 $s3 2>/dev/null; wait $s2 $s3 2>/dev/null
-        t "  both removed after their programs ended, with their Tor data" bash -c "for i in \$(seq 1 30); do [ ! -e /run/hydra-vpn/new/$n2 ] && [ ! -e /run/hydra-vpn/new/$n3 ] && break; sleep 1; done; [ ! -e /run/hydra-vpn/new/$n2 ] && [ ! -e /run/hydra-vpn/new/$n3 ] && [ ! -e /var/lib/hydra-vpn-tor/$n2 ] && ! pgrep -u debian-tor -x tor >/dev/null"
+        t "  both removed after their programs ended, with their Tor data" bash -c "for i in \$(seq 1 30); do [ ! -e /run/hydra-vpn/new/$n2 ] && [ ! -e /run/hydra-vpn/new/$n3 ] && break; sleep 1; done; [ ! -e /run/hydra-vpn/new/$n2 ] && [ ! -e /run/hydra-vpn/new/$n3 ] && [ ! -e $d2 ] && [ ! -e $d3 ] && ! pgrep -u debian-tor -x tor >/dev/null"
     else
         note "SKIP real Tor: no internet in the VM"
     fi

@@ -54,6 +54,17 @@ tunnel_def() {
     printf '%s\n' "$d" | sed '/^$/d'
 }
 tunnel_is_new() { [ -s "$NEWDIR/$1/def" ] && [ -z "$(awk -v n="$1" '$1==n{print; exit}' "$TUNNELS" 2>/dev/null)" ]; }
+# w30-p review 1: the name a tunnel's own files go by (its browser profiles, its Tor's data):
+# a new connection's name with its random id (names like tor-any-1 come again after a
+# reboot or a remove: another identity must not find the cookies of an earlier one); a kept
+# one's id stays with it (/var/lib/hydra-vpn/store/NAME); else the name
+STOREDIR=/var/lib/hydra-vpn/store
+tunnel_store() {
+    local i
+    i=$(cat "$NEWDIR/$1/id" 2>/dev/null) || i=
+    [ -n "$i" ] || i=$(cat "$STOREDIR/$1" 2>/dev/null) || i=
+    if [[ $i =~ ^[0-9a-f]{16}$ ]]; then echo "$1.$i"; else echo "$1"; fi
+}
 tunnel_names() { { awk 'NF>=2 && $1 !~ /^#/{print $1}' "$TUNNELS" 2>/dev/null; ls "$APPDIR" "$NEWDIR" 2>/dev/null | grep -v ':$'; } | grep -E '^[a-z0-9][a-z0-9_-]{0,10}$' | sort -u; }
 
 # Review 1 (9): whether PID $1 is root's (or uid $3's) and runs program $2 (its argv[0]'s base name), as
@@ -150,6 +161,9 @@ ns_make() {
     done
     [ -n "$ns" ] || { kill "$p" 2>/dev/null; return 1; }
     tsetstate "$t" "$p" pid; tsetstate "$t" "$ns" ns
+    # (w30-p review 1: every namespace a new connection had: its reaper counts the programs
+    # in any of them, also in one a "tunnel down" or a failed revive left behind)
+    [ -d "$NEWDIR/$t" ] && echo "$ns" >> "$NEWDIR/$t/nslist"
     in_ns "$t" ip link set lo up
 }
 
@@ -331,7 +345,7 @@ tunnel_start_tor() {
     # every TCP connection of the namespace to this Tor's TransPort (lx-net)
     in_ns "$t" "$VPNCTL" nsredir "$ip:$TRANS_PORT" || { say "the redirection to Tor could not be set (hydra-vpnctl nsredir)"; return 1; }
     # (not under /var/lib/hydra-vpn: that is root's only, Tor runs as its user)
-    d=/var/lib/hydra-vpn-tor/$t
+    d=/var/lib/hydra-vpn-tor/$(tunnel_store "$t")
     install -d -m 755 /var/lib/hydra-vpn-tor
     install -d -o debian-tor -g debian-tor -m 700 "$d"
     install -d -o debian-tor -g debian-tor -m 750 "$APPDIR/$t/tor"
@@ -389,7 +403,9 @@ tunnel_up() {
     # in it: only the daemon starts again (WireGuard, OpenVPN: the configuration read and
     # resolved again), so they get their network back instead of being left in a dead
     # namespace. They have none meanwhile. A failure leaves the namespace (fails closed).
-    if [ "$kind" != tor ] && tunnel_alive "$t" && [ "$(tstate "$t" kind)" = "$kind" ] && [ -e "$APPDIR/$t/ready" ]; then
+    # (review 1: not by "ready": a failed revive removes it, and its programs must stay in
+    # their namespace for the next try rather than be left in a dead one)
+    if [ "$kind" != tor ] && tunnel_alive "$t" && [ "$(tstate "$t" kind)" = "$kind" ]; then
         local why="its daemon is gone"
         [ "$kind" = openvpn ] && ovpn_stuck "$t" && why="its OpenVPN has been reconnecting for $(ovpn_restarting_for "$t") s"
         say "tunnel $t: $why; the daemon starts again (the namespace and its programs stay)"
@@ -476,6 +492,9 @@ tunnel_new() {
         done
         [ -n "$x" ] || die "too many new connections of $base"
         mkdir -p "$NEWDIR/$x"; chmod 755 "$NEWDIR" "$NEWDIR/$x"
+        rm -f "$NEWDIR/$x/nslist"
+        # (review 1: its own random id: its profiles and Tor data are new ones)
+        od -An -N8 -tx1 /dev/urandom | tr -d ' \n' > "$NEWDIR/$x/id"
         echo "$kind $arg" > "$NEWDIR/$x/def"
         invoker > "$NEWDIR/$x/owner"
         : > "$NEWDIR/$x/starting"
@@ -483,19 +502,21 @@ tunnel_new() {
     # (a fresh Tor: no guards or state of an earlier one; the directory documents of a Tor
     # that ran here are copied, so it connects in seconds instead of minutes)
     if [ "$kind" = tor ]; then
-        local d=/var/lib/hydra-vpn-tor/$x src f
+        local d=/var/lib/hydra-vpn-tor/$(tunnel_store "$x") src f
         rm -rf "$d"
         src=$(ls -td /var/lib/hydra-vpn-tor/*/ /var/lib/tor/ 2>/dev/null | while read -r f; do [ -s "$f/cached-microdesc-consensus" ] && { echo "$f"; break; }; done)
         if [ -n "$src" ]; then
             install -d -m 755 /var/lib/hydra-vpn-tor; install -d -o debian-tor -g debian-tor -m 700 "$d"
+            # (review 1: as debian-tor, and only regular files: never a link in its folders)
             for f in cached-certs cached-microdesc-consensus cached-microdescs cached-microdescs.new; do
-                [ -f "$src/$f" ] && install -o debian-tor -g debian-tor -m 600 "$src/$f" "$d/$f"
+                [ -f "$src/$f" ] && [ ! -L "$src/$f" ] && [ ! -L "${src%/}" ] &&
+                    runuser -u debian-tor -- cp --no-dereference --no-preserve=all -- "$src/$f" "$d/$f" 2>/dev/null
             done
         fi
     fi
     apps_log "new connection $x: $kind $arg for uid $(invoker)${keep:+ (kept)}"
     if ! ( tunnel_up "$x" ); then
-        [ -z "$keep" ] && rm -rf "${NEWDIR:?}/$x" "/var/lib/hydra-vpn-tor/$x"
+        [ -z "$keep" ] && rm -rf "/var/lib/hydra-vpn-tor/$(tunnel_store "$x")" "${NEWDIR:?}/$x"
         [ -n "$keep" ] && { grep -v "^$x " "$TUNNELS" > "$TUNNELS.new"; mv -f "$TUNNELS.new" "$TUNNELS"; }
         apps_log "new connection $x did not come up"
         die "the new connection did not come up"
@@ -520,19 +541,22 @@ cmd_reap() {
     start=$(date +%s)
     starting() { [ -n "$(find "$NEWDIR/$t/starting" -newermt '-20 seconds' 2>/dev/null)" ]; }
     while sleep "$every"; tunnel_is_new "$t"; do
-        if [ -n "$(tunnel_procs "$t")" ] || starting; then seen=1; idle=0; continue; fi
+        if [ -n "$(new_procs "$t")" ] || starting; then seen=1; idle=0; continue; fi
         [ $seen = 1 ] || [ $(( $(date +%s) - start )) -ge 60 ] || continue
         idle=$((idle + 1)); [ $idle -ge 2 ] || continue
         exec 9>"$LOCK"; flock -w 120 9 || continue
-        if tunnel_is_new "$t" && [ -z "$(tunnel_procs "$t")" ] && ! starting; then
+        if tunnel_is_new "$t" && [ -z "$(new_procs "$t")" ] && ! starting; then
+            local st; st=$(tunnel_store "$t")
             tunnel_stop "$t"
             # (the browser profiles made for it: a later connection of the same name is
             # another identity; removed as their owner)
             local o h; o=$(cat "$NEWDIR/$t/owner" 2>/dev/null)
             if [[ $o =~ ^[0-9]+$ ]] && [ "$o" != 0 ] && h=$(getent passwd "$o" | cut -d: -f6) && [ -d "$h" ]; then
-                as_user "$o" sh -c 'rm -rf -- "$1/.mozilla/hydra-vpn/$2"; for b in chromium chromium-browser google-chrome google-chrome-stable brave-browser; do rm -rf -- "$1/.config/hydra-vpn/$b-$2"; done' sh "$h" "$t" 2>/dev/null
+                as_user "$o" sh -c 'rm -rf -- "$1/.mozilla/hydra-vpn/$2"; for b in chromium chromium-browser google-chrome google-chrome-stable brave-browser; do rm -rf -- "$1/.config/hydra-vpn/$b-$2"; done' sh "$h" "$st" 2>/dev/null
             fi
-            rm -rf "${NEWDIR:?}/$t" "/var/lib/hydra-vpn-tor/$t"
+            # (review 1: only a store name with its id: never a kept tunnel's profiles)
+            [ "$st" != "$t" ] && rm -rf "/var/lib/hydra-vpn-tor/$st"
+            rm -rf "${NEWDIR:?}/$t"
             apply_policy >/dev/null 2>&1
             apps_log "new connection $t removed: its last program ended"
             exit 0
@@ -554,16 +578,19 @@ cmd_tunnel() {
                 tor) arg=${arg:-any}; arg=${arg,,}; valid_cc "$arg" || die "country must be a two-letter code or \"any\"" ;;
                 *) die "usage: hydra-vpn tunnel add NAME wg|openvpn CONFIG | tor [CC|any]" ;;
             esac
+            # (review 1: a new connection of that name: "hydra-vpn tunnel keep" keeps it)
+            tunnel_is_new "$t" && die "tunnel $t is a new connection: keep it with hydra-vpn tunnel keep $t, or choose another name"
             mkdir -p "${TUNNELS%/*}"
             { grep -v "^$t " "$TUNNELS" 2>/dev/null; echo "$t $kind $arg"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
             say "tunnel $t: $kind $arg (it comes up with its first program, or: hydra-vpn tunnel up $t)" ;;
         remove)
             local t=${1:-}
             valid_tunnel "$t" || die "usage: hydra-vpn tunnel remove NAME"
+            local st; st=$(tunnel_store "$t")
             tunnel_stop "$t"
             grep -v "^$t " "$TUNNELS" > "$TUNNELS.new" 2>/dev/null; mv -f "$TUNNELS.new" "$TUNNELS" 2>/dev/null
             # (w30-p: a new connection's definition, and a Tor tunnel's data: its guards)
-            rm -rf "${NEWDIR:?}/$t" "/var/lib/hydra-vpn-tor/$t"
+            rm -rf "${NEWDIR:?}/$t" "/var/lib/hydra-vpn-tor/$t" "/var/lib/hydra-vpn-tor/$st" "${STOREDIR:?}/$t"
             apply_policy >/dev/null 2>&1
             apps_log "tunnel $t removed"
             say "tunnel $t removed" ;;
@@ -575,6 +602,8 @@ cmd_tunnel() {
             valid_tunnel "$t" || die "usage: hydra-vpn tunnel keep NAME"
             tunnel_is_new "$t" || die "tunnel $t is no new connection (kept already, or none)"
             def=$(head -1 "$NEWDIR/$t/def")
+            # (review 1: its id goes with it: its profiles and Tor data keep their names)
+            install -d -m 755 "$STOREDIR"; cp "$NEWDIR/$t/id" "$STOREDIR/$t" 2>/dev/null
             mkdir -p "${TUNNELS%/*}"
             { grep -v "^$t " "$TUNNELS" 2>/dev/null; echo "$t $def"; } > "$TUNNELS.new" && mv -f "$TUNNELS.new" "$TUNNELS"
             rm -rf "${NEWDIR:?}/$t"
@@ -586,7 +615,7 @@ cmd_tunnel() {
             valid_tunnel "$t" || die "usage: hydra-vpn tunnel newnym NAME"
             [ "$(tstate "$t" kind)" = tor ] && tunnel_up_p "$t" || die "tunnel $t is no Tor tunnel that is up"
             n=$(tstate "$t" torix)
-            HYDRA_TOR_CONTROL=$((9160 + n)) HYDRA_TOR_COOKIE=$APPDIR/$t/tor/control.authcookie HYDRA_TOR_DATA=/var/lib/hydra-vpn-tor/$t \
+            HYDRA_TOR_CONTROL=$((9160 + n)) HYDRA_TOR_COOKIE=$APPDIR/$t/tor/control.authcookie HYDRA_TOR_DATA=/var/lib/hydra-vpn-tor/$(tunnel_store "$t") \
                 hydra-tor-ctl newnym || die "Tor of tunnel $t did not take the new identity (its control port)"
             apps_log "tunnel $t: new Tor identity"
             say "tunnel $t: a new Tor identity: new connections go through new circuits (new exit relays; Tor allows one change in 10 s); connections already open keep theirs" ;;
@@ -609,6 +638,22 @@ tunnel_procs() {
         [ "$p" = "$h" ] && continue
         [ "$(readlink "/proc/$p/ns/net" 2>/dev/null)" = "$ns" ] || continue
         printf '%s %s %s\n' "$p" "$(stat -c %U "/proc/$p" 2>/dev/null)" "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-60)"
+    done
+}
+
+# w30-p review 1: the programs of new connection $1 in any namespace it had (a "tunnel down"
+# or a failed revive leaves programs in an older one; holders do not count)
+new_procs() {
+    local p ns l h=" $(tstate "$1" pid) "
+    l=$( { cat "$NEWDIR/$1/nslist" 2>/dev/null; tstate "$1" ns; } | grep -E '^net:\[[0-9]+\]$' | sort -u)
+    [ -n "$l" ] || return 0
+    for p in /proc/[0-9]*; do
+        p=${p#/proc/}
+        [[ $h == *" $p "* ]] && continue
+        ns=$(readlink "/proc/$p/ns/net" 2>/dev/null) || continue
+        grep -qxF -- "$ns" <<<"$l" || continue
+        pid_is "$p" "hydra-vpn-hold-$1" && continue
+        echo "$p"
     done
 }
 
@@ -708,14 +753,14 @@ cmd_run() {
         case $prog in
             firefox|firefox-esr|firefox-bin)
                 if ! printf '%s\n' "${args[@]:pi+1}" | grep -qE '^(-P|--?profile|-no-remote|--no-remote)$'; then
-                    pd=$home/.mozilla/hydra-vpn/$t
+                    pd=$home/.mozilla/hydra-vpn/$(tunnel_store "$t")
                     as_user "$u" mkdir -p "$pd" && as_user "$u" chmod 700 "$home/.mozilla/hydra-vpn" "$pd"
                     extra=(--profile "$pd")
                     say "Firefox through tunnel $t uses a profile of its own ($pd)" >&2
                 fi ;;
             chromium|chromium-browser|google-chrome|google-chrome-stable|brave-browser)
                 if ! printf '%s\n' "${args[@]:pi+1}" | grep -q '^--user-data-dir'; then
-                    pd=$home/.config/hydra-vpn/$prog-$t
+                    pd=$home/.config/hydra-vpn/$prog-$(tunnel_store "$t")
                     as_user "$u" mkdir -p "$pd" && as_user "$u" chmod 700 "$pd"
                     extra=("--user-data-dir=$pd")
                 fi ;;

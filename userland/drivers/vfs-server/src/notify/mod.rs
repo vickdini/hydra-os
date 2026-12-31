@@ -638,8 +638,10 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
             return Err(ENOSPC);
         }
         let g = st.inos.get_mut(&slot).ok_or(EINVAL)?;
-        let (wd, _new) = g.add_watch(ino, is_dir, mask)?;
-        g.note_look(ino, look); // w30-p
+        let (wd, new) = g.add_watch(ino, is_dir, mask)?;
+        if new {
+            g.note_look(ino, look); // w30-p (review 1: a re-add keeps the watch's baseline)
+        }
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
         // wave22 22-C: one bit, not the whole map again, also when an existing watch's mask
@@ -1154,11 +1156,16 @@ pub fn on_note(kind: u64, a: u64, b: u64, c: u64) -> bool {
 /// the ring, [`Inotify::ring_fed`]; an overflow ends wireguard-go's UAPI listener, and with
 /// it the VPN tunnel, whatever the watch).
 pub fn lost_events() {
+    /// w30-p review 1: the most pool inodes looked at after one ring loss.
+    const LOSS_LOOKS: usize = 256;
     // (w30-p: the pool inodes a look can clear, looked at without the state's lock; an
     // instance lost nothing when its inodes look as they did, [`Inotify::may_have_lost`])
     let mut inos: Vec<u64> = with(|st| st.inos.values().flat_map(|i| i.loss_inos()).collect());
     inos.sort_unstable();
     inos.dedup();
+    // (review 1: at most LOSS_LOOKS looks per loss; an inode not looked at counts as changed,
+    // so its instances get the overflow)
+    inos.truncate(LOSS_LOOKS);
     let mut now: BTreeMap<u64, Look> = BTreeMap::new();
     for ino in inos {
         if let Ok(a) = crate::zfs::getattr(ino) {

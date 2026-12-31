@@ -26,7 +26,7 @@ HV=/usr/local/bin/hydra-vpn
 #                  dropped, %i %c %k filled in, %% = %; Flatpak's @@ markers dropped)
 # or, with exit 2, the reason it cannot run through a tunnel.
 exec_of() {
-    python3 - "$1" <<'PY'
+    python3 -I - "$1" <<'PY'
 import configparser, os, shutil, sys
 f = sys.argv[1]
 c = configparser.RawConfigParser(interpolation=None, strict=False, delimiters=("=",))
@@ -124,7 +124,7 @@ PY
 
 # Menu entries: "PATH<TAB>Name" (no hidden ones, not hydra-vpn's own)
 entries() {
-    python3 - <<'PY'
+    python3 -I - <<'PY'
 import configparser, glob, os
 seen = {}
 dirs = [os.path.expanduser("~/.local/share")] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")

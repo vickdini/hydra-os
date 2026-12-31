@@ -71,7 +71,7 @@ pub struct Inotify {
 /// owner, group and size. Every event inotify reports for the inode itself, and for a
 /// directory's entries (create, delete, move), changes it; accesses, opens and closes do
 /// not, nor do the content events of a directory's files ([`IN_UNSEEN`]).
-pub type Look = [u64; 8];
+pub type Look = [u64; 8];
 
 /// w30-p: what a check after a ring loss found for one inotify instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +85,7 @@ pub enum Loss {
     /// Its inodes look as they did: nothing lost.
     Unchanged,
 }
+
 /// Events a later look cannot rule out: accesses, opens, closes.
 pub const IN_UNSEEN: u32 = IN_ACCESS | IN_OPEN | IN_CLOSE_WRITE | 0x10;
 /// For a directory's watch: its files' events too (reported with their names).
@@ -229,7 +230,7 @@ impl Inotify {
             return Loss::NotFed;
         }
         let inos: Vec<u64> = self.watches.values().map(|w| w.ino).collect();
-        let check = self.loss_inos();
+        let check: alloc::collections::BTreeSet<u64> = self.loss_inos().into_iter().collect();
         let mut r = if check.is_empty() { Loss::Unchecked } else { Loss::Unchanged };
         for ino in inos {
             if !check.contains(&ino) {
@@ -289,6 +290,9 @@ impl Inotify {
         }
         self.watches.insert(wd, w);
         self.by_ino.insert(w.ino, wd);
+        // w30-p review 1: the record does not say whether it was a directory: counted as one
+        // (a directory's watch wanting its files' changes overflows after a ring loss)
+        self.dirs.insert(w.ino);
         if wd >= self.next_wd {
             self.next_wd = wd.checked_add(1).unwrap_or(1);
         }

@@ -1897,3 +1897,13 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
 - Tests: host `tests/host-w30-p` (tcpseq.rs), `tests/host-w9-n` (+2: ring loss checks); VM
   `tests/vpn/vm-vpn.sh w30rep w30` (vm-guest.sh `phase_w30rep`, `phase_w30`; host captures
   `w30_capture`/`w30_check`).
+- Review 1: vfs-server `restore_watch` counts a taken-back watch as a directory's, a re-add
+  keeps the first look, at most 256 looks per ring loss (`LOSS_LOOKS`), BTreeSet check;
+  net-server `tcpseq.rs` SipHash-2-4 ISNs/port starts with a per-boot key from RDRAND
+  (`iss_secret`, fallback TSC jitter + clock + addresses, `key_from`), incoming RSTs by RFC
+  5961 3.2 (`rst_action`: exact RCV.NXT resets, in-window challenge ACK, else dropped;
+  SYN-SENT only with an ACK of our SYN); hydra-vpn-tunnels: new connections' store name
+  `NAME.ID` for profiles and Tor data (`tunnel_store`, `/var/lib/hydra-vpn/store` when kept),
+  the reaper counts programs in every namespace the connection had (`new_procs`, nslist),
+  revive without `ready`, `tunnel add` refuses a live new connection's name, Tor caches
+  copied as debian-tor without following links; `python3 -I` in tools/vpn.

@@ -413,8 +413,15 @@ Decisions:
 - **Kept or not**: a new connection is removed when its last program ends (a reaper,
   `hydra-vpn reap NAME`, checks every 3 s and removes it after two checks with no program; it
   waits up to 60 s for the first program, and a program being started counts for 20 s).
-  Removed with it: the namespace, the daemon, its Tor data folder and the owner's per-tunnel
-  browser profiles. `hydra-vpn tunnel keep NAME` (or "Keep it as a tunnel" / `--keep NAME`)
+  A program counts in any namespace the connection had (review 1: after a `tunnel down` or
+  a failed revive its programs may be in an older one; `$RUN/new/NAME/nslist`). Removed with
+  it: the namespace, the daemon, its Tor data folder and the owner's per-tunnel browser
+  profiles. Those go by the connection's **store name** `NAME.ID` (ID: 16 random hex digits,
+  `$RUN/new/NAME/id`): names like `tor-any-1` come again after a remove or a reboot, and the
+  next connection of the name must not find the earlier one's cookies or logins (another
+  identity). A kept connection keeps its id (`/var/lib/hydra-vpn/store/NAME`), and a reaper
+  never removes a kept tunnel's files; `tunnel remove` does. `tunnel add` with the name of a
+  live new connection is refused (`tunnel keep` keeps it). `hydra-vpn tunnel keep NAME` (or "Keep it as a tunnel" / `--keep NAME`)
   makes it an ordinary tunnel in `vpn-tunnels.conf`. `tunnel list` marks the new ones
   ("new connection: removed when its last program ends").
 - **Names**: `tor-CC-N` (`tor-any-1`, `tor-de-2`), `wg-N`, `ovpn-N` (N the first number not
@@ -422,6 +429,9 @@ Decisions:
 - **Who may make one**: the same polkit rule as `tunnel add` (an administrator's password;
   `run --new` asks through pkexec, or runs directly as root). `tunnel up/down/newnym` of an
   existing tunnel stay password-free, as `tunnel up/down` were. `enter` never takes `--new`.
+  The Tor directory caches a new Tor starts from are copied as debian-tor, regular files only
+  (no links followed); hydra-vpn's Python tools run with `python3 -I` (never a module from the
+  current folder, e.g. Downloads when Dolphin starts the chooser).
 - **A new Tor connection** is a Tor instance of its own (own namespace, veth, data folder): a
   fresh client, no guards (`state`) copied from another Tor; only the public directory caches
   (consensus, microdescriptors, certificates) are seeded from the newest Tor folder, so it
@@ -475,7 +485,9 @@ overflow only if one of its events could come through the ring and a watched poo
 not look as it did (ctime, mtime, links, mode, owner, size, taken from zfs-server at
 `inotify_add_watch` and at each check); watches wanting events a look cannot rule out
 (`IN_ACCESS`, `IN_OPEN`, `IN_CLOSE_*`, and on directories also modify/attrib of their
-entries) still get it. VM after the fix: 8 of 8 cycles kept ta's wireguard-go, and the log
+entries) still get it. Review 1: a watch taken back after a vfs-server restart counts as a
+directory's (its record does not say), a re-added watch keeps its first look, and one loss
+looks at most 256 inodes (the others count as changed). VM after the fix: 8 of 8 cycles kept ta's wireguard-go, and the log
 shows the ring losses with every instance spared (`[vfs-server] notify: kernel records lost;
 0 inotify instances get an overflow event (0 unchecked), 3 lost none (...)`). Besides that,
 a daemon that ends anyway is started again in the same namespace by the next `run --via` /
@@ -493,11 +505,15 @@ for an old duplicate and answered with its TIME-WAIT ACK, and our stack ignored 
 SYN-SENT without the RST RFC 9293 asks for, so the server never left TIME-WAIT. Fix
 (net-server `src/tcpseq.rs`): (1) such an ACK in SYN-SENT gets `<SEQ=SEG.ACK><CTL=RST>`
 (ends the server's TIME-WAIT; the next SYN goes through), (2) initial sequence numbers by
-RFC 6528 (a 4 µs clock plus a keyed hash of the 4-tuple: a later connection on the same
-4-tuple starts higher, which Linux's TIME-WAIT accepts), (3) a new stack starts its
+RFC 6528 (a 4 µs clock plus SipHash-2-4 of the 4-tuple under a per-boot key from RDRAND,
+else from time stamp counter jitter and the clock: a later connection on the same 4-tuple
+starts higher, which Linux's TIME-WAIT accepts), (3) a new stack starts its
 ephemeral ports at a random place (RFC 6056) rather than 49152. VM after the fix: 10 of 10
 runs connected at the first SYN after the handshake (time_connect 0.77-0.91 s; before: 2-5
-of 10 failed after 32 s, and some took 24-28 s).
+of 10 failed after 32 s, and some took 24-28 s). Review 1, also in net-server: incoming RSTs
+by RFC 5961 3.2 (only `SEG.SEQ == RCV.NXT` resets; elsewhere in the window a challenge ACK;
+outside dropped) and in SYN-SENT only with an ACK of our SYN, so a blind RST no longer ends a
+connection (the challenge ACKs are not rate-limited yet, RFC 5961 section 7).
 
 ## KDE network settings and nmcli (hydra-nm, wave 29)
 
@@ -682,7 +698,11 @@ its network back).
   made, used, removed, kept, refused for a key in use, fails closed, OpenVPN stuck then
   revived in the same holder, WireGuard daemon revived, two new Tor connections at once with
   different exits and no copied guards, NEWNYM); host `tests/host-w30-p` 4/4,
-  `tests/host-w9-n` 21/21; hydra-nm `run.sh` vpn 130/130 (integration 50, security 125, wpa3 67, restart 15, wired
+  `tests/host-w9-n` 21/21. Review 1 (same day): `w30` 60/60 (+ a connection's programs
+  counted after `tunnel down` and after a failed revive, its profile kept until they end, a
+  new id for the same name, a kept one's id and profile kept, `tunnel add` of a live new
+  name refused), `w30rep` 12/12, apps 113/113, wgns 18/18; host-w30-p 7/7 (SipHash
+  vectors, RFC 5961 resets), host-w9-n 22/22; hydra-nm `run.sh` vpn 130/130 (integration 50, security 125, wpa3 67, restart 15, wired
   10); regression with the fixes: tun 1/1, sec 25/25, wg 30/30, ovpn 11/11, tor 21/21, switch
   31/31, nsrestart 2/2 + 7/7, apps 113/113, wgns 18/18. Before the fixes (same loop):
   bug 4 failed 2-5 of 10, bug 3 1 of 8 in each of three runs.

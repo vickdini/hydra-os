@@ -362,21 +362,66 @@ fn now() -> u64 {
     hydra_rt::sys::uptime_ticks()
 }
 
-/// w30-p: the per-boot key of the initial sequence numbers and port starts (tcpseq.rs).
-fn iss_secret() -> u64 {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static KEY: AtomicU64 = AtomicU64::new(0);
-    let k = KEY.load(Ordering::Relaxed);
-    if k != 0 {
-        return k;
+/// w30-p: the per-boot SipHash key of the initial sequence numbers and port starts
+/// (tcpseq.rs). Review 1: from RDRAND when the CPU has it (CPUID.1:ECX bit 30, as
+/// wifi-rtw88's rand.rs), else from time stamp counter jitter, the clock and addresses,
+/// all through SipHash ([`crate::tcpseq::key_from`]).
+fn iss_secret() -> [u64; 2] {
+    use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    static K0: AtomicU64 = AtomicU64::new(0);
+    static K1: AtomicU64 = AtomicU64::new(0);
+    static STATE: AtomicU8 = AtomicU8::new(0); // 0 none, 1 being made, 2 ready
+    loop {
+        match STATE.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(2) => return [K0.load(Ordering::Relaxed), K1.load(Ordering::Relaxed)],
+            Err(_) => core::hint::spin_loop(),
+        }
     }
-    // SAFETY: rdtsc only reads the time-stamp counter
-    let t = unsafe { core::arch::x86_64::_rdtsc() };
-    let n = (t ^ 0x6A09_E667_F3BC_C908).rotate_left(17).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    match KEY.compare_exchange(0, n, Ordering::Relaxed, Ordering::Relaxed) {
-        Ok(_) => n,
-        Err(v) => v,
+    let mut s = [0u64; 12];
+    // SAFETY: cpuid and rdtsc only read; rdrand64 only runs when CPUID says the CPU has it
+    unsafe {
+        let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+        let mut hw = 0;
+        if has_rdrand {
+            for i in 0..4 {
+                if let Some(v) = rdrand64() {
+                    s[i] = v;
+                    hw += 1;
+                }
+            }
+        }
+        // jitter of the time stamp counter around small amounts of work
+        let mut last = core::arch::x86_64::_rdtsc();
+        for i in 4..10 {
+            let mut x = last;
+            for _ in 0..(64 + (last & 63)) {
+                x = core::hint::black_box(x.rotate_left(7) ^ 0x9E37);
+            }
+            let t = core::arch::x86_64::_rdtsc();
+            s[i] = t.wrapping_sub(last) ^ x.rotate_left(i as u32);
+            last = t;
+        }
+        s[10] = now() ^ (&s as *const _ as u64).rotate_left(32);
+        s[11] = (iss_secret as fn() -> [u64; 2] as usize as u64) ^ ((hw as u64) << 56) ^ last;
     }
+    let k = crate::tcpseq::key_from(&s);
+    K0.store(k[0], Ordering::Relaxed);
+    K1.store(k[1], Ordering::Relaxed);
+    STATE.store(2, Ordering::Release);
+    k
+}
+
+/// One RDRAND value (10 tries).
+#[target_feature(enable = "rdrand")]
+unsafe fn rdrand64() -> Option<u64> {
+    for _ in 0..10 {
+        let mut v = 0u64;
+        if core::arch::x86_64::_rdrand64_step(&mut v) == 1 {
+            return Some(v);
+        }
+    }
+    None
 }
 
 /// Returns `true` if `a < b` in 32-bit modular TCP sequence space (RFC 1982).
@@ -725,7 +770,7 @@ impl Stack {
         if self.next_port < EPHEMERAL_FIRST {
             // w30-p (tcpseq.rs): a new stack (a new namespace) starts at a random port, not
             // at 49152 again towards a server that still holds the last one in TIME-WAIT
-            self.next_port = crate::tcpseq::first_port(iss_secret() ^ now() ^ (self.next_gen as u64) << 40, EPHEMERAL_FIRST);
+            self.next_port = crate::tcpseq::first_port(iss_secret(), now() ^ (self.next_gen as u64) << 40, EPHEMERAL_FIRST);
         }
         loop {
             let p = self.next_port;
@@ -854,6 +899,17 @@ impl TcpConn {
         let flags = seg.flags;
         if flags & TcpFlags::RST != 0 {
             stat(ST_RST_IN);
+            // w30-p review 1 (tcpseq.rs): RFC 5961 3.2 / RFC 9293 SYN-SENT, no blind resets
+            let syn_sent = self.state == TcpState::SynSent;
+            let wnd = self.window() as u32;
+            match crate::tcpseq::rst_action(syn_sent, flags & TcpFlags::ACK != 0, seg.seq_num, seg.ack_num, self.iss, self.snd_nxt, self.rcv_nxt, wnd) {
+                crate::tcpseq::RstAct::Reset => {}
+                crate::tcpseq::RstAct::ChallengeAck => {
+                    self.send_ack();
+                    return;
+                }
+                crate::tcpseq::RstAct::Drop => return,
+            }
             stat(if self.state == TcpState::SynSent { ST_REFUSED } else { ST_RESET });
             self.error = Some(if self.state == TcpState::SynSent { ECONNREFUSED } else { ECONNRESET });
             self.state = TcpState::Closed;
