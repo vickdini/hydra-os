@@ -202,7 +202,7 @@ minflt +480 and majflt +32 (the read-ins). `FAULTCOUNT PASS: 0 failure(s)`.
   has less room than the write plus 256 KiB (`HELD_LOG_MARGIN`): the log is never filled
   while held, so it never switches off and a zfs-server kill during a hold loses no
   acknowledged write (host test `a_held_write_waits_before_the_log_would_switch_off`,
-  through the FS_WRITE path: ~19.7 MiB taken, the next write EAGAIN, the log on, a kill and
+  through the FS_WRITE path: more than 16 MiB taken, then EAGAIN, the log on, a kill and
   replay give every acknowledged byte back). A release without a hold commits nothing.
 - **A killed writer:** the kernel's wait ends when SIGKILL is pending (EINTR, or the part
   written).
