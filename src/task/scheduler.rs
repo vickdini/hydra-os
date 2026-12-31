@@ -2700,8 +2700,14 @@ impl Scheduler {
             // The console shell runs on the boot processor: it waits for keys and ticks with
             // `hlt`, for that CPU's interrupts
             return false;
+        // w30-k: a task that holds a window itself is not held back by another's: it is in
+        // its own call (writing the request or reading the reply), as `wait_out_handoff`
+        // lets it in. Held back, two holders of two windows each waited for the other: every
+        // CPU idle with both Ready, nothing ran again (the reusestorm hang: vfs-server's
+        // worker holding zfs-server's window 0x20 and the kernel's net-sysfs task holding
+        // 0x28's, NMI dump of 2026-12-31)
         } else if ((self.handoff_top().is_some() && (t.regs.cs & 3 == 0 || !t.personality.is_posix()))
-            || (t.regs.cs & 3 == 0 && crate::ipc::service::window_held_by_other(t.id.0)))
+            || (t.regs.cs & 3 == 0 && crate::ipc::service::window_held_by_other(t.id.0) && !crate::ipc::service::holds_window(t.id.0)))
             // (the participant check last: it searches the queued requests, and most of the
             // time no call is in progress)
             && !self.handoff_participant(idx)
@@ -3558,6 +3564,16 @@ impl Scheduler {
         for (e, t) in crate::ipc::service::window_holders() {
             crate::console::serial_write(&alloc::format!("[window] endpoint {:#x} held by task {}\n", e, t));
         }
+        // w30-k: the ready tasks no CPU may run now, and why the scheduler lock's owner
+        let mut b = crate::console::FixedBuf::new();
+        let _ = core::fmt::Write::write_str(&mut b, "[sched] ready, held back:");
+        for (i, task) in self.tasks.iter().enumerate() {
+            if task.state == TaskState::Ready && !(0..crate::arch::smp::MAX_CPUS).any(|c| self.idle_of[c].is_some() && self.can_run(i, c)) {
+                let _ = core::fmt::Write::write_fmt(&mut b, format_args!(" {}{}", task.id.0, if crate::ipc::service::holds_window(task.id.0) { "w" } else { "" }));
+            }
+        }
+        let _ = core::fmt::Write::write_fmt(&mut b, format_args!(" (lock-order reports {})\n", crate::arch::idt::LOCKORDER_SEEN.load(core::sync::atomic::Ordering::Relaxed)));
+        crate::console::serial_write(b.as_str());
         crate::console::serial_write("[tasks] id state tgid syscall rip ticks exe\n");
         for (i, task) in self.tasks.iter().enumerate() {
             if task.state == TaskState::Dead {

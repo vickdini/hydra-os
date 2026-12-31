@@ -530,7 +530,9 @@ def main():
                     if a.smp > 1:
                         r = qmp.cmd("human-monitor-command", {"command-line": "info registers -a"})
                         allregs = str(r.get("return", r))
-                        for c, regs in enumerate(re.split(r"\n(?=CPU#\d)", allregs)):
+                        # (w30-k: the text starts with a line break: before, part 0 was
+                        # empty, "cpu 1" showed CPU 0 again and the last CPU was lost)
+                        for c, regs in enumerate(re.split(r"\n(?=CPU#\d)", allregs.strip())):
                             if c == 0:
                                 continue
                             out.write(f"$ cpu {c}\n" + regs + "\n")
@@ -538,6 +540,11 @@ def main():
                             if m:
                                 r = qmp.cmd("human-monitor-command", {"command-line": f"x /256gx 0x{m.group(1)}"})
                                 out.write(f"$ stack {c}\n" + str(r.get("return", r)) + "\n")
+                # w30-k: then the kernel's own task dump (an NMI on every CPU asks for it at
+                # the next tick; it goes to the serial log), unless HYDRA_STALL_NMI=0
+                if os.environ.get("HYDRA_STALL_NMI", "1") != "0":
+                    qmp.cmd("human-monitor-command", {"command-line": "nmi"})
+                    time.sleep(5)
                 print(f"[hydra_run] log stalled for {a.stall_dump} s: CPU state saved to scratch/hydra_stall.txt")
             # --until is a regular expression (alternatives with |; `\|` also accepted). The
             # shell echoes typed commands, so their text is removed first: otherwise a

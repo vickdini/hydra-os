@@ -316,6 +316,8 @@ pub mod arch {
     /// scheduler reads; the host's yield vector.
     pub mod idt {
         use core::sync::atomic::{AtomicU64, Ordering};
+        /// *mirror* w30-k: the lock-order reports seen (the task dump prints the count).
+        pub static LOCKORDER_SEEN: AtomicU64 = AtomicU64::new(0);
         #[repr(C)]
         #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
         pub struct ExceptionContext {
@@ -1046,9 +1048,12 @@ pub mod ipc {
             let callers = fake::QUEUED.lock().unwrap().get(&ep).cloned().unwrap_or_default();
             callers.into_iter().any(|c| waits(c))
         }
+        /// As the kernel's: some task other than `task` holds a window (w30-k: before, the
+        /// fake said "no" for any holder, which hid the scheduler's hold-back of two holders
+        /// of two windows by each other: the reusestorm hang).
         pub fn window_held_by_other(task: u64) -> bool {
             fake::WINDOW_HELD.load(core::sync::atomic::Ordering::SeqCst)
-                && fake::WINDOW_HOLDERS.lock().unwrap().iter().all(|&(_, t)| t != task)
+                && fake::WINDOW_HOLDERS.lock().unwrap().iter().any(|&(_, t)| t != task)
         }
         pub fn holds_window(task: u64) -> bool {
             fake::WINDOW_HOLDERS.lock().unwrap().iter().any(|&(_, t)| t == task)
