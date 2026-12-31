@@ -1869,3 +1869,32 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
   rename back and at activation (activation refused while a matching forget runs); the copy's
   owner in vpn_name_blocker only with the same type and kept name.
+
+## w30-n
+
+Wave 30 group 30-N: NUC follow-ups (docs/nuc-fixes-w30.md). Shared files touched (small,
+own functions, `w30-n` comments):
+- `src/ipc/protocol.rs`: `LxTaskInfo.faults: [u64; 4]` at the end (after `caps`),
+  `LX_INFO_TASK_FAULTS = 1 << 60` (next to NOMEM 63, NSFD 62, CAPS 61), `LX_TASK_INFO_V1`
+  = size - 24 - 32, `LX_TASK_INFO_V2` = size - 32 (a caller without bit 60 gets the old
+  bytes); `LX_SND_USB_RATES = 6` (LX_OBJ_SND sub-op).
+- `src/fs/zfs/fsproto.rs`: `FS_SLEEP_HOLD = 0x3128`, `FS_SLEEP_RELEASE = 0x3129`,
+  `SLEEP_HOLD_MAX_S = 180` (kernel only: zfs-server refuses them from vfs-server).
+- Kernel: `task/mod.rs` (`CURRENT_FAULTS`, note_faults/note_major_fault/pending_faults/
+  take_faults), `task/tcb.rs` (`faults: [u64; 2]`), `task/scheduler.rs` (drain at the
+  switch and in retire_task, `thread_faults`, `process_faults`), `arch/idt.rs` (#PF count),
+  `memory/vm.rs` (fault-ahead count, major = read-ahead of a page not cached),
+  `compat/linux/proc.rs` (dead_faults/child_faults, fault_counts, thread_faults_exited),
+  `compat/linux/process.rs` (getrusage ru_minflt/ru_majflt), `lx/info.rs` (out_task tail),
+  `compat/linux/usbdevfs.rs` (uac2_report, readings in audio_card, announce's card_was),
+  `ipc/sound.rs`, `fs/client.rs` (sync waits on EAGAIN, sleep_hold/sleep_release),
+  `fs/zfs/mod.rs`, `arch/sleep.rs` (commit_task holds, release_pool at finish),
+  `task/supervisor.rs` (e1000 `bar1=`, `lcdcfg=1` with boot word `e1000lcd=on`, BAR1 grant).
+- Services: zfs-server (`sleephold.rs`, server.rs sync, serve.rs, durable.rs), lx-proc
+  (asks bit 60, stat fields 10-13), sound-server (uac.rs readings, usbaudio.rs reports,
+  probe at start), e1000-driver (`pchnvm.rs`, wake-up register access, proxy, LCD config).
+- Deploy together: kernel + lx-proc + zfs-server + sound-server + e1000-driver (an old
+  lx-proc on a new kernel still works: V2; a new lx-proc on an old kernel asks again without bit 60: 0 faults).
+- Tests: `tests/linux/faultcount_test.c` (esp/bin/faultcount.elf, run_suite.py), host-w8-z
+  (sleep hold), host-w28-s (UAC2 readings), host-w29-n (NVM reads), host-w7-40 (layout),
+  test_hydra_trial.py (old-format records); VM `tests/sleep/vm-sleep.sh w30pool`.
