@@ -1,0 +1,75 @@
+//! # No pool write during a suspend to RAM (w30-n)
+//!
+//! The kernel's sleep path commits the pool and holds it ([`crate::zfs::fsproto::FS_SLEEP_HOLD`])
+//! before it suspends the drivers, and lets go ([`crate::zfs::fsproto::FS_SLEEP_RELEASE`])
+//! after their resume. Meanwhile this server makes no commit (the only way its changes reach
+//! the disk): before, the kernel's `txgd` (every 5 s), an `fsync` or the dirty-data threshold
+//! could commit between the sleep's commit and the disk driver's suspend, or have a commit
+//! held in the suspended driver over the sleep (the NUC's boot log showed commits around S3).
+//! Requests are still served: their changes stay in memory and in the intent log (kept RAM,
+//! not the disk), so a kill meanwhile loses nothing a power loss would not.
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::zfs::fsproto::SLEEP_HOLD_MAX_S;
+
+static HELD: AtomicBool = AtomicBool::new(false);
+/// Uptime ticks (100 per second) when the hold began.
+static SINCE: AtomicU64 = AtomicU64::new(0);
+/// Commits refused while held (reported at the release).
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the pool is held now (`now`: uptime ticks); a hold past [`SLEEP_HOLD_MAX_S`]
+/// ends by itself (a sleep path that never released it must not stop commits for ever).
+pub fn held_at(now: u64) -> bool {
+    if !HELD.load(Ordering::Acquire) {
+        return false;
+    }
+    if expired(SINCE.load(Ordering::Acquire), now) {
+        HELD.store(false, Ordering::Release);
+        crate::println!("[zfs-server] sleep hold: not released after {} s: commits again", SLEEP_HOLD_MAX_S);
+        return false;
+    }
+    true
+}
+
+/// Uptime ticks (100 per second).
+#[cfg(target_os = "none")]
+fn now() -> u64 {
+    hydra_rt::sys::uptime_ticks()
+}
+/// The host tests' clock (`HOST_NOW`, set by the tests).
+#[cfg(not(target_os = "none"))]
+fn now() -> u64 {
+    HOST_NOW.load(Ordering::Relaxed)
+}
+#[cfg(not(target_os = "none"))]
+pub static HOST_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the pool is held now.
+pub fn held() -> bool {
+    held_at(now())
+}
+
+/// Whether a hold that began at `since` (ticks) is past its limit at `now`.
+pub fn expired(since: u64, now: u64) -> bool {
+    now.saturating_sub(since) > SLEEP_HOLD_MAX_S * 100
+}
+
+/// The hold begins (after the sleep's commit).
+pub fn hold() {
+    SINCE.store(now(), Ordering::Release);
+    REFUSED.store(0, Ordering::Relaxed);
+    HELD.store(true, Ordering::Release);
+}
+
+/// The hold ends; returns the commits refused during it.
+pub fn release() -> u64 {
+    HELD.store(false, Ordering::Release);
+    REFUSED.swap(0, Ordering::Relaxed)
+}
+
+/// A commit was refused because of the hold.
+pub fn refused() {
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+}

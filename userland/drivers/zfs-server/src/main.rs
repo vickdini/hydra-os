@@ -290,6 +290,7 @@ pub mod compat {
 
 pub mod commitstat; // w27-f
 pub mod durable;
+pub mod sleephold; // w30-n
 pub mod serve;
 pub mod zil;
 
@@ -362,6 +363,10 @@ fn main(args: &[&str]) {
         if msg.label as u32 == FS_RAW_NVME {
             let (status, n) = if vfs { (-1, 0) } else { raw_nvme(srv.window(), msg.args) };
             return Message::new(FS_REPLY as u64, [status as u64, n, 0, 0]);
+        }
+        // w30-n: the sleep's hold of the pool is the kernel's (as the raw disk requests)
+        if vfs && matches!(msg.label as u32, FS_SLEEP_HOLD | FS_SLEEP_RELEASE) {
+            return Message::new(FS_REPLY as u64, [-1i64 as u64, 0, 0, 0]);
         }
         // SAFETY (vfs_window): used only within this request, while vfs-server waits for it
         let (window, base, data_end, events_end): (&mut [u8], usize, usize, usize) = if vfs {

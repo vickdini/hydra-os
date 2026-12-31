@@ -1124,3 +1124,63 @@ fn a_generation_past_32_bits_is_checked_by_its_low_bits() {
     assert!(gen_ok(7, 1 << 32));
 }
 // wave24 24-O end
+
+// w30-n: the sleep's hold of the pool (zfs-server's sleephold.rs): the hold commits, no
+// commit reaches the disk until the release (the acknowledged changes stay in the log),
+// the release commits them as the next TXG; a hold never released ends by itself.
+#[test]
+fn a_sleep_hold_keeps_the_disk_unchanged_until_the_release() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    crate::sleephold::HOST_NOW.store(1000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    workload(1);
+    let held = ok(req(FS_SLEEP_HOLD, |_| {}));
+    assert_eq!(held, txg());
+    let disk_then = m.disk_bytes().to_vec();
+    // Changes during the hold: acknowledged (in the log), not committed
+    let inos = workload(2);
+    assert_eq!(req(FS_SYNC, |_| {}).0, -11);
+    assert_eq!(req(FS_SYNC, |_| {}).0, -11);
+    assert_eq!(req(FS_SYNC_IF_DIRTY, |_| {}).1, 0);
+    assert_eq!(txg(), held);
+    assert!(m.disk_bytes()[..] == disk_then[..], "a pool write during the hold");
+    let before = whole_tree();
+    // The release: the waited changes as the next TXG
+    let t = ok(req(FS_SLEEP_RELEASE, |_| {}));
+    assert_eq!(t, held + 1);
+    assert_eq!(txg(), held + 1);
+    assert!(m.disk_bytes()[..] != disk_then[..]);
+    assert_eq!(whole_tree(), before);
+    assert!(lookup(inos[0], "new1").is_ok());
+    // Commits again as before
+    workload(3);
+    ok(req(FS_SYNC, |_| {}));
+    assert_eq!(txg(), held + 2);
+    m.kill();
+}
+
+#[test]
+fn a_kill_during_a_sleep_hold_loses_nothing_and_a_lost_release_expires() {
+    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let now = &crate::sleephold::HOST_NOW;
+    now.store(5000, std::sync::atomic::Ordering::Relaxed);
+    let mut m = fresh();
+    let held = ok(req(FS_SLEEP_HOLD, |_| {}));
+    workload(1);
+    let before = whole_tree();
+    assert_eq!(req(FS_SYNC, |_| {}).0, -11);
+    m.kill();
+    // The changes of the hold come back from the log
+    let r = m.start();
+    assert!(r.matched && !r.given_up, "{:?}", r);
+    assert_eq!(whole_tree(), before);
+    // (the hold is the module's: a new instance's first commit would still wait; its
+    // limit lets it go) A hold past SLEEP_HOLD_MAX_S ends by itself
+    assert!(crate::sleephold::held_at(5000 + SLEEP_HOLD_MAX_S * 100));
+    now.store(5000 + SLEEP_HOLD_MAX_S * 100 + 1, std::sync::atomic::Ordering::Relaxed);
+    assert!(!crate::sleephold::held());
+    workload(2);
+    ok(req(FS_SYNC, |_| {}));
+    assert!(txg() > held);
+    m.kill();
+}

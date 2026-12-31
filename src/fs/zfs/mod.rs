@@ -1637,6 +1637,18 @@ impl ZfsServer {
         self.request(FS_SYNC, |_| {}).map(|r| r.0)
     }
 
+    /// w30-n: the sleep path's commit, then no pool write until [`ZfsServer::sleep_release`]
+    /// (`FS_SLEEP_HOLD`); returns the committed transaction group.
+    pub fn sleep_hold(&mut self) -> Result<u64, i64> {
+        self.request(FS_SLEEP_HOLD, |_| {}).map(|r| r.0)
+    }
+
+    /// w30-n: the end of [`ZfsServer::sleep_hold`] (`FS_SLEEP_RELEASE`): what changed meanwhile is
+    /// committed.
+    pub fn sleep_release(&mut self) -> Result<u64, i64> {
+        self.request(FS_SLEEP_RELEASE, |_| {}).map(|r| r.0)
+    }
+
     /// Commits if there are uncommitted changes; returns whether it did.
     ///
     /// # Returns

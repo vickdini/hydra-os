@@ -641,7 +641,32 @@ impl ZfsClient {
     pub fn sync() -> Result<(), &'static str> {
         // What shared mappings wrote to cached files first
         crate::compat::linux::mm::cache_flush();
-        with_server(|s| s.sync().map(|_| ())).map_err(errno_str)
+        // w30-n: while the sleep path holds the pool (between its commit and the wake) a
+        // commit waits: zfs-server answers EAGAIN, asked again outside the server's window
+        // (the hold ends at the wake, or by itself after `SLEEP_HOLD_MAX_S` of uptime)
+        let mut waited = 0u64;
+        loop {
+            match with_server(|s| s.sync().map(|_| ())) {
+                Err(-11) if waited < (crate::fs::zfs::fsproto::SLEEP_HOLD_MAX_S + 10) * 1000 => {
+                    crate::task::sleep_ms(20);
+                    waited += 20;
+                }
+                r => return r.map_err(errno_str),
+            }
+        }
+    }
+
+    /// w30-n: the sleep path's commit and hold of the pool (no pool write until
+    /// [`ZfsClient::sleep_release`]); the committed transaction group.
+    pub fn sleep_hold() -> Result<u64, i64> {
+        crate::compat::linux::mm::cache_flush();
+        with_server(|s| s.sleep_hold())
+    }
+
+    /// w30-n: the end of the hold of [`ZfsClient::sleep_hold`]; what changed meanwhile is
+    /// committed.
+    pub fn sleep_release() -> Result<u64, i64> {
+        with_server(|s| s.sleep_release())
     }
 
     /// [`ZfsClient::sync`] after giving every lingering open reference back, so the commit

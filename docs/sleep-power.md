@@ -42,12 +42,25 @@ from `/run/hydra/sleep-words` when that file is root's and not writable by other
 
 1. **The watchdog is held** (`supervisor::SLEEP_HOLD`): no heartbeat sweep while a driver may
    hold a request until the wake. The hardware watchdog's feeder sees sweeps as usual.
-2. **The pool is committed** (`ZfsClient::sync`, at most 30 s; a failure gives up with
-   `-EIO`). logind syncs the Linux side's files before it calls the kernel. **Data written
-   after this commit** (by programs that still run until the CPUs are parked in step 4) is
-   in RAM only until the next commit after the wake: a machine that never wakes (power
-   lost in S3, a failed resume and a long press of the power button) loses it, as it would
-   lose anything written after the last commit on a crash.
+2. **The pool is committed and held** (`ZfsClient::sleep_hold`: `FS_SLEEP_HOLD`, at most
+   30 s; a failure gives up with `-EIO`; a zfs-server without the request: a plain commit).
+   logind syncs the Linux side's files before it calls the kernel. (w30-n) From this
+   commit until the wake **no pool write reaches the disk**: zfs-server's `sleephold`
+   refuses every commit (`EAGAIN`; the kernel's `ZfsClient::sync` waits outside the
+   server's window and asks again, so an `fsync` or `sync` in a Linux program that still
+   runs until the CPUs are parked blocks until the wake), its txg daemon's
+   `FS_SYNC_IF_DIRTY` does nothing, and the intent log's full-log commit is put off (the
+   log is kept RAM, not disk). `finish()` releases the hold first (`FS_SLEEP_RELEASE`, a
+   task `sleep-release`, ≤ 30 s): the waited changes are committed as the next TXG. A
+   hold never released ends by itself after 180 s (`SLEEP_HOLD_MAX_S`, logged). Logs:
+   `[sleep] pool committed (TXG #N) and held: no pool write until the wake`,
+   `[zfs-server] sleep hold: committed TXG #N, ...`, `[zfs-server] sleep hold released: K
+   commit(s) waited, the changes meanwhile committed as TXG #N+1`, `[sleep] pool released
+   (TXG #M)`. Writes outside the pool (the boot log on the ESP, the next step) are not
+   held. **Data written after this commit** is in RAM (and in the kept intent log) only
+   until the commit after the wake: a machine that never wakes (power lost in S3, a failed
+   resume and a long press of the power button) loses it, as it would lose anything
+   written after the last commit on a crash.
 3. **The drivers are suspended**, one by one, in this order (`acpi_s5::suspend_order`):
    the USB function drivers (Bluetooth, Wi-Fi, USB network) first because they work through
    the USB driver, then network, sound, the display, the USB host driver, and the disks last.

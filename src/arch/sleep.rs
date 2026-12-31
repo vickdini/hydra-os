@@ -154,15 +154,29 @@ fn ms_since(t0: u64) -> u64 {
 }
 
 /// The pool's commit before the sleep: in a task of its own, at most `limit_ms`.
+/// w30-n: the commit holds the pool (`FS_SLEEP_HOLD`): zfs-server writes nothing to it
+/// until [`release_pool`] (after the drivers' resume, or when the sleep is given up). Before,
+/// the txgd's commit, an fsync or the dirty-data threshold could write between this commit
+/// and the disk driver's suspend, or have a commit wait in the suspended driver over S3.
 fn commit_pool(limit_ms: u64) -> bool {
     static COMMITTED: AtomicBool = AtomicBool::new(false);
     static OK: AtomicBool = AtomicBool::new(false);
     fn commit_task() {
-        OK.store(crate::fs::ZfsClient::sync().is_ok(), Ordering::SeqCst);
+        let r = match crate::fs::ZfsClient::sleep_hold() {
+            Ok(txg) => {
+                crate::kprintln!("[sleep] pool committed (TXG #{}) and held: no pool write until the wake", txg);
+                true
+            }
+            // (a zfs-server without the hold, ENOSYS: the plain commit, as before w30-n)
+            Err(-38) => crate::fs::ZfsClient::sync().is_ok(),
+            Err(_) => false,
+        };
+        OK.store(r, Ordering::SeqCst);
         COMMITTED.store(true, Ordering::SeqCst);
         crate::task::exit();
     }
     COMMITTED.store(false, Ordering::SeqCst);
+    POOL_HELD.store(true, Ordering::SeqCst);
     crate::task::spawn("sleep-commit", commit_task, crate::task::TaskPriority::High);
     let t0 = super::pit::now_ns();
     while !COMMITTED.load(Ordering::SeqCst) {
@@ -172,6 +186,34 @@ fn commit_pool(limit_ms: u64) -> bool {
         crate::task::sleep_ms(10);
     }
     OK.load(Ordering::SeqCst)
+}
+
+/// w30-n: a hold of the pool was asked for this sleep ([`commit_pool`]), not yet released.
+static POOL_HELD: AtomicBool = AtomicBool::new(false);
+
+/// w30-n: the end of [`commit_pool`]'s hold (`FS_SLEEP_RELEASE`): zfs-server commits what
+/// changed meanwhile. In a task of its own, waited for at most 30 s (the next sleep's hold
+/// must not come before it; zfs-server ends a hold by itself after `SLEEP_HOLD_MAX_S`).
+fn release_pool() {
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    fn release_task() {
+        match crate::fs::ZfsClient::sleep_release() {
+            Ok(txg) => crate::kprintln!("[sleep] pool released (TXG #{})", txg),
+            Err(-38) => {}
+            Err(e) => crate::kprintln!("[sleep] the pool's release failed: {}", e),
+        }
+        RELEASED.store(true, Ordering::SeqCst);
+        crate::task::exit();
+    }
+    if !POOL_HELD.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    RELEASED.store(false, Ordering::SeqCst);
+    crate::task::spawn("sleep-release", release_task, crate::task::TaskPriority::High);
+    let t0 = super::pit::now_ns();
+    while !RELEASED.load(Ordering::SeqCst) && ms_since(t0) < 30_000 {
+        crate::task::sleep_ms(10);
+    }
 }
 
 /// The drivers whose resume is a fresh start (their devices keep state on the host side
@@ -301,6 +343,7 @@ fn run(opts: &SleepOptions) -> i64 {
     // 1. The pool
     if !commit_pool(30_000) {
         crate::kprintln!("[sleep] the pool commit failed or did not finish: not sleeping");
+        release_pool(); // w30-n
         crate::task::supervisor::SLEEP_HOLD.store(false, Ordering::SeqCst);
         return EIO;
     }
@@ -544,6 +587,8 @@ fn write_log_bounded(ms: u64) {
 
 /// The end of a sleep or of a given-up one: the phase, the watchdog, the heartbeats.
 fn finish(r: i64) -> i64 {
+    // w30-n: the pool written again (the disks' drivers are back, or were never suspended)
+    release_pool();
     PHASE.store(POWER_PHASE_RUNNING, Ordering::SeqCst);
     crate::task::supervisor::after_sleep();
     crate::task::supervisor::SLEEP_HOLD.store(false, Ordering::SeqCst);

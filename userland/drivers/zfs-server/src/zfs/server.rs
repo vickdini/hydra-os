@@ -349,6 +349,16 @@ impl ZfsServer {
     /// # Errors
     /// Returns negative error code on sync failure.
     pub fn sync(&mut self) -> Result<u64, i64> {
+        // w30-n: no pool write while the sleep path holds the pool (crate::sleephold):
+        // nothing to commit is the last commit, changes wait (EAGAIN: the kernel's client
+        // asks again after the hold)
+        if crate::sleephold::held() {
+            if self.dmu.has_pending_changes() {
+                crate::sleephold::refused();
+                return Err(-11);
+            }
+            return Ok(self.dmu.ub.txg);
+        }
         // w27-f: what a commit costs (crate::commitstat)
         if self.dmu.has_pending_changes() {
             let t0 = crate::commitstat::now_us();

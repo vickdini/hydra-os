@@ -65,6 +65,9 @@ pub mod fs {
 pub mod commitstat;
 #[path = "../../../userland/drivers/zfs-server/src/serve.rs"]
 pub mod serve;
+// w30-n: the pool's hold during a sleep (server.rs, serve.rs, durable.rs)
+#[path = "../../../userland/drivers/zfs-server/src/sleephold.rs"]
+pub mod sleephold;
 #[path = "../../../userland/drivers/zfs-server/src/zil.rs"]
 pub mod zil;
 #[path = "../../../userland/drivers/zfs-server/src/durable.rs"]

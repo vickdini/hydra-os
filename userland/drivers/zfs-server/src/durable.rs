@@ -73,7 +73,7 @@ pub fn used() -> usize {
 
 /// Requests that commit by themselves or are checks: never logged, followed by a commit.
 fn commits_itself(op: u32) -> bool {
-    matches!(op, FS_SYNC | FS_SYNC_IF_DIRTY | FS_SNAPSHOT | FS_SELFTEST | FS_VERIFY | FS_FSCK)
+    matches!(op, FS_SYNC | FS_SYNC_IF_DIRTY | FS_SNAPSHOT | FS_SELFTEST | FS_VERIFY | FS_FSCK | FS_SLEEP_HOLD | FS_SLEEP_RELEASE)
 }
 
 fn guid(s: &ZfsServer) -> u64 {
@@ -95,6 +95,16 @@ fn reset(s: &ZfsServer, log: &mut Option<Log<'static>>) {
 /// the pool's last commit (a request committed by itself, or a change could not be logged)
 /// is disabled: a kill loses what a power loss would, never replays a log with a gap.
 fn commit(s: &mut ZfsServer, log: &mut Option<Log<'static>>) -> bool {
+    // w30-n: while the sleep path holds the pool nothing is committed; the log goes on
+    // describing the changes since the last commit (its generation is that commit's), so
+    // it is neither reset nor switched off (crate::sleephold)
+    if crate::sleephold::held() {
+        if s.dmu.has_pending_changes() {
+            return false;
+        }
+        reset(s, log);
+        return true;
+    }
     if s.sync().is_ok() && !s.dmu.has_pending_changes() {
         reset(s, log);
         return true;

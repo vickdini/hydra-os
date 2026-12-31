@@ -263,7 +263,26 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             crate::commitstat::set_fsync(false);
             r
         }
+        // w30-n: the sleep's hold of the pool (crate::sleephold), the kernel's only
+        FS_SLEEP_HOLD => with_server(|s| {
+            let t = s.sync()?;
+            crate::sleephold::hold();
+            crate::println!("[zfs-server] sleep hold: committed TXG #{}, no pool write until the release", t);
+            Ok((t, 0))
+        }),
+        FS_SLEEP_RELEASE => {
+            let refused = crate::sleephold::release();
+            with_server(|s| {
+                let pending = s.dmu.has_pending_changes();
+                let t = s.sync()?;
+                crate::println!("[zfs-server] sleep hold released: {} commit(s) waited{}", refused, if pending { alloc::format!(", the changes meanwhile committed as TXG #{}", t) } else { alloc::string::String::new() });
+                Ok((t, 0))
+            })
+        }
         FS_SYNC_IF_DIRTY => with_server(|s| {
+            if crate::sleephold::held() {
+                return Ok((0, 0)); // (w30-n: the txgd's commit waits for the release)
+            }
             if s.dmu.has_pending_changes() {
                 s.sync().map(|_| (1, 0))
             } else {

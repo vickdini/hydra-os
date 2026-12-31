@@ -29,6 +29,8 @@
 #           battery clock's alarm must wake the guest ("woken by the RTC alarm"), then the
 #           shell's checks; then hydra-sleep-test (tools/remote/root/usr/local/sbin) end to
 #           end from the Linux side: `hydra-sleep-test 6 --check 10` must PASS
+#   w30pool (w30-n) a Linux program writes+syncs a pool file through 2 cycles; each
+#           cycle's pool hold and release logged, the release's TXG = the hold's + 1
 #   w28net  (w28-f) the network across a sleep: (a) a sleep with Linux programs asking
 #           net-server all the time (ip link, /proc/net/dev for 25 s, through the sleep; ping)
 #           and the disk driver's suspend 4 s late (slowsuspend=ahci_driver:4000, so the
@@ -479,6 +481,44 @@ for mode in "$@"; do
         shell_checks 4 && W "w29net: everything works after the replug"
         ;;
     # w29-n end
+    # w30-n begin
+    w30pool)
+        # (w30-n) no pool write between the sleep's last commit and the wake: a Linux
+        # program writes and syncs a file on the pool all through 2 cycles; each cycle's
+        # hold (the commit before the drivers' suspend) and release (after the wake) must be
+        # logged, the release's commit must be the hold's TXG + 1 (or the same: nothing
+        # changed), so no TXG reached the disk in between; the waited syncs end after the
+        # wake and the file has every line
+        shell_boot w30pool || continue
+        step "linux chroot /ubuntu /usr/bin/bash -c 'rm -f /var/tmp/w30pool; (e=\$((\$(date +%s)+70)); while [ \$(date +%s) -lt \$e ]; do date +%s.%N >>/var/tmp/w30pool; sync; sleep 0.1; done &)'" "~2" >/dev/null
+        pass=0
+        for c in 1 2; do
+            m=$(size)
+            shell_cycle $c "" || continue
+            h=$(since $m | grep -a '\[sleep\] pool committed (TXG #[0-9]*) and held' | tail -1)
+            rl=$(since $m | grep -a '\[zfs-server\] sleep hold released' | tail -1)
+            pr=$(since $m | grep -a '\[sleep\] pool released' | tail -1)
+            n=$(echo "$h" | sed -n 's/.*TXG #\([0-9]*\).*/\1/p')
+            k=$(echo "$rl" | sed -n 's/.*released: \([0-9]*\) commit.*/\1/p')
+            mm=$(echo "$rl" | sed -n 's/.*committed as TXG #\([0-9]*\).*/\1/p')
+            W "  hold: ${h##*\[sleep\] }"
+            W "  release: ${rl##*\[zfs-server\] }; ${pr##*\[sleep\] }"
+            if [ -n "$n" ] && [ -n "$k" ] && { [ -z "$mm" ] || [ "$mm" = $((n + 1)) ]; }; then
+                W "w30pool cycle $c: held at TXG #$n, $k commit(s) waited, released as TXG #${mm:-$n}: PASS"
+                pass=$((pass + 1))
+            else
+                W "w30pool cycle $c: FAIL (hold '$n', waited '$k', release TXG '$mm')"
+            fi
+        done
+        sleep 5
+        m=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'echo W30POOL lines=\$(wc -l </var/tmp/w30pool) span=\$(( \$(tail -1 /var/tmp/w30pool | cut -d. -f1) - \$(head -1 /var/tmp/w30pool | cut -d. -f1) ))s'" >/dev/null
+        wait_log '^W30POOL lines' 30 $m
+        W "  writer: $(since $m | grep -a '^W30POOL lines' | head -1)"
+        since 0 | grep -aq 'sleep hold: not released after' && W "w30pool: FAIL: a hold expired"
+        W "w30pool: $pass/2 cycles passed"
+        ;;
+    # w30-n end
     kde)
         start_vm kde "--no-cancel --login="
         wait_log 'Starting KDE Plasma|sddm-greeter|hydra-logind: session [0-9]+ for sddm' 300 0
