@@ -290,6 +290,8 @@ print("armed trial: %s..., entry Boot%s, armed at %s UTC (%s)" % (sha, entry, li
 after = lines[arm + 1:]
 boots = []
 cancel = None
+# w30-n: the up lines written before the first boot record (in the order of the file)
+early_ups = []
 for l in after:
     if what(l).startswith("boot id="):
         b = kv(l)
@@ -298,12 +300,31 @@ for l in after:
         boots.append((l[:19], b))
     elif what(l).startswith("cancel") and not boots and cancel is None:
         cancel = l
+    elif not boots and " trial up " in l and " trial up locally " not in l:
+        early_ups.append(l)
 if cancel:
     print("last trial: CANCELLED at %s UTC (%s): disarmed" % (cancel[:19], what(cancel)))
     sys.exit(0)
 ups = [l for l in after if " trial up " in l and " trial up locally " not in l]
 locals_ = [l for l in after if " trial up locally " in l]
 armed_now = entry_now == entry and next_now == entry
+# w30-n: an arming from before per-boot records (hydra-trial older than wave 29: its install
+# and reboot lines carry no boot=). Its trial left no boot record, only an old-format up line
+# (no boot=); the first boot record after it is a later boot (on the NUC on 2026-12-29: the
+# first boot after w29n-nuc-install.sh, a normal boot), not the boot after the arming. Read the
+# old records as they are: an old-format up line before the first boot record = REACHED; none
+# = say plainly that the history cannot tell, unless the first recorded boot is itself a trial.
+old_arm = not arm_boot
+if old_arm and boots and boots[0][1].get("trial") != "1":
+    old_up = [x for x in early_ups if "boot=" not in x]
+    if old_up:
+        print("last trial: REACHED sshd or the login screen (%s; an old-format record: the arming at %s UTC is from before per-boot records)" % (old_up[-1].strip(), lines[arm][:19]))
+    else:
+        w0, b0 = boots[0]
+        print("last trial: UNKNOWN: the arming at %s UTC is from before per-boot records (hydra-trial older than wave 29) and no trial up line follows it; the boot records begin later (first: %s UTC, boot %s, BootCurrent %s, %s), so they do not show the boot after the arming" % (lines[arm][:19], w0, b0.get("id", "?")[:8], b0.get("current", "?"), b0.get("kernel", "?").replace("_", " ")))
+    if armed_now:
+        print("  the trial is still armed (BootNext=%s): hydra-trial reboot starts it" % entry)
+    sys.exit(0)
 if not boots:
     # (a history from before w29-n: no boot records)
     if ups:
