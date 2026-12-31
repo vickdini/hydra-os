@@ -40,10 +40,10 @@ tunnels (waves 28–29); the Hydra updater with trial boots (wave 28); USB drive
 2. **GPU acceleration by default.** KDE composites in software, and OpenGL on the GPU is opt-in
    (boot word `intelrender`). There is no hardware Vulkan and no hardware video decoding, so
    browsers and video run on the CPU.
-3. **ACPI beyond sleep.** Suspend to RAM works (`docs/sleep-power.md`), but there is no AML
-   interpreter: the power button and lid do nothing while the system runs, there is no
-   battery or AC state, no backlight, no CPU frequency scaling, and the firmware's `_PTS`/`_WAK`
-   methods are never run. No hibernation or s2idle.
+3. **ACPI beyond sleep.** Suspend to RAM works (`docs/sleep-power.md`), and wave 30 adds an AML
+   interpreter (`docs/aml.md`): the power button sends KEY_POWER (KDE acts on it only with
+   powerdevil installed); the lid, battery and AC state, backlight and CPU frequency scaling are
+   still missing, and the firmware's `_PTS`/`_WAK` run only with the `aml.pts` boot word. No hibernation or s2idle.
 4. **Software updates and app store.** Hydra itself is now updated through signed APT packages
    with trial boots (`docs/updater.md`), but the public repository, key custody and Discover
    are not set up, automatic updates are off by default, there is no Snap, and Flathub is not
@@ -124,9 +124,9 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 
 | Feature | Hydra's state | Size | Impact |
 |---|---|---|---|
-| Suspend to RAM | **Done (wave 26), with limits.** ACPI S3 with a driver power protocol, processors parked and restarted, clocks across the sleep, logind inhibitors; KDE's Sleep works (`docs/sleep-power.md`). Works in QEMU and on the test NUC (wave 29: 5 of 5 cycles on 2026-12-30, picture back in about 2 s, wired network receiving without a re-init); off in the NUC's menu by choice (a local polkit rule). The firmware's `_PTS`/`_WAK` methods are not run (no AML); a trial boot should not be suspended; zfs-server commits during the suspend are not held (`docs/nuc-fixes-w28.md` §1) | — | — |
+| Suspend to RAM | **Done (wave 26), with limits.** ACPI S3 with a driver power protocol, processors parked and restarted, clocks across the sleep, logind inhibitors; KDE's Sleep works (`docs/sleep-power.md`). Works in QEMU and on the test NUC (wave 29: 5 of 5 cycles on 2026-12-30, picture back in about 2 s, wired network receiving without a re-init); off in the NUC's menu by choice (a local polkit rule). The firmware's `_PTS`/`_WAK` methods run only with `aml.pts` (wave 30, off by default); a trial boot should not be suspended; zfs-server commits during the suspend are not held (`docs/nuc-fixes-w28.md` §1) | — | — |
 | Hibernate, s2idle | **Missing.** Not built; `CanHibernate` answers `na` (`docs/sleep-power.md` §6, §8) | — | medium |
-| ACPI events: power button, lid, AC, battery, thermal zones, fans | **Missing.** There is no AML interpreter: `acpi_s5.rs` searches the DSDT's bytes for the sleep packages only. A power-button press while running is not handled; it does wake from S3 (`docs/sleep-power.md` §6). An AML interpreter is being written in wave 30, not merged | — | high on laptops, medium on the NUC |
+| ACPI events: power button, lid, AC, battery, thermal zones, fans | **Partial (wave 30).** An in-kernel AML interpreter (`src/arch/aml/`, `docs/aml.md`) gives `_S5`/`_S3` and the power button (KEY_POWER to the session; KDE needs powerdevil to act on it). Lid, AC, battery, thermal zones and fans are not handled yet; untested on the NUC | — | high on laptops, medium on the NUC |
 | Battery level | **Missing.** `/sys/class/power_supply` is empty (`docs/sleep-power.md` §7). Only the diagnostics checkup reads it (`docs/diagnostics-d3.md` §"Checkup") | — | high on laptops |
 | Screen backlight | **Missing.** No backlight driver, no DDC/CI (`docs/sleep-power.md` §7) | — | high on laptops |
 | CPU frequency scaling, power profiles | **Missing.** No cpufreq or P-state code; power-profiles-daemon is not set up. CPU temperature is sampled (`src/arch/thermal.rs`) | — | medium |

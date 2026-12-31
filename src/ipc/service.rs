@@ -2524,6 +2524,15 @@ pub fn irq_register(irq: u64) -> Result<(), i64> {
     Ok(())
 }
 
+// w30-a begin
+/// Whether a driver has registered legacy line `irq` (the AML power button watch enables
+/// its event only while the SCI's line is nobody's: a level SCI held for a poll period
+/// would wake that driver over and over).
+pub fn irq_line_claimed(irq: u16) -> bool {
+    (irq as usize) < IRQ_LINES && IRQ_SERVICE[irq as usize].load(Ordering::Acquire) != 0
+}
+// w30-a end
+
 /// Invoked by low-level hardware ISR when an IRQ line triggers.
 ///
 /// Masks the IRQ in the PIC, increments pending counters, wakes the driver's wait queue,

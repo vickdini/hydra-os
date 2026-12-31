@@ -31,6 +31,23 @@ pub mod boot_services;
 // wave11 GH begin
 /// ACPI power-off and reset values from the FADT and DSDT (plain logic).
 pub mod acpi_s5;
+// w30-a begin
+/// The ACPI Machine Language interpreter (plain logic: the namespace, the byte code).
+pub mod aml;
+/// The kernel's rules for the interpreter (plain logic).
+pub mod acpi_aml_policy;
+/// The firmware's AML run by the kernel: sleep types, `_PTS`/`_WAK`, the power button.
+#[cfg(target_os = "uefi")]
+pub mod acpi_aml;
+/// Host builds: the sleep path's hooks do nothing.
+#[cfg(not(target_os = "uefi"))]
+pub mod acpi_aml {
+    pub fn before_sleep(_state: u64) {}
+    pub fn after_wake(_state: u64) {}
+    pub fn start() {}
+    pub fn note_boot_map(_entries: impl Iterator<Item = (u32, u64, u64)>) {}
+}
+// w30-a end
 /// The boot log on the EFI partition.
 #[cfg(target_os = "uefi")]
 pub mod bootlog;

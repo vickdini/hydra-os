@@ -1954,3 +1954,40 @@ Own area: `userland/drivers/intel-gpu/src/dark.rs` (new), `src/video/late.rs` (n
 - `tools/lxbench/greeter.sh`: `BG=lock-fast`, `BG=lock-color`, `GWAIT`.
 - Deploy/NUC: the kernel (boot files, `nuc-stage-bin.sh`); the lock screen's pictures by
   `tools/remote/w30d-login-background.sh install` (pool side, as root).
+## w30-a
+
+ACPI AML interpreter (wave 30, group 30-A; design `docs/aml.md`).
+- New: `src/arch/aml/` (the interpreter, plain logic behind `aml::Host`),
+  `src/arch/acpi_aml_policy.rs` (the region policy, boot words, button decisions),
+  `src/arch/acpi_aml.rs` (the kernel's "acpi" task, `KHost`, `before_sleep`/`after_wake`),
+  `tests/host-w30-a` (ASL programs compiled with iasl, committed `.aml`; firmware dumps in the
+  ignored `tables/NAME/`, `fetch-tables.sh`).
+- Shared files, small additions in their own functions: `src/main.rs` (one line,
+  `arch::acpi_aml::start()` after `igfx_probe::start()`); `src/arch/mod.rs` (the three modules
+  and a host stub); `src/arch/power.rs` (`set_s5_types`, `set_s3_types`: the interpreter's
+  `\_S5`/`\_S3`, used when the byte search found none; when they differ the byte search's
+  are kept and both logged); `src/arch/sleep.rs` (`busy()`, and two calls:
+  `acpi_aml::before_sleep(3)` just before `hydra_s3_save`, `acpi_aml::after_wake(3)` in the
+  `if slept` block after `mouse::after_sleep()`, i.e. after `bochs_restore`; both do nothing
+  without `aml.pts`); `src/arch/boot_services.rs` (one call after the memory-map mark:
+  `acpi_aml::note_boot_map(...)`, the UEFI map's (type, start, pages),
+  copied for the memory policy); `src/compat/linux/evdev.rs` and input-server `xlate.rs`
+  (E0 5E -> KEY_POWER 116, advertised on the keyboard); `tests/host-t34` (stub
+  `acpi_aml::start`), `tests/host-t28` (key capability string with 116).
+- Review round 1: `frame_allocator.rs` is no longer touched (memory is allowed by UEFI type,
+  not by asking the allocator); ports 0x64/0x92 and SLP_EN writes refused; aligned accesses
+  only; a 40 KiB stack bound in the interpreter.
+- Review round 2: ECAM (MCFG) memory accesses under the PCI rules, SLP_EN for a PM1 block in
+  memory space, field sizes and region bounds checked before access, every maker paid from the
+  budget, packages dropped without recursion (`value::PkgRef` is a newtype now).
+- Review round 3: the power button's event enable is set again at every poll (a wake may
+  clear it), and cleared while a driver has the SCI's line (`ipc::service::irq_line_claimed`,
+  a small addition to `src/ipc/service.rs` between w30-a markers; irq_register is unchanged:
+  refusing the line could break a device whose only interrupt shares it); PM1b's button
+  status read too; a zero-length field at a region's end allowed.
+- Known limits (hostile firmware only, all bounded by the step/time limits): string copies
+  and Match's operand copies are not charged to the budget; a package literal is charged
+  after its elements are built (each element is bounded by the 1 MiB size cap); a package
+  that holds a reference to itself (Index self-reference) is an Rc cycle and leaks.
+- Boot words: `aml=off`, `aml.ini`, `aml.pts` (implies `aml.ini`; default off), `aml.log`,
+  `aml.button=off`.

@@ -323,6 +323,12 @@ pub mod arch {
         pub fn start() {}
     }
     // wave14 GI end
+    // w30-a begin
+    /// *stub* The firmware's AML task: never on the host.
+    pub mod acpi_aml {
+        pub fn start() {}
+    }
+    // w30-a end
     // wave11 GH begin
     /// *stub* The boot log: nothing is kept.
     pub mod bootlog {

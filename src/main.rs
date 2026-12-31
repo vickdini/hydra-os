@@ -601,6 +601,7 @@ fn boot_after_firmware() -> ! {
     arch::bootlog::start_writer();
     arch::bootlog::check_pool();
     arch::igfx_probe::start(); // wave14 GI: the Intel display probe (boot word igfxprobe)
+    arch::acpi_aml::start(); // w30-a: the firmware's AML (sleep types, power button)
     console::set_color(Color::LightGreen, Color::Black);
     println!(
         "[+] ZFS File Server Online (Endpoint #{:#x}):",

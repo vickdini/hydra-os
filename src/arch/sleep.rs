@@ -52,6 +52,13 @@ static RESULT: AtomicI64 = AtomicI64::new(0);
 /// This sleep's options.
 static OPTIONS: Mutex<Option<SleepOptions>> = Mutex::new(None);
 
+// w30-a begin
+/// Whether a suspend is in progress (the AML power button watch keeps away meanwhile).
+pub fn busy() -> bool {
+    BUSY.load(Ordering::SeqCst)
+}
+// w30-a end
+
 /// Whether task `id` is the sleep task (the scheduler runs it on the boot processor only).
 #[inline]
 pub fn is_sleep_task(id: u64) -> bool {
@@ -1131,6 +1138,7 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
                         "[sleep] entering S3 (SLP_TYP {}/{}, {} PCI functions saved, {} stopped, waking vector {:#x}; FACS version {} flags {:#x}; MSI-X entries not saved: {} in {} function(s))",
                         a, b, pci.len(), stopped, vector, facs_ver, facs_flags, skipped, skipped_fns
                     );
+                    super::acpi_aml::before_sleep(3); // w30-a: \_PTS(3) etc. (aml.pts only)
                     let ns_before = super::pit::now_ns();
                     let woke = unsafe { hydra_s3_save(ctx, s3_enter, pack(f.pm1a_cnt, f.pm1b_cnt, a, b)) };
                     if woke == 1 {
@@ -1221,6 +1229,8 @@ fn platform_sleep(acpi: Option<(acpi_s5::Fadt, Option<(u8, u8)>, acpi_s5::SleepR
         super::ehci::quiesce_all();
         super::keyboard::init();
         super::mouse::after_sleep();
+        // w30-a: \_WAK(3) etc. (aml.pts only), after the display's mode is back (it logs)
+        super::acpi_aml::after_wake(3);
     }
     // w27-a: the alarm off again (RTC_EN cleared, the clock's alarm interrupt off)
     let mut alarm_fired = false;

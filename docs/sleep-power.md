@@ -619,6 +619,12 @@ for `\_PTS(3)`, `\_SST`, `\_WAK(3)` and the GPE methods: it needs the NUC's DSDT
 and time limits, unknown opcodes refused, the method skipped). Section 9's risk stays:
 the NUC's S3 worked without `_PTS`/`_WAK` (it slept and woke by the power button).
 
+**w30-a:** the interpreter exists now (`docs/aml.md`): `\_S5`/`\_S3` are read through it
+(used when the byte search finds none; when both find them and they differ, the byte
+search's are kept and both logged), `\_PTS(3)`/`\_SST`/`\_WAK(3)` run around S3 with the boot
+word `aml.pts` (default off until the NUC test), and the power button reaches Linux as
+KEY_POWER.
+
 ### 12.7 Results (QEMU/KVM, q35, `disable_s3=0`, as in section 10)
 
 `tests/sleep/vm-sleep.sh` (the tag is now the tree's name, so two trees do not share

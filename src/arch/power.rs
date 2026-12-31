@@ -334,6 +334,23 @@ pub fn discover() {
 /// read by [`discover`] (`arch::sleep`).
 static SLEEP_ACPI: spin::Mutex<Option<(super::acpi_s5::Fadt, Option<(u8, u8)>, super::acpi_s5::SleepRegs, bool)>> = spin::Mutex::new(None);
 
+// w30-a begin
+/// The AML interpreter's `\_S5` sleep types (`arch::acpi_aml`): they replace the byte
+/// search's for power-off.
+pub fn set_s5_types(t: (u8, u8)) {
+    if let Some(a) = ACPI.lock().as_mut() {
+        a.1 = Some(t);
+    }
+}
+
+/// The AML interpreter's `\_S3` sleep types: they replace the byte search's for S3.
+pub fn set_s3_types(t: (u8, u8)) {
+    if let Some(a) = SLEEP_ACPI.lock().as_mut() {
+        a.1 = Some(t);
+    }
+}
+// w30-a end
+
 /// What the sleep path needs from the firmware's tables ([`discover`]); None without a FADT.
 pub fn sleep_acpi() -> Option<(super::acpi_s5::Fadt, Option<(u8, u8)>, super::acpi_s5::SleepRegs, bool)> {
     *SLEEP_ACPI.lock()
