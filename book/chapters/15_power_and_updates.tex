@@ -67,7 +67,7 @@ Two devices needed more than a restart of their driver on the development machin
 \begin{itemize}
     \item There is no AML interpreter, so the firmware's \texttt{\_PTS}, \texttt{\_WAK} and GPE methods are never run. On machines whose firmware relies on them, devices may not wake correctly.
     \item The power button and the lid are not handled while the system runs (the power button does wake it from S3). There is no s2idle, no hibernation, no backlight control and no CPU frequency scaling.
-    \item Sleep can be turned off per machine with a local polkit rule; the development machine keeps it off until its sleep tests pass with the picture back. In QEMU, S3 is off unless the VM is started with it.
+    \item Sleep can be turned off per machine with a local polkit rule. On 2026-12-30 the development machine ran the wave~29 kernel through five of five S3 cycles (three of 20~s, two idle ones of 3~minutes); each time the picture came back in about 2~s and the wired network received frames within the first 10~s without a re-init. Sleep nevertheless stays off in that machine's menu, through the polkit rule, by its owner's choice rather than because of a failing test. In QEMU, S3 is off unless the VM is started with it.
 \end{itemize}
 
 % ==============================================================================
@@ -112,14 +112,14 @@ A new kernel that hangs early is the classic way to lose a remote machine. Hydra
 
 \textbf{When a trial counts as good.} \texttt{trial-ok} is written when sshd listens, the login screen or Plasma runs, \emph{and} the network is proven: an inbound SSH connection or an answered ping to the default gateway. A kernel that draws a desktop but has lost its network would otherwise be promoted and leave a remote machine unreachable. Every boot leaves a record (by boot ID, with \texttt{BootCurrent}, \texttt{BootNext} and the reason of the last reset), so \texttt{hydra-trial status} can tell a trial that never started from one that crashed.
 
-\textbf{Promotion.} After \texttt{trial-ok} and 120~s more of good health, \texttt{hydra-trial promote} makes the trial kernel the default: the old kernel becomes \texttt{previous.efi} (entry \emph{Hydra previous}), the new files are written as \texttt{.NEW}, read back and renamed, and \texttt{BOOTX64.EFI} is replaced last.
+\textbf{Promotion.} A trial kernel never becomes the default by itself through \texttt{hydra-trial}: a trial installed by hand stays a trial until an administrator runs \texttt{hydra-trial promote} on that trial boot. The only automatic promotion is the updater's: \texttt{hydra-update boot} promotes a kernel that the updater itself staged (Section~\ref{sec:updater}), after \texttt{trial-ok} and 120~s more of good health. Either way, promotion makes the trial kernel the default: the old kernel becomes \texttt{previous.efi} (entry \emph{Hydra previous}), the new files are written as \texttt{.NEW}, read back and renamed, and \texttt{BOOTX64.EFI} is replaced last.
 
 \begin{figure}[htbp]
 \centering
 \begin{tikzpicture}[node distance=1.4cm, every node/.style={font=\small}]
     \node[draw=hydrablue, fill=hydralight, rounded corners, minimum width=3.2cm] (inst) {install: entry + BootNext};
     \node[draw=hydrablue, fill=hydralight, rounded corners, minimum width=3.2cm, below of=inst] (boot) {trial boot, watchdog armed};
-    \node[draw=ruststring, fill=white, rounded corners, minimum width=3.2cm, below left=1.0cm and 0.3cm of boot] (ok) {trial-ok + 120 s: promote};
+    \node[draw=ruststring, fill=white, rounded corners, minimum width=3.2cm, below left=1.0cm and 0.3cm of boot] (ok) {\begin{tabular}{c}trial-ok: stays a trial;\\promoted by hand, or by\\the updater after 120 s\end{tabular}};
     \node[draw=rustred, fill=white, rounded corners, minimum width=3.2cm, below right=1.0cm and 0.3cm of boot] (bad) {hang/panic: reset};
     \node[draw=hydragray, fill=white, rounded corners, minimum width=3.2cm, below of=bad] (old) {BootOrder: old kernel};
     \draw[->, >=Stealth] (inst) -- (boot);
@@ -151,7 +151,7 @@ A kernel package never makes the new kernel the default by itself. Its install s
 
 Hydra boots from a USB stick as a live system with the installer on its desktop. The installer (\texttt{userland/hydra-install}) is a PyQt6 window: language, keyboard, time zone, the target disk (which is always erased whole), and the first account. A root helper started through polkit writes a GPT disk with a 512~MiB ESP and a pool copied from the stick's clean image, and adds a \emph{Hydra} UEFI boot entry; the first start of the new system applies the settings.
 
-A live stick is slow, and a user may want it back. In \emph{copy-to-RAM} mode, zfs-server copies the stick's pool into a RAM disk and then works from RAM (\texttt{userland/drivers/zfs-server/src/zfs/toram.rs}). The mode is chosen from the free RAM: a full copy when RAM holds the pool's used space plus about 3.5~GiB, the smaller installer set when at least 4~GiB are free, otherwise none. The start menu's entries and the boot word \texttt{toram=full|install|off|auto} override the choice. A full copy runs in the background with progress, checks every block against its ZFS checksum or a second read, and then shows ``You can now remove the USB stick''. If the stick is pulled during the copy, the copy pauses and resumes only when the \emph{same} stick comes back (same partition GUID, size and serial, and the same pool identity). Changes made in RAM are lost at power-off.
+A live stick is slow, and a user may want it back. In \emph{copy-to-RAM} mode, zfs-server copies the stick's pool into a RAM disk and then works from RAM (\texttt{userland/drivers/zfs-server/src/zfs/toram.rs}). The mode is chosen from the usable RAM (the RAM minus the kernel's 1~GiB heap): a full copy when it holds the pool's used space plus about 3.5~GiB; otherwise the smaller installer set, which is tried only with at least 4~GiB of usable RAM and taken only if the set fits with 2304~MiB left over (so a machine with 6~GiB does not copy); otherwise none. The start menu's entries and the boot word \texttt{toram=full|install|off|auto} override the choice. A full copy runs in the background with progress, checks every block against its ZFS checksum or a second read, and then shows ``You can now remove the USB stick''. If the stick is pulled during the copy, the copy pauses and resumes only when the \emph{same} stick comes back (same partition GUID, size and serial, and the same pool identity). Changes made in RAM are lost at power-off.
 
 A diagnostics variant of the stick adds a Hiren's-like tool set (\texttt{docs/diagnostics-d3.md}): a \emph{Diagnostics \& Rescue} menu of 108 launchers, Memtest86+ as a start-menu entry, and safety prompts that refuse to write to Hydra's own disk.
 

@@ -39,6 +39,9 @@ The drivers' workspace (\texttt{userland/drivers/.cargo/config.toml}) targets \t
 % ==============================================================================
 
 \begin{lstlisting}[language=bash, caption={Building the Operating System from Source}]
+# 0. Once after cloning: esp/ is git-ignored, and make build needs esp/readme.txt
+mkdir -p esp/bin && echo "Hydra boot media" > esp/readme.txt
+
 # 1. The ring-3 drivers and the kernel (build_drivers.rs builds userland/drivers first)
 cargo build --release
 
@@ -58,7 +61,7 @@ UEFI firmware does not boot from legacy MBR master boot code. Instead, it reads 
 Hydra's root \texttt{Makefile} builds both a raw FAT32 hard disk image and a hybrid El Torito CD/DVD ISO image:
 
 \begin{lstlisting}[language=bash, caption={Building the Bootable Media Pipeline}]
-# Generate the complete distribution media
+# Generate the complete distribution media (needs esp/readme.txt, see above)
 make build
 \end{lstlisting}
 
@@ -242,7 +245,7 @@ On top of it sit:
     \item \textbf{The regression suite:} the C test programs of \texttt{tests/linux/} (built for Linux, run inside the Ubuntu root) on a throwaway qcow2 overlay of a pool disk, so the pool itself is never written. It also runs with the IOMMU (VT-d) on.
     \item \textbf{Subsystem tests} for what a single boot cannot show: sleep and wake cycles (\texttt{tests/sleep/vm-sleep.sh}), VPN modes and per-app tunnels (\texttt{tests/vpn/vm-vpn.sh}), Docker (\texttt{tests/containers/vm-docker.sh}), network discovery with a peer VM (\texttt{tests/discovery/vm-discovery.sh}), and login sessions with KDE's Restart and Shut Down (\texttt{tools/test\_session.py}).
 \end{itemize}
-\texttt{docs/testing.md} describes each of them. Real-hardware tests on the NUC are run over SSH with the trial-boot mechanism of Section~\ref{sec:trial_boots}, so a kernel that fails falls back by itself.
+\texttt{docs/testing.md} describes the host tests, the regression suite and the session tests; each subsystem test is described in its subsystem's design note (\texttt{docs/sleep-power.md}, \texttt{docs/vpn.md}, \texttt{docs/containers-step1.md}, \texttt{docs/net-discovery.md}). Real-hardware tests on the NUC are run over SSH with the trial-boot mechanism of Section~\ref{sec:trial_boots}, so a kernel that fails falls back by itself.
 
 % ==============================================================================
 \section{Host-Based Unit Testing and LLVM Source Line Coverage}

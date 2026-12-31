@@ -42,8 +42,8 @@ userland/drivers/    ring-3 drivers and services (a Cargo workspace, target x86_
 userland/hydra-*     Linux-side programs installed into the Ubuntu root (C, Python, shell)
 tools/               test harness (hydra_run.py), install scripts, updater, image builder
 tests/               host unit-test crates (tests/host*) and C test programs (tests/linux)
-esp/bin/             boot files for the EFI partition's \bin
-docs/                design notes, one or more per subsystem; docs/testing.md for the tests
+esp/                 not in git: readme.txt and bin/ (the boot files for the EFI partition's \bin)
+docs/                design notes, one or more per subsystem; docs/testing.md for the host tests and the suite
 book/                the LaTeX book
 ```
 
@@ -53,7 +53,11 @@ Prerequisites: Rust (rustup) with the targets `x86_64-unknown-uefi` and
 `x86_64-unknown-none`; for packaging, a Linux or WSL shell with `make`, `gcc`,
 `libdbus-1-dev`, `mtools`, `dosfstools`, `xorriso` and Python 3.
 
+`esp/` is git-ignored, so a fresh clone has none; `make build` stops with "esp/readme.txt is
+missing" until it exists. Create it first (its text becomes `README.TXT` on the boot image):
+
 ```bash
+mkdir -p esp/bin && echo "Hydra boot media" > esp/readme.txt   # once, after cloning
 cargo build --release      # the kernel; build_drivers.rs builds userland/drivers first
 make build                 # C userland into esp/bin, FILES.TXT, dist/x86_64/hydra.img and kernel.iso
 ```
@@ -77,8 +81,11 @@ install image and the live stick from an existing pool.
 - **System tests:** `tools/hydra_run.py` boots Hydra headless in QEMU (OVMF, optionally with
   KVM and an IOMMU), types shell commands and captures the serial log. The regression suite
   runs the C programs of `tests/linux/` in the Ubuntu root on a throwaway overlay of the pool.
-- Subsystem tests (sleep, VPN, containers, sessions, Wi-Fi interoperability) are described in
-  `docs/testing.md` and in each subsystem's design note.
+- Subsystem VM tests live in `tests/<name>/` (for example `tests/sleep`, `tests/vpn`,
+  `tests/containers`, `tests/discovery`) and `tools/wifi/hostap-interop.sh`; each is described
+  in its subsystem's design note (`docs/sleep-power.md`, `docs/vpn.md`,
+  `docs/containers-step1.md`, `docs/wifi-plan.md`). `docs/testing.md` covers the host tests,
+  the regression suite and the session tests.
 
 ## Running
 
