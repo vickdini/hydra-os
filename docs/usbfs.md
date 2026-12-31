@@ -213,7 +213,7 @@ ones the device lists (`Engine::rates`, `Params::rates`).
 
 Without an HDA controller the sound service now stays up for card 1 (it exited before).
 
-### UVC webcams (not done; the plan)
+### UVC webcams (done in wave 30: `docs/uvc.md`; the plan as it was)
 
 A V4L2 `/dev/videoN` for UVC cameras follows the audio pattern with isochronous IN:
 1. a `uvc` module (pure, host-tested): VideoControl/VideoStreaming descriptors, formats
@@ -229,6 +229,8 @@ A V4L2 `/dev/videoN` for UVC cameras follows the audio pattern with isochronous 
    `G/S_PARM`, a few `G/S_CTRL`, with poll readiness; udev `video4linux` records with
    `ID_V4L_CAPABILITIES=:capture:` so KDE/PipeWire's camera portal sees it.
 Until then a UVC camera is a plain usbfs device (libusb programs, e.g. `libuvc`, work).
+Since wave 30 (30-U) the camera has its own service, `video-server` (not a part of the
+sound service), and is `/dev/video0` (`docs/uvc.md`).
 
 ## 3. Tests
 

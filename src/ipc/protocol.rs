@@ -676,9 +676,9 @@ pub const USBDEV_EVENT_RECORD: usize = 16;
 pub const USBDEV_EV_ADD: u32 = 1;
 /// Event kind: a device went away (its claims went with it).
 pub const USBDEV_EV_REMOVE: u32 = 2;
-/// A descriptor of device `[handle, type << 8 | index, offset]` (`GET_DESCRIPTOR`, at most
-/// 4096 bytes: the device descriptor, a whole configuration, a string in language 0x0409)
-/// -> bytes written.
+/// A descriptor of device `[handle, type << 8 | index, offset]` (`GET_DESCRIPTOR`: the device
+/// descriptor, a whole configuration (w30-u: up to `wTotalLength`, 64 KiB; it was cut at
+/// 4096 bytes), a string in language 0x0409) -> bytes written.
 pub const MSG_USBDEV_DESCRIPTOR: u32 = 0xB103;
 /// Claims interface `[handle, configuration value, interface | alternate << 8]`: the first
 /// claim of a device selects the configuration (`SET_CONFIGURATION`); the interface's
@@ -751,6 +751,8 @@ pub const fn usbdev_region(caller: u32) -> usize {
         // w28-s: the kernel's usbfs and the sound service (USB audio) have one each too
         ENDPOINT_USBFS => 4,
         ENDPOINT_LX_SOUND => 5,
+        // w30-u: the video service (USB cameras)
+        ENDPOINT_LX_VIDEO => 6,
         _ => 3,
     };
     i * USBDEV_REGION
@@ -814,6 +816,15 @@ pub const NOTIFY_USB_XFER: u64 = 1 << 20;
 /// usb-driver restarted): card 1's device is looked at again.
 pub const NOTIFY_USB_PLUG: u64 = 1 << 21;
 // w28-s end
+// w30-u begin: the video service (USB webcams as `/dev/video0`, docs/uvc.md)
+/// Endpoint of video-server (`userland/drivers/video-server`): the V4L2 devices (character
+/// major 81), a Linux service ([`LXS_VIDEO`]) and a client of usb-driver's device protocol
+/// (its part 6 of the window). The kernel passes usb-driver's doorbell on to it as to the
+/// sound service ([`NOTIFY_USB_XFER`], [`NOTIFY_USB_PLUG`]).
+pub const ENDPOINT_LX_VIDEO: u32 = 0x3F;
+/// The kind of video-server's objects (`/dev/videoN` files).
+pub const LX_OBJ_KIND_V4L2: u32 = 90;
+// w30-u end
 
 /// Well-known endpoint of the USB network class driver (`usbnet-driver`, 0x38): CDC-ECM,
 /// CDC-NCM and RNDIS adapters (USB Ethernet, phone tethering) as net-server's `usb0`. It
@@ -2330,10 +2341,12 @@ pub const LXS_TEST: SvcId = 11;
 /// mach-server: Mach ports, messages and semaphores (`userland/drivers/mach-server`).
 pub const LXS_MACH: SvcId = 12;
 // wave15 GO end
+/// w30-u: video-server (V4L2 cameras, `userland/drivers/video-server`).
+pub const LXS_VIDEO: SvcId = 13;
 /// Size of the registry.
 pub const LXS_MAX: usize = 16;
 /// The services' names (boot words `lx.<name>=kernel|linux`, logs).
-pub const LXS_NAMES: [&str; LXS_MAX] = ["kernel", "linux", "vfs", "net", "ipc", "proc", "display", "input", "sound", "tty", "sec", "test", "mach", "s13", "s14", "s15"];
+pub const LXS_NAMES: [&str; LXS_MAX] = ["kernel", "linux", "vfs", "net", "ipc", "proc", "display", "input", "sound", "tty", "sec", "test", "mach", "video", "s14", "s15"];
 
 /// Endpoint of vfs-server (wave 7).
 pub const ENDPOINT_VFS_SERVER: u32 = 0x2D;

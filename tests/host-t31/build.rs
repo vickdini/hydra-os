@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 const DRIVERS: &[&str] = &[
     "ata-driver",
+    "video-server", // w30-u
     "ahci-driver",
     "usb-driver",
     "zfs-server",

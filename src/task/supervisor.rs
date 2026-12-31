@@ -93,6 +93,8 @@ static HDA_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR")
 /// The sound service (wave 8: the ALSA devices, `userland/drivers/sound-server`).
 static SOUND_SERVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/sound-server"));
 // wave8 GS end
+/// w30-u: the video service (USB webcams as `/dev/video0`, `userland/drivers/video-server`).
+static VIDEO_SERVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/video-server"));
 // wave14 GV begin
 /// The virtio-gpu driver (wave 14: `userland/drivers/virtio-gpu`).
 static GPU_DRIVER_ELF: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/drivers/x86_64-unknown-none/release/virtio-gpu"));
@@ -669,6 +671,21 @@ fn mach_server_args() -> Option<Vec<String>> {
 }
 // wave15 GO end
 // wave6 G19 end
+
+// w30-u begin
+/// The video service: started when there is an xHCI controller (a USB camera may be
+/// plugged in now or later).
+fn video_server_args() -> Option<Vec<String>> {
+    #[cfg(target_os = "uefi")]
+    let usb = !crate::compat::linux::hwinfo::xhci_slots().is_empty();
+    #[cfg(not(target_os = "uefi"))]
+    let usb = false;
+    if !usb {
+        return None;
+    }
+    Some(alloc::vec![String::from("workers=2")])
+}
+// w30-u end
 
 // wave8 GT begin
 /// tty-server: always started (two workers and its console thread); with `lx.tty=kernel` or
@@ -1395,6 +1412,18 @@ pub fn supervisor_init() {
         service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_LX_SOUND);
         service::set_signal_hook(crate::ipc::protocol::ENDPOINT_LX_SOUND, crate::lx::on_signal_for::<{ crate::ipc::protocol::ENDPOINT_LX_SOUND }>);
         // wave8 GS end
+        // w30-u begin: the video service (USB webcams, docs/uvc.md); FailObjects: a crash
+        // makes the open camera files fail (ENODEV), programs open the camera again
+        sup.services.push(
+            ServiceDescriptor::new("video_server", crate::ipc::protocol::ENDPOINT_LX_VIDEO, VIDEO_SERVER_ELF, video_server_args, no_grants).linux_service(
+                crate::ipc::protocol::LXS_VIDEO,
+                crate::lx::restart::RestartClass::FailObjects,
+                "video",
+            ),
+        );
+        service::allow_client(crate::ipc::protocol::ENDPOINT_USB_DEV, crate::ipc::protocol::ENDPOINT_LX_VIDEO);
+        service::set_signal_hook(crate::ipc::protocol::ENDPOINT_LX_VIDEO, crate::lx::on_signal_for::<{ crate::ipc::protocol::ENDPOINT_LX_VIDEO }>);
+        // w30-u end
     }
 }
 

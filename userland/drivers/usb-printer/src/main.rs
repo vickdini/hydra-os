@@ -125,7 +125,7 @@ impl Usb for UsbBus {
 
     fn descriptor(&mut self, h: u32, ty: u8, index: u8) -> Result<Vec<u8>, i64> {
         let n = self.call(MSG_USBDEV_DESCRIPTOR, [h as u64, (ty as u64) << 8 | index as u64, 0, 0])?[0] as usize;
-        Ok(self.w()[..n.min(4096)].to_vec())
+        Ok(self.w()[..n.min(USBDEV_REGION)].to_vec()) // w30-u review 3: whole configurations
     }
 
     fn claim(&mut self, h: u32, config: u8, iface: u8, alt: u8) -> Result<(), i64> {

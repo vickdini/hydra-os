@@ -158,6 +158,9 @@ pub mod usblp;
 pub mod usbgen;
 #[cfg(target_os = "uefi")]
 pub mod usbdevfs;
+// w30-u: the USB camera's /dev/video0, sysfs and udev files (video-server serves the node)
+#[cfg(target_os = "uefi")]
+pub mod v4l2dev;
 /// wave13 G13C: udev's name encoding for the device records
 pub mod udev_names;
 // A host test build (not the UEFI target) supplies these modules itself: the real files it

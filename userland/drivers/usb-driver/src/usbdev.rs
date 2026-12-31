@@ -141,7 +141,7 @@ impl DmaPool {
 
     /// Keeps a block (beyond [`POOL_MAX`] blocks it is left unused: a pool that grew that far
     /// is not what replugs need).
-    fn give(&mut self, d: Dma, pages: usize) {
+    pub(crate) fn give(&mut self, d: Dma, pages: usize) {
         if self.0.len() < POOL_MAX {
             self.0.push((d, pages));
         }
@@ -417,18 +417,19 @@ impl Xhci {
     /// GET_DESCRIPTOR of `ty << 8 | index` into the window.
     fn usbdev_descriptor(&mut self, w: &mut [u8], h: u32, ti: u16, off: u64) -> i64 {
         let Some(di) = self.dev_of_handle(h) else { return ENODEV };
-        let Some((off, _)) = span(off, udesc::CONTROL_MAX, w.len()) else { return EINVAL };
         let (ty, index) = ((ti >> 8) as u8, ti as u8);
+        // w30-u (review 2): a configuration whole, up to 64 KiB, the window checked for its
+        // length
+        if ty == 2 {
+            let Ok(conf) = self.read_config(di, index as u16) else { return EIO };
+            let Some((off, end)) = span(off, conf.len(), w.len()) else { return EINVAL };
+            w[off..end].copy_from_slice(&conf);
+            return conf.len() as i64;
+        }
+        let Some((off, _)) = span(off, udesc::CONTROL_MAX, w.len()) else { return EINVAL };
         let lang = if ty == 3 && index != 0 { 0x0409 } else { 0 };
         let len = match ty {
             1 => 18u16,
-            2 => {
-                if self.control(di, 0x80, 6, ti, 0, 9).is_err() {
-                    return EIO;
-                }
-                let head = self.devices[di].mem.bytes(DEV_CTL_BUF, 4);
-                (u16::from_le_bytes([head[2], head[3]]) as usize).min(PAGE) as u16
-            }
             3 => 255,
             _ => return EINVAL,
         };
@@ -450,9 +451,8 @@ impl Xhci {
             if udesc::config_value(head) != value {
                 continue;
             }
-            let total = (u16::from_le_bytes([head[2], head[3]]) as usize).min(PAGE);
-            let got = self.control(di, 0x80, 6, 0x0200 | index, 0, total as u16).ok()?;
-            return Some(self.devices[di].mem.bytes(DEV_CTL_BUF, got).to_vec());
+            // w30-u (review 2): whole, past a page too
+            return self.read_config(di, index).ok();
         }
         None
     }

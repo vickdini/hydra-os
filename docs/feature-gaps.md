@@ -48,8 +48,8 @@ tunnels (waves 28–29); the Hydra updater with trial boots (wave 28); USB drive
    with trial boots (`docs/updater.md`), but the public repository, key custody and Discover
    are not set up, automatic updates are off by default, there is no Snap, and Flathub is not
    set up. The Hydra Apps catalogue has 9 entries.
-5. **Webcams and other audio.** No UVC webcams (isochronous USB exists now, `docs/usbfs.md`;
-   a V4L2 driver does not). USB audio is playback only, without mixer controls. HDMI and
+5. **Webcams and other audio.** UVC webcams work as `/dev/video0` (wave 30, `docs/uvc.md`) but are
+   untested on real cameras. USB audio is playback only, without mixer controls. HDMI and
    DisplayPort audio are not driven. Bluetooth has no SCO, so headset microphones (HFP/HSP)
    do not work.
 6. **Install alongside Windows, encrypted system disk, Secure Boot.** The installer always
@@ -95,7 +95,7 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 | Feature | Hydra's state | Size | Impact |
 |---|---|---|---|
 | Bluetooth (mice, keyboards, headphones, phones) | **Partial (waves 24–25).** bt-hci with its own host stack on the RTL8821CU combo stick; BlueZ 5.85 and KDE's Bluetooth settings on top; A2DP, OBEX file transfer, LE keyboards and mice through `/dev/uhid` (`docs/bluetooth-plan.md`). Missing: other controllers (only 8821C firmware is accepted), SCO, LE peripheral role, ERTM, `/dev/uinput` | — | medium |
-| Webcams (UVC, V4L2) | **Missing.** Isochronous USB exists (`usb-driver/src/isoch.rs`), V4L2 does not (`docs/usbfs.md`: plan only; a UVC driver is being written in wave 30, not merged) | — | medium |
+| Webcams (UVC, V4L2) | **Partial.** UVC 1.0–1.5 cameras are `/dev/video0` through `video-server` (V4L2 capture, mmap buffers; `docs/uvc.md`), tested in QEMU only, no real camera yet | — | medium |
 | Printers | **Done (wave 26), partly untested.** Native USB printer class driver, `/dev/usb/lpN`, CUPS through usbfs; IPP Everywhere printers found through mDNS (`docs/printing.md`, `docs/net-discovery.md`). Missing: IPP over USB; real printers untested on hardware | — | low |
 | Scanners (SANE) | **Untested.** usbfs now exists (`docs/usbfs.md`); SANE is not set up | — | low |
 | libusb access to USB devices (usbfs) | **Done (wave 28).** `/dev/bus/usb/BBB/DDD` with control, bulk, interrupt and isochronous transfers for every device without a native driver (`docs/usbfs.md`) | — | — |

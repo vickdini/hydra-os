@@ -339,3 +339,37 @@ pub fn span(off: u64, len: usize, size: usize) -> Option<(usize, usize)> {
     (end <= size).then_some((off, end))
 }
 // wave16 GN end
+
+// w30-u begin: whole configuration descriptors (review 2: a webcam's many formats and frames
+// run past 4 KiB, and a configuration cut there lost its alternates: "no camera")
+/// Longest configuration descriptor read (`wTotalLength` is 16 bits).
+pub const CONFIG_MAX: usize = 65535;
+/// Pages of the buffer for configurations longer than a page: twice the longest, so a part
+/// of it never crossing a 64 KiB boundary (which one TRB must not) holds it ([`long_at`]).
+pub const LONG_PAGES: usize = 32;
+
+/// `wTotalLength` of a configuration descriptor's first bytes (0: too short, not one).
+pub fn config_total(head: &[u8]) -> usize {
+    if head.len() < 4 || head[1] != DESC_CONFIG {
+        return 0;
+    }
+    (u16::from_le_bytes([head[2], head[3]]) as usize).min(CONFIG_MAX)
+}
+
+/// Where in a buffer of `size` bytes at physical address `phys` a transfer of `len` bytes
+/// starts so that it crosses no 64 KiB boundary (`None`: it does not fit). A buffer of
+/// twice `len` (at most 64 KiB) always has such a place: if a boundary falls within its
+/// first `len` bytes, the boundary itself is one.
+pub fn long_at(phys: u64, size: usize, len: usize) -> Option<usize> {
+    if len == 0 || len > 65536 || len > size {
+        return (len == 0).then_some(0);
+    }
+    let cross = |p: u64| (p >> 16) != ((p + len as u64 - 1) >> 16);
+    if !cross(phys) {
+        return Some(0);
+    }
+    let next = (phys | 0xFFFF) + 1;
+    let off = (next - phys) as usize;
+    (off + len <= size).then_some(off)
+}
+// w30-u end

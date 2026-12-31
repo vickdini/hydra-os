@@ -442,6 +442,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "video-server"
+version = "0.1.0"
+dependencies = [
+ "hydra-rt",
+ "spin",
+]
+
+[[package]]
 name = "virtio-gpu"
 version = "0.1.0"
 dependencies = [

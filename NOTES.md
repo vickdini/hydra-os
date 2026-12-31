@@ -1869,3 +1869,55 @@ Per-app VPN routing + hydra-nm WireGuard/OpenVPN (docs/vpn.md "Per-app VPNs", "K
   vfj.wait_gen taken at the forget's start; vpn_forget_cancel drops queued forgets on a
   rename back and at activation (activation refused while a matching forget runs); the copy's
   owner in vpn_name_blocker only with the same type and kept name.
+
+## w30-u (wave 30, group 30-U: USB webcams, UVC + V4L2 `/dev/video0`; docs/uvc.md)
+
+- New service `userland/drivers/video-server` (uvc.rs, v4l2.rs pure; usbcam.rs, main.rs;
+  intr.rs/lock.rs copies of the sound service's): Linux service `LXS_VIDEO` = 13 (`LXS_NAMES[13]`
+  "video", was "s13"), endpoint `ENDPOINT_LX_VIDEO` = 0x3F, object kind `LX_OBJ_KIND_V4L2` = 90,
+  usb-driver window part 6 (`usbdev_region`), character major 81. FailObjects restart class.
+- Shared files touched (small, in `w30-u` lines/blocks): `src/ipc/protocol.rs` (the constants
+  above), `src/ipc/service.rs` (one Service entry, table 27 -> 28), `src/lx/svc.rs`
+  (DEFAULT_ENDPOINTS 12 -> 13), `src/lx/dcall.rs` (rank 3 for LXS_VIDEO),
+  `src/task/supervisor.rs` (VIDEO_SERVER_ELF, `video_server_args`, descriptor after the sound
+  service, `allow_client(USB_DEV, LX_VIDEO)`, signal hook), `src/compat/linux/mod.rs` (`pub mod
+  v4l2dev`), `src/compat/linux/usbgen.rs` (`#[path] mod uvc`, GETDRIVER "uvcvideo"),
+  `src/compat/linux/usbdevfs.rs` (doorbell notifies the video service; `v4l2dev::entries` after
+  `sound_entries` in the tree; `v4l2dev::announce` in `announce`), `userland/drivers/Cargo.toml`
+  (member). New kernel file `src/compat/linux/v4l2dev.rs` (node 0660 root:video + udev record
+  `c81:0` with seat/uaccess, `ID_V4L_CAPABILITIES=:capture:`, sysfs video4linux, uevents).
+- Tests: host crate `tests/host-w30-u` (34); `tests/linux/v4l2_test.c` -> `esp/bin/v4l2.elf`
+  (`v4l2 list|capture N FILE [DEV] [FMT] [WxH]|absent`; not in run_suite.py: QEMU has no UVC
+  device). Install/check on the NUC: `tools/camera/install-camera.sh [--check] [--ffmpeg]`.
+- Not proven anywhere but on a real camera: the stream (transfers, bandwidth, probe answers,
+  frame timing). The host tests prove the parsing, assembly and ioctl logic only.
+- Other crates' tests updated for the new service: `tests/host-t30/unit/lx_svc.rs` (id 13 has
+  a host now), `tests/host-t31` (stand-in `video-server` ELF in build.rs, `video_server` in
+  the supervisor's list).
+- Review 1 (Sonnet): pump on `NOTIFY_USB_XFER` (the thread's 1 ms sleep is a 10 ms tick);
+  `NEXT_CTRL|NEXT_COMPOUND`; `G/S/TRY_EXT_CTRLS`; a lost iso packet or failed bulk transfer
+  makes the frame bad; bulk transfers sized to the payload's rest; bulk stop by CLEAR_HALT;
+  a stream usb-driver stops taking fails `DQBUF` with `EIO`.
+- Review 2 (lead's Sonnet): all alternates refused claims alternate 0 again (`uvc::claim_alt`;
+  if that fails too the control interface is released and both are claimed afresh); the
+  camera counts as gone when usb-driver's epoch (`MSG_USBDEV_EVENTS`) changed
+  (`uvc::still_there`, in `present()`: plug and the 200 ms stall check); bulk position moves
+  only for a transfer taken; `REQBUFS` drops the old queue before allocating; frame and
+  payload sizes in u64, at most 64 MiB (`uvc::FRAME_MAX`).
+- usb-driver (review 2, `w30-u` blocks): configuration descriptors are read whole, up to
+  `wTotalLength` (64 KiB): `Xhci::read_config` (main.rs; a page or less as before, longer
+  into a 32-page DMA buffer made once, `long_buf`, at a place `udesc::long_at` picks so the
+  one data TRB crosses no 64 KiB boundary), `Xhci::control_buf` (control_ms with the data
+  stage's address). Used by enumeration, `config_with_value` (claims) and
+  `MSG_USBDEV_DESCRIPTOR` type 2 (window checked for the real length). `CONTROL_MAX` (4096)
+  for clients' own control requests is unchanged; the other clients (bt-hci, wifi-rtw88,
+  usbnet, usb-printer, sound-server) still cut their copies at 4096; the kernel's usbfs
+  takes the whole. `udesc::config_total`/`long_at`/`LONG_PAGES` are tested in host-w30-u.
+- Review 3: `read_config` takes a block of its own per read from `udev.pool` (`DmaPool::give`
+  is `pub(crate)` now) and gives it back on every path (a nested request during the wait,
+  another device's long read, never shares it); no memory for it: the first page, logged;
+  a head stating < 9 bytes or of another type: the stated length (within a page), logged.
+  The other clients take whole configurations too (`.min(USBDEV_REGION)`: sound-server
+  usbaudio, usbnet-driver, usb-printer, wifi-rtw88, bt-hci; their parsers walk by slice
+  length, as for the 4096-byte cut before). V4L2 buffers: at most 256 MiB in all
+  (`BUFFERS_MAX_BYTES`, fewer buffers for large frames).
