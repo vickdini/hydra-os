@@ -34,6 +34,10 @@
 #           and release logged, the release's TXG = the hold's + 1 (2nd: >= 1 sync waited)
 #   w30hold (w30-n review 1) a sleep given up while its pool commit is slow: no hold
 #           left; a stuck hold (keephold) ended and committed by a power-off
+#   w30late (w30-n review 3) the late higher-half path (--high late): a shared mapping's
+#           last unmap during a hold whose intent log is full (a dd writer meanwhile): its
+#           write-back waits for the release and must reach the pool (checked after a
+#           power-off, in a second boot)
 #   w28net  (w28-f) the network across a sleep: (a) a sleep with Linux programs asking
 #           net-server all the time (ip link, /proc/net/dev for 25 s, through the sleep; ping)
 #           and the disk driver's suspend 4 s late (slowsuspend=ahci_driver:4000, so the
@@ -77,6 +81,7 @@ mkdir -p $D/www
 cp "${ISO:-$TREE/dist/x86_64/kernel.iso}" $D/kernel.iso # (w28-f: ISO= another build, e.g. the base for a before/after)
 cp "$TREE/tests/sleep/vm-guest.sh" $D/www/
 cp "$TREE/tools/remote/root/usr/local/sbin/hydra-sleep-test" $D/www/ # w27-a
+gcc -O2 -static -o $D/www/w30n-mmap "$TREE/tests/sleep/w30n-mmap.c" || echo "w30n-mmap not built"
 gcc -O2 -static -pthread -o $D/www/w26p-clock "$TREE/tests/sleep/w26p-clock.c" -lrt || echo "w26p-clock not built"
 WAKE_DELAY=${WAKE_DELAY:-3}
 chroot $R qemu-img create -q -f raw /tmp/$TAG/stick.img 64M
@@ -535,6 +540,41 @@ for mode in "$@"; do
         wait_log '^W30F:FAULTCOUNT' 150 $m
         since $m | grep -a '^W30F:' | sed 's/^W30F:/W26P   /' | tee -a $SUMMARY
         W "w30pool: $pass/2 cycles passed"
+        ;;
+    w30late)
+        # (w30-n review 3) the kernel heap at its low identity address (late path): a held
+        # write-back from it must not be taken for a user buffer (EFAULT lost the page)
+        shell_boot w30late "--high late" || continue
+        since 0 | grep -a '\[boot\] higher half:' | head -1 | sed 's/.*\[boot\]/W26P   [boot]/' | tee -a $SUMMARY
+        step "linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/w30n-mmap -o /tmp/w30n-mmap && chmod +x /tmp/w30n-mmap && rm -f /var/tmp/w30m /var/tmp/w30m.out /var/tmp/w30bulk && sync && (nohup /tmp/w30n-mmap write /var/tmp/w30m 43 >/var/tmp/w30m.out 2>&1 &) && (e=\$((\$(date +%s)+60)); while [ \$(date +%s) -lt \$e ]; do dd if=/dev/zero of=/var/tmp/w30bulk bs=1M count=32 conv=notrunc 2>/dev/null; done >/dev/null 2>&1 &)'" "~1" >/dev/null
+        m=$(size)
+        shell_cycle 1 "slowsuspend=ahci_driver:15000"
+        rl=$(since $m | grep -a '\[zfs-server\] sleep hold released' | tail -1)
+        W "  release: ${rl##*\[zfs-server\] }"
+        sleep 30
+        m=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'cat /var/tmp/w30m.out; rm -f /var/tmp/w30bulk'" "~1" "sync" "~2" >/dev/null
+        wait_log '^W30M wrote' 20 $m
+        wl=$(since $m | grep -a '^W30M wrote' | head -1)
+        W "  writer: $wl"
+        # (the writer's last unmap is due about 8 s into the hold: it waited when it took
+        # seconds and the release line counts refused write requests)
+        u=$(echo "$wl" | sed -n 's/.*unmap_ms=\([0-9]*\).*/\1/p')
+        if [ "${u:-0}" -ge 1000 ] && echo "$rl" | grep -q 'write request'; then W "  the write-back waited for the hold: exercised"; else W "  the write-back did not wait (path not exercised)"; fi
+        m=$(size)
+        step "poweroff" >/dev/null
+        wait_log 'Powering off' 90 $m
+        sleep 3
+        kill $VM 2>/dev/null; wait $VM 2>/dev/null; VM=
+        pkill -P $STAMPER 2>/dev/null; kill $STAMPER 2>/dev/null
+        cp $LOG $OUT/vm-w30late-1.log 2>/dev/null
+        shell_boot w30late2 || continue
+        m=$(size)
+        step "linux chroot /ubuntu /usr/bin/bash -c 'curl -s http://10.0.2.2:$PORT/w30n-mmap -o /tmp/w30n-mmap && chmod +x /tmp/w30n-mmap && /tmp/w30n-mmap check /var/tmp/w30m'" "~1" >/dev/null
+        wait_log '^W30M check' 30 $m
+        c=$(since $m | grep -a '^W30M check' | head -1)
+        W "  after a power-off and a new boot: $c"
+        if echo "$c" | grep -q 'check ok' && [ -n "$rl" ]; then W "w30late: PASS"; else W "w30late: FAIL"; fi
         ;;
     w30hold)
         # (w30-n review 1) (a) a sleep given up while its pool commit is slow (slowcommit:

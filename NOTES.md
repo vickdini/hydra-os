@@ -1922,4 +1922,7 @@ own functions, `w30-n` comments):
   are held across the waits, so every fd operation of that process blocks during a hold;
   the O_APPEND race between opens of one file is wider; a zfs-server restart during a hold
   loses the hold (the new instance starts unheld) and its recover() commits.
-- Not VM-tested on the late path (`high=late`); host test covers the retry loop.
+- VM test `tests/sleep/vm-sleep.sh w30late` (`--high late`): a shared mapping's last unmap 8 s
+  into a hold with 1064 write requests refused waits 8 s for the release; after a power-off
+  and a new boot all 1024 pages hold the final value (`tests/sleep/w30n-mmap.c`). The old
+  check was not run for comparison.
