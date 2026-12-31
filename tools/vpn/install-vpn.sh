@@ -8,6 +8,7 @@
 # openvpn tor tor-geoipdb (+ curl, iproute2, kdialog for the switch). NO_APT=1 skips apt.
 # Prints "install-vpn: OK" at the end.
 set -e
+umask 022 # (w30-p review 2: the modes below whatever umask sudo passed on)
 SRC=${1:-$(cd "$(dirname "$0")" && pwd)}
 [ "$(id -u)" = 0 ] || { echo "install-vpn: run as root" >&2; exit 1; }
 if [ "${NO_APT:-0}" != 1 ]; then
@@ -65,10 +66,26 @@ install -m 755 "$SRC/hydra-vpn-run" /usr/local/bin/
 install -m 644 "$SRC/hydra-vpn-run.desktop" /usr/share/applications/
 install -d /usr/share/kio/servicemenus
 install -m 755 "$SRC/hydra-vpn-run-servicemenu.desktop" /usr/share/kio/servicemenus/hydra-vpn-run.desktop
+# w30-p: "Run through VPN..." in the right-click menu of every application in Plasma's
+# launchers (Kickoff, Application Menu, Application Dashboard): kicker's plasma/kickeractions
+kick_new=0; [ -d /usr/share/plasma/kickeractions ] || kick_new=1
+install -d /usr/share/plasma/kickeractions
+install -m 644 "$SRC/hydra-vpn-run-kickeraction.desktop" /usr/share/plasma/kickeractions/hydra-vpn-run.desktop
 install -d /usr/local/share/applications /var/lib/hydra-vpn
 [ -e /etc/hydra/vpn-tunnels.conf ] || printf '# hydra-vpn per-app tunnels: NAME wg|openvpn CONFIG, or NAME tor [CC|any]\n' > /etc/hydra/vpn-tunnels.conf
 [ -e /etc/hydra/vpn-apps.conf ] || printf '# hydra-vpn: APP.desktop TUNNEL (the menu entry starts APP through TUNNEL, for every user)\n' > /etc/hydra/vpn-apps.conf
 install -d -m 700 /var/lib/hydra-vpn
+# w30-p review 2: the tunnels' profile ids, readable by every user ("run" reads them as the
+# user); moved from round 1's /var/lib/hydra-vpn/store (root's only)
+install -d -m 755 /var/lib/hydra-vpn-store
+if [ -d /var/lib/hydra-vpn/store ]; then
+    for f in /var/lib/hydra-vpn/store/*; do
+        [ -f "$f" ] && [ ! -L "$f" ] && [ ! -e "/var/lib/hydra-vpn-store/${f##*/}" ] && install -m 644 "$f" "/var/lib/hydra-vpn-store/${f##*/}"
+    done
+    rm -rf /var/lib/hydra-vpn/store
+fi
+chmod 644 /var/lib/hydra-vpn-store/* 2>/dev/null || true
+[ -e /run/hydra-vpn.lock ] && chmod 600 /run/hydra-vpn.lock
 # The switch asks for root through polkit (pkexec). Review 1, tools 1: without a password
 # only for what cannot run a program or read a file: kept configurations by name, Tor, the
 # kill switch, off, status; an import (a file's path) asks for an administrator's password
@@ -87,13 +104,14 @@ polkit.addRule(function(action, subject) {
     // w29-p: per-app tunnels: a program run through one runs as the asking user
     // (hydra-vpn enter drops to PKEXEC_UID), so entering a defined tunnel needs no password;
     // adding or removing one (every user's: their bound programs' path changes) asks for an
-    // administrator's password (review 1, 6)
+    // administrator's password (review 1, 6); w30-p: so do a new connection made on the
+    // spot and keeping one (not listed here); a Tor tunnel's new identity (newnym) does not
     var tun = "[a-z0-9][a-z0-9_-]{0,10}";
     if (new RegExp("^/usr/local/bin/hydra-vpn enter --via " + tun + " [\\s\\S]*$").test(c) ||
-        new RegExp("^/usr/local/bin/hydra-vpn tunnel (list|(up|down) " + tun + ")$").test(c))
+        new RegExp("^/usr/local/bin/hydra-vpn tunnel (list|(up|down|newnym) " + tun + ")$").test(c))
         return polkit.Result.YES;
     var ok = new RegExp("^/usr/local/bin/hydra-vpn (" +
-        "status( --check)?|list|off|down|tor exits|tor off|" +
+        "status( --check)?|list|off|down|tor exits|tor off|tor newnym|" +
         "tor on( --country [a-z]{2}| --country any)?|tor country ([a-z]{2}|any)|" +
         "killswitch (on|off)( --block-lan| --allow-lan)?|" +
         "(wg|openvpn) up " + name + "|openvpn credentials " + name + ")$");
@@ -127,4 +145,10 @@ systemctl enable hydra-vpn-boot.service >/dev/null 2>&1 ||
 [ -x $MGR ] && echo "install-vpn: hydra-vpn-boot.service enabled (the last choice comes back at boot)" ||
     echo "install-vpn: hydra-vpn-boot.service written; no Hydra system-unit manager here to start it at boot"
 hydra-vpnctl show >/dev/null 2>&1 && echo "install-vpn: the egress policy answers" || echo "install-vpn: hydra-vpnctl cannot reach the policy (not Hydra, or an older kernel)"
+# (w30-p: plasmashell looks for kickeractions folders once, at its start)
+if [ $kick_new = 1 ]; then
+    echo "install-vpn: \"Run through VPN...\" appears in the start menu's right-click menu after the next login (plasmashell reads the new folder at its start)"
+else
+    echo "install-vpn: \"Run through VPN...\" is in the start menu's right-click menu"
+fi
 echo "install-vpn: OK"

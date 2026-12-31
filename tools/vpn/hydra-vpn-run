@@ -1,37 +1,130 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-only
-# hydra-vpn-run (w29-p; docs/vpn.md "Per-app VPNs"): "Run through VPN..." of the desktop.
-#   hydra-vpn-run                      choose an application and a tunnel (KDE dialogs)
-#   hydra-vpn-run FILE.desktop|PROGRAM choose the tunnel for it (Dolphin's service menu)
-#   hydra-vpn-run --via NAME FILE.desktop|PROGRAM   no question
+# hydra-vpn-run (w29-p, w30-p; docs/vpn.md "Per-app VPNs"): "Run through VPN..." of the desktop.
+#   hydra-vpn-run                      choose an application, then a tunnel (KDE dialogs)
+#   hydra-vpn-run FILE.desktop|PROGRAM choose the tunnel for it (the start menu's right-click
+#                                      "Run through VPN...", Dolphin's service menu)
+#   hydra-vpn-run --via NAME FILE.desktop|PROGRAM                no question
+#   hydra-vpn-run --new SPEC [--keep NAME] FILE.desktop|PROGRAM  a new connection, no question
+#                                      (SPEC: tor[:CC|any], wg:CONFIG, openvpn:CONFIG)
 #   hydra-vpn-run --exec-of FILE.desktop            the command line of a menu entry
-# The program runs as you, through the tunnel only (hydra-vpn run --via NAME), its children
-# too; a tunnel that is down comes up first (pkexec: no password for a defined tunnel).
+# The chooser offers the tunnels that are connected, the other defined ones (they connect
+# first), and "New connection...": a Tor of its own (a new identity, an exit country) or one
+# of the kept WireGuard/OpenVPN configurations, made on the spot and removed when its last
+# program ends (unless kept). The program runs as you, through the tunnel only (hydra-vpn run),
+# its children too. The entry's Exec= is read here, without a shell, and never started
+# through KIO, D-Bus or systemd, so the program stays a child in the tunnel.
 T="Run through VPN"
 K() { kdialog --title "$T" "$@"; }
 HV=/usr/local/bin/hydra-vpn
 [ -x "$HV" ] || HV=hydra-vpn
 
-# The Exec= command of a .desktop file, field codes removed, one word per line (no shell)
+# w30-p: a menu entry read as the desktop entry specification says (no shell): lines
+#   K=V            facts: tunnel= (bound to it already), terminal=1, path=DIR, flatpak=ID,
+#                  snap=NAME, name=NAME
+#   --             then the command, one word per line (field codes: files and URLs
+#                  dropped, %i %c %k filled in, %% = %; Flatpak's @@ markers dropped)
+# or, with exit 2, the reason it cannot run through a tunnel.
 exec_of() {
-    python3 - "$1" <<'PY'
-import shlex, sys, configparser
-c = configparser.RawConfigParser(interpolation=None, strict=False)
+    python3 -I - "$1" <<'PY'
+import configparser, os, shutil, sys
+f = sys.argv[1]
+c = configparser.RawConfigParser(interpolation=None, strict=False, delimiters=("=",))
 c.optionxform = str
-c.read(sys.argv[1], encoding="utf-8")
-e = c.get("Desktop Entry", "Exec", fallback="")
+try:
+    c.read(f, encoding="utf-8")
+    e = c["Desktop Entry"]
+except Exception:
+    print(f"{os.path.basename(f)} is not a menu entry that can be read"); sys.exit(2)
+def unesc(v):  # the value escapes of the specification
+    out, i = "", 0
+    while i < len(v):
+        if v[i] == "\\" and i + 1 < len(v):
+            out += {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(v[i + 1], "\\" + v[i + 1]); i += 2
+        else:
+            out += v[i]; i += 1
+    return out
+name = e.get("Name", os.path.basename(f))
+ident = os.path.basename(f)
+if e.get("Type", "Application") != "Application":
+    print(f"{name} is no application (Type={e.get('Type')})"); sys.exit(2)
+# (hydra-vpn's own tools: they set up the tunnels and need the computer's network)
+own = {"hydra-vpn-run.desktop", "hydra-vpn.desktop", "hydra-vpn-notify.desktop"}
+ex = unesc(e.get("Exec", "")).strip()
+if not ex:
+    print(f"{name} has no command of its own: it starts only through D-Bus activation, which would run it outside the tunnel"); sys.exit(2)
+def split(s):  # the Exec quoting rules: "..." with \" \` \$ \\ escaped inside
+    args, cur, i = [], None, 0
+    while i < len(s):
+        ch = s[i]
+        if ch in " \t\n":
+            if cur is not None: args.append(cur); cur = None
+        elif ch == '"':
+            cur = cur or ""; i += 1
+            while i < len(s) and s[i] != '"':
+                if s[i] == "\\" and i + 1 < len(s) and s[i + 1] in '"`$\\': i += 1
+                cur += s[i]; i += 1
+            if i >= len(s): raise ValueError("a quote is not closed")
+        else:
+            cur = (cur or "") + ch
+        i += 1
+    if cur is not None: args.append(cur)
+    return args
+try:
+    words = split(ex)
+except ValueError as x:
+    print(f"the command of {name} cannot be read: {x}"); sys.exit(2)
+facts = {"name": name}
+# (an entry bound to a tunnel by "hydra-vpn apps add": its own command, the tunnel chosen)
+if e.get("X-Hydra-VPN", "") and len(words) > 5 and words[0].endswith("hydra-vpn") and words[1:3] == ["run", "--via"] and words[4] == "--":
+    facts["tunnel"] = words[3]; words = words[5:]
 out = []
-for w in shlex.split(e):
-    if w in ("%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"):
+for w in words:
+    if w in ("@@", "@@u", "@@f"):  # Flatpak's file forwarding markers
         continue
-    out.append(w.replace("%%", "%"))
+    if w in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m"):
+        continue
+    if w == "%i":
+        if e.get("Icon"): out += ["--icon", e.get("Icon")]
+        continue
+    r, i = "", 0
+    while i < len(w):
+        if w[i] == "%" and i + 1 < len(w):
+            k = w[i + 1]; i += 2
+            r += {"%": "%", "c": name, "k": f}.get(k, "")
+        else:
+            r += w[i]; i += 1
+    out.append(r)
+if not out:
+    print(f"{name} has no command"); sys.exit(2)
+prog = os.path.basename(out[0])
+if ident in own or prog in ("hydra-vpn", "hydra-vpn-run", "hydra-vpn-switch", "hydra-vpn-notify"):
+    print(f"{name} is one of Hydra's VPN tools: it sets the tunnels up and does not run through one"); sys.exit(2)
+te = e.get("TryExec", "")
+if te and not (os.access(te, os.X_OK) if "/" in te else shutil.which(te)):
+    print(f"{name} is not installed ({te} is missing)"); sys.exit(2)
+if e.get("Terminal", "false").lower() == "true":
+    facts["terminal"] = "1"
+if e.get("Path"):
+    facts["path"] = e.get("Path")
+if prog == "flatpak" and "run" in out:
+    ids = [w for w in out[out.index("run") + 1:] if not w.startswith("-")]
+    if ids: facts["flatpak"] = ids[0]
+if out[0].startswith("/snap/bin/"):
+    facts["snap"] = os.path.basename(out[0]).split(".")[0]
+elif prog == "snap" and "run" in out:
+    ids = [w for w in out[out.index("run") + 1:] if not w.startswith("-")]
+    if ids: facts["snap"] = ids[0].split(".")[0]
+for k, v in facts.items():
+    print(f"{k}={v}".replace("\n", " "))
+print("--")
 print("\n".join(out))
 PY
 }
 
-# Menu entries: "ID<TAB>Name" (no hidden ones, not already bound ones)
+# Menu entries: "PATH<TAB>Name" (no hidden ones, not hydra-vpn's own)
 entries() {
-    python3 - <<'PY'
+    python3 -I - <<'PY'
 import configparser, glob, os
 seen = {}
 dirs = [os.path.expanduser("~/.local/share")] + (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
@@ -50,6 +143,8 @@ for d in dirs:
         seen[i] = None
         if e.get("Type") != "Application" or e.get("NoDisplay") == "true" or e.get("Hidden") == "true" or not e.get("Exec"):
             continue
+        if i in ("hydra-vpn-run.desktop", "hydra-vpn.desktop"):
+            continue
         seen[i] = (e.get("Name", i), f)
 for i, v in sorted(seen.items(), key=lambda x: (x[1] or ("",))[0].lower()):
     if v:
@@ -57,42 +152,150 @@ for i, v in sorted(seen.items(), key=lambda x: (x[1] or ("",))[0].lower()):
 PY
 }
 
-tunnels() { $HV tunnel list 2>/dev/null | sed -n 's/^tunnel \([^:]*\): \(.*\)$/\1\t\2/p'; }
+# The tunnels: "NAME<TAB>STATE<TAB>DESCRIPTION" (STATE: up, down, broken)
+tunnels() {
+    $HV tunnel list 2>/dev/null | sed -n 's/^tunnel \([^:]*\): \(.*\) - \(up\|down\|broken\)\(.*\)$/\1\t\3\t\2/p'
+}
 
 if [ "${1:-}" = --exec-of ]; then exec_of "$2"; exit; fi
-via=
-[ "${1:-}" = --via ] && { via=$2; shift 2; }
+via= new= keep=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --via) via=$2; shift 2 ;;
+        --new) new=$2; shift 2 ;;
+        --keep) keep=$2; shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
 target=${1:-}
 if [ -z "$target" ]; then
     args=()
     while IFS=$'\t' read -r f n; do args+=("$f" "$n"); done < <(entries)
     target=$(K --geometry 500x600 --menu "Which application should use a VPN tunnel?" "${args[@]}") || exit 0
 fi
-if [ -z "$via" ]; then
-    args=()
-    while IFS=$'\t' read -r t d; do args+=("$t" "$t - $d"); done < <(tunnels)
-    [ ${#args[@]} -gt 0 ] || { K --sorry "No VPN tunnel is set up yet. Open \"Network Privacy (VPN / Tor)\" and choose \"Per-app tunnels\" to add one (WireGuard, OpenVPN or Tor)."; exit 0; }
-    via=$(K --menu "Through which tunnel should $(basename "$target") run?
-
-It gets no network while that tunnel is down; other programs are not affected." "${args[@]}") || exit 0
-fi
+bound= term= wdir= fpk= snp= name=$(basename "$target")
 if [[ $target == *.desktop ]]; then
-    mapfile -t cmd < <(exec_of "$target")
+    info=$(exec_of "$target"); rc=$?
+    [ $rc = 0 ] || { K --sorry "\"Run through VPN...\" cannot start this entry: $info."; exit 1; }
+    cmd=()
+    hdr=1
+    while IFS= read -r l; do
+        if [ $hdr = 1 ]; then
+            case $l in
+                --) hdr=0 ;;
+                tunnel=*) bound=${l#tunnel=} ;;
+                terminal=1) term=1 ;;
+                path=*) wdir=${l#path=} ;;
+                flatpak=*) fpk=${l#flatpak=} ;;
+                snap=*) snp=${l#snap=} ;;
+                name=*) name=${l#name=} ;;
+            esac
+        else
+            cmd+=("$l")
+        fi
+    done <<<"$info"
 else
     cmd=("$target")
 fi
 [ ${#cmd[@]} -gt 0 ] && [ -n "${cmd[0]}" ] || { K --error "No command in $target"; exit 1; }
-# (pkexec asks nothing for a defined tunnel; hydra-vpn's output only if it fails at once.
-# Review 1 nit: the program keeps writing into it: a file kept in the session's runtime
-# folder (gone at logout), the old ones of a day ago removed, never a deleted /tmp file)
+# (w30-p: Flatpak and Snap applications keep one instance: one running outside the tunnel
+# would take the start over)
+if [ -n "$fpk" ] && flatpak ps --columns=application 2>/dev/null | grep -qx "$fpk"; then
+    K --sorry "$name ($fpk) is already running outside the tunnel: a second start would only open a window of that one, on its own path. Close it first, then start it through the tunnel."; exit 1
+fi
+if [ -n "$snp" ] && pgrep -u "$(id -u)" -f "^/snap/$snp/" >/dev/null 2>&1; then
+    K --sorry "$name (snap $snp) is already running outside the tunnel: a second start would only open a window of that one, on its own path. Close it first, then start it through the tunnel."; exit 1
+fi
+# (Terminal=true: a terminal of its own in the tunnel; Konsole as a process of its own)
+if [ -n "$term" ]; then
+    if command -v konsole >/dev/null; then cmd=(konsole --separate -e "${cmd[@]}")
+    elif command -v x-terminal-emulator >/dev/null; then cmd=(x-terminal-emulator -e "${cmd[@]}")
+    else K --sorry "$name runs in a terminal, and no terminal program (Konsole) is installed."; exit 1; fi
+fi
+[ -n "${HYDRA_VPN_RUN_PRINT:-}" ] && { printf '%s\n' "${cmd[@]}"; exit 0; }   # (tests)
+
+# ---- the chooser ----
+if [ -z "$via" ] && [ -z "$new" ]; then
+    args=() first= pre=
+    while IFS=$'\t' read -r t st d; do
+        [ -n "$t" ] || continue
+        case $st in
+            up) args+=("via:$t" "$t - $d (connected)" off); [ -n "$first" ] || first=via:$t ;;
+            broken) args+=("via:$t" "$t - $d (broken: it connects again first)" off) ;;
+            *) args+=("via:$t" "$t - $d (not connected: it connects first)" off) ;;
+        esac
+    done < <(tunnels)
+    args+=("new:tor" "New connection: Tor - a Tor of its own, a new identity (choose the exit country)..." off)
+    kept=$($HV list 2>/dev/null)
+    [ -n "$kept" ] && args+=("new:vpn" "New connection: one of your WireGuard or OpenVPN configurations..." off)
+    if [ -n "$bound" ]; then pre=via:$bound; elif [ -n "$first" ]; then pre=$first; else pre=new:tor; fi
+    for ((i = 0; i < ${#args[@]}; i += 3)); do [ "${args[i]}" = "$pre" ] && args[i+2]=on; done
+    pick=$(K --radiolist "Through which tunnel should $name run?
+
+It gets no network while that tunnel is down; other programs are not affected.$([ -n "$bound" ] && echo "
+
+Its menu entry is bound to tunnel $bound.")" "${args[@]}") || exit 0
+    case $pick in
+        via:*) via=${pick#via:} ;;
+        new:tor)
+            cargs=(any "Any country (fastest, recommended)" on)
+            exits=$(pkexec "$HV" tor exits 2>/dev/null | head -25)
+            if [ -n "$exits" ]; then
+                while read -r cc n; do [ "$cc" = "??" ] || cargs+=("$cc" "$cc - $n exit relays" off); done <<<"$exits"
+            else
+                for cc in de nl us fr ch se fi gb ca at ro no; do cargs+=("$cc" "$cc" off); done
+            fi
+            cargs+=(other "Another country code..." off)
+            cc=$(K --radiolist "Exit country of the new Tor connection (what websites see).
+
+A country with few exit relays makes the connection slow, or it cannot connect at all." "${cargs[@]}") || exit 0
+            if [ "$cc" = other ]; then cc=$(K --inputbox "Two-letter country code (e.g. de, nl, us):") || exit 0; cc=${cc,,}; fi
+            new=tor:$cc ;;
+        new:vpn)
+            vargs=()
+            while read -r n k; do [ -n "$n" ] && vargs+=("$([ "$k" = "(WireGuard)" ] && echo wg || echo openvpn):$n" "$n $k" off); done <<<"$kept"
+            vargs[2]=on
+            new=$(K --radiolist "Which configuration for the new connection?
+
+(A WireGuard configuration already in use by a tunnel or by all programs cannot be used twice: its server talks to one connection per key.)" "${vargs[@]}") || exit 0 ;;
+    esac
+    if [ -n "$new" ]; then
+        k=$(K --radiolist "The new connection ($new):" once "Remove it when its last program ends (recommended)" on \
+            keep "Keep it as a tunnel, to run more programs through it later..." off) || exit 0
+        if [ "$k" = keep ]; then
+            dflt=$(sed 's/:/-/; s/openvpn/ovpn/' <<<"$new" | tr -c 'a-z0-9_\n-' '-' | cut -c1-11)
+            keep=$(K --inputbox "Name of the tunnel (a-z, 0-9, - and _; up to 11):" "$dflt") || exit 0
+        fi
+    fi
+fi
+
+# (pkexec asks nothing for a defined tunnel (an administrator's password for a new
+# connection, as for adding a tunnel); hydra-vpn's output only if it fails. Review 1 nit: the
+# program keeps writing into it: a file kept in the session's runtime folder (gone at
+# logout), the old ones of a day ago removed, never a deleted /tmp file)
 ld=${XDG_RUNTIME_DIR:-$HOME/.cache}/hydra-vpn-run
 mkdir -p "$ld" && chmod 700 "$ld"
 find "$ld" -name '*.log' -mmin +1440 -delete 2>/dev/null
 out=$ld/$(date +%Y%m%d-%H%M%S)-$$.log
-setsid "$HV" run --via "$via" -- "${cmd[@]}" > "$out" 2>&1 &
+if [ -n "$wdir" ]; then cd -- "$wdir" 2>/dev/null || cd; fi
+if [ -n "$new" ]; then
+    kdialog --title "$T" --passivepopup "Connecting a new tunnel for $name ($new)..." 15 2>/dev/null &
+    setsid "$HV" run --new "$new" ${keep:+--keep "$keep"} -- "${cmd[@]}" > "$out" 2>&1 &
+    wait_s=200
+else
+    setsid "$HV" run --via "$via" -- "${cmd[@]}" > "$out" 2>&1 &
+    wait_s=30
+fi
 p=$!
-for _ in $(seq 1 30); do kill -0 $p 2>/dev/null || break; sleep 1; done
+# (a new connection: until the program runs ("running ... through tunnel"); an early end
+# is an error, shown)
+for _ in $(seq 1 $wait_s); do
+    kill -0 $p 2>/dev/null || break
+    [ "$wait_s" -gt 30 ] && grep -q '^hydra-vpn: running ' "$out" 2>/dev/null && break
+    sleep 1
+done
 if ! kill -0 $p 2>/dev/null && ! wait $p; then
-    K --error "$(sed 's/^hydra-vpn: //' "$out" | tail -8)"
+    K --error "$(sed 's/^hydra-vpn: //' "$out" | grep -v '^  ' | tail -8)"
     rm -f "$out"
 fi

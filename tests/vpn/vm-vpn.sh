@@ -198,6 +198,25 @@ apps_check() { # the captures after the boot: which marker was seen where
     chk "A's UDP to the LAN resolver's address went into tunnel A" $D/peer/capa.pcap "w29qz$m" yes
     chk "A's UDP to the LAN resolver's address never on the card" $card "w29qz$m" no
 }
+# w30-p (bug 4): peer B's decrypted traffic and its encrypted UDP, as text with times
+w30_capture() {
+    ip netns exec w29ppeerb tcpdump -n -tt -l -i w29pwgb > $D/peer/capb.txt 2>&1 &
+    echo $! >> $D/peer/pids
+    tcpdump -n -tt -l -i any udp port $((WGPORT + 1)) > $D/peer/udpb.txt 2>&1 &
+    echo $! >> $D/peer/pids
+    sleep 1
+}
+# the capture lines around each failed first connection ("bug4 run N: rc=X ... start=S end=E")
+w30_check() {
+    local f=$OUT/vm-$1.txt
+    sed -n 's/.*bug4 run \([0-9]*\): rc=\([0-9]*\) .* start=\([0-9.]*\) end=\([0-9.]*\).*/\1 \2 \3 \4/p' "$f" | while read -r n rc s e; do
+        [ "$rc" = 0 ] && continue
+        echo "W28V-HOST bug4 run $n failed ($s .. $e): peer B's tunnel (decrypted), then its UDP" | tee -a "$f"
+        awk -v s="$s" -v e="$e" '$1+0 >= s-2 && $1+0 <= e+1' $D/peer/capb.txt | head -40 | sed 's/^/W28V-HOST   capb: /' | tee -a "$f"
+        awk -v s="$s" -v e="$e" '$1+0 >= s-2 && $1+0 <= e+1' $D/peer/udpb.txt | head -40 | sed 's/^/W28V-HOST   udpb: /' | tee -a "$f"
+    done
+    ip netns exec w29ppeerb $CR $TOOLS/x/usr/bin/wg show w29pwgb 2>&1 | sed 's/^/W28V-HOST   peer B: /' | tee -a "$f"
+}
 ovpn_server_up() {
     peer_www
     host_tools && [ -x $R$TOOLS/x/usr/sbin/openvpn ] || { echo "W28V-HOST no openvpn"; return 1; }
@@ -274,6 +293,8 @@ for name in "$@"; do
     peer_down
     case $phase in
         wg|wgns) wg_peer_up ;;
+        w30rep) wg_peer_up; wgb_peer_up; w30_capture ;;
+        w30) wg_peer_up; wgb_peer_up; ovpn_server_up; w30_capture ;;
         ovpn) ovpn_server_up ;;
         all|switch) wg_peer_up; ovpn_server_up ;;
         apps) wg_peer_up; wgb_peer_up; ovpn_server_up; apps_capture ;;
@@ -318,6 +339,7 @@ for name in "$@"; do
         done
     fi
     [ "$phase" = apps ] && apps_check
+    case $phase in w30rep|w30) w30_check "$name" ;; esac
     echo "W28V-HOST phase $name took $(($(date +%s) - t0)) s" | tee -a "$OUT/vm-$name.txt"
     grep -aE 'CPU EXCEPTION|KERNEL PANIC' "$OUT/vm-$name.log" | head -3
 done

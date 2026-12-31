@@ -608,18 +608,21 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
         if !ctxt::may_access(&who, &a, acl.as_deref(), cx.c.euid, cx.c.egid, rules::MAY_READ) {
             return Err(EACCES);
         }
-        Ok((watch_ino(&who, n), a.is_dir()))
+        Ok((watch_ino(&who, n), a.is_dir(), Some(look_of(&a))))
     });
-    let (ino, is_dir) = match found {
+    let (ino, is_dir, look) = match found {
         Ok(v) => v,
         // wave17 GB (review 1): a FUSE mount's file: the walk asks the daemon what it does not
         // know yet and the call runs again (`crate::rerun`): the watch names the FUSE inode, so
         // writes and attribute changes reach it (and its directory's watch) whatever path,
         // descriptor or namespace it was made through
         Err(e) if crate::fuse::is_miss(e) && crate::fuse::wait_miss(e, &cx.c) => return Err(WAITS),
-        Err(e) if not_walked(e) => (stand_in_ino(cx.c.mnt_ns as u32, &path), true),
+        Err(e) if not_walked(e) => (stand_in_ino(cx.c.mnt_ns as u32, &path), true, None),
         Err(e) => return Err(e),
     };
+    // w30-p: a pool inode's look from zfs-server itself (as `lost_events` takes it), not
+    // from the walk's cache, which may be older
+    let look = if look.is_some() && ino < 1 << 62 { crate::zfs::getattr(ino).ok().map(|a| look_of(&a)) } else { look };
     with(|st| {
         // wave11 GR (review F2): an instance taken back without its records belongs to the
         // first user who adds a watch to it (the program that holds it): from then on it
@@ -635,7 +638,10 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
             return Err(ENOSPC);
         }
         let g = st.inos.get_mut(&slot).ok_or(EINVAL)?;
-        let (wd, _new) = g.add_watch(ino, is_dir, mask)?;
+        let (wd, new) = g.add_watch(ino, is_dir, mask)?;
+        if new {
+            g.note_look(ino, look); // w30-p (review 1: a re-add keeps the watch's baseline)
+        }
         let m = g.watches.get(&wd).map_or(0, |w| w.mask);
         st.keep((slot, 1, wd as u32 as u64), KRec::InWatch { slot, wd, ino, mask: m });
         // wave22 22-C: one bit, not the whole map again, also when an existing watch's mask
@@ -644,6 +650,11 @@ fn add_watch(cx: &Cx) -> Result<i64, i64> {
         publish_watch(ino, m);
         Ok(wd as i64)
     })
+}
+
+/// w30-p: an inode's [`Look`] (what changes with every event a look can rule out).
+fn look_of(a: &crate::fs::fsproto::Attr) -> Look {
+    [a.ctime.0 as u64, a.ctime.1 as u64, a.mtime.0 as u64, a.mtime.1 as u64, a.nlink as u64, a.mode as u64, (a.uid as u64) << 32 | a.gid as u64, a.size]
 }
 
 // wave13 FC begin
@@ -1140,16 +1151,58 @@ pub fn on_note(kind: u64, a: u64, b: u64, c: u64) -> bool {
     true
 }
 
-/// The kernel's records were lost to a full ring: every group gets an overflow event.
+/// The kernel's records were lost to a full ring: every group that may have lost one gets
+/// an overflow event (w30-p: inotify instances only if an event of theirs can come through
+/// the ring, [`Inotify::ring_fed`]; an overflow ends wireguard-go's UAPI listener, and with
+/// it the VPN tunnel, whatever the watch).
 pub fn lost_events() {
+    /// w30-p review 1: the most pool inodes looked at after one ring loss.
+    const LOSS_LOOKS: usize = 256;
+    // (w30-p: the pool inodes a look can clear, looked at without the state's lock; an
+    // instance lost nothing when its inodes look as they did, [`Inotify::may_have_lost`])
+    let mut inos: Vec<u64> = with(|st| st.inos.values().flat_map(|i| i.loss_inos()).collect());
+    inos.sort_unstable();
+    inos.dedup();
+    // (review 1: at most LOSS_LOOKS looks per loss; an inode not looked at counts as changed,
+    // so its instances get the overflow)
+    inos.truncate(LOSS_LOOKS);
+    let mut now: BTreeMap<u64, Look> = BTreeMap::new();
+    for ino in inos {
+        if let Ok(a) = crate::zfs::getattr(ino) {
+            now.insert(ino, look_of(&a));
+        }
+    }
     let slots = with(|st| {
-        for i in st.inos.values_mut() {
-            i.overflow();
+        let mut s: Vec<u32> = Vec::new();
+        let (mut unfed, mut same, mut unchecked) = (0usize, 0usize, 0usize);
+        let mut changed: Option<(u64, Option<Look>, Option<Look>)> = None;
+        for (&slot, i) in st.inos.iter_mut() {
+            match i.loss_check(&|ino| now.get(&ino).copied()) {
+                Loss::NotFed => unfed += 1,
+                Loss::Unchanged => same += 1,
+                Loss::Unchecked => {
+                    unchecked += 1;
+                    i.overflow();
+                    s.push(slot);
+                }
+                Loss::Changed(ino, was, n) => {
+                    changed.get_or_insert((ino, was, n));
+                    i.overflow();
+                    s.push(slot);
+                }
+            }
+        }
+        println!(
+            "[vfs-server] notify: kernel records lost; {} inotify instances get an overflow event ({} unchecked), {} lost none ({} without ring events, {} with their inodes unchanged)",
+            s.len(), unchecked, unfed + same, unfed, same
+        );
+        if let Some((ino, was, n)) = changed {
+            println!("[vfs-server] notify:   e.g. inode {:#x} looked {:?}, now {:?}", ino, was, n);
         }
         for g in st.fans.values_mut() {
             g.overflow();
         }
-        let s: Vec<u32> = st.inos.keys().chain(st.fans.keys()).copied().collect();
+        s.extend(st.fans.keys().copied());
         refresh(st, &s, true);
         s
     });

@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """hydra-vpn-import (w28-v review 1; docs/vpn.md): the import of a user's WireGuard or OpenVPN
 configuration into the files hydra-vpn keeps (run by hydra-vpn; not a command of its own).
 

@@ -2092,3 +2092,57 @@ own functions, `w30-n` comments):
   into a hold with 1064 write requests refused waits 8 s for the release; after a power-off
   and a new boot all 1024 pages hold the final value (`tests/sleep/w30n-mmap.c`). The old
   check was not run for comparison.
+## w30-p
+
+Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel bugs; docs/vpn.md
+"Start menu, new connections, NEWNYM (wave 30, group 30-P)").
+- Tools: `tools/vpn/hydra-vpn-run` rewritten (the chooser: an active tunnel or a new
+  connection; `--exec-of` reads an entry by the Desktop Entry Specification: field codes,
+  Flatpak/Snap, Terminal=true, refusals); new `tools/vpn/hydra-vpn-run-kickeraction.desktop`
+  (installed to `/usr/share/plasma/kickeractions/`: Kickoff, Kicker, Dashboard and their search
+  results; no KDE package patched); `hydra-vpn-tunnels`: `tunnel new|keep|newnym`, `run --new
+  SPEC [--keep NAME]`, the reaper (`hydra-vpn reap NAME`), `$RUN/new/NAME`, a stuck per-app
+  OpenVPN counted as broken (`HYDRA_VPN_OVPN_STUCK`, 90 s), daemons revived in the same
+  namespace; `hydra-vpn tor newnym`; `hydra-vpn-switch` "New Tor identity" and "Keep it";
+  `install-vpn.sh` (kickeraction, polkit: `tunnel newnym` and `tor newnym` password-free, the
+  login note), `nuc-install-vpn.sh` (NUC-VPN-NOTE line).
+- Shared file: vfs-server `notify/logic.rs` + `notify/mod.rs` (`/* w30-p */`-marked): after the
+  kernel's notes ring lost records (`lost_events`), an inotify instance gets `IN_Q_OVERFLOW`
+  only if one of its events could come through the ring and its watched pool inodes do not
+  look as they did (`Inotify::loss_check`/`may_have_lost`, `Loss`, `Look`); before, every
+  instance got one, which ends wireguard-go's UAPI listener (and its per-app tunnel). The
+  log line `[vfs-server] notify: kernel records lost; ...` says how many were spared.
+- net-server: new `src/tcpseq.rs` (RFC 6528 initial sequence numbers, the RFC 9293 SYN-SENT
+  reset of an ACK not for our SYN, a random first ephemeral port per new stack), used in
+  `stack.rs` (`tcp_connect_hint`, the listener's SYN-ACK, `Input` SYN-SENT, `alloc_port`,
+  `Saved::fresh`, `iss_secret`). Cause: docs/vpn.md (bug 4).
+- Tests: host `tests/host-w30-p` (tcpseq.rs), `tests/host-w9-n` (+2: ring loss checks); VM
+  `tests/vpn/vm-vpn.sh w30rep w30` (vm-guest.sh `phase_w30rep`, `phase_w30`; host captures
+  `w30_capture`/`w30_check`).
+- Review 1: vfs-server `restore_watch` counts a taken-back watch as a directory's, a re-add
+  keeps the first look, at most 256 looks per ring loss (`LOSS_LOOKS`), BTreeSet check;
+  net-server `tcpseq.rs` SipHash-2-4 ISNs/port starts with a per-boot key from RDRAND
+  (`iss_secret`, fallback TSC jitter + clock + addresses, `key_from`), incoming RSTs by RFC
+  5961 3.2 (`rst_action`: exact RCV.NXT resets, in-window challenge ACK, else dropped;
+  SYN-SENT only with an ACK of our SYN); hydra-vpn-tunnels: new connections' store name
+  `NAME.ID` for profiles and Tor data (`tunnel_store`, `/var/lib/hydra-vpn/store` when kept),
+  the reaper counts programs in every namespace the connection had (`new_procs`, nslist),
+  revive without `ready`, `tunnel add` refuses a live new connection's name, Tor caches
+  copied as debian-tor without following links; `python3 -I` in tools/vpn.
+- Review 2: the id store moved to `/var/lib/hydra-vpn-store` (755/644, install-vpn.sh moves
+  round 1's `/var/lib/hydra-vpn/store`); ids for every new name (`store_id_make`: `tunnel
+  add`, `new --keep`, `keep`; removed with `tunnel remove`); `umask 022` in hydra-vpn,
+  hydra-vpn-appup, resolvconf, install-vpn.sh; `/run/hydra-vpn.lock` and `reap.lock` 600
+  (a user could flock them through a read-only descriptor and stall commands or keep a
+  reaper from starting: cheap fix, done); new_procs checks holders with pid_is only.
+  Pre-existing, not changed (net-server): an RST in TIME-WAIT ends it (ECONNRESET-style;
+  RFC 1337 would ignore it: cheap, a state check in `input`), no challenge ACK for an
+  in-window SYN on a synchronized connection (RFC 5961 4.2: cheap, one more branch in
+  `input` beside rst_action), challenge ACKs not rate-limited (RFC 5961 7: needs a
+  per-stack counter).
+- Review 3: ids only for names not defined yet (a redefined w29 tunnel keeps NAME); the
+  caller's umask kept (`CALLER_UMASK`) and given to the program (`enter --umask`, checked
+  octal; applied just before the exec, after hydra-vpn's own files); `new --keep` writes the
+  id before the definition; a store file that is no 16-hex id is made again.
+  The reaper counts a start only until it sees a program after it (`seen`), so a connection
+  goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).

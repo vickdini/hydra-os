@@ -60,7 +60,36 @@ pub struct Inotify {
     pub next_wd: i32,
     /// The user that made it (the per-user limits).
     pub uid: u32,
+    /// w30-p: the watched inodes that are directories, and what a look at each watched inode
+    /// showed last ([`Look`]): after the kernel's ring lost records, an instance whose
+    /// inodes all look the same lost no event ([`Inotify::may_have_lost`]).
+    pub dirs: alloc::collections::BTreeSet<u64>,
+    pub looks: BTreeMap<u64, Look>,
 }
+
+/// w30-p: what a look at an inode shows: its change and modification times, links, mode,
+/// owner, group and size. Every event inotify reports for the inode itself, and for a
+/// directory's entries (create, delete, move), changes it; accesses, opens and closes do
+/// not, nor do the content events of a directory's files ([`IN_UNSEEN`]).
+pub type Look = [u64; 8];
+
+/// w30-p: what a check after a ring loss found for one inotify instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Loss {
+    /// None of its events come through the ring: nothing lost.
+    NotFed,
+    /// It may have lost an event whatever a look shows (an overflow event).
+    Unchecked,
+    /// A watched inode looks different (or is gone): an overflow event.
+    Changed(u64, Option<Look>, Option<Look>),
+    /// Its inodes look as they did: nothing lost.
+    Unchanged,
+}
+
+/// Events a later look cannot rule out: accesses, opens, closes.
+pub const IN_UNSEEN: u32 = IN_ACCESS | IN_OPEN | IN_CLOSE_WRITE | 0x10;
+/// For a directory's watch: its files' events too (reported with their names).
+pub const IN_UNSEEN_DIR: u32 = IN_UNSEEN | IN_MODIFY | IN_ATTRIB;
 
 /// One `struct inotify_event` (and its name, padded to 16 bytes with a NUL).
 pub fn in_record(wd: i32, mask: u32, cookie: u32, name: &[u8]) -> Vec<u8> {
@@ -142,6 +171,81 @@ impl Inotify {
         true
     }
 
+    /// w30-p: whether an event for one of the watches can travel through the kernel's notes
+    /// ring, and so be among records the ring lost: a watch on a pool object (zfs-server's
+    /// events), or one that wants the kernel's open events (`IN_OPEN`). Watches on tmpfs and
+    /// FUSE inodes (bit 62) and path stand-ins (bit 63) get their other events from
+    /// vfs-server itself, never through the ring; an instance with only those (wireguard-go's
+    /// watch on its UAPI socket in /run) lost nothing, and on Linux an `IN_Q_OVERFLOW` comes
+    /// only to an instance whose own queue overflowed.
+    pub fn ring_fed(&self) -> bool {
+        self.watches.values().any(|w| w.ino < 1 << 62 || in_wants_open(w.mask))
+    }
+
+    /// w30-p: the look at watched inode `ino` now (at `add_watch`, after a check); `None`:
+    /// not known (the next check counts it as changed).
+    pub fn note_look(&mut self, ino: u64, look: Option<Look>) {
+        match look {
+            Some(l) if self.by_ino.contains_key(&ino) => {
+                self.looks.insert(ino, l);
+            }
+            _ => {
+                self.looks.remove(&ino);
+            }
+        }
+    }
+
+    /// w30-p: the watched inodes a check after a ring loss looks at: those whose events
+    /// come through the ring ([`Inotify::ring_fed`]) and that a look can clear. Empty when
+    /// the instance surely lost nothing, or when it may have lost something whatever a look
+    /// shows (then [`Inotify::may_have_lost`] says so without looking).
+    pub fn loss_inos(&self) -> Vec<u64> {
+        let mut v = Vec::new();
+        for w in self.watches.values() {
+            if !(w.ino < 1 << 62 || in_wants_open(w.mask)) {
+                continue;
+            }
+            let unseen = if self.dirs.contains(&w.ino) { IN_UNSEEN_DIR } else { IN_UNSEEN };
+            if w.mask & unseen != 0 || w.ino >= 1 << 62 {
+                return Vec::new();
+            }
+            v.push(w.ino);
+        }
+        v
+    }
+
+    /// w30-p: after the kernel's ring lost records (which may have held events): whether
+    /// this instance may have lost one, so it gets `IN_Q_OVERFLOW`. `now` is the look at a
+    /// pool inode now (`None`: gone, or unknown). An instance whose ring-fed watches all
+    /// want only events a look shows, on inodes that look as they did, lost nothing (on
+    /// Linux an instance gets an overflow only when its own queue overflows: wireguard-go
+    /// ends at any event on its UAPI socket's watch). The looks are kept for the next check.
+    pub fn may_have_lost(&mut self, now: &dyn Fn(u64) -> Option<Look>) -> bool {
+        matches!(self.loss_check(now), Loss::Unchecked | Loss::Changed(..))
+    }
+
+    /// [`Inotify::may_have_lost`] with the reason (for vfs-server's log line).
+    pub fn loss_check(&mut self, now: &dyn Fn(u64) -> Option<Look>) -> Loss {
+        if !self.ring_fed() {
+            return Loss::NotFed;
+        }
+        let inos: Vec<u64> = self.watches.values().map(|w| w.ino).collect();
+        let check: alloc::collections::BTreeSet<u64> = self.loss_inos().into_iter().collect();
+        let mut r = if check.is_empty() { Loss::Unchecked } else { Loss::Unchanged };
+        for ino in inos {
+            if !check.contains(&ino) {
+                continue;
+            }
+            let n = now(ino);
+            let was = self.looks.get(&ino).copied();
+            if (n.is_none() || was != n) && r == Loss::Unchanged {
+                r = Loss::Changed(ino, was, n);
+            }
+            self.note_look(ino, n);
+        }
+        r
+    }
+
     /// The queued events were lost (a restart): one `IN_Q_OVERFLOW`.
     pub fn overflow(&mut self) {
         let overflow = in_record(-1, IN_Q_OVERFLOW, 0, b"");
@@ -173,6 +277,9 @@ impl Inotify {
         self.next_wd = self.next_wd.checked_add(1).unwrap_or(1);
         self.watches.insert(wd, Watch { ino, mask: keep });
         self.by_ino.insert(ino, wd);
+        if is_dir {
+            self.dirs.insert(ino);
+        }
         Ok((wd, true))
     }
 
@@ -183,6 +290,9 @@ impl Inotify {
         }
         self.watches.insert(wd, w);
         self.by_ino.insert(w.ino, wd);
+        // w30-p review 1: the record does not say whether it was a directory: counted as one
+        // (a directory's watch wanting its files' changes overflows after a ring loss)
+        self.dirs.insert(w.ino);
         if wd >= self.next_wd {
             self.next_wd = wd.checked_add(1).unwrap_or(1);
         }
@@ -192,6 +302,8 @@ impl Inotify {
     pub fn rm_watch(&mut self, wd: i32) -> Option<Watch> {
         let w = self.watches.remove(&wd)?;
         self.by_ino.remove(&w.ino);
+        self.dirs.remove(&w.ino); // w30-p
+        self.looks.remove(&w.ino);
         self.push(in_record(wd, IN_IGNORED, 0, b""));
         Some(w)
     }

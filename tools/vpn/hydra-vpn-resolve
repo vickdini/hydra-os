@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -I
 """hydra-vpn-resolve (w28-v review 1; docs/vpn.md): the IPv4 addresses of a VPN server's
 name, asked of the network's own DNS server (the one before any VPN or Tor), from a socket
 with hydra-vpn's resolver mark: the kill switch lets that mark out (only root can set a
