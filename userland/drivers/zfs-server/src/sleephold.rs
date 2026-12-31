@@ -7,7 +7,9 @@
 //! could commit between the sleep's commit and the disk driver's suspend, or have a commit
 //! held in the suspended driver over the sleep (the NUC's boot log showed commits around S3).
 //! Requests are still served: their changes stay in memory and in the intent log (kept RAM,
-//! not the disk), so a kill meanwhile loses nothing a power loss would not.
+//! not the disk), so a kill meanwhile loses nothing a power loss would not: writes wait
+//! (EAGAIN) before the log's generation would be full (review 2) or the dirty data reaches
+//! its cap ([`write_waits`]).
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -79,10 +81,19 @@ pub fn release_if_held() -> Option<(u64, u64)> {
     Some((REFUSED.swap(0, Ordering::Relaxed), WRITES_WAITED.swap(0, Ordering::Relaxed)))
 }
 
-/// w30-n review 1: whether a write must wait now: held, and `dirty` blocks at
-/// [`HELD_DIRTY_FACTOR`] times the commit threshold `threshold` or more.
-pub fn write_waits(dirty: usize, threshold: usize) -> bool {
-    if dirty < threshold.saturating_mul(HELD_DIRTY_FACTOR) || !held() {
+/// w30-n review 2: room kept free in the intent log's generation while held: a write of
+/// `len` bytes waits unless `len` plus this still fits (its record's header, and the small
+/// records of other requests meanwhile).
+pub const HELD_LOG_MARGIN: usize = 256 * 1024;
+
+/// w30-n review 1: whether a write of `len` bytes must wait now: held, and `dirty` blocks
+/// at [`HELD_DIRTY_FACTOR`] times the commit threshold `threshold` or more, or (review 2)
+/// the intent log's generation (`log_room`: its free bytes, `None` without a usable log)
+/// too full for it and [`HELD_LOG_MARGIN`]. The log is never filled while held: a change it
+/// cannot take would switch it off (its commit is refused), and a kill would lose it.
+pub fn write_waits(dirty: usize, threshold: usize, log_room: Option<usize>, len: usize) -> bool {
+    let log_full = log_room.is_some_and(|r| r < len.saturating_add(HELD_LOG_MARGIN));
+    if (dirty < threshold.saturating_mul(HELD_DIRTY_FACTOR) && !log_full) || !held() {
         return false;
     }
     WRITES_WAITED.fetch_add(1, Ordering::Relaxed);

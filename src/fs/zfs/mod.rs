@@ -980,8 +980,23 @@ impl ZfsServer {
         let mut done = 0;
         let mut failed = None;
         let mut held_ms = 0u64; // w30-n review 1
+        // w30-n review 2: after a wait for the hold, the caller's buffer is copied chunk by
+        // chunk with the user-copy routine (a buffer another thread unmapped meanwhile is
+        // EFAULT, not a kernel-mode fault that kills the task holding the server's window),
+        // and each chunk goes to the page cache at once; `cached`: the bytes already there
+        let user_buf = (data.as_ptr() as u64) < 0x0000_8000_0000_0000 && !data.is_empty();
+        let mut cached = 0usize;
+        let mut copy: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
         while done < data.len() || data.is_empty() {
-            let chunk = &data[done..(done + MAX_IO).min(data.len())];
+            let mut chunk = &data[done..(done + MAX_IO).min(data.len())];
+            if held_ms > 0 && user_buf {
+                copy.resize(chunk.len(), 0);
+                if let Err(e) = crate::lx::copy::read_user(chunk.as_ptr() as u64, &mut copy) {
+                    failed = Some(e);
+                    break;
+                }
+                chunk = &copy[..];
+            }
             let kill = kill_suid();
             let sent = self.request(FS_WRITE, |w| {
                 w.u64(ino);
@@ -1001,24 +1016,42 @@ impl ZfsServer {
                 // w30-n review 1: the pool is held by a sleep and its dirty data at the cap:
                 // the write waits for the release, the window given back meanwhile (the
                 // sleep path's release goes through it)
-                Err(-11) if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 => {
+                // (review 2: not for a killed task: EINTR, or the part written, as a write
+                // a signal ends)
+                Err(-11) if held_ms < (SLEEP_HOLD_MAX_S + 10) * 1000 && !crate::compat::linux::proc::fatal_signal_pending() => {
+                    if held_ms == 0 && user_buf {
+                        // (what was written so far, while the buffer is as it was)
+                        crate::compat::linux::mm::cache_written(ino, offset, &data[..done]);
+                        cached = done;
+                    }
                     self.window = None;
                     crate::task::sleep_ms(20);
                     held_ms += 20;
                     continue;
+                }
+                Err(-11) => {
+                    failed = Some(if crate::compat::linux::proc::fatal_signal_pending() { -4 } else { -11 });
+                    break;
                 }
                 Err(e) => {
                     failed = Some(e);
                     break;
                 }
             };
+            if held_ms > 0 && user_buf {
+                crate::compat::linux::mm::cache_written(ino, offset + done as u64, &chunk[..(n as usize).min(chunk.len())]);
+                cached = done + (n as usize).min(chunk.len());
+            }
             done += n as usize;
             if (n as usize) < chunk.len() || data.is_empty() {
                 break;
             }
         }
         // The page cache takes what reached the file, even when a later part failed
-        crate::compat::linux::mm::cache_written(ino, offset, &data[..done]);
+        // (w30-n review 2: after a wait, the copied chunks went there one by one)
+        if cached == 0 {
+            crate::compat::linux::mm::cache_written(ino, offset, &data[..done]);
+        }
         match failed {
             Some(e) if done == 0 => Err(e),
             _ => Ok(done),

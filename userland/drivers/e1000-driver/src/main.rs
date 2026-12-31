@@ -1478,8 +1478,11 @@ impl Nic {
         // (restored also after a failed step, from the enable write on (review 1: also when
         // selecting page 800 failed): the shared code returns at once there, but leaving the
         // wake-up access enabled and ME/host wake-up cleared is the worse state)
-        let _ = self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_PORT_CTRL_PAGE << 5));
-        let _ = self.mdic_raw(1, BM_WUC_ENABLE_REG, Some(saved));
+        // (review 2: not when page 769 could not be selected again: register 17 would then be
+        // the wake-up page's)
+        if self.mdic_raw(1, PHY_PAGE_SELECT, Some(BM_PORT_CTRL_PAGE << 5)).is_some() {
+            let _ = self.mdic_raw(1, BM_WUC_ENABLE_REG, Some(saved));
+        }
         r
     }
 

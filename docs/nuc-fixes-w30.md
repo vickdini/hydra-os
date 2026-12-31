@@ -196,3 +196,16 @@ minflt +480 and majflt +32 (the read-ins). `FAULTCOUNT PASS: 0 failure(s)`.
   interrupts off (no task switch between the two reads).
 - **UAC2:** a refused AudioControl claim (libusb holding it) is not reported as a reading.
 
+## Review round 2
+
+- **The intent log while held:** a write also waits (EAGAIN) when the log's generation
+  has less room than the write plus 256 KiB (`HELD_LOG_MARGIN`): the log is never filled
+  while held, so it never switches off and a zfs-server kill during a hold loses no
+  acknowledged write (host test `a_held_write_waits_before_the_log_would_switch_off`,
+  through the FS_WRITE path: ~19.7 MiB taken, the next write EAGAIN, the log on, a kill and
+  replay give every acknowledged byte back). A release without a hold commits nothing.
+- **A killed writer:** the kernel's wait ends when SIGKILL is pending (EINTR, or the part
+  written).
+- **The caller's buffer after a wait:** copied chunk by chunk with the user-copy routine
+  (an unmapped buffer is EFAULT, not a kernel-mode fault; NOTES.md "w30-n" review 2).
+- **e1000 `wuc_phy`:** register 17 is restored only when page 769 was selected again.

@@ -224,6 +224,11 @@ impl<'a> Log<'a> {
         self.buf.len()
     }
 
+    /// w30-n review 2: bytes still free in the current area.
+    pub fn room(&self) -> usize {
+        self.area_size().saturating_sub(self.used())
+    }
+
     /// Bytes in use in the current area.
     pub fn used(&self) -> usize {
         self.end - self.area_start(self.area)

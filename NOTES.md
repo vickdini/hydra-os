@@ -1898,3 +1898,15 @@ own functions, `w30-n` comments):
 - Tests: `tests/linux/faultcount_test.c` (esp/bin/faultcount.elf, run_suite.py), host-w8-z
   (sleep hold), host-w28-s (UAC2 readings), host-w29-n (NVM reads), host-w7-40 (layout),
   test_hydra_trial.py (old-format records); VM `tests/sleep/vm-sleep.sh w30pool`.
+- Review 2: while held, writes also wait before the intent log's generation would be full
+  (`sleephold::HELD_LOG_MARGIN` 256 KiB, `durable::room`, `zil::Log::room`), so a kill during
+  a hold loses nothing; `FS_SLEEP_RELEASE` no longer counts as a self-committing request (no
+  commit without a hold). Kernel `ZfsServer::write`'s wait ends for a task with SIGKILL
+  pending (EINTR or the part written). Found (pre-existing): a kernel write keeps the
+  caller's user buffer as a raw slice across file-server calls; a kernel-mode fault on it
+  (another thread unmapped it) is not EFAULT: `idt.rs` kills the task in the middle of the
+  kernel (`kill_or_signal` -> `terminate_current` + `schedule`, no unwinding), which would
+  leave the server's window guard and any lock it holds taken. Fixed only for the window the
+  hold's waits open: after a wait the chunks are copied with `lx::copy::read_user` (EFAULT)
+  and given to the page cache one by one. The narrow window without a wait remains as before
+  (all multi-chunk kernel writes, and FUSE writes).

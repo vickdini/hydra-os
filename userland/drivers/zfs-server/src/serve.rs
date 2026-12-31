@@ -94,7 +94,9 @@ pub fn serve(op: u32, req: &[u8], out: &mut [u8]) -> (i64, u64, usize) {
             with_server(|s| {
                 // w30-n review 1: while the sleep path holds the pool the dirty data is
                 // capped: the write waits (EAGAIN: its client asks again after the release)
-                if crate::sleephold::write_waits(s.dmu.dirty_blocks(), crate::zfs::dmu::DIRTY_SYNC_THRESHOLD) {
+                // (review 2: and before the intent log would be full: its change would switch
+                // it off, a kill would lose it)
+                if crate::sleephold::held() && crate::sleephold::write_waits(s.dmu.dirty_blocks(), crate::zfs::dmu::DIRTY_SYNC_THRESHOLD, crate::durable::room(), data.len()) {
                     return Err(-11);
                 }
                 s.write(ino, off, data, kill.as_deref())
