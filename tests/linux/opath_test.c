@@ -73,6 +73,42 @@ int main(void) {
     r = syscall(SYS_openat2, AT_FDCWD, sub, &how, sizeof how);
     CHECK(r >= 0, "openat2 O_PATH|O_DIRECTORY|O_CLOEXEC");
 
+    /* a symbolic link itself (O_PATH | O_NOFOLLOW): fstat and readlinkat(fd, "") see the
+     * link, openat(fd, "x") is ENOTDIR (pressure-vessel resolves /lib64 so) */
+    char lnk[128], buf[64];
+    snprintf(lnk, sizeof lnk, "%s/lib64", d);
+    CHECK(symlink("lib", lnk) == 0, "symlink");
+    int l = open(lnk, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    CHECK(l >= 0, "open link O_PATH|O_NOFOLLOW");
+    if (l >= 0) {
+        struct stat st;
+        CHECK(fstat(l, &st) == 0 && S_ISLNK(st.st_mode), "fstat link mode %o", st.st_mode);
+        CHECK(fstatat(l, "", &st, AT_EMPTY_PATH) == 0 && S_ISLNK(st.st_mode), "fstatat AT_EMPTY_PATH mode %o", st.st_mode);
+        memset(buf, 0, sizeof buf);
+        ssize_t n = readlinkat(l, "", buf, sizeof buf);
+        CHECK(n == 3 && memcmp(buf, "lib", 3) == 0, "readlinkat(fd, \"\") = %zd '%s'", n, buf);
+        int dl = openat(root, "lib64", O_PATH | O_NOFOLLOW | O_DIRECTORY);
+        CHECK(dl < 0 && errno == ENOTDIR, "openat link O_NOFOLLOW|O_DIRECTORY: ENOTDIR (%d)", dl);
+        int fl = openat(root, "lib64", O_PATH | O_DIRECTORY);
+        CHECK(fl >= 0, "openat link followed O_DIRECTORY");
+        close(l);
+    }
+    unlink(lnk);
+    /* renames inside a directory named through its descriptor's magic link (pressure-vessel
+     * renames "/proc/self/fd/N/from-host/bin/x.TMP" to ".../x"), and by the descriptor */
+    if (root >= 0) {
+        char t1[160], t2[160];
+        snprintf(t1, sizeof t1, "/proc/self/fd/%d/lib/f", root);
+        snprintf(t2, sizeof t2, "/proc/self/fd/%d/lib/g", root);
+        CHECK(rename(t1, t2) == 0, "rename %s %s", t1, t2);
+        CHECK(renameat(root, "lib/g", root, "lib/f") == 0, "renameat by descriptor");
+        int x = open(t2, O_CREAT | O_WRONLY | O_EXCL, 0600);
+        CHECK(x >= 0, "create through the magic link");
+        if (x >= 0) close(x);
+        CHECK(renameat(AT_FDCWD, t2, root, "lib/f") == 0, "renameat magic to descriptor (replace)");
+        CHECK(link(t1, t2) == 0, "link through the magic link");
+        CHECK(unlink(t2) == 0, "unlink through the magic link");
+    }
     unlink(file);
     rmdir(sub);
     rmdir(d);
