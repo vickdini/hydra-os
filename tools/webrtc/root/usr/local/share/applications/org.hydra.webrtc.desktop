@@ -1,0 +1,8 @@
+[Desktop Entry]
+# Hydra web remote desktop (tools/webrtc): lets hydra-webrtc-server register with the XDG
+# desktop portal under its own app ID, so that only it, not every program, is allowed to
+# share the screen and use the input devices in advance (while web remote desktop is on)
+Type=Application
+Name=Hydra web remote desktop
+Exec=/usr/local/libexec/hydra-webrtc-server
+NoDisplay=true

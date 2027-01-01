@@ -1,5 +1,5 @@
 // w20-k: the device mapper (/dev/mapper/control) and its crypt, linear, zero and error targets.
-// Run as root (sudo). Checks:
+// Run as root (sudo). Checks (w31-s: also keyring keys, see disk_devs):
 // - /proc/misc and /proc/devices name device-mapper; /dev/mapper/control is char 10:236;
 // - DM_VERSION answers 4.x and refuses another major version; a non-root caller gets EACCES;
 // - DM_LIST_VERSIONS lists crypt, linear, zero, error;
@@ -25,6 +25,7 @@
 #include <linux/netlink.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -316,7 +318,7 @@ static void error_dev(void) {
     CHECK(dm(DM_DEV_CREATE) == 0, "create");
     CHECK(load("hydra-dmt-b", bad, 2, 0) == -EINVAL, "a table with a gap was accepted");
     struct tgt nk = {0, 8, "crypt", "aes-xts-plain64 :64:logon:cryptsetup:x 0 /dev/zero 0"};
-    CHECK(load("hydra-dmt-b", &nk, 1, 0) != 0, "a keyring key was accepted");
+    CHECK(load("hydra-dmt-b", &nk, 1, 0) != 0, "a missing keyring key was accepted"); // w31-s
     struct tgt st = {0, 8, "striped", "1 8 /dev/zero 0"};
     CHECK(load("hydra-dmt-b", &st, 1, 0) != 0, "an unknown target was accepted");
     CHECK(remove_dev("hydra-dmt-b") == 0, "remove");
@@ -411,6 +413,48 @@ static void disk_devs(void) {
     CHECK(fd >= 0 && pread(fd, c, 20000, 100 * 512 + 123) == 20000 && memcmp(b, c, 20000), "another key reads the same");
     close(fd);
     CHECK(remove_dev("hydra-dmt-y") == 0, "remove y");
+    // w31-s: the key from the kernel keyring (what cryptsetup does for LUKS2): a logon key in
+    // the thread keyring named in the table as :32:logon:DESC decrypts like the hex key; the
+    // table shows the keyring name, not the key; a wrong size or a revoked key is refused
+    {
+        uint8_t kb[32];
+        unhex(K256, kb);
+        long kid = syscall(SYS_add_key, "logon", "cryptsetup:hydra-dmt-k", kb, 32, -1 /* KEY_SPEC_THREAD_KEYRING */);
+        CHECK(kid > 0, "add_key logon: %s", strerror(errno));
+        char rd[64];
+        CHECK(syscall(SYS_keyctl, 11 /* KEYCTL_READ */, kid, rd, sizeof rd) < 0 && errno == EOPNOTSUPP, "a logon key was readable");
+        snprintf(p, sizeof p, "aes-xts-plain64 :32:logon:cryptsetup:hydra-dmt-k 0 %s 4096", disk);
+        struct tgt ck = {0, 2048, "crypt", p};
+        CHECK(create("hydra-dmt-k", NULL, &ck, 1, 1) == 0, "create xts with a keyring key: %s", strerror(errno));
+        fd = open("/dev/mapper/hydra-dmt-k", O_RDONLY);
+        memset(c, 0, sizeof c);
+        CHECK(fd >= 0 && pread(fd, c, 20000, 100 * 512 + 123) == 20000 && !memcmp(b, c, 20000), "the keyring key reads other data than the hex key");
+        close(fd);
+        init("hydra-dmt-k", NULL);
+        io.h.flags = DM_STATUS_TABLE_FLAG;
+        CHECK(dm(DM_TABLE_STATUS) == 0, "table k");
+        tp = io.b + io.h.data_start + sizeof(struct dm_target_spec);
+        CHECK(strstr(tp, " :32:logon:cryptsetup:hydra-dmt-k ") != NULL, "keyring crypt table: %s", tp);
+        CHECK(remove_dev("hydra-dmt-k") == 0, "remove k");
+        // (Hydra: removing the device invalidates the cryptsetup:... logon key it named,
+        // which cryptsetup leaves in the activating thread's keyring)
+        CHECK(syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, kid, rd, sizeof rd) < 0, "the device's volume key outlived its remove");
+        kid = syscall(SYS_add_key, "logon", "cryptsetup:hydra-dmt-k", kb, 32, -1);
+        CHECK(kid > 0, "add_key again: %s", strerror(errno));
+        init("hydra-dmt-k", NULL);
+        CHECK(dm(DM_DEV_CREATE) == 0, "create k2");
+        snprintf(p, sizeof p, "aes-xts-plain64 :64:logon:cryptsetup:hydra-dmt-k 0 %s 4096", disk);
+        CHECK(load("hydra-dmt-k", &ck, 1, 1) != 0, "a keyring key of the wrong size was accepted");
+        CHECK(syscall(SYS_keyctl, 3 /* KEYCTL_REVOKE */, kid) == 0, "revoke");
+        snprintf(p, sizeof p, "aes-xts-plain64 :32:logon:cryptsetup:hydra-dmt-k 0 %s 4096", disk);
+        CHECK(load("hydra-dmt-k", &ck, 1, 1) != 0, "a revoked keyring key was accepted");
+        CHECK(remove_dev("hydra-dmt-k") == 0, "remove k2");
+        // what cryptsetup's crypt_free does: unlink from the thread keyring; the key is gone
+        long k2 = syscall(SYS_add_key, "logon", "cryptsetup:hydra-dmt-u", kb, 32, -1);
+        CHECK(k2 > 0, "add_key 2: %s", strerror(errno));
+        CHECK(syscall(SYS_keyctl, 9 /* KEYCTL_UNLINK */, k2, -1) == 0, "unlink from the thread keyring: %s", strerror(errno));
+        CHECK(syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, k2, rd, sizeof rd) < 0, "an unlinked key is still there");
+    }
     // eboiv (BitLocker's IV), a target starting at sector 8 with iv_offset 1: sector 9 of the
     // disk area has IV sector 9 when the device's sector 8 maps there
     snprintf(p, sizeof p, "aes-cbc-eboiv %s 1 %s 4097", K256, disk);
@@ -444,6 +488,90 @@ static void disk_devs(void) {
     close(d);
 }
 
+// w31-s review 1: a thread's keyring goes when the thread ends (as Linux), while its process
+// lives: a key a thread added to its thread keyring is gone after the join (cryptsetup leaves
+// LUKS2 volume keys there; udisksd's worker threads end while udisksd runs)
+struct kt { long kid; int seen; };
+static void *key_thread(void *arg) {
+    struct kt *k = arg;
+    char rd[128];
+    k->kid = syscall(SYS_add_key, "logon", "cryptsetup:hydra-dmt-thread", "0123456789abcdef", 16, -1 /* KEY_SPEC_THREAD_KEYRING */);
+    // (the positive control: the key is there while its thread lives)
+    k->seen = k->kid > 0 && syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, k->kid, rd, sizeof rd) > 0;
+    return NULL;
+}
+static void thread_keyring(const char *when) {
+    struct kt k = {-1, 0};
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, key_thread, &k) == 0 && pthread_join(t, NULL) == 0, "key thread (%s)", when);
+    CHECK(k.kid > 0, "add_key in a thread (%s): %s", when, strerror(errno));
+    CHECK(k.seen, "the thread did not see its own key (%s)", when);
+    if (k.kid <= 0) return;
+    char rd[128];
+    int gone = 0, err = 0;
+    for (int i = 0; i < 100 && !gone; i++) { // (lx-sec looks for ended threads about once a second)
+        gone = syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, k.kid, rd, sizeof rd) < 0;
+        err = errno;
+        if (!gone) usleep(50000);
+    }
+    CHECK(gone && err == ENOKEY, "the ended thread's key %ld is still there (%s; errno %d)", k.kid, when, err);
+    FILE *f = fopen("/proc/keys", "r");
+    CHECK(f != NULL, "/proc/keys: %s", strerror(errno));
+    char line[512], id[32];
+    snprintf(id, sizeof id, "%08lx ", k.kid);
+    int listed = 0;
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, id, strlen(id))) listed = 1;
+    if (f) fclose(f);
+    CHECK(!listed, "the ended thread's key %ld is still in /proc/keys (%s)", k.kid, when);
+}
+
+// w31-s review 2: many threads in key calls when their process ends (exit_group while they
+// run): nothing of theirs stays (review 3: the count of thread keyrings in /proc/keys comes
+// back to its value before the storm), and a later thread's keyring still goes when it ends
+static int tid_keyrings(void) {
+    FILE *f = fopen("/proc/keys", "r");
+    if (!f) return -1;
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) if (strstr(line, " _tid")) n++;
+    fclose(f);
+    return n;
+}
+static void *key_spin(void *arg) {
+    (void)arg;
+    for (;;) syscall(SYS_keyctl, 0 /* KEYCTL_GET_KEYRING_ID */, -1 /* thread */, 1 /* create */);
+    return NULL;
+}
+static void key_storm(void) {
+    int before = tid_keyrings();
+    CHECK(before >= 0, "/proc/keys before the storm: %s", strerror(errno));
+    for (int round = 0; round < 3; round++) {
+        pid_t p = fork();
+        if (p == 0) {
+            pthread_t t;
+            for (int i = 0; i < 100; i++) pthread_create(&t, NULL, key_spin, NULL);
+            usleep(300000);
+            syscall(SYS_exit_group, 0);
+        }
+        // (review 3: no blocking wait: a child that does not end is killed and fails the test)
+        int st = 0, done = 0;
+        for (int i = 0; p > 0 && i < 200 && !done; i++) { // 10 s
+            done = waitpid(p, &st, WNOHANG) == p;
+            if (!done) usleep(50000);
+        }
+        if (p > 0 && !done) { kill(p, SIGKILL); waitpid(p, &st, 0); }
+        CHECK(p > 0 && done, "key storm child (round %d) did not end", round);
+    }
+    int after = -1;
+    for (int i = 0; i < 100; i++) { // 5 s (lx-sec prunes about once a second)
+        after = tid_keyrings();
+        if (after >= 0 && after <= before) break;
+        usleep(50000);
+    }
+    CHECK(after >= 0 && after <= before, "thread keyrings of the storm stayed: %d before, %d after", before, after);
+    thread_keyring("after 300 threads in key calls ended by exit_group");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("dm: the device mapper\n");
@@ -457,6 +585,8 @@ int main(void) {
     const char *old[] = {"hydra-dmt-z", "hydra-dmt-z2", "hydra-dmt-e", "hydra-dmt-b", "hydra-dmt-l", "hydra-dmt-x", "hydra-dmt-y", "hydra-dmt-v"};
     for (unsigned i = 0; i < sizeof old / sizeof *old; i++) remove_dev(old[i]);
     basics();
+    thread_keyring("first"); // w31-s review 1
+    key_storm(); // w31-s review 2
     zero_dev();
     error_dev();
     for (char c = 'a'; c <= 'h'; c++) {

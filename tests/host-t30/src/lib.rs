@@ -1073,6 +1073,10 @@ pub mod compat {
             pub fn current_ids() -> (u64, u64) {
                 (0, 0)
             }
+            /// *stub* w31-s: thread liveness for `lx::proc_info`.
+            pub fn thread_alive(tgid: u64, tid: u64) -> bool {
+                PROCS.lock().get(&tgid).is_some() && tid == tgid
+            }
             // wave8 GX2 begin: *stub* signals and exits for `lx::desktop`
             pub fn has_exited(pid: u64) -> bool {
                 crate::fake::rec(|r| r.posted.iter().any(|p| p.0 == pid && p.2 == 9))

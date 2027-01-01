@@ -3,6 +3,14 @@
 Written 2026-12-09 for the lead and the user, who picks the route. This is a plan, not
 code: the only code is a small proof step in usb-driver (see "Proof step").
 
+**Status (wave 31).** Sections 1-8 are the wave-15 plan and describe Hydra as it was then
+("today" there means 2026-12-09). Route d and route a were both built, step by step: U1, N1
+and D1 in wave 16 (section 9), W1 in wave 20 (10), W2 in wave 21 (11), W3 in wave 22 (12),
+W5 (hydra-nm and the KDE applet) in wave 23 (13), W4 in wave 24 (14), W6 and PMKSA caching in
+wave 25 (15), the hostapd cross-check in wave 29 (16). The driver is
+`userland/drivers/wifi-rtw88`; NetworkManager's D-Bus face is `userland/hydra-nm`, not
+NetworkManager itself (13.2).
+
 **In short.** The NUC's adapter (TP-Link Archer T2UB Nano, a Realtek RTL8821CU) needs four
 things Hydra does not have: a way for a USB driver other than disks and keyboards to use
 the USB controller, a second network card in net-server, an 802.11 layer with a driver for
@@ -862,7 +870,9 @@ boot as `/usr/libexec/hydra-nm`, owns `org.freedesktop.NetworkManager` on the sy
   does. No secret is logged; `-v` logs SSIDs and states only.
 - **Not in W5**: hotspot/AP mode, Enterprise (802.1X), WPA3-SAE, WEP, VPN, IPv6 settings, static
   IPv4 (`ipv4.method manual` is refused with a clear error; net-server's DHCP decides),
-  checkpoints, Wi-Fi P2P, modems. These answer `NotSupported` or are absent.
+  checkpoints, Wi-Fi P2P, modems. These answer `NotSupported` or are absent. Added later:
+  WPA3-SAE in wave 24 (13.11; `NM_SEC_KEY_MGMT_SAE` in `nmcore.h`), WireGuard and OpenVPN
+  connections in wave 29 (`nmvpn.h`, `docs/vpn.md` "KDE network settings and nmcli").
 
 ### 13.3 Packages
 
@@ -900,6 +910,10 @@ hydra-nm) is never replaced by the file. Tests: `tests/host-w23-n`.
 The same shape fits Bluetooth: a `bluez` stand-in owning `org.bluez` (Adapter1, Device1,
 AgentManager1) over a future Bluetooth driver's control device, so bluedevil works without
 BlueZ's daemon. Nothing in W5 depends on it.
+
+Not done that way: waves 24 and 25 (24-T, 25-T) run Ubuntu's own bluetoothd on Hydra's
+`bt-hci` service, which answers BlueZ's management protocol through AF_BLUETOOTH sockets
+(`docs/bluetooth-plan.md`).
 
 ### 13.7 Results in the VM (wave 23)
 

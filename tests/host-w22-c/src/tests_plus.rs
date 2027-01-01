@@ -4,7 +4,7 @@
 use crate::fs::fsproto::{dirent64_len, Attr, ReaddirEntry, Reader, Writer, ATTR_WIRE};
 use crate::pcache_core::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const ROOT: u64 = 2;
@@ -222,9 +222,13 @@ fn listings_racing_renames_unlinks_and_creates_never_leave_stale_entries() {
     // the server: name -> object, changed and listed under its lock (as zfs-server's)
     let truth: Arc<Mutex<BTreeMap<String, u64>>> = Arc::new(Mutex::new(names.iter().enumerate().map(|(i, n)| (n.clone(), 100 + i as u64)).collect()));
     let stop = Arc::new(AtomicBool::new(false));
+    // w31-m: the listers' fills so far, for the mutator: under parallel load the 20,000
+    // rounds could be over before they listed ten times (the `fills > 10` check failed
+    // then); the rounds go on until they did (at most 60 s more)
+    let filled = Arc::new(AtomicU64::new(0));
     let mut lister = Vec::new();
     for _ in 0..2 {
-        let (c, truth, stop) = (c.clone(), truth.clone(), stop.clone());
+        let (c, truth, stop, filled) = (c.clone(), truth.clone(), stop.clone(), filled.clone());
         lister.push(std::thread::spawn(move || {
             let mut fills = 0;
             while !stop.load(Ordering::Relaxed) {
@@ -233,12 +237,17 @@ fn listings_racing_renames_unlinks_and_creates_never_leave_stale_entries() {
                 let list: Vec<Listed> = snap.iter().map(|(n, o)| Listed { name: Some(n.as_bytes()), child: *o, attr: Some(at(*o, REG)), link: None }).collect();
                 c.fill_listing(D, &list, g, 0, 0, 8, &whole);
                 fills += 1;
+                filled.fetch_add(1, Ordering::Relaxed);
             }
             fills
         }));
     }
     let mut next = 10_000u64;
-    for round in 0..20_000u64 {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for round in 0u64.. {
+        if round >= 20_000 && (filled.load(Ordering::Relaxed) > 10 || std::time::Instant::now() > until) {
+            break;
+        }
         let i = (round * 7 % 64) as usize;
         let j = (round * 13 % 64) as usize;
         {

@@ -1,0 +1,3 @@
+# Hydra web remote desktop (tools/webrtc): the desktop user's own password
+@include common-auth
+@include common-account

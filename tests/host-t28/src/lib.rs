@@ -429,6 +429,10 @@ pub mod compat {
             use alloc::{string::String, sync::Arc, vec::Vec};
             pub const DM_MAJOR: u64 = 253;
             pub const CONTROL_MINOR: u64 = 236;
+            /// w31-s: *stub* (no mapped devices here)
+            pub fn discard_max_bytes(_minor: u32) -> u64 {
+                0
+            }
             pub fn live() -> Vec<(u32, String, String)> {
                 Vec::new()
             }
@@ -441,22 +445,41 @@ pub mod compat {
             pub fn open(_minor: u64, _flags: u32) -> Result<Arc<dyn super::chardev::CharDevice>, i64> {
                 Err(-6)
             }
-            /// Block devices a test marks as mapped (`BLKPG` refuses to change them).
-            pub static HELD: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+            // w31-m: all of this is per test thread, as the fake disks are (`fake::DISKS`):
+            // disk numbers start at 0 in every thread, so a shared list let one test's held
+            // partition (rdev(0, 2)) make another thread's BLKRRPART on its own disk 0 fail
+            // with EBUSY under parallel load (4 of 600 runs of the blockdev tests).
+            std::thread_local! {
+                /// Block devices a test marks as mapped (`BLKPG` refuses to change them).
+                pub static HELD: core::cell::RefCell<Vec<u64>> = const { core::cell::RefCell::new(Vec::new()) };
+                /// w21-u: `holds` calls made without the partition guard held.
+                pub static ASKED_UNGUARDED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+                /// w21-u: the partition guard `BLKPG` holds across its check and change
+                /// (taken times: a test sees `BLKPG` take it; held: guards not let go yet).
+                pub static GUARD_TAKEN: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+                pub static GUARD_HELD: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+            }
             pub fn holds(rdev: u64) -> bool {
                 // (w21-u: whether the caller asked under the partition guard)
-                ASKED_UNGUARDED.fetch_add(!GUARD.is_locked() as usize, core::sync::atomic::Ordering::Relaxed);
-                HELD.lock().contains(&rdev)
+                if GUARD_HELD.get() == 0 {
+                    ASKED_UNGUARDED.set(ASKED_UNGUARDED.get() + 1);
+                }
+                HELD.with_borrow(|v| v.contains(&rdev))
             }
-            /// w21-u: `holds` calls made without the partition guard held.
-            pub static ASKED_UNGUARDED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            /// w21-u: the partition guard `BLKPG` holds across its check and change (taken
-            /// times: a test sees `BLKPG` take it).
-            pub static GUARD: spin::Mutex<()> = spin::Mutex::new(());
-            pub static GUARD_TAKEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-            pub fn part_guard() -> spin::MutexGuard<'static, ()> {
-                GUARD_TAKEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                GUARD.lock()
+            pub struct PartGuard;
+            impl Drop for PartGuard {
+                fn drop(&mut self) {
+                    GUARD_HELD.set(GUARD_HELD.get() - 1);
+                }
+            }
+            pub fn part_guard() -> PartGuard {
+                // (review 1 of w31-m: the kernel's guard is a spin lock: taken again while
+                // held, it would hang; the stub fails the test instead, as the old shared
+                // spin::Mutex stub caught it by hanging)
+                assert_eq!(GUARD_HELD.get(), 0, "partition guard taken while held (nested)");
+                GUARD_TAKEN.set(GUARD_TAKEN.get() + 1);
+                GUARD_HELD.set(GUARD_HELD.get() + 1);
+                PartGuard
             }
         }
 

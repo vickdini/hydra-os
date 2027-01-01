@@ -5,6 +5,20 @@ lead's answers to the user, checks them against current sources and Hydra's code
 them where they are wrong. Probe results are in section 6. Sources are listed in section 9. It
 goes with `docs/driver-compat-plan.md`, which covers the GPU driver side.
 
+**What exists today (checked 2027-01-01; the plan below is the wave-15 text).**
+- S0 and the start of S1 (wave 16, group 16-S): `tools/steam/install-steam.sh` installs
+  lavapipe (`mesa-vulkan-drivers`, `vulkan-tools`) and Valve's `steam_latest.deb`
+  launcher, adds no i386 architecture, and checks that `vulkaninfo` reports Vulkan 1.4.
+  The 64-bit Steam client itself has not been brought up (S1's main part).
+- S2 part 1 (wave 16, group 16-I): the ELF32 loader (`src/task/elf32.rs`), the `int $0x80`
+  table (`src/compat/linux/ia32`), and `tools/personality/install-i386.sh` (i386 multiarch
+  with `libc6`, `libgcc-s1`, `libstdc++6`, `zlib1g`). Part 2 (`sysenter`, the 32-bit vDSO,
+  `compat_ioctl`, Mesa i386) is open (`docs/ia32-design.md` §7).
+- S3: not started (no hidraw, uinput or gamepad code in the tree).
+- The hard `RLIMIT_NOFILE` is 524288 since wave 16 (`src/compat/linux/limits.rs`
+  `NOFILE_HARD`).
+- The rows of sections 1 and 2 below are as of wave 15 unless marked.
+
 **Summary.**
 - **Steam's own client is now 64-bit** (stable since 2026-11-11) and runs inside a Steam
   Runtime container. Valve still **requires** 32-bit (multilib) libraries and drivers.
@@ -71,10 +85,10 @@ Status: **exists**, **partial** or **missing**. Paths are in this tree.
 |---|---|---|
 | x86_64 syscalls Steam and Chromium use | **exists** (broad) | `src/compat/linux/mod.rs:321` `dispatch_linux_syscall`, and the services. `rseq` returns ENOSYS (glibc copes). Kernel release reported as 6.8.0-hydra (`types.rs:157`, `lx-proc/src/policy.rs:536`), which passes Steam's 5.6 and Mesa's 6.0 checks. |
 | clone3, close_range, pidfd, memfd (+ seals), eventfd, timerfd, signalfd, inotify, io_uring, SCM_RIGHTS, `/dev/shm`, `/proc/self/exe` | **exists** | `mod.rs:2014` (clone3), `vfs.rs:3346`, `pidfd.rs`, `memfd.rs`, lx-ipc, vfs-server. Only `MFD_ALLOW_SEALING` is not enforced. |
-| **ELF32 (i386) programs** | **missing** | `src/task/elf.rs:283` refuses anything that is not ELFCLASS64, and `:297` anything that is not EM_X86_64. execve returns ENOEXEC. Confirmed by probe P1 (section 6). |
-| **ia32 syscall table** (int 0x80, sysenter, 32-bit `syscall`) | **missing** (2 calls) | `src/compat/linux/ldt.rs:253-273` serves only 243/244 (`set_thread_area`) for Wine. `src/arch/syscall.rs:397` says "no 32-bit system call interface". CSTAR returns ENOSYS, and SYSENTER_CS is 0. |
+| **ELF32 (i386) programs** | **missing** in wave 15; **exists** since wave 16 | Wave 15: `src/task/elf.rs` refused anything that is not ELFCLASS64 (probe P1, section 6). Since 16-I, `execve` loads an ELF32 file through `src/task/elf32.rs`. |
+| **ia32 syscall table** (int 0x80, sysenter, 32-bit `syscall`) | **missing** in wave 15; `int 0x80` **exists** since wave 16 | Wave 15: only 243/244 (`set_thread_area`) for Wine. Since 16-I: `src/compat/linux/ia32` (`table.rs`, translators, i386 signal frames). `sysenter` and 32-bit `syscall` are still off: SYSENTER_CS is 0 and CSTAR returns ENOSYS (`src/arch/syscall.rs`). |
 | Compat structure and ioctl translation (stat64, 32-bit signal frames, `compat_ioctl` for DRM, evdev, ALSA, sockets) | **missing** | Nothing exists. This is the long tail of ia32. |
-| i386 userland in the Ubuntu chroot (`dpkg --add-architecture i386`, `libc6:i386`, Mesa i386) | **missing** | No mention anywhere. Wine is built as new WoW64 precisely because ia32 is missing (`tools/build-wine.sh:6-7`). |
+| i386 userland in the Ubuntu chroot (`dpkg --add-architecture i386`, `libc6:i386`, Mesa i386) | **missing** in wave 15; base **exists** since wave 16 | `tools/personality/install-i386.sh` adds i386 and the base libraries; Mesa i386 and Steam's 32-bit list are not installed. Wine is built as new WoW64 (`tools/build-wine.sh` header), so it needs no i386 libraries. |
 | 64-bit-mode segments for Wine (GDT 0x23, LDT, TLS) | **exists** | `src/arch/gdt.rs:89`, `ldt.rs`; tests `segtest.c`, `fsgsprobe.c`. |
 | Unprivileged user namespaces | **exists** | `src/compat/linux/ns.rs:279,394`; `uid_map`/`gid_map`/`setgroups` (one-line form) in lx-proc. |
 | Mount, PID, net, UTS, IPC namespaces; pivot_root; bind mounts; tmpfs | **exists**, PID **partial** | `mount.rs` (pivot_root :1028; propagation is always private). PID namespaces do not hide outside processes (`ns.rs:13-19`), and the first child is not PID 1 (probe P2b). No overlayfs. |
@@ -83,10 +97,10 @@ Status: **exists**, **partial** or **missing**. Paths are in this tree.
 | Chromium-style sandbox | **exists** for Firefox | Firefox's content processes run with seccomp plus user, PID and net namespaces (`book/chapters/07_linux_compatibility.tex:226`). Chromium itself has not been tested since Brave was dropped. |
 | futex: WAIT_BITSET, robust lists, **futex_waitv**, futex2 | **exists** | `src/compat/linux/futex.rs:955` (`futex_waitv`); test `recent_test.c`. PI futexes are partial (no priority boost; REQUEUE_PI is missing). |
 | **ntsync** (`/dev/ntsync`) | **missing** | No hits. Optional, because fsync works. |
-| nofile limit 524288 | **missing** (hard limit 1024, probe) | `src/compat/linux/limits.rs`; a one-line default change. |
+| nofile limit 524288 | **missing** in wave 15 (hard limit 1024, probe); **exists** since wave 16 | `src/compat/linux/limits.rs`: soft 1024, hard `NOFILE_HARD` 524288. |
 | **hidraw** | **missing** | No `/dev/hidraw*`. usb-driver passes no raw HID reports. |
 | **uinput** | **missing** | No `/dev/uinput`. input-server has exactly 3 fixed evdev devices (`input-server/src/main.rs`, `src/compat/linux/evdev.rs:28`). |
-| Gamepads (USB HID gamepads, XInput-style Xbox pads, Bluetooth) | **missing** | `usb-driver/src/hid.rs` handles boot keyboards, mice, tablets and media keys only. Xbox pads are not HID (vendor class, `xpad` in Linux). There is no Bluetooth stack. |
+| Gamepads (USB HID gamepads, XInput-style Xbox pads, Bluetooth) | **missing** | `usb-driver/src/hid.rs` handles boot keyboards, mice, tablets and media keys only. Xbox pads are not HID (vendor class, `xpad` in Linux). Bluetooth exists since wave 24 (`bt-hci` with Ubuntu's bluetoothd, `docs/bluetooth-plan.md`); Bluetooth pads have not been tried. |
 | udev data and uevents, uaccess ACLs | **partial** | `/run/udev/data/*` written by the kernel (`devices.rs:540-630`); netlink uevents (`src/lx/uevent.rs`); per-seat ACLs exist for current devices. New nodes (hidraw, uinput) need records and ACLs. |
 | Xwayland, D-Bus, PipeWire-Pulse | **exists** | Xwayland runs Wine's windows (NOTES.md, wave 8 notes); PipeWire, WirePlumber and pipewire-pulse autostart (`devices.rs:684`). |
 | **Vulkan** | software **exists** (in a test overlay), hardware **missing** | Probe P3: lavapipe from `mesa-vulkan-drivers` reports Vulkan 1.4.354 with DXVK 3.x's extensions. Not on the pool yet (apt in an overlay); presenting to a window untested. |

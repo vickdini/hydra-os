@@ -2147,6 +2147,301 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   The reaper counts a start only until it sees a program after it (`seen`), so a connection
   goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).
 
+## w31-m
+
+Wave 31 group 31-M (maintenance: docs pass, flaky tests, small TCP items, the power button,
+the notes ring).
+- Docs pass (e964d2ef): net-routing, updater section 3, wifi-plan, printing, bluetooth-plan,
+  personality-design, steam-plan (facts only), microkernel-plan, systemd-*-units,
+  tools/build-wine.sh header; headers of intel-gpu and ahci-driver main.rs,
+  src/compat/linux/ns.rs and fs.rs, power.rs `reboot()`; sleep-power, remote-access,
+  restart-screen, feature-gaps, nuc-fixes-w29, STATUS.md, book ch. 5 and 15 (wave-30 areas).
+  Comment lines only in code files.
+- net-server TCP (`tcpseq.rs` `seg_action`, `Phase`, `SegAct`, `ChallengeLimit`;
+  `stack.rs` `input(seg, challenge)`, `Stack::challenge`): RFC 1337 (an RST in TIME-WAIT is
+  dropped), RFC 5961 4.2 (a SYN in a synchronized state or TIME-WAIT gets a challenge ACK),
+  RFC 5961 7 (challenge ACKs per stack: a random 500..1499 a second, Linux's scheme). Host
+  tests in `tests/host-w30-p` (+3).
+- Notes ring (`src/lx/mod.rs` `note_fschange_to`, `LAST_FSC`; `src/lx/fileh.rs`
+  `kernel_changed`, `NOTES_MERGED`, "notes N (merged M)" in the summary): a change note for
+  an object whose last note is still unread (above the tail) is not posted again. vfs-server
+  logs `[vfs-server] notes ring: N entries lost; in it: fschange ...` on a loss
+  (`svcrt::notes::census`, hydra-rt). Cause (VM): dpkg's status file in 4 KiB writes, one
+  note per write: the 4096 entries were all FSCHANGE of one inode. Host test
+  `repeated_changes_of_one_object_share_an_unread_note` (host-t30).
+- Flaky host tests: host-t28 (dm stub state per thread), host-w28-s (URB memory budget lock
+  in the tests), host-t30 (test lock in 5 lx_fileh tests), host-w22-c (the racing tests wait
+  for their threads). tests/linux/pseudofs.c: number-led lines compared by form (rebuild
+  esp/bin/pseudofs.elf: `gcc -O1 -w -pthread`, as the file says).
+- Suite: `tools/hydra_run.py --prompt-strict`; scratch/run_suite.py (`--prompt-strict
+  --prompt-timeout 900`), scratch/lead_check.sh, suite_kvm.sh, suite_kvm_x.sh count
+  `== NAME rc=N` anywhere in a line (grep -o). Same arguments as before.
+- Power button: new `tools/power-button/install-power-button.sh` (opt-in, not run on the
+  pool); `tools/services/install-services.sh powerdevil` removes its files.
+- Shared files: src/lx/mod.rs (one function and a static, `// w31-m` marked), src/lx/fileh.rs,
+  hydra-rt svcrt.rs (`census`), vfs-server main.rs (`take_notes` log line). No protocol
+  numbers taken; src/compat/linux/{mod,devices,chardev}.rs not touched.
+- Review 1:
+  - net-server TIME-WAIT now follows Linux's default (`tcp_rfc1337=0`), not RFC 1337:
+    - an RST at exactly RCV.NXT ends TIME-WAIT, with no error for the app; any other RST is dropped;
+    - a SYN without ACK above RCV.NXT ends it and goes to the listeners (`SegAct::Reuse`, like Linux's `TCP_TW_SYN`);
+    - other SYNs get a challenge ACK.
+  - Challenge ACKs are limited in two ways:
+    - per connection: one per 500 ms (`conn_challenge_ok`, `TcpConn::last_challenge`, like Linux's `tcp_invalid_ratelimit`);
+    - per stack: the random 500..1499 a second, now salted with a random value for each stack (`ChallengeLimit::salt`, `stack_salt`: RDRAND or a count and the TSC, hashed under the ISS secret). A program in another namespace can no longer work out this stack's allowance.
+    - Linux 6.x has only the per-socket limit; its global limit is per namespace and off by default. Hydra keeps both.
+  - Host tests: +2 in host-w30-p (12).
+  - install-services.sh removes the power-button shortcut only once powerdevil is installed.
+  - The power-button helper:
+    - asks again only when the call was not delivered (UnknownObject, UnknownMethod, ServiceUnknown), never after NoReply;
+    - takes `flock -n` on `$XDG_RUNTIME_DIR/hydra-power-button.lock`.
+  - pseudofs: the number-form check applies only to uptime and loadavg (loadavg less than 1.0 apart); all other files are compared exactly again.
+  - The host-t28 guard stub asserts that the guard is not taken while held.
+  - scratch/run_suite.py writes `suite_<tag>_expected_<smp>.txt`. The new scratch/suite_count.sh counts a test without a result as a failure (used by lead_check, suite_kvm, suite_kvm_x).
+- Review 2:
+  - The TIME-WAIT reuse happens only where a listener covers the port (`tw_syn_action`); otherwise the SYN gets a challenge ACK and TIME-WAIT stays.
+  - The reusing connection's ISS is the clock's if it is above the old SND.NXT, else SND.NXT + 65537 (`reuse_iss`, as Linux's `tcp_tw_isn`).
+  - `tcp_close` of a connection that is already Closed sends nothing.
+  - The allowance hash is `tcpseq::allowance_rand(key, sec, salt)`, used by stack.rs and tested directly.
+  - Host tests: +3 in host-w30-p (15).
+  - The power-button helper needs a usable XDG_RUNTIME_DIR (otherwise it logs and exits), and dbus-send runs with `9>&-`.
+  - pseudofs: a loadavg value may also lose a digit.
+  - Suite scripts:
+    - suite_kvm.sh and suite_kvm_x.sh clear the old results before the chroot;
+    - lead_check.sh deletes the old log and expected list before wsl and exits 1 on failed or missing tests, failed host tests, or no count;
+    - suite_count.sh keeps a failure when a name is reported twice.
+## w31-s
+
+Encrypted disks: kernel keyring keys in dm-crypt (LUKS2, udisks2), AES-NI, discards (TRIM/UNMAP).
+- Keyring keys: a crypt table's key may be `:<size>:logon:<desc>` or `:<size>:user:<desc>`
+  (`dm/table.rs` `parse_keyring_key`, `KeyringKey`); `dm/mod.rs` build_table asks lx-sec for
+  the payload with the loading task's credentials and keyrings (`lx/sec.rs` `kernel_key`,
+  new `MSG_LX_KEY_PAYLOAD` 0xA00A: args as MSG_LX_PROC_KEYS, type and description in the
+  window's text area, the payload back there; the window range is wiped after the copy). A
+  missing, revoked or other-user key is `ENOKEY`; a size that differs from the table's is
+  `EINVAL`. The status line shows the keyring name (Linux does the same).
+- lx-sec: key payloads in a `Payload` newtype wiped on drop; add_key/update wipe the copied-in
+  argument page (`hydra-rt` svcrt `Cx::wipe_in`); the kept-state write wipes the old half and
+  reserves its buffer up front (no copies left by reallocation); `kernel_key` searches the
+  caller's thread, process, session and user keyrings and returns only logon/user payloads.
+- LUKS probe: `fsprobe.rs` `luks` (TYPE=crypto_LUKS, USAGE=crypto, version, UUID, LUKS2
+  label); without it udisks2 called a LUKS partition "not an encrypted device". NVMe
+  partition records now take `usage()` too (was always `filesystem`).
+- Key lifetime: a thread keyring goes within about 2 s of its thread's end: lx-sec's
+  main loop (`keys::prune_threads`, at most once a second; the loop wakes at least once a second) asks the kernel whether each
+  thread-keyring owner lives (`SYS_LX_PROC_INFO` with a tid, `hydra_rt::sys::lx_thread_alive`).
+  When a mapped device is removed (DM_DEV_REMOVE, or a deferred one done by the last closer,
+  with the closer's uid; not one done by `retry_deferred`) the
+  `cryptsetup:...` logon keys named by its crypt targets, owned by the remover's uid, are
+  invalidated unless another table still names them (new `MSG_LX_KEY_DROP` 0xA00B,
+  `keys::drop_volume_key`): cryptsetup 2.8.4 leaves the LUKS2 volume key in the activating
+  thread's keyring, and udisksd's workers live on.
+- Review 1: the first design (a kernel list of threads that made key calls and a
+  thread-end note, `LX_NOTE_THREAD_EXIT`) never worked: the subscribe mask dropped the note,
+  and the key calls take `lx::fast_entry`, which did not mark threads. Review 2 then found the
+  fixed list could fill or leak slots (a killed thread's late key call); it is gone, with the
+  note, in favour of lx-sec asking about its few thread-keyring owners (above). dm.elf
+  `thread_keyring` (a key a thread put in its thread keyring is seen by it, then gone with
+  ENOKEY after its end while the process lives; failed on the old kernels) and `key_storm`
+  (3 x 100 threads in key calls ended by exit_group, then `thread_keyring` again);
+  `SYS_LX_PROC_INFO` with a tid in arg 2 says whether that thread lives
+  (`proc::thread_alive`, `hydra_rt::sys::lx_thread_alive`), lx-sec's `restore()` drops kept
+  thread keyrings of dead threads; the drop at device remove skips keys another table names
+  and has no administrator override; a failed discard probe is remembered as "none" only
+  for EOPNOTSUPP/ENOSYS. Shared files: `src/arch/syscall.rs` (proc_info's third argument);
+  `src/lx/svc.rs` is back to its original mask.
+- AES-NI (`dm/aesni.rs`, new): AESENC/AESDEC/AESKEYGENASSIST/AESIMC through inline asm that
+  names xmm registers only in the template (the UEFI target is soft-float: no xmm clobbers
+  can be declared; every block clears xmm0-15 at its end and never blocks). XTS (4 blocks at
+  a time, tweak doubling in SSE2), CBC decrypt 4-wide, CBC encrypt, ECB for ESSIV/Elephant.
+  Safe because every trap/interrupt saves the full FPU state (idt.rs stubs), syscall entry
+  saves the user's, and the scheduler swaps it per task; no asm block spans an IPC or a wait.
+  CPUID.1 ECX bit 25 (+ SSE2); boot word `aesni=off` forces the software AES. Elephant's
+  diffusers rewritten without a modulo in the inner loops (~3.5x).
+- Discards: new `MSG_BLOCK_DISCARD` 0x200B (`[block, count, 0, unit]`, count 0 = ask: reply
+  args[1] = most blocks per request; `EOPNOTSUPP` without; drivers that do not know it answer
+  `ENOSYS`). ahci-driver: ATA DATA SET MANAGEMENT/TRIM (IDENTIFY 169 bit 0, LBA48), 64
+  ranges of at most 65535 sectors per command. usb-driver: SCSI UNMAP (INQUIRY version 5+,
+  RC16 LBPME, VPD B2 LBPU, VPD B0 limits; most sticks have none). Kernel `fs/blockdev.rs`
+  `discard_max`/`discard` (probed at scan, cached per disk id; the pool's blocks refused
+  `EBUSY`; queued write-back of the range dropped first), `compat/linux/blockdev.rs`
+  BLKDISCARD on disks and partitions (was zeroes written on non-removable disks; now
+  `EOPNOTSUPP` without TRIM, as Linux), BLKSECDISCARD `EOPNOTSUPP`; dm: BLKDISCARD and
+  discard limits as Linux (every target must take them; crypt only with `allow_discards`).
+  There is no fstrim: every block-device file system here is FUSE and vfs-server sends no
+  FUSE_IOCTL (FITRIM); ZFS pool TRIM not done either.
+- Shared files touched: `src/ipc/protocol.rs` (MSG_LX_KEY_PAYLOAD 0xA00A and MSG_LX_KEY_DROP
+  0xA00B after LX_PROC_KEYS_TEXT_MAX; MSG_BLOCK_DISCARD 0x200B before BLOCK_READV_MAX);
+  `src/compat/linux/devices.rs` (sd `block_tree` and `dm_tree`: queue/discard_granularity,
+  discard_max_bytes, new discard_max_hw_bytes from the probed limits; the NVMe partition
+  record's ID_FS_USAGE; marked `// w31-s`); `src/lx/mod.rs` (`proc_info`'s tid);
+  `src/compat/linux/proc.rs` (`thread_alive`);
+  `userland/drivers/hydra-rt/src/svcrt.rs` (`Cx::wipe_in`); `src/fs/blockdev.rs` and
+  `src/lx/sec.rs` (blocks between `w31-s begin/end`); host-t28 fakes (`discard_max*`,
+  `discard`, dm `discard_max_bytes`).
+- Results (VM, KVM): LUKSCHK PASSED with AES-NI and without (`-cpu host,-aes`); speeds and
+  details in `docs/bitlocker.md` "LUKS, AES-NI and discards".
+- Tests: host `tests/host-w31-s` (FIPS-197 appendix B/C, IEEE 1619 XTS vectors 1-4 and 10,
+  AES-NI = software for all 12 dm-crypt ciphers, the fallback, keyring key lines; `speed` is
+  an ignored benchmark: `cargo test --release -- --ignored speed --nocapture`), host-w20-k
+  (aesni included), host-t28 (discards), the LUKS probe in host-w31-s; suite `dm.elf` (keyring key from the thread keyring,
+  wrong size and revoked key refused, logon key unreadable, unlink from the thread keyring); VM `tools/luks/luks-test.sh
+  [aes|noaes] [luks|speed|trim|all]` (WSL root; guest side `tools/luks/luks-check.sh`, copied
+  to `esp/bin/lukschk.chk`).
+- Also: `tools/luks/luks-kde-test.sh` (+ `luks-kde-check.sh`, `esp/bin/lukskde.chk`): Dolphin
+  with a LUKS2 stick and a LUKS1 partition, as tools/bitlocker/kde-test.sh.
+## w31-g
+
+Wave 31 group 31-G (GPU rendering on Haswell: sync files, fairness, hangs, the default
+switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
+- intel-gpu (own files): `engine.rs` scheduler (tickets in 256 status-page slots at HWS
+  0x800, per-context queues, classes + round robin, dependencies, ring depth 2 contended /
+  8 alone, 2 s watchdog while another context waits, reset replays the innocent in-ring
+  batches, drops and bans the guilty), `render.rs` (`finish_ticket`, `HangReason`),
+  `selftest.rs` (`run_quick`: no hang, 50 batches), `main.rs` (EXEC deps, CTX op 3
+  priority, HWS answer with the ticket table, `renderquick`, `MSG_GPU_I915_STATE`, hang and
+  totals lines).
+- display-server (own files): `i915.rs` sync files/syncobj descriptors, FENCE_IN/OUT,
+  fence arrays, implicit sync across contexts, priorities, DMA-BUF sync-file ioctls, ban log;
+  `gpu.rs` ticket slots, deps, priority; `main.rs` sync descriptors (kind 88), poll looks
+  every 1 ms while one waits; `kms.rs` `Env` trait: new default methods `install_syncfile`,
+  `install_syncobj`, `syncfile_slot`, `pid`, `nice` (other servers' Env impls unaffected).
+- Shared file `src/ipc/protocol.rs` (w31-g-marked): `LX_OBJ_KIND_SYNCFILE = 88`,
+  `MSG_GPU_I915_STATE = 0xB087` with `GPU_I915_UP/CHECKED/PASSED`; doc comments of
+  `MSG_GPU_I915_EXEC`/`HWS`/`CTX`/`WAIT` (tickets, deps, priority op).
+- Shared file `src/compat/linux/devices.rs`: only the comment line of
+  `/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh` (the default gate writes the marker too).
+- Kernel: `src/arch/igfx.rs` **`INTELRENDER_DEFAULT` (false)**, `RenderWords`,
+  `render_words_with`, words `intelrender=on`/`=off` (safe mode = off), arg `renderquick`,
+  host `render_offered` stub; `src/admin/gltest.rs` `default_gate`/`decide`/`gate_line`;
+  `src/admin/boot.rs` calls `default_gate` after `run_if_asked`.
+- Tests: `tests/host-w14-r` (+15: sync, fairness, watchdog, replay, quick check),
+  `tests/host-w14-i` (+1 and one extended, words), `tests/host-t34` (igfx.rs compiled in; +1 gate test in
+  `tests/admin_boot.rs`).
+- To turn GPU rendering on by default: `INTELRENDER_DEFAULT = true` in `src/arch/igfx.rs`
+  (and the assert in `tests/host-w14-i/src/igfx_tests.rs`).
+- Review 1 (8 findings fixed): per-context ticket cap `PER_CTX_MAX` 48 + the plain classes'
+  share `MAX_OUTSTANDING` 192, tickets skip busy slots, `Err::Again` = EAGAIN after 20 ms
+  (Mesa's intel_ioctl repeats it; a waiter counts as contention for 50 ms); ctx_free keeps
+  the image (`Grave`) until the switch away, no wait, no reset; vm_free waits for its own
+  batches only (`quiesce_vm`, hang detector, 8 s); `quiesce`/`park` gone; round robin per
+  class; reset reads finished tickets after GDRST, skips finished jobs; SET_DOMAIN and
+  GEM_WAIT wait for every ticket of a buffer; SYNCOBJ_WAIT with an absolute deadline;
+  display-server kicks the screen thread when sync files start to wait; intel-gpu looks at
+  the ring and hangs after every request; `shut_down` (S3, failed start check) finishes
+  every ticket and releases forcewake; banned check after make_room; gate asks for at most
+  20 s in all. Tests: host-w14-r +8 (67).
+- Open (cheap, not done): FENCE_OUT's descriptor is installed after the batch was queued
+  (EMFILE then fails an ioctl whose batch runs: reserving needs an Env "uninstall");
+  a dropped batch's fence reads as success (Linux signals -EIO on it: needs an error
+  per ticket); WAIT_FOR_SUBMIT on a shared syncobj nothing submitted yet answers ETIME at
+  once (a wait would hold the KMS lock the submitter needs).
+- Pre-existing, not changed (review 3: the waits are fixed, see below): the KMS lock is held through GPU waits (up to 60 s in 20 ms
+  slices of the driver call); a DMA-BUF descriptor's poll is always ready; check_restart
+  drops the syncobjs' fences but keeps their objects and references (a leak until close);
+  `Ctx.innocent` stays 0 by design (innocent batches run again; comment in engine.rs).
+- Review 2 (8 findings fixed): `make_room` answers `Err::Again` at once (one prune and
+  one pump; `ROOM_WAIT_US` gone), display-server sleeps 1 ms after an EAGAIN with the KMS
+  lock free (`I915::backoff`, `Kms::take_i915_backoff`, main.rs `drm_call`); the slot test
+  keeps its batch really waiting (fails without the skip); `forget` stops and resets the
+  engine first (`stop_engine`), then finishes tickets, then frees (kept if the reset did
+  not finish; `shut_down` returns whether it stopped); suspend and a new display-server
+  free the shadows after the stop; the reset's guilty one is the head recorded before the
+  stop (nobody if it ended), finished jobs set `ran`; `Engine::new` releases forcewake,
+  the ring and its allocations on failure (`bring_up`); `wait_all` has one deadline
+  (closing files keep `wait_each`, 5 s per ticket); a failed vm_free keeps the space's
+  buffers (`kept_vms`, retried in `reap_closing`). Tests: host-w14-r +5 (71); model:
+  `runs_on_writes`, `freed_live`, `batch_gates`.
+
+- Review 3 (8 findings fixed): a driver restart forgets the kept spaces
+  (`check_restart`: `kept_vms.clear()`); `reap_closing` retries one kept space per look
+  with a non-waiting free (`I915Hw::vm_try_free`, `MSG_GPU_I915_VM` op 2, engine
+  `vm_free_now`: `Err::Again` while a batch of it is in the ring), drops it on ENOENT and
+  checks for a restart on other errors; `Ctx::ran` is set only when a later batch of
+  another context finished (`Engine::last_done`, `note_done`; reset and `forget` clear
+  it); `Engine::new` takes the forcewake request back when no acknowledgement came; the
+  give-up trade-off (tickets finish even if the reset did not; display-server may free its
+  own buffers then) is written in `forget` and docs/intel-render-design.md; EAGAIN (and
+  EDEFER) do not count in `stats.errors`; one display-server worker backs off at a time
+  (main.rs `BACKING_OFF`, the other yields); the wait_all/wait_each comments fixed.
+  The pre-existing KMS-lock wait is fixed for programs' calls: GEM_WAIT, SET_DOMAIN and
+  syncobj WAIT end with `kms::EDEFER` (not an errno, never reaches a program) when the
+  caller can wait outside (`Env::defer_wait`, `Env::started_ns` keeps the deadline from
+  the call's first run); main.rs `drm_call` waits in the driver without the lock
+  (`gpu::wait_ticket`, the old `I915Dev::wait` loop) and runs the call again; a wait
+  error other than ETIME (a restart) runs it once more with the old wait under the lock.
+  Closing files still wait under the lock (`wait_each`, 5 s per ticket, pre-existing).
+  Tests: host-w14-r +4 (75).
+- Review 4 (8 findings fixed): display-server has 4 workers (`src/task/supervisor.rs`
+  `display_server_args`: `workers=4`; main.rs default 4, `WORKERS`), at most workers-1
+  wait outside the KMS lock (`WAITING`, held by the call's `CxEnv` until it ends; none
+  left: EAGAIN at once, the worker yields). The runs again wait for the first run's
+  ticket sets (`Env::kept_waits`/`keep_waits`, `I915::kept_sets`/`handed_over`; a
+  restart since: none). The loop is `kms::call_with_waits` (host-tested): 20 ms slices,
+  `LX_CALL_INTERRUPTED` read from the worker's page between them (EINTR), ESTALE runs
+  the call again, other errors are the answer; the driver's run is taken under the lock
+  (`kms::Defer::run`, `gpu::wait_ticket(t, ms, run)`). A guilty context's batch began at
+  a reset, so the context before it counts as saved (`note_done(guilty)`; `start` no
+  longer clears `last_done`, `forget` does). Statistics: a deferred wait counts once in
+  `waits`, a run again not in `ioctls` (`Env::again`). Tests: host-w14-r +5 (80):
+  vm_free_now Again, the context before a hung one, a syncobj destroyed or fenced again
+  during the wait, a restart during it, the call loop with fakes; the syncobj check in
+  the round-3 test asserts one outcome.
+
+### w31-g follow-ups before intelrender can be the default (lead, review 5)
+- Up to 3 deferred waiters each send back-to-back 20 ms MSG_GPU_I915_WAIT calls; intel-gpu serves one at a time, so the compositor's EXEC/cursor calls can queue ~60 ms. Poll the status page (hw.done) with short sleeps instead, calling the driver only now and then.
+- intel-gpu dying during a deferred GEM_WAIT/SET_DOMAIN answers EIO/ENODEV; run it once more under the lock instead.
+- The WAITING cap and its release have no host test; display-server's BACKING_OFF comment still says "the other one".
+- From 31-M's review: with a full backlog a reusing SYN still ends TIME-WAIT; tcp_recv can send a window ACK from a Closed connection.
+## w31-r
+
+Wave 31 group 31-R: web remote desktop (WebRTC screen stream), `docs/webrtc-stream.md`.
+- New: `tools/webrtc/` (hydra-webrtc, hydra-webrtc-session, hydra-webrtc-server, the page,
+  install-webrtc.sh, make-payload.sh, nuc-install.sh, test/test_server.py, test/vm_test.py,
+  test/vm-guest.sh). Nothing in the kernel, the RDP path or the shared hot files.
+- Shared file touched: `.gitattributes` (`tools/webrtc/** text eol=lf`).
+- PyGObject 3.56 / GStreamer 1.28.2 traps (Ubuntu 26.04), both seen as crashes in the VM:
+  webrtcbin's `ice-agent` is a floating GstObject, so reading the property from Python frees
+  it under webrtcbin (`keep_ref` adds the missing reference); a promise reply read through a
+  temporary (`p.get_reply().get_value("offer")`) crashes in gst_sdp_message_copy (keep the
+  reply in a variable).
+- A viewer's new tee branch sent a RECONFIGURE upstream, and pipewiresrc disconnected from
+  KWin's stream and connected again: dropped at the pad that feeds pipewiresrc (videoconvert's
+  sink) once negotiated; a source pad flags itself for renegotiation before its own probes.
+- GStreamer lessons for streaming a damage-driven screen: no leaky queue after the encoder
+  (gaps the RTX resender never saw), key frames by time (frame counts are minutes apart), no
+  videorate (it holds each frame until the next), rtcp-fb nack/pli in the RTP caps plus
+  `do-nack` on the transceiver, libnice `upnp` off for LAN-only use.
+- KDE's portal (xdg-desktop-portal-kde 6.6) takes NotifyPointerAxisDiscrete's steps as a
+  scroll distance (1 step = 1/8 Konsole line) and ignores NotifyPointerAxis.
+- webrtcbin sometimes (about 1 in 8 in the VM, never with its debug log) connects but never
+  sends; the server re-starts such a viewer after 6 s through the data channel.
+- Security review round 1: PAM flags 0x8001 (PAM_SILENT|PAM_DISALLOW_NULL_AUTHTOK); no
+  service for an account without a password (`passwd -S`, checked at start, each login and
+  every 60 s; an /etc/shadow change ends all sessions); per-address login limit plus a slow
+  global throttle that lets known addresses through, a bounded PAM queue (429); 32
+  connections at most and 30 s per request; log lines rate-limited and the log capped at
+  1 MiB (one old copy); the portal permission is granted only around Start (KDE keeps the
+  session working after it is deleted, checked in the VM).
+- Security review round 2: the global login throttle takes turns per address key (a line;
+  only the front gets the next try; a busy refusal gives the try back); tries being checked
+  count against the limit; known addresses count by their full address; 4 of the 32
+  connections kept for known addresses; the answer's SDP: control characters refused, lines
+  stripped, candidates matched by a strict RFC 8839 regex, the same kept lines fed to
+  add-ice-candidate; the portal start keeps its half-built session local and defers stops
+  asked for meanwhile (Portal requests pump the main loop); the token is checked again under
+  the viewers' lock; the idle time counts from the last viewer leaving; viewers of a login
+  past 12 h dropped; the server and the session script take hydra-webrtc.log.lock to rotate.
+- Security review round 3: "a= candidate:" lines (GstSdp skips the space) filtered too,
+  the candidate regex ASCII only; a password that is not UTF-8 text or holds NUL is a 400
+  before the limits, and only a busy refusal gives a try back (errors count as failures);
+  all link-local addresses share one place in the login line, a place silent for 15 s holds
+  no one up, 1024 places per class; the 429 says when to try again.
+
+### w31-r follow-ups (lead, review 4)
+- The 429 says "try again in about N s" with N >= 20, but the place is only kept while the user retries within 15 s: under a constant fe80 flood a user retrying every 20-30 s never gets a turn. Tell the user to retry every 10 s, or let the page retry by itself.
+- 1024 private addresses of one class that ask only while no try is free hold that class's places without spending tries; new users of the class are refused meanwhile.
+
 ## w31-q
 
 Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.

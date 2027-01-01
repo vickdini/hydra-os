@@ -5,6 +5,36 @@ This plan turns the six recommendations in [microkernel-comparison.md](microkern
 - It was rewritten 2026-11-18 to cover every wave: what waves 1–3 delivered, what wave 4 is doing, and the planned waves after it.
 - Moving the Linux layer is planned step by step in [linux-server-design.md](linux-server-design.md). This document maps those steps onto waves.
 
+## Where things stand now (2027-01-01, after wave 30)
+
+This section was added in wave 31; the table below it is the history up to wave 11.
+
+- **Services the kernel starts** (`src/task/supervisor.rs`, each ELF built from
+  `userland/drivers/NAME` and embedded in the kernel):
+  - disks and the pool: `ahci-driver`, `ata-driver`, `nvme-driver`, `zfs-server`;
+  - network: `e1000-driver`, `usbnet-driver`, `wifi-rtw88` (the Realtek USB Wi-Fi adapter),
+    `net-server` (TCP/IP);
+  - USB and devices: `usb-driver` (xHCI), `bt-hci` (Bluetooth), `usb-printer`,
+    `hda-driver`, `virtio-gpu`, `intel-gpu`;
+  - the Linux layer's services: `linux-server`, `lx-sec` (keys, bpf), `lx-net` (sockets,
+    netlink), `lx-ipc` (pipes, Unix sockets, System V), `lx-proc` (process calls, `/proc`),
+    `vfs-server` (files, mounts, namespaces), `display-server`, `input-server`,
+    `sound-server`, `tty-server` (pseudo-terminals), `video-server` (USB webcams, V4L2,
+    wave 30); `mach-server` (Mach IPC for macOS programs); `svc-test` (the routing test).
+- **The Linux service ids** (`LXS_NAMES` in `src/ipc/protocol.rs`): kernel, linux, vfs,
+  net, ipc, proc, display, input, sound, tty, sec, test, mach, video; ids 14 and 15 are
+  free. The kernel's routing side is `src/lx` (`svc.rs`, `dcall.rs`, `obj.rs`, `info.rs`
+  and the other call paths).
+- **Still in the kernel** (`src/compat/linux`): the mechanism the design keeps there
+  (system-call entry, the descriptor table, the page cache and `mm`, exec's back half,
+  signals, futexes, the io_uring/aio rings, the ptrace stop mechanism, seccomp, cgroup
+  accounting) and the device front ends that sit on kernel drivers (`usbdevfs.rs`,
+  `v4l2dev.rs`, `snd.rs`, `evdev.rs`, `drm.rs`, `usblp.rs`, `wifictl.rs` and others).
+- **Line counts** (all `.rs` files, comments included, counted 2027-01-01): `src/`
+  177,533, of which `src/compat/linux` 58,709 and `src/lx` 21,077; `userland/drivers`
+  163,566. These are not comparable with the table below, which counted at other times
+  and did not yet include the drivers, the AML interpreter and the other later kernel parts.
+
 ## Where things stand (2026-11-27, after wave 11)
 
 | Wave | Groups | Status | Kernel `src/` lines after |
@@ -510,11 +540,11 @@ So one **BSD core** serves both, with a thin front end each. macOS adds Mach on 
 ### Alongside the waves (open items)
 
 These are not group work yet, but should not be forgotten:
-- **First test on the real NUC** (i5-4250U): VT-d on in the firmware, the IOMMU log lines, the PCID boot line, e1000e networking, xHCI input, and the installer. No wave has run on real hardware yet. This needs you at the machine; a good time is after wave 4.
+- **First test on the real NUC** (i5-4250U): VT-d on in the firmware, the IOMMU log lines, the PCID boot line, e1000e networking, xHCI input, and the installer. No wave has run on real hardware yet. This needs you at the machine; a good time is after wave 4. (Done: Hydra has been installed on and tested on the NUC since wave 11; `docs/nuc-checklist.md` and the `docs/nuc-fixes-w*.md` files.)
 - **The rare `regstress` hang:** both virtual CPUs spinning, once in 6 runs on wave 2's merge, not reproduced since. `suite_loop.sh` takes a task dump if it happens again.
 - **The `lowmem` failure on q35:** the firmware loads the kernel where the test wants to map memory.
-- **A Wi-Fi driver is needed eventually** (user, 2026-11-24): the NUC uses a **USB Wi-Fi adapter: TP-Link Archer T2UB Nano** (Realtek RTL8821CU, Wi-Fi 5 AC600 + Bluetooth 4.2 combo; to be confirmed by its USB id in the NUC boot log). Linux's driver is `rtw88_8821cu` (mainline since 6.2) with firmware `rtw8821c_fw.bin`: the reference for a Hydra driver service. Bluetooth on the same device is a separate later item. Needs a USB driver for that chipset on Hydra's xHCI stack, firmware loading, an 802.11 layer and a WPA2 supplicant (or the Linux one through lx-net). Hydra has no Wi-Fi support today; wave 11's NUC run uses an Ethernet cable. Group H estimates the work; to be scheduled in a later wave.
-- **Live session copied to memory, chosen by RAM size** (user's idea, 2026-11-24; to do in a later wave, ~3–4 agent-days): at boot Hydra measures free RAM and picks a mode, shown on screen and in the boot log: **≥ 8 GB** copy the whole live pool's used blocks (~3.5 GB system + ~1 GB install set) into a RAM-backed disk for zfs-server, then "you can remove the stick now" (pulling it early is fully safe); **4–8 GB** copy only the install set (the installer finishes and restart works; desktop programs may still crash); **< 4 GB** run from the stick as today. Start-menu entries override it (from the stick / copy to memory / safe mode). Pieces: RAM-backed disk on memory objects, boot-time copy of used blocks with progress and fallback, the mode choice, tests pulling the stick at every phase. Today's protection is wave 11 Group H's restart timeout only.
+- **A Wi-Fi driver is needed eventually** (user, 2026-11-24): the NUC uses a **USB Wi-Fi adapter: TP-Link Archer T2UB Nano** (Realtek RTL8821CU, Wi-Fi 5 AC600 + Bluetooth 4.2 combo; to be confirmed by its USB id in the NUC boot log). Linux's driver is `rtw88_8821cu` (mainline since 6.2) with firmware `rtw8821c_fw.bin`: the reference for a Hydra driver service. Bluetooth on the same device is a separate later item. Needs a USB driver for that chipset on Hydra's xHCI stack, firmware loading, an 802.11 layer and a WPA2 supplicant (or the Linux one through lx-net). Hydra has no Wi-Fi support today; wave 11's NUC run uses an Ethernet cable. Group H estimates the work; to be scheduled in a later wave. (Done since wave 20: the driver service `userland/drivers/wifi-rtw88`, `docs/wifi-plan.md`; Bluetooth is `userland/drivers/bt-hci`, `docs/bluetooth-plan.md`.)
+- **Live session copied to memory, chosen by RAM size** (user's idea, 2026-11-24; to do in a later wave, ~3–4 agent-days): at boot Hydra measures free RAM and picks a mode, shown on screen and in the boot log: **≥ 8 GB** copy the whole live pool's used blocks (~3.5 GB system + ~1 GB install set) into a RAM-backed disk for zfs-server, then "you can remove the stick now" (pulling it early is fully safe); **4–8 GB** copy only the install set (the installer finishes and restart works; desktop programs may still crash); **< 4 GB** run from the stick as today. Start-menu entries override it (from the stick / copy to memory / safe mode). Pieces: RAM-backed disk on memory objects, boot-time copy of used blocks with progress and fallback, the mode choice, tests pulling the stick at every phase. Today's protection is wave 11 Group H's restart timeout only. (Done in wave 15: `src/fs/toram.rs`, the `toram=` boot word, `docs/live-toram.md`.)
 - **Hydra Live as a diagnostic and rescue stick, like Hiren's BootCD** (user, 2026-11-27): full plan in [diagnostics-live-plan.md](diagnostics-live-plan.md). About 13–16 agent-days. It needs SMART pass-through, an NVMe driver, sensors (hwmon), DMI/USB device information and raw disk access. Agreed order: finish wave 11, then FreeBSD (wave 12), then this.
 - **NUC run 16 follow-ups for 11-C** (user, 2026-11-27):
   - the desktop slows while Firefox runs (pointer lag, slow start menu): give input, display and the compositor priority, and shorten the timeslice;

@@ -38,11 +38,11 @@ tunnels (waves 28–29); the Hydra updater with trial boots (wave 28); USB drive
    absent. On most other PCs Hydra boots to a firmware framebuffer and may have no network at
    all.
 2. **GPU acceleration by default.** KDE composites in software, and OpenGL on the GPU is opt-in
-   (boot word `intelrender`). There is no hardware Vulkan and no hardware video decoding, so
+   (boot word `intelrender=on`; wave 31 prepared it to become the default after a NUC test and the follow-ups in NOTES "w31-g follow-ups"). There is no hardware Vulkan and no hardware video decoding, so
    browsers and video run on the CPU.
 3. **ACPI beyond sleep.** Suspend to RAM works (`docs/sleep-power.md`), and wave 30 adds an AML
-   interpreter (`docs/aml.md`): the power button sends KEY_POWER (KDE acts on it only with
-   powerdevil installed); the lid, battery and AC state, backlight and CPU frequency scaling are
+   interpreter (`docs/aml.md`): the power button sends KEY_POWER (KDE acts on it with
+   powerdevil installed, or with the opt-in `tools/power-button/install-power-button.sh` from wave 31, which opens the logout screen); the lid, battery and AC state, backlight and CPU frequency scaling are
    still missing, and the firmware's `_PTS`/`_WAK` run only with the `aml.pts` boot word. No hibernation or s2idle.
 4. **Software updates and app store.** Hydra itself is now updated through signed APT packages
    with trial boots (`docs/updater.md`), but the public repository, key custody and Discover
@@ -70,8 +70,8 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 
 | Feature | Hydra's state | Size | Impact |
 |---|---|---|---|
-| OpenGL on the GPU (desktop, browsers, apps) | **Partial.** The Haswell render engine and an i915-style render node for Mesa's crocus exist, but only with the boot word `intelrender`. KWin GPU compositing needs `gltest kwingl` as well. By default KDE composites in software (`docs/intel-render-design.md`, "merged state"). Missing: on by default, sync files across processes, time slicing between contexts, blitter ring, graphics DMAR (same doc, §3–§4) | — | high |
-| Vulkan on the GPU | **Missing.** Only software Vulkan: lavapipe, Steam stage S0 (`docs/steam-plan.md` §3; merge `1b556922`). Hardware Vulkan on Haswell (hasvk) needs a full i915 uAPI (`docs/driver-compat-plan.md` §5.4), and even then reaches only Vulkan 1.2/1.3, too old for DXVK (`docs/steam-plan.md` §4) | — | medium |
+| OpenGL on the GPU (desktop, browsers, apps) | **Partial.** The Haswell render engine and an i915-style render node for Mesa's crocus exist. Wave 31 (31-G) added sync files and syncobjs across processes, a scheduler between contexts (the compositor first, turns, a 2 s watchdog), hang recovery that keeps the other programs' work, and a default switch (`INTELRENDER_DEFAULT` in `src/arch/igfx.rs`; boot words `intelrender=on`/`=off`; KWin on the GPU when the driver's start check passed). The default is still software until the NUC test passes and the NOTES "w31-g follow-ups" are done (`docs/intel-render-design.md` §7). Not needed by crocus: blitter ring, graphics DMAR (defence in depth only) | — | high |
+| Vulkan on the GPU | **Missing.** Only software Vulkan: lavapipe, Steam stage S0 (`docs/steam-plan.md` §3; merge `1b556922`). Plan: `docs/vulkan-plan.md` (wave 31): hasvk on Haswell (timeline syncobjs, parser version, exec flags; Vulkan 1.2/1.3, too old for DXVK 3.x) 12–20 agent-days, Venus over virtio-gpu for VMs (needs a Linux GPU host) 15–25 | hasvk 12–20, Venus 15–25 | medium |
 | Hardware video decode/encode (VA-API) | **Missing.** Needs the i965 VA driver and a fuller i915 uAPI on Haswell (`docs/steam-plan.md` §4) | — | medium |
 | GPUs other than Intel Haswell | **Missing.** Mode-setting drivers: `intel-gpu`, Haswell (Gen 7.5) only, and `virtio-gpu` for VMs. Every other GPU gets the firmware framebuffer through `display-server` (`userland/drivers/display-server/src/kms.rs` header). AMD is planned as Steam stage S5. The user decided on 2026-12-10 to have native drivers only, with no GPL-2 lxdrv; the lxdrv-based estimate of 140–210 agent-days in `docs/driver-compat-plan.md` §8 will grow and has not been redone. NVIDIA is out of scope (`docs/steam-plan.md` §5) | S5: 140–210 (old lxdrv estimate) | high (any machine but the NUC) |
 | Several monitors | **Missing.** intel-gpu always uses pipe A (`userland/drivers/intel-gpu/src/modeset.rs`). display-server's KMS has one CRTC and one connector (`kms.rs` header) | — | medium |
@@ -95,7 +95,7 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 | Feature | Hydra's state | Size | Impact |
 |---|---|---|---|
 | Bluetooth (mice, keyboards, headphones, phones) | **Partial (waves 24–25).** bt-hci with its own host stack on the RTL8821CU combo stick; BlueZ 5.85 and KDE's Bluetooth settings on top; A2DP, OBEX file transfer, LE keyboards and mice through `/dev/uhid` (`docs/bluetooth-plan.md`). Missing: other controllers (only 8821C firmware is accepted), SCO, LE peripheral role, ERTM, `/dev/uinput` | — | medium |
-| Webcams (UVC, V4L2) | **Partial.** UVC 1.0–1.5 cameras are `/dev/video0` through `video-server` (V4L2 capture, mmap buffers; `docs/uvc.md`), tested in QEMU only, no real camera yet | — | medium |
+| Webcams (UVC, V4L2) | **Partial.** UVC 1.0–1.5 cameras are `/dev/video0` through `video-server` (V4L2 capture, mmap buffers; `docs/uvc.md`), tested only by host tests against a fake camera (QEMU has no USB camera), no real camera yet | — | medium |
 | Printers | **Done (wave 26), partly untested.** Native USB printer class driver, `/dev/usb/lpN`, CUPS through usbfs; IPP Everywhere printers found through mDNS (`docs/printing.md`, `docs/net-discovery.md`). Missing: IPP over USB; real printers untested on hardware | — | low |
 | Scanners (SANE) | **Untested.** usbfs now exists (`docs/usbfs.md`); SANE is not set up | — | low |
 | libusb access to USB devices (usbfs) | **Done (wave 28).** `/dev/bus/usb/BBB/DDD` with control, bulk, interrupt and isochronous transfers for every device without a native driver (`docs/usbfs.md`) | — | — |
@@ -115,8 +115,8 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 |---|---|---|---|
 | Plug-in behaviour (unlock prompt or Dolphin opening on insert) | **Done (wave 21).** Automount and Dolphin open on plug-in; encrypted sticks get the unlock dialog; an unlocked stick is one Places entry and its eject locks it (`docs/usb-plug-in.md`). Automount means hostile file systems reach the FAT/exFAT/NTFS parsers without a click (same doc, "Limits") | — | — |
 | ext4, Btrfs, XFS on external drives from Dolphin | **Partial.** FAT, exFAT and NTFS work through FUSE (`docs/usb-drives.md` §4). ext2/3/4 work through fuse2fs only in the diagnostics tools (`docs/diagnostics-d3.md` §"Foreign disks"). Btrfs and XFS are missing | — | medium |
-| LUKS-encrypted drives | **Partial.** dm-crypt exists, but volume keys in the kernel keyring are refused, so udisks2's LUKS2 unlock is expected to fail. LUKS1 is untested (`docs/bitlocker.md`, "Limits") | — | medium |
-| Fast disk encryption | **Partial.** AES is software only, about 20 MB/s (10 MB/s with BitLocker's Elephant diffuser). There is no AES-NI and no TRIM through dm-crypt (`docs/bitlocker.md`, "Limits") | — | medium |
+| LUKS-encrypted drives | **Done (wave 31).** LUKS1 and LUKS2 (Argon2id, PBKDF2) through cryptsetup and udisks2: volume keys from the kernel keyring, LUKS in the block probe, keys dropped at lock. Left: luksSuspend/Resume, FAT in LUKS2 with 4096-byte sectors (`docs/bitlocker.md`, "LUKS, AES-NI and discards") | — | low |
+| Fast disk encryption | **Done (wave 31).** AES-NI for XTS/CBC/ESSIV/Elephant (~0.8-1.2 GB/s XTS in the VM, was ~20 MB/s); TRIM/UNMAP with BLKDISCARD, through dm-crypt with `allow_discards`. Left: fstrim (no FITRIM to the FUSE file systems), NVMe/IDE discards (`docs/bitlocker.md`) | — | low |
 | NVMe speed | **Partial.** The native driver uses one I/O queue with one command in flight (`userland/drivers/nvme-driver/src/main.rs` header) | — | low (the NUC uses AHCI) |
 | Software RAID (mdraid), LVM | **Untested.** LVM sits on the device mapper, which exists (`docs/bitlocker.md`). There is no md driver | — | low |
 
@@ -126,7 +126,7 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 |---|---|---|---|
 | Suspend to RAM | **Done (wave 26), with limits.** ACPI S3 with a driver power protocol, processors parked and restarted, clocks across the sleep, logind inhibitors; KDE's Sleep works (`docs/sleep-power.md`). Works in QEMU and on the test NUC (wave 29: 5 of 5 cycles on 2026-12-30, picture back in about 2 s, wired network receiving without a re-init); off in the NUC's menu by choice (a local polkit rule). The firmware's `_PTS`/`_WAK` methods run only with `aml.pts` (wave 30, off by default); a trial boot should not be suspended; zfs-server's pool is held across the suspend since wave 30 (`docs/nuc-fixes-w30.md`) | — | — |
 | Hibernate, s2idle | **Missing.** Not built; `CanHibernate` answers `na` (`docs/sleep-power.md` §6, §8) | — | medium |
-| ACPI events: power button, lid, AC, battery, thermal zones, fans | **Partial (wave 30).** An in-kernel AML interpreter (`src/arch/aml/`, `docs/aml.md`) gives `_S5`/`_S3` and the power button (KEY_POWER to the session; KDE needs powerdevil to act on it). Lid, AC, battery, thermal zones and fans are not handled yet; untested on the NUC | — | high on laptops, medium on the NUC |
+| ACPI events: power button, lid, AC, battery, thermal zones, fans | **Partial (wave 30).** An in-kernel AML interpreter (`src/arch/aml/`, `docs/aml.md`) gives `_S5`/`_S3` and the power button (KEY_POWER to the session; KDE acts on it with powerdevil or the opt-in wave-31 `install-power-button.sh`, which opens the logout screen). Lid, AC, battery, thermal zones and fans are not handled yet; untested on the NUC | — | high on laptops, medium on the NUC |
 | Battery level | **Missing.** `/sys/class/power_supply` is empty (`docs/sleep-power.md` §7). Only the diagnostics checkup reads it (`docs/diagnostics-d3.md` §"Checkup") | — | high on laptops |
 | Screen backlight | **Missing.** No backlight driver, no DDC/CI (`docs/sleep-power.md` §7) | — | high on laptops |
 | CPU frequency scaling, power profiles | **Missing.** No cpufreq or P-state code; power-profiles-daemon is not set up. CPU temperature is sampled (`src/arch/thermal.rs`) | — | medium |
@@ -196,7 +196,7 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 | Snapshots, rollback, backups (Timeshift, Btrfs/ZFS boot environments) | **Partial.** The admin shell can take a pool snapshot (`docs/shell-admin-interface.md`, `ADMIN_FS_OP`); trial kernels fall back automatically and package versions can be rolled back (`docs/updater.md` §5). There is no user-facing snapshot tool and no boot environments, so a bad kernel can still damage the pool (`docs/remote-access.md`) | — | medium |
 | Swap, zram | **Missing.** swapon registers an area, but Hydra never pages out to it (`src/compat/linux/admin.rs`) | — | medium (low with the NUC's 16 GB) |
 | Install alongside another system (dual boot) | **Missing.** The installer always erases the whole disk (`userland/hydra-install/hydra-install`) | — | medium |
-| Remote desktop | **Partial.** RDP from Windows into KDE works. It has TLS only (no NLA), no sound, and one client at a time; tested in QEMU only; the KRdp hold also holds back Ubuntu's security updates for KRdp (`docs/remote-desktop.md`, "Open points") | — | low |
+| Remote desktop | **Partial.** RDP from Windows into KDE works. It has TLS only (no NLA), no sound, and one client at a time; tested in QEMU only; the KRdp hold also holds back Ubuntu's security updates for KRdp (`docs/remote-desktop.md`, "Open points"). Wave 31 adds an opt-in browser stream over WebRTC (LAN only, one viewer, the user's password, `hydra-webrtc on`; `docs/webrtc-stream.md`), tested in QEMU only | — | low |
 | Hardware watchdog | **Partial (wave 16).** The TCO timer of ICH7–ICH10 and the 5- to 9-series PCH, armed on trial boots or with `hydra-watchdog on`; 100-series and later chipsets have none, and firmware may lock it (`docs/remote-access.md`) | — | low |
 | Firmware updates (fwupd/LVFS) | **Missing.** usbfs exists now; UEFI capsule updates do not | — | low |
 | Multi-user | **Has.** SDDM, several accounts, child accounts with screen time and a web filter (`docs/abac.md`). The web filter is untested in a browser (same doc) | — | — |

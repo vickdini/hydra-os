@@ -363,7 +363,7 @@ The driver itself handles hubs, HID keyboards and mice, and USB mass storage. Ev
 
 \textbf{usbfs.} Programs that talk to USB devices themselves through libusb (CUPS, scanners, firmware tools) use Linux's usbfs: \texttt{/dev/bus/usb/BBB/DDD}. The kernel implements its ioctls (\texttt{src/compat/linux/usbdevfs.rs}) on top of the device protocol, including isochronous transfers, with a memory budget of 16~MiB for transfers in flight. Every device without a native driver gets a node (\texttt{docs/usbfs.md}).
 
-\textbf{Limits.} No UAS, one LUN per stick, no webcams (UVC) yet, no game controllers.
+\textbf{Limits.} No UAS, one LUN per stick, no game controllers. UVC webcams are \texttt{/dev/video0} since wave~30, served by \texttt{video-server} (\texttt{docs/uvc.md}), so far tested only on the host.
 
 % ==============================================================================
 \section{Disks, NVMe, and Encrypted Drives}

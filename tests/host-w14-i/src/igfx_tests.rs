@@ -69,12 +69,33 @@ fn the_driver_is_on_by_default_and_off_with_nointelgpu_or_safe() {
 }
 
 #[test]
+fn with_the_default_on_every_boot_renders_unless_off_or_safe() {
+    use crate::igfx::render_words_with;
+    let words = |list: &'static [&'static str]| move |w: &[u8]| list.iter().any(|x| x.as_bytes() == w);
+    let t = |w: crate::igfx::RenderWords| (w.on, w.test, w.quick);
+    assert_eq!(t(render_words_with(true, words(&[]))), (true, false, true));
+    assert_eq!(t(render_words_with(true, words(&["intelrender=off"]))), (false, false, false));
+    assert_eq!(t(render_words_with(true, words(&["safe", "cpus=1"]))), (false, false, false));
+    // the full self tests replace the quick check; the old word keeps its old meaning
+    assert_eq!(t(render_words_with(true, words(&["intelrender=test"]))), (true, true, false));
+    assert_eq!(t(render_words_with(true, words(&["intelrender=test", "intelrender=off"]))), (true, true, false));
+    assert_eq!(t(render_words_with(true, words(&["intelrender"]))), (true, false, false));
+}
+
+#[test]
 fn render_words_offer_the_engine_and_its_self_test() {
     use crate::igfx::render_words;
     let words = |list: &'static [&'static str]| move |w: &[u8]| list.iter().any(|x| x.as_bytes() == w);
-    assert_eq!(render_words(words(&[])), (false, false));
-    assert_eq!(render_words(words(&["intelrender"])), (true, false));
-    assert_eq!(render_words(words(&["intelrender=test"])), (true, true));
+    let t = |w: crate::igfx::RenderWords| (w.on, w.test, w.quick);
+    assert_eq!(t(render_words(words(&[]))), (false, false, false));
+    assert_eq!(t(render_words(words(&["intelrender"]))), (true, false, false));
+    assert_eq!(t(render_words(words(&["intelrender=test"]))), (true, true, false));
+    // w31-g: as committed the default is off; `intelrender=on` runs it with the quick check
+    assert!(!crate::igfx::INTELRENDER_DEFAULT);
+    assert_eq!(t(render_words(words(&["intelrender=on"]))), (true, false, true));
+    assert_eq!(t(render_words(words(&["intelrender=off"]))), (false, false, false));
+    assert_eq!(t(render_words(words(&["intelrender", "intelrender=off"]))), (false, false, false));
+    assert_eq!(t(render_words(words(&["intelrender=on", "safe"]))), (false, false, false));
     // without the driver (MMIO unknown) stopping the engine does nothing
     crate::igfx::render_stop();
     assert_eq!(crate::igfx::RENDER_STOPS.load(core::sync::atomic::Ordering::Relaxed), 0);

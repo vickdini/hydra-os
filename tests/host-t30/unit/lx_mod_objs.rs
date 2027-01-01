@@ -457,13 +457,16 @@ fn proc_info_gives_parent_and_credentials() {
     let o2 = out.clone();
     sim.spawn(t, move || {
         let mut w = [0u64; 7];
-        assert_eq!(proc_info(100, w.as_mut_ptr() as u64), 0);
+        assert_eq!(proc_info(100, w.as_mut_ptr() as u64, 0), 0);
         *o2.lock().unwrap() = w;
-        assert_eq!(proc_info(555, w.as_mut_ptr() as u64), ESRCH);
-        assert_eq!(proc_info(100, 0), EFAULT);
+        assert_eq!(proc_info(555, w.as_mut_ptr() as u64, 0), ESRCH);
+        assert_eq!(proc_info(100, 0, 0), EFAULT);
+        // w31-s: a thread ID only asks whether it lives (nothing stored at `out`)
+        assert_eq!(proc_info(100, 0, 100), 0);
+        assert_eq!(proc_info(100, 0, 101), ESRCH);
     });
     sim.run_others();
     assert_eq!(*out.lock().unwrap(), [1, 1000, 1000, 1000, 1000, 1000, 1000]);
     // A program may not ask
-    assert_eq!(proc_info(100, 8), EPERM);
+    assert_eq!(proc_info(100, 8, 0), EPERM);
 }

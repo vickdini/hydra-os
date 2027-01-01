@@ -758,8 +758,13 @@ pub fn reboot_unattended() -> ! {
 }
 // w27-a end
 
-/// Commits the pool, writes the boot log and restarts the machine: the FADT's reset
-/// register, the keyboard controller, the chipset's reset port 0xCF9, then the firmware.
+/// Commits the pool, writes the boot log and restarts the machine. The order is
+/// `acpi_s5::restart_steps`: on an Intel chipset whose FADT reset register is port 0xCF9
+/// (or that has none) the full reset with a power cycle (0xCF9 = 0x0E) first, then the
+/// FADT's register, the keyboard controller, the warm 0xCF9 reset (0x06); elsewhere the
+/// FADT's register, the keyboard controller, the warm and then the full 0xCF9 reset. The
+/// restart test words can change the plan (`restart_plan`; the firmware's cold reset only
+/// with them). If none of them restarts the machine: a triple fault.
 pub fn reboot() -> ! {
     // w19-c: this restart's test words (`/run/hydra/restart-test`, read once, and the boot
     // words), before the pool commit (the file's removal is committed with it)

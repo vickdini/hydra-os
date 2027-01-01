@@ -1,4 +1,5 @@
-//! Namespaces for the Linux personality, as far as the Chromium and Firefox sandboxes use them.
+//! Namespaces for the Linux personality (first for the Chromium and Firefox sandboxes; now
+//! also containers, `unshare`/`nsenter`, per-app VPNs).
 //!
 //! - **User namespaces**: `clone`/`unshare` with `CLONE_NEWUSER` give the process a new
 //!   namespace with every capability *inside* it ([`crate::task::tcb::Caps::in_userns`]):
@@ -7,6 +8,9 @@
 //!   `gid_map` and `setgroups` work as on Linux for an unprivileged writer: one line
 //!   mapping the creator's own ID, written once (`gid_map` only after `setgroups` is
 //!   `deny`). `getuid` and friends report IDs as the namespace sees them (unmapped: 65534).
+//!   An `execve` inside one keeps the root rules for the ID that maps to 0 there
+//!   ([`exec_user_ns`], w29-a); a namespace's capabilities count only over the namespaces
+//!   its user namespace (or one below it) owns ([`caps_over`], `NS_OWNER`).
 //! - **Network namespaces** (wave13 GFX): each has a TCP/IP stack of its own in net-server
 //!   (its loopback, sockets, ports, the `veth`/`epair` links it is given): a new one reaches
 //!   nothing else until a link joins it to another (`docs/personality-design.md` 4.13).
@@ -17,10 +21,15 @@
 //!   `wait4`/`waitid`, `kill`/`tgkill`, `si_pid`, process groups and `/proc` all use them. A process outside the namespace is 0 there (the
 //!   init's parent) and is not in its `/proc`; the namespace dies with its init (every
 //!   other member gets `SIGKILL`).
-//! - **Mount, IPC, UTS and cgroup namespaces**: accepted and tracked, but they do not
-//!   isolate anything yet.
+//! - **Mount namespaces**: vfs-server keeps a mount table per namespace ([`note_mntns`],
+//!   [`live_mntns`]). **UTS**: a host and domain name per namespace (`extra.rs`). **IPC**:
+//!   the namespace goes with each call to the IPC service ([`ipc_ns`]). **cgroup**: the
+//!   namespace's root is its maker's group (`cgroup.rs` `ns_made`).
+//! - `setns` ([`sys_setns`]) joins a namespace file or a pidfd's namespaces; the files are
+//!   `/proc/<pid>/ns/*` ([`ns_link`]).
 //!
-//! Namespace state is per process ([`super::proc::Process::ns`]).
+//! Namespace state is per process ([`super::proc::Process::ns`]); a thread may hold its own
+//! network namespace or file-system state (`THREAD_NET`, `THREAD_FS`).
 
 use alloc::string::String;
 use alloc::sync::Arc;

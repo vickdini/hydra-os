@@ -14,12 +14,18 @@
 //! and 2048 work too). A request is split into SCSI commands of at most
 //! [`MAX_XFER_BLOCKS`] blocks (120 KiB, what Linux's usb-storage sends: some sticks fail
 //! larger ones), through a DMA bounce buffer.
+//!
+//! Discards (w31-s): `MSG_BLOCK_DISCARD` sends SCSI UNMAP when the disk offers it, as Linux's
+//! sd decides: SPC-3 or later (INQUIRY version 5+), READ CAPACITY (16) LBPME, the Logical
+//! Block Provisioning VPD page's LBPU, limits from the Block Limits VPD page. Most sticks
+//! have none (`EOPNOTSUPP`, and the disk reports no discards).
 
 use alloc::vec::Vec;
 
 use hydra_rt::protocol::{
     BLOCK_LIST_RECORD, BLOCK_READV_MAX, BLOCK_READV_TABLE, MSG_BLOCK_EJECT, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_LIST, MSG_BLOCK_READ, MSG_BLOCK_READV,
     MSG_BLOCK_REPLY, MSG_BLOCK_WRITE,
+    MSG_BLOCK_DISCARD, // w31-s
 };
 use hydra_rt::blockunits::{self, DiskSet, PoolView, Units};
 use hydra_rt::Message;
@@ -52,6 +58,7 @@ const EINVAL: i64 = -22;
 const EROFS: i64 = -30;
 const ENOSYS: i64 = -38;
 const ENOMEDIUM: i64 = -123;
+const EOPNOTSUPP: i64 = -95; // w31-s
 
 // SCSI sense keys
 const NOT_READY: u8 = 2;
@@ -158,6 +165,12 @@ pub struct Msd {
     model: [u8; 40],
     /// Serial number string, space padded.
     serial: [u8; 32],
+    /// w31-s: the SCSI version INQUIRY gave (byte 2: 5 SPC-3, 6 SPC-4, ...).
+    version: u8,
+    /// w31-s: most logical blocks one UNMAP may name (the device's thin provisioning
+    /// allows UNMAP: READ CAPACITY(16)'s LBPME, VPD page B2h's LBPU, limits from B0h); 0: no
+    /// UNMAP.
+    unmap_max: u32,
 }
 
 /// Why a SCSI command failed.
@@ -236,6 +249,8 @@ impl Xhci {
             write_protected: false,
             model: [b' '; 40],
             serial: [b' '; 32],
+            version: 0,
+            unmap_max: 0,
         });
         self.clear_in_ctx(di);
         self.in_ctx(di, 0).w32(4, 1 | 1 << dci_in | 1 << dci_out);
@@ -290,7 +305,7 @@ impl Xhci {
         self.disks[disk] = slot;
         let s = self.msd(di);
         println!(
-            "[usb-driver] {}: USB disk {}: '{}', {} MiB, {}-byte sectors{}{}{}, {} LUN(s), serial '{}'",
+            "[usb-driver] {}: USB disk {}: '{}', {} MiB, {}-byte sectors{}{}{}{}, {} LUN(s), serial '{}'",
             self.loc(di),
             disk,
             core::str::from_utf8(&s.model).unwrap_or("?").trim_end(),
@@ -299,6 +314,7 @@ impl Xhci {
             if s.ready { "" } else { ", no medium" },
             if s.removable { ", removable" } else { "" },
             if s.write_protected { ", write-protected" } else { "" },
+            if s.unmap_max > 0 { ", UNMAP" } else { "" }, // w31-s
             luns,
             core::str::from_utf8(&s.serial).unwrap_or("?").trim_end()
         );
@@ -376,6 +392,8 @@ impl Xhci {
             write_protected: true,
             model: [b' '; 40],
             serial: [b' '; 32],
+            version: 0,
+            unmap_max: 0,
         });
         let slot = self.devices[di].slot;
         self.clear_in_ctx(di);
@@ -661,6 +679,7 @@ impl Xhci {
         let s = self.msd_mut(di);
         s.model = model;
         s.removable = b[1] & 0x80 != 0;
+        s.version = b[2]; // w31-s
         Ok(())
     }
 
@@ -710,6 +729,78 @@ impl Xhci {
         s.sector_size = sector_size;
         s.write_protected = wp;
         s.ready = sectors > 0;
+        let m = self.unmap_limit(di);
+        self.msd_mut(di).unmap_max = m;
+    }
+
+    /// w31-s: how many logical blocks one UNMAP may name, 0 when the device has no UNMAP.
+    /// Asked only of devices claiming SPC-3 or later (as Linux tries READ CAPACITY(16) and the
+    /// VPD pages only there: USB sticks claim SCSI-2 and are never asked): READ CAPACITY(16)
+    /// byte 14 bit 7 (LBPME: thin provisioning on), VPD page B2h byte 5 bit 7 (LBPU: UNMAP
+    /// supported), VPD page B0h's MAXIMUM UNMAP LBA COUNT and BLOCK DESCRIPTOR COUNT. Any
+    /// failure means no UNMAP.
+    fn unmap_limit(&mut self, di: usize) -> u32 {
+        if self.msd(di).version < 5 || self.msd(di).write_protected {
+            return 0;
+        }
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x9E; // SERVICE ACTION IN(16)
+        cdb[1] = 0x10; // READ CAPACITY(16)
+        cdb[13] = 32;
+        if !matches!(self.scsi(di, &cdb, true, 32, 5000), Ok(n) if n >= 15) || self.msd(di).buf.bytes(0, 15)[14] & 0x80 == 0 {
+            return 0;
+        }
+        // INQUIRY, EVPD: the Logical Block Provisioning page
+        if !matches!(self.scsi(di, &[0x12, 1, 0xB2, 0, 8, 0], true, 8, 5000), Ok(n) if n >= 6) {
+            return 0;
+        }
+        let b2 = self.msd(di).buf.bytes(0, 6);
+        if b2[1] != 0xB2 || b2[5] & 0x80 == 0 {
+            return 0;
+        }
+        // The Block Limits page
+        if !matches!(self.scsi(di, &[0x12, 1, 0xB0, 0, 64, 0], true, 64, 5000), Ok(n) if n >= 28) {
+            return 0;
+        }
+        let b0 = self.msd(di).buf.bytes(0, 28);
+        if b0[1] != 0xB0 {
+            return 0;
+        }
+        let (lbas, descs) = (be32(&b0[20..24]), be32(&b0[24..28]));
+        if descs == 0 {
+            return 0;
+        }
+        lbas
+    }
+
+    /// w31-s: UNMAP of `count` logical blocks at `lba` (one block descriptor per command, at
+    /// most [`Msd::unmap_max`] blocks each).
+    fn unmap(&mut self, di: usize, mut lba: u64, count: u64) -> Result<(), ScsiError> {
+        let max = self.msd(di).unmap_max as u64;
+        let end = lba + count;
+        while lba < end {
+            let n = (end - lba).min(max).min(0xFFFF_FFFF);
+            // The parameter list: an 8-byte header and one 16-byte block descriptor
+            let mut p = [0u8; 24];
+            p[0..2].copy_from_slice(&22u16.to_be_bytes());
+            p[2..4].copy_from_slice(&16u16.to_be_bytes());
+            p[8..16].copy_from_slice(&lba.to_be_bytes());
+            p[16..20].copy_from_slice(&(n as u32).to_be_bytes());
+            self.msd(di).buf.bytes_mut(0, 24).copy_from_slice(&p);
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                match self.scsi(di, &[0x42, 0, 0, 0, 0, 0, 0, 0, 24, 0], false, 24, 30_000) {
+                    Ok(_) => break,
+                    Err(ScsiError::Sense(UNIT_ATTENTION, ..)) if tries < 5 => {
+                        self.msd(di).buf.bytes_mut(0, 24).copy_from_slice(&p);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            lba += n;
+        }
+        Ok(())
     }
 
     /// READ CAPACITY (10), or (16) for disks over 2 TiB: sectors and sector size.
@@ -976,6 +1067,37 @@ impl Xhci {
                     }
                 }
                 reply(0, total)
+            }
+            // w31-s: discard (UNMAP); a count of 0 asks whether the device has it
+            MSG_BLOCK_DISCARD => {
+                let (block, count) = (msg.args[0], msg.args[1]);
+                let spb = (BLOCK / self.msd(di).sector_size as usize) as u64;
+                if self.msd(di).unmap_max == 0 || !self.msd(di).ready {
+                    return reply(EOPNOTSUPP, 0);
+                }
+                // (a request names at most 1 GiB: the caller splits; the driver's other disks
+                // wait no longer than that takes)
+                let most = (1 << 30) / BLOCK as u64;
+                if count == 0 {
+                    return reply(0, most);
+                }
+                if count > most {
+                    return reply(EINVAL, 0);
+                }
+                let at = match units.map(unit, block, count, true, self) {
+                    Ok((_, at)) => at,
+                    Err(e) => return reply(e, 0),
+                };
+                if self.msd(di).write_protected {
+                    return reply(EROFS, 0);
+                }
+                match self.unmap(di, at * spb, count * spb) {
+                    Ok(()) => reply(0, count),
+                    Err(e) => {
+                        println!("[usb-driver] {}: UNMAP of {} blocks at {} failed: {}", self.loc(di), count, at, e);
+                        reply(EIO, 0)
+                    }
+                }
             }
             MSG_BLOCK_FLUSH => match self.scsi(di, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0, 60_000) {
                 // Devices without a write cache may not know the command

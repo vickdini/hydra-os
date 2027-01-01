@@ -4,6 +4,10 @@ Wave 23, group 23-R. How Hydra picks the card, next hop and source address of an
 packet, what `ip route`, `ip route get`, `ip neigh`, `SO_BINDTODEVICE` and `/proc/net/*`
 answer, and what is still missing.
 
+Wave 28 (group 28-V) added routing rules (`ip rule`), numbered tables for virtual links
+and packet marks, for the VPN tools. They are described in `docs/vpn.md` ("Policy routing
+and marks"); this doc names them where they touch the cards' table.
+
 ## Where things live
 
 | Piece | File |
@@ -15,8 +19,9 @@ answer, and what is still missing.
 | rtnetlink encodings, `/proc/net/{dev,route,arp}` (pure) | `userland/drivers/lx-net/src/rtroute.rs` |
 | rtnetlink requests | lx-net `rtnl.rs`; client calls in `netc.rs` |
 | Socket side (`SO_BINDTODEVICE`, `IP_UNICAST_IF`, sources) | lx-net `inet.rs`, `sockopt.rs` |
-| Protocol | `src/ipc/protocol.rs`: `MSG_NETS_ROUTES2`, `MSG_NETS_ROUTE_GET`, `MSG_NETS_SOCK_ROUTE`, extended `MSG_NETS_ROUTE` |
-| Tests | `tests/host-w23-r` (host), `tests/linux/netroute_test.c` + `scratch/w23r_net.sh` (VM, two cards) |
+| Routing rules (w28-v, pure) | net-server `policy.rs` (`Rules::lookup`), used by `netns.rs`; lx-net `rtrule.rs` (the rtnetlink encoding), `rtnl.rs` (`RTM_NEWRULE`, `RTM_DELRULE`, `RTM_GETRULE`) |
+| Protocol | `src/ipc/protocol.rs`: `MSG_NETS_ROUTES2`, `MSG_NETS_ROUTE_GET`, `MSG_NETS_SOCK_ROUTE`, extended `MSG_NETS_ROUTE`, `MSG_NETS_RULE` (w28-v) |
+| Tests | `tests/host-w23-r` (host), `tests/host-w28-v` (rules, host), `tests/linux/netroute_test.c` + `scratch/w23r_net.sh` (VM, two cards) |
 
 ## The model
 
@@ -113,7 +118,8 @@ derived), table.
 |---|---|
 | `MSG_NETS_ROUTES2 [ns, offset, capacity]` → count | every route (table, virtual links' subnets, virtual network's routes) as records |
 | `MSG_NETS_ROUTE` with `args[3]` bit 1 | add (bit 0) or delete a route given as a record at `args[2]` |
-| `MSG_NETS_ROUTE_GET [ns, dst \| oif << 32, src, record offset + 1]` | the route to an address |
+| `MSG_NETS_ROUTE_GET [ns \| mark << 32, dst \| oif << 32, src, record offset + 1]` | the route to an address (the mark, w28-v, for the rules) |
+| `MSG_NETS_RULE [ns, op, offset, length]` (w28-v) | list (0), add (1) or delete (2) a rule as a 40-byte record (`NETS_RULE_RECORD`) |
 | `MSG_NETS_SOCK_ROUTE [handle, address, oif]` | a UDP/ICMP socket's hint |
 
 The old `MSG_NETS_ROUTES` / `MSG_NETS_ROUTE` forms still work (the card part of the old
@@ -135,9 +141,15 @@ and pulls eth0's cable between the phases with the QMP step
 
 ## Not done / differences from Linux
 
-- Only the main table (254); other tables, rules (`ip rule`), multipath, `via inet6`,
-  nexthop objects → `EOPNOTSUPP`.
-- IPv6: `ip -6 route` answers an empty list; IPv6 route changes → `EOPNOTSUPP`. IPv6
+- The cards' routes live in the main table (254) only. Since w28-v numbered tables exist,
+  but they hold virtual links' routes only (a tun such as wg-quick's table 51820): a route
+  through a card or `lo` in another table → `EOPNOTSUPP` (net-server `main.rs`
+  `card_route`); the `default` (253) and `local` (255) tables are refused (lx-net
+  `rtroute.rs` `parse_route`). Rules (`ip rule`) are IPv4 only; IPv6 rules are taken and
+  dropped (`rtrule.rs`). Multipath, `via inet6` and nexthop objects → `EOPNOTSUPP`.
+- IPv6: `ip -6 route` answers an empty list; IPv6 route changes → `EOPNOTSUPP`, except
+  through a tun interface, where they (and IPv6 addresses) are taken and dropped so a VPN
+  configuration with IPv6 parts still comes up (w28-v, lx-net `rtnl.rs`). IPv6
   sockets still use net-server's old IPv6 path (link-local + the router's prefix).
 - A bound device does not filter what a socket *receives* (Linux drops packets that came
   in on another device).
@@ -153,7 +165,10 @@ and pulls eth0's cable between the phases with the QMP step
   prepended), as Linux; net-server names the replaced route back so the journal drops
   exactly its addition.
 - Neighbours are read-only (`ip neigh add|del|flush` → `EOPNOTSUPP`).
-- `/sys/class/net/*/statistics` does not exist (Hydra has no `/sys/class/net` at all); the
-  counters are in `/proc/net/dev` and `ip -s link`.
-- Routes in other namespaces are the virtual network's simple ones (no metrics, no
-  `linkdown`).
+- `/sys/class/net` exists since w26-n (`src/compat/linux/devices.rs`, rewritten when the
+  interfaces change); its `statistics/*` files are linux-server's (`pseudo/sys.rs`
+  `NET_STATS`: `/proc/net/dev`'s 16 columns; the other eight, `NET_STATS_ZERO`, read 0).
+  `ip -s link` carries packets and bytes only; its error and drop counters stay 0 (lx-net
+  `linkstats.rs`).
+- Routes in other namespaces are the virtual network's simple ones (destination, prefix,
+  gateway, link and, since w28-v, table: no metrics, no `linkdown`; `vnet.rs` `Route`).

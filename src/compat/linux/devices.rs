@@ -902,13 +902,14 @@ MaximumUid=60000
     }
 
     // wave14 GR begin: KWin on the GPU (OpenGL through crocus) only in a boot whose GL test
-    // passed and that asked for it (src/admin/gltest.rs writes this boot's ID to the marker);
+    // passed and that asked for it (src/admin/gltest.rs writes this boot's ID to the marker;
+    // w31-g: also its default gate, after the driver's start check);
     // Plasma's startplasma sources this before it starts KWin. Without KWIN_COMPOSE KWin
     // tries OpenGL first and falls back to software on its own.
     t.file(
         s,
         "/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh",
-        "# Written by Hydra: GPU compositing only when this boot's GL test passed (boot words gltest kwingl)
+        "# Written by Hydra: GPU compositing only when this boot's GL test passed (boot words gltest kwingl), or the render engine's start check (intelrender=on or the default)
 if [ -r /run/hydra-kwin-gl ] && [ \"$(cat /run/hydra-kwin-gl)\" = \"$(cat /proc/sys/kernel/random/boot_id)\" ]; then
     # empty: KWin tries OpenGL first and falls back to software by itself (startplasma passes
     # changed variables on, not removed ones)
@@ -2598,6 +2599,7 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
         let minor = views[0].minor;
         let sectors = d.bytes / 512;
         let ssz = d.sector_size;
+        let disc = crate::fs::blockdev::discard_max_of_id(d.id); // w31-s
         t.file(s, &alloc::format!("{}/uevent", blk), &views[0].uevent)?;
         for (f, v) in [
             ("dev", alloc::format!("8:{}\n", minor)),
@@ -2625,8 +2627,10 @@ fn block_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::b
             ("queue/read_ahead_kb", String::from("128\n")),
             ("queue/max_sectors_kb", String::from(if usb_attrs.is_some() { "120\n" } else { "256\n" })),
             ("queue/max_hw_sectors_kb", String::from(if usb_attrs.is_some() { "120\n" } else { "256\n" })),
-            ("queue/discard_granularity", String::from("0\n")),
-            ("queue/discard_max_bytes", String::from("0\n")),
+            // w31-s: a disk that takes discards (TRIM, UNMAP) says so, as Linux does
+            ("queue/discard_granularity", String::from(if disc > 0 { "4096\n" } else { "0\n" })),
+            ("queue/discard_max_bytes", alloc::format!("{}\n", disc)),
+            ("queue/discard_max_hw_bytes", alloc::format!("{}\n", disc)),
             ("queue/discard_zeroes_data", String::from("0\n")),
             ("queue/zoned", String::from("none\n")),
             ("queue/nr_requests", String::from("64\n")),
@@ -2870,7 +2874,7 @@ fn nvme_tree(t: &mut Tree, s: &mut ZfsServer, usec: u64, facts: &[(crate::fs::bl
             }
             rec.push_str(&alloc::format!("E:ID_PART_ENTRY_NUMBER={}\nE:ID_PART_ENTRY_OFFSET={}\nE:ID_PART_ENTRY_SIZE={}\nE:ID_PART_ENTRY_DISK=259:{}\n", p.number, p.start / 512, p.len / 512, minor));
             if let Some(fi) = fsi {
-                rec.push_str(&alloc::format!("E:ID_FS_TYPE={}\nE:ID_FS_USAGE=filesystem\nE:ID_FS_VERSION={}\n", fi.ty, fi.version));
+                rec.push_str(&alloc::format!("E:ID_FS_TYPE={}\nE:ID_FS_USAGE={}\nE:ID_FS_VERSION={}\n", fi.ty, super::fsprobe::usage(fi.ty), fi.version)); // w31-s: crypto for LUKS/BitLocker
                 if !fi.uuid.is_empty() {
                     rec.push_str(&alloc::format!("E:ID_FS_UUID={}\nE:ID_FS_UUID_ENC={}\n", fi.uuid, fi.uuid));
                 }
@@ -3793,6 +3797,7 @@ fn dm_tree(t: &mut Tree, s: &mut ZfsServer, n: &DmNode, usec: u64, disk_gid: u32
     let dev = alloc::format!("/sys{}", dm_devpath(n.minor));
     let name = alloc::format!("dm-{}", n.minor);
     let zeros = "       0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0\n";
+    let disc = super::dm::discard_max_bytes(n.minor); // w31-s
     t.file(s, &alloc::format!("{}/uevent", dev), &alloc::format!("MAJOR={}\nMINOR={}\nDEVNAME={}\nDEVTYPE=disk\nDISKSEQ={}\n", super::dm::DM_MAJOR, n.minor, name, n.diskseq))?;
     for (f, v) in [
         ("dev", alloc::format!("{}:{}\n", super::dm::DM_MAJOR, n.minor)),
@@ -3825,8 +3830,11 @@ fn dm_tree(t: &mut Tree, s: &mut ZfsServer, n: &DmNode, usec: u64, disk_gid: u32
         ("queue/read_ahead_kb", String::from("128\n")),
         ("queue/max_sectors_kb", String::from("128\n")),
         ("queue/max_hw_sectors_kb", String::from("128\n")),
-        ("queue/discard_granularity", String::from("0\n")),
-        ("queue/discard_max_bytes", String::from("0\n")),
+        // w31-s: discards pass when every target passes them (a crypt target only with
+        // allow_discards)
+        ("queue/discard_granularity", String::from(if disc > 0 { "4096\n" } else { "0\n" })),
+        ("queue/discard_max_bytes", alloc::format!("{}\n", disc)),
+        ("queue/discard_max_hw_bytes", alloc::format!("{}\n", disc)),
         ("queue/discard_zeroes_data", String::from("0\n")),
         ("queue/zoned", String::from("none\n")),
         ("queue/nr_requests", String::from("128\n")),

@@ -74,6 +74,40 @@ enum Type {
     Keyring,
 }
 
+/// A key's payload: wiped when it goes (w31-s: LUKS volume keys live here between
+/// cryptsetup's `add_key` and its unlink after the table load; nothing of them may stay in
+/// freed memory).
+#[derive(Default)]
+struct Payload(Vec<u8>);
+
+impl Payload {
+    fn new(v: Vec<u8>) -> Payload {
+        Payload(v)
+    }
+}
+
+impl core::ops::Deref for Payload {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Zeroes `b` (volatile stores: the compiler may not drop them before a free).
+pub fn wipe(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        // SAFETY: a valid byte of the slice
+        unsafe { core::ptr::write_volatile(x, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 impl Type {
     fn parse(name: &[u8]) -> Result<Type, i64> {
         Ok(match name {
@@ -108,7 +142,7 @@ impl Type {
 struct Key {
     ktype: Type,
     desc: String,
-    payload: Vec<u8>,
+    payload: Payload,
     /// Linked keys (keyrings only)
     ring: Vec<i32>,
     uid: u32,
@@ -122,7 +156,7 @@ struct Key {
 
 impl Key {
     fn new(ktype: Type, desc: String, uid: u32, gid: u32, perm: u32) -> Key {
-        Key { ktype, desc, payload: Vec::new(), ring: Vec::new(), uid, gid, perm, expiry: None, revoked: false, invalid: false }
+        Key { ktype, desc, payload: Payload::default(), ring: Vec::new(), uid, gid, perm, expiry: None, revoked: false, invalid: false }
     }
 
     fn usable(&self, now: u64) -> Result<(), i64> {
@@ -219,10 +253,21 @@ fn persist(ks: &Keys) {
     let mut buf = SCRATCH.lock();
     let mut e = crate::kept::Enc { buf: core::mem::take(&mut *buf) };
     e.buf.clear();
+    // w31-s: room for the whole encoding first, so no growth leaves a copy of a payload in
+    // freed memory; the buffer is wiped after the write
+    let need = 64 + ks.keys.values().map(|k| 48 + k.desc.len() + k.payload.len() + 4 * k.ring.len()).sum::<usize>()
+        + 24 * (ks.thread.len() + ks.process.len() + ks.session.len() + ks.reqkey_dest.len() + ks.user.len() + ks.persistent.len());
+    // (the old buffer was wiped after its last write)
+    if e.buf.capacity() < need {
+        e.buf = Vec::with_capacity(need);
+    }
     encode(ks, &mut e);
     if !k.write(crate::kept::KEYS, &e.buf) && KEPT_FULL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) == 0 {
         hydra_rt::println!("[lx-sec] keys: {} bytes do not fit the kept state; a restart would lose the newest keys", e.buf.len());
     }
+    let n = e.buf.len();
+    wipe(&mut e.buf[..n]);
+    e.buf.clear();
     *buf = e.buf;
 }
 
@@ -306,7 +351,7 @@ fn decode(b: &[u8]) -> Option<Keys> {
         let f = d.u8()?;
         let (uid, gid, perm, exp) = (d.u32()?, d.u32()?, d.u32()?, d.u64()?);
         let desc = String::from(core::str::from_utf8(d.bytes()?).ok()?);
-        let payload = d.bytes()?.to_vec();
+        let payload = Payload::new(d.bytes()?.to_vec());
         let n = d.u32()? as usize;
         let mut ring = Vec::with_capacity(n.min(4096));
         for _ in 0..n {
@@ -353,7 +398,9 @@ pub fn restore() -> usize {
         return 0;
     };
     let alive = |tgid: u64| hydra_rt::sys::lx_proc_info(tgid).is_ok();
-    table.thread.retain(|_, (g, _)| alive(*g));
+    // (w31-s review 1: a thread keyring only while its thread lives: a thread end told while
+    // this service was away was lost)
+    table.thread.retain(|t, (g, _)| alive(*g) && hydra_rt::sys::lx_thread_alive(*g, *t));
     table.process.retain(|g, _| alive(*g));
     table.session.retain(|g, _| alive(*g));
     table.reqkey_dest.retain(|t, _| alive(*t));
@@ -736,6 +783,35 @@ pub fn on_exec(tid: u64, tgid: u64) {
     }
 }
 
+/// w31-s: the thread keyrings of threads that ended go, and the keys only they reached
+/// (Linux drops a thread keyring when its thread exits; cryptsetup leaves a LUKS2 volume key
+/// in the thread keyring of the thread that activated the volume, and a daemon's worker
+/// thread may end long before its process). Called from the main loop (at least every
+/// second when idle: `recv(100)` waits 100 timer ticks at 100 Hz), acting at most once a
+/// second, so a thread keyring lives up to about 2 s after its thread; one kernel question (`lx_thread_alive`) per
+/// thread keyring, of which there are few. Review 2: no kernel-side list of key threads (it
+/// could fill or leak a slot when a killed thread's key call came after its end), and a
+/// keyring a dying thread's late call made is dropped here too.
+pub fn prune_threads() {
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let t = now();
+    if t.saturating_sub(LAST.load(core::sync::atomic::Ordering::Relaxed)) < 1000 {
+        return;
+    }
+    LAST.store(t, core::sync::atomic::Ordering::Relaxed);
+    let threads: Vec<(u64, u64)> = KEYS.lock().thread.iter().map(|(&t, &(g, _))| (t, g)).collect();
+    let dead: Vec<u64> = threads.into_iter().filter(|&(t, g)| !hydra_rt::sys::lx_thread_alive(g, t)).map(|(t, _)| t).collect();
+    if dead.is_empty() {
+        return;
+    }
+    let mut ks = KEYS.lock();
+    for t in dead {
+        ks.thread.remove(&t);
+    }
+    ks.dirty = true;
+    ks.collect();
+}
+
 /// Process `tgid` ended (its last thread): its thread, process and session anchors go,
 /// and the keys only they reached
 pub fn on_exit(tgid: u64) {
@@ -794,6 +870,68 @@ pub fn proc_keys(c: &Caller) -> String {
     out
 }
 
+/// w31-s: the payload of the `logon` or `user` key `desc` that caller `c` finds through its
+/// keyrings, copied to `out` (its length back), for the kernel: dm-crypt's
+/// `:<size>:logon:<desc>` table key, Linux's in-kernel `request_key(type, desc, NULL)`. The
+/// search is `request_key(2)`'s without a destination (the thread, process and session
+/// keyrings, search permission on each keyring and on the key); the kernel may read a logon
+/// key, which user space cannot. Other key types are `EINVAL` (as dm-crypt without the
+/// `encrypted` and `trusted` types); no key is `ENOKEY`, a revoked one `EKEYREVOKED`.
+pub fn kernel_key(c: &Caller, ty: &[u8], desc: &[u8], out: &mut [u8]) -> Result<usize, i64> {
+    let ktype = match Type::parse(ty) {
+        Ok(t @ (Type::Logon | Type::User)) => t,
+        _ => return Err(EINVAL),
+    };
+    let desc = core::str::from_utf8(desc).map_err(|_| EINVAL)?;
+    if desc.is_empty() {
+        return Err(EINVAL);
+    }
+    let mut ks = KEYS.lock();
+    let mut err = ENOKEY;
+    for anchor in ks.anchors(c) {
+        match ks.search(c, anchor, ktype, desc) {
+            Ok(found) => {
+                let p = &ks.keys[&found].payload;
+                if p.len() > out.len() {
+                    return Err(EINVAL);
+                }
+                out[..p.len()].copy_from_slice(p);
+                return Ok(p.len());
+            }
+            Err(e) if e != ENOKEY => err = e,
+            Err(_) => {}
+        }
+    }
+    Err(err)
+}
+
+/// w31-s: a crypt device whose key came from the keyring key `desc` (type logon) went (the
+/// kernel asks only when no other table names it): the volume keys cryptsetup left under that
+/// name (`cryptsetup:<uuid>-d<n>`) and owned by the remover's user are invalidated, wherever
+/// they are linked. Hydra-only:
+/// Linux leaves the key in the thread keyring of the thread that activated the volume until
+/// that thread ends, which for udisksd's worker threads is not soon after the lock. Only names
+/// cryptsetup uses are touched. Returns how many went.
+pub fn drop_volume_key(c: &Caller, desc: &[u8]) -> Result<usize, i64> {
+    let desc = core::str::from_utf8(desc).map_err(|_| EINVAL)?;
+    if !desc.starts_with("cryptsetup:") {
+        return Err(EINVAL);
+    }
+    let mut ks = KEYS.lock();
+    let gone: Vec<i32> = ks.keys.iter().filter(|(_, k)| k.ktype == Type::Logon && k.desc == desc && k.uid == c.uid).map(|(&s, _)| s).collect();
+    for &s in &gone {
+        ks.km(s).invalid = true;
+        for k in ks.keys.values_mut() {
+            k.ring.retain(|&o| o != s);
+        }
+    }
+    if !gone.is_empty() {
+        ks.dirty = true;
+        ks.collect();
+    }
+    Ok(gone.len())
+}
+
 // ----------------------------------------------------------------------
 // System calls
 // ----------------------------------------------------------------------
@@ -832,12 +970,14 @@ fn add_key(cx: &Cx, type_ptr: u64, desc_ptr: u64, payload_ptr: u64, plen: u64, r
         if payload_ptr == 0 {
             return EFAULT;
         }
-        match cx.copy_in(payload_ptr, plen as usize) {
-            Ok(p) => p,
+        let p = match cx.copy_in(payload_ptr, plen as usize) {
+            Ok(p) => Payload::new(p),
             Err(e) => return e,
-        }
+        };
+        cx.wipe_in(payload_ptr);
+        p
     } else {
-        Vec::new()
+        Payload::default()
     };
     let c = cx.caller();
     let mut ks = KEYS.lock();
@@ -858,7 +998,7 @@ fn add_key(cx: &Cx, type_ptr: u64, desc_ptr: u64, payload_ptr: u64, plen: u64, r
                     return EDQUOT;
                 }
                 // (the same payload again changes nothing: no kept-state write)
-                if ks.keys[&e].payload != payload {
+                if *ks.keys[&e].payload != *payload {
                     ks.km(e).payload = payload;
                 }
                 return e as i64;
@@ -975,7 +1115,8 @@ fn keyctl_inner(cx: &Cx, op: u32, a2: u64, a3: u64, a4: u64, a5: u64) -> Result<
         }
         // KEYCTL_UPDATE
         2 => {
-            let payload = if a4 > 0 { cx.copy_in(a3, a4 as usize)? } else { Vec::new() };
+            let payload = Payload::new(if a4 > 0 { cx.copy_in(a3, a4 as usize)? } else { Vec::new() });
+            cx.wipe_in(a3);
             let mut ks = KEYS.lock();
             let s = ks.get(&c, id, false, WRITE)?;
             let k = &ks.keys[&s];
@@ -988,7 +1129,7 @@ fn keyctl_inner(cx: &Cx, op: u32, a2: u64, a3: u64, a4: u64, a5: u64) -> Result<
             if !ks.payload_fits(s, payload.len()) {
                 return Err(EDQUOT);
             }
-            if ks.keys[&s].payload != payload {
+            if *ks.keys[&s].payload != *payload {
                 ks.km(s).payload = payload;
             }
             Ok(0)

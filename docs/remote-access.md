@@ -417,10 +417,14 @@ Now:
   `[gop] no screen at first look; ConnectController on 1 display controller(s) (1 ok);
   screen found; took N ms`, or `[gop] the firmware had connected the screen (no retry)`.
 - **Headless.** With still no screen the start goes on without one: no framebuffer console
-  (the console goes to the serial port and the boot log), display-server and the Intel
-  display driver do not start, neither does the desktop (SDDM, KDE: the console boot's
-  path, with remote access), and the pool, the network, sshd and the trial's watchdog
-  feeding come up as usual. The boot log says `[boot] no screen: this start runs headless`.
+  (the console goes to the serial port and the boot log), display-server does not start,
+  neither does the desktop (SDDM, KDE: the console boot's path, with remote access), and the
+  pool, the network, sshd and the trial's watchdog feeding come up as usual. The boot log
+  says `[boot] no screen: this start runs headless`. Since wave 30 (`docs/late-screen.md`)
+  the Intel display driver does start (argument `noscreen`), watches for a monitor and
+  lights it when one answers; then the console moves to it, display-server starts and the
+  desktop held back for the missing screen starts (`[boot] the desktop starts when a
+  monitor is lit`, `admin::boot::after_late_screen`).
 - **Test words** (any boot; QEMU: `tools/hydra_run.py --gop VALUE`, fw_cfg `opt/hydra/gop`):
   `gop=disconnect` disconnects the display controllers' drivers before the first look (the
   retry must find the screen again), `gop=noretry` skips the retry, `gop=none` does both

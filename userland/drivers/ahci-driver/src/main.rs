@@ -1,30 +1,39 @@
 //! # Hydra AHCI disk driver
 //!
-//! Drives one SATA disk behind an AHCI host bus adapter (PCI class 01:06) from Ring 3, in
-//! an address space of its own. The adapter's registers (`ABAR`, PCI `BAR5`) are device
+//! Drives the SATA disks behind an AHCI host bus adapter (PCI class 01:06) from Ring 3, in
+//! an address space of its own: every port with a disk (`find_disk_ports`), each a unit
+//! (`hydra_rt::blockunits`, the unit in `args[3]` of each request). The adapter's registers (`ABAR`, PCI `BAR5`) are device
 //! memory the supervisor granted; the command list, the received-FIS area, the command
 //! tables and a bounce buffer are DMA memory this driver allocates. Requests are served
-//! one at a time; a vectored read (`MSG_BLOCK_READV`) puts all its runs in flight at once
-//! with native command queueing (NCQ, one command slot each) when the adapter and the
-//! disk have it, so the disk (or the emulator behind it) works on them together.
+//! one at a time; a vectored read or write (`MSG_BLOCK_READV`, `MSG_BLOCK_WRITEV`, w27-f)
+//! puts all its runs in flight at once with native command queueing (NCQ, one command
+//! slot each) when the adapter and the disk have it, so the disk (or the emulator behind
+//! it) works on them together (queued writes off with the boot word `noncqwrite`).
 //! Everything else uses slot 0.
 //!
 //! The supervisor starts it with `abar=<phys>` and, when the kernel routed the adapter's
 //! message-signalled interrupt (MSI) to this driver, `irq=<line>`; without it completion
-//! is polled. `port=<n>` picks a port instead of the first one with a disk.
+//! is polled. `port=<n>` drives only that port instead of every port with a disk.
+//! `failq=N`, `failqrep` and `lateq=N` are test hooks (queued write batches).
 //!
 //! Requests on [`ENDPOINT_BLOCK_DEV`] are those of `ata-driver` (blocks are 4 KiB; data is
 //! in the service window at byte offset `args[2]`):
 //! - `MSG_BLOCK_READ [block, count, offset]`, `MSG_BLOCK_WRITE [block, count, offset]`;
-//! - `MSG_BLOCK_READV [runs]`: up to 32 runs `[block, count, offset]` from the table at
+//!   with `offset` = `OFFSET_LENT` the data is in pages the caller lent with the request;
+//! - `MSG_BLOCK_READV [runs]`, `MSG_BLOCK_WRITEV [runs]`: up to 32 runs `[block, count, offset]` from the table at
 //!   `BLOCK_READV_TABLE` in the window (see the kernel's `ipc/protocol.rs`);
 //! - `MSG_BLOCK_FLUSH`: flush the disk's write cache (FLUSH CACHE EXT);
 //! - `MSG_BLOCK_GET_SIZE`: reply `[0, blocks, lba48, dma]`, the model (40 bytes) in the window;
 //! - `MSG_BLOCK_ATA [0, bytes, 0, unit]` (wave15 GD): one ATA command from the taskfile at
 //!   window offset 0 (`fs/atacmd.rs`), only if its allow list passes it (else `EPERM`); the
 //!   result registers at 16, the data read (if any) at 4096; reply `[status, bytes]`.
+//! - `MSG_BLOCK_DISCARD [block, count, 0, unit]` (w31-s): DATA SET MANAGEMENT / TRIM of the
+//!   blocks (IDENTIFY word 169 bit 0, LBA48 disks), 64 ranges per command; count 0 only asks:
+//!   reply `[0, most blocks]`; `EOPNOTSUPP` without TRIM.
 //!
 //! Replies are `MSG_BLOCK_REPLY [status (0 or -errno), blocks transferred]`.
+//! `MSG_POWER_SUSPEND` / `MSG_POWER_RESUME` (w26-p, S3): write caches flushed and ports
+//! stopped, then the adapter and ports taken again (`power_msg`).
 //!
 //! Real hardware notes: firmware may still own the adapter (BIOS/OS handoff below), may
 //! have left ports running (they are stopped before being reprogrammed), and a port can
@@ -42,6 +51,7 @@ use core::sync::atomic::{fence, Ordering};
 use hydra_rt::protocol::{
     BLOCK_READV_MAX, BLOCK_READV_TABLE, ENDPOINT_BLOCK_DEV, MSG_BLOCK_FLUSH, MSG_BLOCK_GET_SIZE, MSG_BLOCK_READ, MSG_BLOCK_READV,
     MSG_BLOCK_REPLY, MSG_BLOCK_WRITE, MSG_BLOCK_WRITEV,
+    MSG_BLOCK_DISCARD, // w31-s
 };
 use hydra_rt::{println, sys, Message, Server, WINDOW_SIZE};
 
@@ -130,6 +140,12 @@ const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 const ATA_IDENTIFY: u8 = 0xEC;
 const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
 const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61; // w27-f
+/// w31-s: DATA SET MANAGEMENT (feature bit 0: TRIM), a 48-bit DMA command whose data is
+/// LBA range entries.
+const ATA_DSM: u8 = 0x06;
+/// w31-s: LBA range entries of one DSM command: one 512-byte block of them (as Linux sends:
+/// its ATA_MAX_TRIM_RNUM), each up to 65535 sectors.
+const DSM_ENTRIES: usize = 64;
 /// w27-f: vectored writes go out as queued commands (off: boot word `noncqwrite`).
 static NCQ_WRITE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// w27-f test hook: the queued batch that counts this down to 0 fails (0: off).
@@ -326,6 +342,9 @@ struct Disk {
     /// w27-f review 2: failed queued batches so far, reads and writes; at
     /// [`QUEUED_FAILS_MAX`] that kind is no longer queued on this port.
     queued_fails: [u8; 2],
+    /// w31-s: the disk takes DATA SET MANAGEMENT with TRIM (IDENTIFY word 169 bit 0; a
+    /// 48-bit command).
+    trim: bool,
 }
 
 impl Disk {
@@ -477,6 +496,10 @@ impl Disk {
             f[8] = (lba >> 24) as u8;
             f[9] = (lba >> 32) as u8;
             f[10] = (lba >> 40) as u8;
+            if command == ATA_DSM {
+                // w31-s: the TRIM bit in the feature field, the count in 512-byte blocks
+                f[3] = 1;
+            }
             if command == ATA_READ_FPDMA_QUEUED || command == ATA_WRITE_FPDMA_QUEUED {
                 f[3] = count as u8;
                 f[11] = (count >> 8) as u8;
@@ -736,6 +759,8 @@ impl Disk {
             let slots = ((cap >> 8) & 0x1F) as usize + 1;
             self.ncq_slots = depth.min(slots).min(BLOCK_READV_MAX);
         }
+        // w31-s: word 169 bit 0: DATA SET MANAGEMENT's TRIM (a 48-bit command)
+        self.trim = id[169] & 1 != 0 && self.lba48;
         if self.sectors == 0 {
             return Err("the disk reports no sectors");
         }
@@ -831,6 +856,42 @@ impl Disk {
             let data = Data::Lent(segs, done * BLOCK);
             self.command(cmd, lba, sectors as u16, n * BLOCK, data, if write { Dir::Write } else { Dir::Read }).map_err(Some)?;
             done += n;
+        }
+        Ok(())
+    }
+
+    /// w31-s: TRIM of `count` 4 KiB blocks at `block` (DATA SET MANAGEMENT, one 512-byte block
+    /// of [`DSM_ENTRIES`] LBA ranges per command, each range up to 65535 sectors).
+    fn discard(&mut self, block: u64, count: u64) -> Result<(), &'static str> {
+        if !self.trim {
+            return Err("the disk has no TRIM");
+        }
+        let spb = self.sectors_per_block();
+        let mut lba = block.checked_mul(spb).ok_or("past the end of the disk")?;
+        let end = block.checked_add(count).and_then(|e| e.checked_mul(spb)).ok_or("past the end of the disk")?;
+        if end > self.sectors {
+            return Err("past the end of the disk");
+        }
+        while lba < end {
+            // One block of range entries: LBA (48 bits) | length << 48, little endian; unused
+            // entries zero (length 0: ignored)
+            let mut entries = [0u64; DSM_ENTRIES];
+            for e in entries.iter_mut() {
+                if lba >= end {
+                    break;
+                }
+                let n = (end - lba).min(0xFFFF);
+                *e = lba | n << 48;
+                lba += n;
+            }
+            unsafe {
+                let b = self.at(BUF_OFF);
+                core::ptr::write_bytes(b, 0, 512);
+                for (i, e) in entries.iter().enumerate() {
+                    (b.add(i * 8) as *mut u64).write_unaligned(e.to_le());
+                }
+            }
+            self.command(ATA_DSM, 0, 1, 512, Data::Bounce(0), Dir::Write)?;
         }
         Ok(())
     }
@@ -1205,6 +1266,7 @@ fn main(args: &[&str]) {
             s64a: cap & CAP_S64A != 0,
             ncq_slots: 0,
             queued_fails: [0; 2],
+            trim: false, // w31-s
         };
         if let Err(e) = disk.start() {
             println!("[ahci-driver] port {}: {}", port, e);
@@ -1218,7 +1280,7 @@ fn main(args: &[&str]) {
             continue;
         }
         println!(
-            "[ahci-driver] port {} (disk {}): '{}': {} MiB, {}-byte sectors, LBA{}, write cache {}, NCQ {}, {}",
+            "[ahci-driver] port {} (disk {}): '{}': {} MiB, {}-byte sectors, LBA{}, write cache {}, NCQ {}, {}{}",
             port,
             disks.len(),
             disk.model_str(),
@@ -1227,7 +1289,8 @@ fn main(args: &[&str]) {
             if disk.lba48 { 48 } else { 28 },
             if disk.write_cache { "on" } else { "off" },
             disk.ncq_slots,
-            if disk.irq.is_some() { "MSI interrupt" } else { "polled" }
+            if disk.irq.is_some() { "MSI interrupt" } else { "polled" },
+            if disk.trim { ", TRIM" } else { "" } // w31-s
         );
         disks.push(disk);
     }
@@ -1376,6 +1439,37 @@ fn main(args: &[&str]) {
             w[..40].copy_from_slice(&set.0[d].model);
             units.describe(unit, w, set.0[d].sector_size as u32, false);
             Message::new(MSG_BLOCK_REPLY as u64, [0, blocks, set.0[d].lba48 as u64, 1])
+        }
+        // w31-s: discard (TRIM); a count of 0 asks whether the disk has it
+        MSG_BLOCK_DISCARD => {
+            let (block, count) = (msg.args[0], msg.args[1]);
+            let d = match units.disk_of(msg.args[3], &set) {
+                Ok(d) => d,
+                Err(e) => return reply(e, 0),
+            };
+            if !set.0[d].trim {
+                return reply(EOPNOTSUPP, 0);
+            }
+            // (at most what 16 commands cover in one request, about 32 GiB: the caller splits,
+            // and the pool's requests wait for no longer than that)
+            let most = (DSM_ENTRIES as u64 * 0xFFFF / set.0[d].sectors_per_block()) * 16;
+            if count == 0 {
+                return reply(0, most);
+            }
+            if count > most {
+                return reply(EINVAL, 0);
+            }
+            let (d, at) = match units.map(msg.args[3], block, count, true, &set) {
+                Ok(m) => m,
+                Err(e) => return reply(e, 0),
+            };
+            match set.0[d].discard(at, count) {
+                Ok(()) => reply(0, count),
+                Err(e) => {
+                    println!("[ahci-driver] discard of {} blocks at {} (disk {}) failed: {}", count, at, d, e);
+                    reply(EIO, 0)
+                }
+            }
         }
         // wave15 GD begin: one ATA command, checked against the allow list here (the kernel
         // checks too, but this driver is what reaches the disk)

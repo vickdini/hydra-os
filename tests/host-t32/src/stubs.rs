@@ -1046,7 +1046,7 @@ pub mod lx {
         rec!("lx::client_mem {:?} {} {} {} {}", op, id, a, l, b);
         14
     }
-    pub fn proc_info(t: u64, o: u64) -> i64 {
+    pub fn proc_info(t: u64, o: u64, _tid: u64) -> i64 {
         rec!("lx::proc_info {} {}", t, o);
         15
     }

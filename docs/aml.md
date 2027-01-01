@@ -267,8 +267,11 @@ come in together after a NUC test.
 
   A press is cleared (write 1) and passed on as the set-1 scancodes E0 5E / E0 DE through
   the input ring. input-server makes them KEY_POWER (116) on the AT keyboard's event device,
-  which now advertises key 116. Plasma's PowerDevil (via KWin/kglobalaccel) shows the logout
-  screen; logind's HandlePowerKey would apply in a session without it.
+  which now advertises key 116. Plasma's powerdevil (through KWin's kglobalaccel) shows the
+  logout screen when it is installed (opt-in, `install-services.sh powerdevil`); without
+  it, wave 31's `tools/power-button/install-power-button.sh` adds one global shortcut on
+  that key that opens the same screen (`docs/sleep-power.md` section 6). hydra-logind does
+  not act on the key (its HandlePowerKey reads "ignore").
 
   No press is passed on during a suspend, in the 3 s after one (the press that woke the
   machine), or within 1 s of the previous one (a held button). Without a Linux session the

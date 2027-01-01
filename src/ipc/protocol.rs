@@ -81,6 +81,15 @@ pub const MSG_BLOCK_READV: u32 = 0x2005;
 /// without it (the caller writes the runs one by one).
 pub const MSG_BLOCK_WRITEV: u32 = 0x200A;
 
+/// w31-s: discard (TRIM) `args[1]` 4 KiB blocks at block `args[0]` of unit `args[3]`: the
+/// disk may forget them (ATA DATA SET MANAGEMENT with TRIM, SCSI UNMAP), reads of them then
+/// give whatever the disk says (zeros on most SSDs). Writes' rules apply (the pool view's
+/// blocks refused, `-EBUSY`, unless the unit is the pool view). A count of 0 asks only
+/// whether the disk takes discards: reply `args[1]` the most blocks one request takes, or
+/// `-EOPNOTSUPP` (-95). A driver without it answers `-ENOSYS` (-38). Reply
+/// [`MSG_BLOCK_REPLY`] `[status, blocks discarded]`.
+pub const MSG_BLOCK_DISCARD: u32 = 0x200B;
+
 /// Most runs in one [`MSG_BLOCK_READV`] request (the AHCI command slots).
 pub const BLOCK_READV_MAX: usize = 32;
 
@@ -1829,6 +1838,19 @@ pub const LX_PROC_KEYS_GROUPS_OFF: usize = 0x30000;
 pub const LX_PROC_KEYS_TEXT_OFF: usize = 0x31000;
 /// Most bytes of `/proc/keys` text.
 pub const LX_PROC_KEYS_TEXT_MAX: usize = 0xF000;
+/// w31-s: kernel to the key service's main thread: the payload of a `logon` or `user` key
+/// the caller finds through its keyrings (dm-crypt's `:<size>:logon:<desc>` table keys,
+/// Linux's in-kernel `request_key(type, desc, NULL)`). `args` and the groups in the window
+/// as [`MSG_LX_PROC_KEYS`]; at [`LX_PROC_KEYS_TEXT_OFF`] `u32` type length, `u32` description
+/// length, the type, the description. The payload comes back at [`LX_PROC_KEYS_TEXT_OFF`];
+/// reply [`MSG_LX_REPLY`] with `args[0]` its length or a negative errno. Both sides wipe the
+/// window's copy after use.
+pub const MSG_LX_KEY_PAYLOAD: u32 = 0xA00A;
+/// w31-s: kernel to the key service's main thread: a crypt device whose key was the
+/// `logon` key `desc` (`cryptsetup:...` only) went and no other table names it; the keys of
+/// that name owned by the caller's user (uid, no administrator override) are invalidated (cryptsetup leaves the volume key in the activating thread's keyring).
+/// Request as [`MSG_LX_KEY_PAYLOAD`]; reply `args[0]` how many went or a negative errno.
+pub const MSG_LX_KEY_DROP: u32 = 0xA00B;
 
 // Server-object descriptors (Group 9, wave 4, step 2)
 // ----------------------------------------------------------------------------------------
@@ -3438,6 +3460,12 @@ pub const LX_OBJ_KIND_DRM: u32 = 64;
 /// exported with `PRIME_HANDLE_TO_FD`).
 pub const LX_OBJ_KIND_DMABUF: u32 = 68;
 // wave8 GD end
+// w31-g begin: explicit sync between processes (docs/intel-render-design.md §7)
+/// Server object kind: a sync file (a GPU fence: readable once it signalled; `SYNC_IOC_*`)
+/// or a syncobj descriptor of the display service (the i915 render node's
+/// `SYNCOBJ_HANDLE_TO_FD`, `EXECBUFFER2` `FENCE_OUT`, DMA-BUF `EXPORT_SYNC_FILE`).
+pub const LX_OBJ_KIND_SYNCFILE: u32 = 88;
+// w31-g end
 
 // wave8 GT begin: the terminal service (tty-server, `docs/display-input-design.md` 3.2, 5)
 // ----------------------------------------------------------------------------------------
@@ -4749,21 +4777,37 @@ pub const GPU_RES_X_TILED: u32 = 1 << 8;
 /// contexts first).
 pub const MSG_GPU_I915_VM: u32 = 0xB080;
 /// `[0, vm]`: a new hardware context in `vm`, answer `[ctx]`; `[1, ctx]`: it goes;
-/// `[2, ctx]`: its resets, answer `[hangs it caused, resets it saw]`.
+/// `[2, ctx]`: its resets, answer `[hangs it caused, resets it saw]`; w31-g: `[3, ctx, run,
+/// class]`: its scheduling class (> 0 the compositor's, first; < 0 last).
 pub const MSG_GPU_I915_CTX: u32 = 0xB081;
 /// `[vm | flags << 32, va, dev, len]`: maps `len` bytes of DMA memory display-server holds
 /// at device address `dev` at `va` (flags bit 0: cached in the LLC); flags bit 1: unmaps
 /// the mapping at `va` instead (its batches must have finished).
 pub const MSG_GPU_I915_MAP: u32 = 0xB082;
-/// `[ctx, dwords]`: checks and runs the batch of `dwords` commands at the start of the
-/// staging memory ([`MSG_GPU_STAGING`]) in `ctx`, without privileges; answer `[seqno]`
-/// (`-EACCES`: refused by the checker, `-EIO`: the context is banned after a hang).
+/// `[ctx, dwords, run, deps]`: checks and queues the batch of `dwords` commands at the start
+/// of the staging memory ([`MSG_GPU_STAGING`]) in `ctx`; answer `[ticket]` (`-EACCES`:
+/// refused by the checker, `-EIO`: the context is banned after a hang). w31-g: `deps`
+/// tickets follow the dwords: batches of other contexts that must reach the ring first (the
+/// driver's scheduler picks contexts by class and in turn).
 pub const MSG_GPU_I915_EXEC: u32 = 0xB083;
-/// `[seqno, ms]`: waits up to `ms` for `seqno` (`-ETIME` when it is not done).
+/// `[ticket, ms]`: waits up to `ms` for `ticket` (`-ETIME` when it is not done).
 pub const MSG_GPU_I915_WAIT: u32 = 0xB084;
 /// `[]`: the render engine's status page, shared read-only: answer `[handle, byte offset of
-/// the finished sequence number]`.
+/// the finished sequence number | byte offset of the ticket slots << 16]` (w31-g: 256
+/// quadwords; ticket `t` is finished when slot `t % 256` holds `t` or a later one).
 pub const MSG_GPU_I915_HWS: u32 = 0xB085;
 /// `[]`: the render engine's timestamp register (64 bits), answer `[value]`.
 pub const MSG_GPU_I915_TIMESTAMP: u32 = 0xB086;
+// w31-g begin
+/// `[]` (the kernel, at boot): the render engine's state, answer `[bits, failed]`: bit 0 the
+/// engine is up, bit 1 the start is decided (the check ran, `renderquick`:
+/// `selftest::run_quick`, or the engine did not come up), bit 2 the check passed; `failed`: its failed tests. The kernel's GPU-compositing gate asks it.
+pub const MSG_GPU_I915_STATE: u32 = 0xB087;
+/// [`MSG_GPU_I915_STATE`]: the render engine is up.
+pub const GPU_I915_UP: u64 = 1;
+/// [`MSG_GPU_I915_STATE`]: the start is decided (checked, or no engine).
+pub const GPU_I915_CHECKED: u64 = 2;
+/// [`MSG_GPU_I915_STATE`]: the start's check passed.
+pub const GPU_I915_PASSED: u64 = 4;
+// w31-g end
 // wave14 GR end

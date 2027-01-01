@@ -47,7 +47,7 @@ pub mod proto {
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use hydra_rt::mem::{MemObj, PROT_RW};
 use hydra_rt::protocol::*;
@@ -211,7 +211,54 @@ impl Drop for MemBo {
 
 struct CxEnv<'a> {
     cx: &'a Cx,
+    // w31-g review 3: render-node waits without the KMS lock (`drm_call`)
+    /// Whether the call may end with `EDEFER` to wait outside the lock.
+    defer_ok: core::cell::Cell<bool>,
+    /// The ticket and time the call asked to wait for.
+    deferred: core::cell::Cell<Option<kms::Defer>>,
+    /// When the call's first run began (0: not asked yet).
+    started: core::cell::Cell<u64>,
+    /// w31-g review 4: the first run's ticket sets; a run again; a place among the
+    /// workers that wait outside the lock is held.
+    kept: core::cell::RefCell<Option<(u64, Vec<Vec<u32>>)>>,
+    again: core::cell::Cell<bool>,
+    waiting: core::cell::Cell<bool>,
 }
+
+impl<'a> CxEnv<'a> {
+    fn new(cx: &'a Cx) -> CxEnv<'a> {
+        CxEnv {
+            cx,
+            defer_ok: core::cell::Cell::new(false),
+            deferred: core::cell::Cell::new(None),
+            started: core::cell::Cell::new(0),
+            kept: core::cell::RefCell::new(None),
+            again: core::cell::Cell::new(false),
+            waiting: core::cell::Cell::new(false),
+        }
+    }
+
+    /// Whether a signal arrived for the caller (the kernel marks the worker's call).
+    fn interrupted(&self) -> bool {
+        let p = self.cx.page() as *const hydra_rt::protocol::LxCall;
+        // SAFETY: the worker's own syscall page, the call at offset 0; the kernel changes
+        // only `flags` while the call is served
+        !p.is_null() && unsafe { core::ptr::read_volatile(&(*p).flags) } & hydra_rt::protocol::LX_CALL_INTERRUPTED != 0
+    }
+}
+
+impl Drop for CxEnv<'_> {
+    fn drop(&mut self) {
+        if self.waiting.get() {
+            WAITING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// w31-g review 4: the workers (`workers=`, 4 by default) and how many of them wait for
+/// the GPU outside the KMS lock: at most all but one, so the compositor always finds one.
+static WORKERS: AtomicUsize = AtomicUsize::new(4);
+static WAITING: AtomicUsize = AtomicUsize::new(0);
 
 impl Env for CxEnv<'_> {
     fn copy_in(&self, ptr: u64, len: usize) -> Result<Vec<u8>, i64> {
@@ -260,12 +307,125 @@ impl Env for CxEnv<'_> {
         now_ns()
     }
 
+    fn started_ns(&self) -> u64 {
+        if self.started.get() == 0 {
+            self.started.set(now_ns().max(1));
+        }
+        self.started.get()
+    }
+
+    fn defer_wait(&self, t: u32, ms: u64) -> bool {
+        if !self.defer_ok.get() {
+            return false;
+        }
+        // (review 4: a place among the waiting workers, kept until the call ends; none
+        // left: the call is answered EAGAIN, Mesa repeats it)
+        let mut busy = false;
+        if !self.waiting.get() {
+            if WAITING.fetch_add(1, Ordering::AcqRel) + 1 >= WORKERS.load(Ordering::Relaxed) {
+                WAITING.fetch_sub(1, Ordering::AcqRel);
+                busy = true;
+            } else {
+                self.waiting.set(true);
+            }
+        }
+        // (review 4: the driver's run now, under the lock: a restart meanwhile is ESTALE)
+        self.deferred.set(Some(kms::Defer { t, ms, run: gpu::run(), busy }));
+        true
+    }
+
+    fn kept_waits(&self) -> Option<(u64, Vec<Vec<u32>>)> {
+        self.kept.borrow().clone()
+    }
+
+    fn keep_waits(&self, run: u64, sets: Vec<Vec<u32>>) {
+        *self.kept.borrow_mut() = Some((run, sets));
+    }
+
+    fn again(&self) -> bool {
+        self.again.get()
+    }
+
     fn dmabuf_slot(&self, fd: u32) -> Result<u32, i64> {
         let r = sys::lx_obj(LX_OBJ_FD, self.cx.id, fd as u64, 0).map_err(|e| if e == EINVAL { EINVAL } else { EBADF })?;
         if (r >> 32) as u32 & 0x3FFF_FFFF != LX_OBJ_KIND_DMABUF {
             return Err(EINVAL);
         }
         Ok(r as u32)
+    }
+
+    // w31-g begin: sync files and syncobj descriptors
+    fn install_syncfile(&self, flags: u32) -> Result<(i64, u32), i64> {
+        install_sync(self.cx, flags, b"/sync_file")
+    }
+
+    fn install_syncobj(&self, flags: u32) -> Result<(i64, u32), i64> {
+        install_sync(self.cx, flags, b"/syncobj")
+    }
+
+    fn syncfile_slot(&self, fd: u32) -> Result<u32, i64> {
+        let r = sys::lx_obj(LX_OBJ_FD, self.cx.id, fd as u64, 0).map_err(|e| if e == EINVAL { EINVAL } else { EBADF })?;
+        if (r >> 32) as u32 & 0x3FFF_FFFF != LX_OBJ_KIND_SYNCFILE {
+            return Err(EINVAL);
+        }
+        Ok(r as u32)
+    }
+
+    fn pid(&self) -> u64 {
+        self.cx.c.tgid
+    }
+
+    fn nice(&self) -> bool {
+        self.cx.has_cap(23) // CAP_SYS_NICE
+    }
+    // w31-g end
+}
+
+/// w31-g: a new sync or syncobj descriptor (readable: the i915 layer sets it when its fence
+/// finished; a fresh one is marked by the next look, at the end of the call).
+fn install_sync(cx: &Cx, flags: u32, path: &[u8]) -> Result<(i64, u32), i64> {
+    let slot = objs::alloc()?;
+    KINDS.lock().insert(slot, LX_OBJ_KIND_SYNCFILE);
+    objs::set(slot, 0, 0);
+    match objs::install_keyed(cx, slot, LX_OBJ_KIND_SYNCFILE, flags & FD_FLAGS, 0o100600, path, 0, 0) {
+        Ok(fd) => {
+            SYNC_NEW.store(true, Ordering::Release);
+            Ok((fd, slot))
+        }
+        Err(e) => {
+            KINDS.lock().remove(&slot);
+            objs::free(slot);
+            Err(e)
+        }
+    }
+}
+
+/// w31-g: sync files wait for their fences (the screen thread looks every millisecond), or
+/// one was just made (its readiness is set at the end of the call).
+static SYNC_WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SYNC_NEW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// w31-g: makes the sync files whose fences finished readable (with the KMS lock held).
+fn sync_look(k: &mut Kms) {
+    if !SYNC_WAITING.load(Ordering::Acquire) && !SYNC_NEW.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let (ready, waiting) = k.syncfiles_due();
+    for slot in ready {
+        objs::set(slot, 0x1, 0); // POLLIN
+    }
+    // (new ones already signalled at their birth: readable now too)
+    for (&slot, kind) in KINDS.lock().iter() {
+        if *kind == LX_OBJ_KIND_SYNCFILE && objs::ready(slot) == 0 && k.syncfd_ready(slot) {
+            objs::set(slot, 0x1, 0);
+        }
+    }
+    // (w31-g review 1: the screen thread may be asleep until a far deadline it computed
+    // before sync files waited: woken, it looks every millisecond from now on)
+    if waiting && !SYNC_WAITING.swap(true, Ordering::AcqRel) {
+        sys::screen(SCREEN_KICK, 0, 0);
+    } else if !waiting {
+        SYNC_WAITING.store(false, Ordering::Release);
     }
 }
 
@@ -286,7 +446,10 @@ fn main(args: &[&str]) {
         println!("[display] no screen ({}): not started", r);
         sys::exit(0);
     }
-    let cfg = svcrt::Config { name: "display", endpoint: ENDPOINT_DISPLAY_DEV, workers: svcrt::workers_arg(args, 2), subscribe: None };
+    // (w31-g review 4: four workers: GPU waits outside the KMS lock take at most all but one)
+    let workers = svcrt::workers_arg(args, 4);
+    WORKERS.store(workers, Ordering::Relaxed);
+    let cfg = svcrt::Config { name: "display", endpoint: ENDPOINT_DISPLAY_DEV, workers, subscribe: None };
     let mut svc = match svcrt::start(&cfg, serve) {
         Ok(s) => s,
         Err(e) => {
@@ -454,7 +617,13 @@ extern "C" fn screen_thread(_arg: u64) -> ! {
             Some(k) => (k.next_due(now_ns()), k.copy_pending(), k.copy_deadline(now_ns())),
             None => (None, false, 1),
         };
-        let r = sys::screen(SCREEN_WAIT, gen, if copying { soon } else { due.unwrap_or(0) });
+        // w31-g: sync files wait for the render engine: looked at every millisecond
+        let mut deadline = if copying { soon } else { due.unwrap_or(0) };
+        if SYNC_WAITING.load(Ordering::Acquire) {
+            let t = now_ns() + 1_000_000;
+            deadline = if deadline == 0 { t } else { deadline.min(t) };
+        }
+        let r = sys::screen(SCREEN_WAIT, gen, deadline);
         if r < 0 {
             sys::sleep_ms(10);
             continue;
@@ -476,6 +645,7 @@ extern "C" fn screen_thread(_arg: u64) -> ! {
         k.check_gone(now);
         // wave11 GD: the next band of a flip's picture
         k.copy_band();
+        sync_look(k); // w31-g
         let woke = core::mem::take(&mut k.woke);
         drop(guard);
         deliver(&woke);
@@ -532,7 +702,7 @@ fn deliver(woke: &[u32]) {
 /// A notification from the kernel.
 fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
     match kind {
-        LX_NOTE_CLOSE if b == LX_OBJ_KIND_DRM as u64 || b == LX_OBJ_KIND_DMABUF as u64 => {
+        LX_NOTE_CLOSE if b == LX_OBJ_KIND_DRM as u64 || b == LX_OBJ_KIND_DMABUF as u64 || b == LX_OBJ_KIND_SYNCFILE as u64 => {
             let slot = a as u32;
             if KINDS.lock().remove(&slot).is_none() {
                 return;
@@ -541,6 +711,8 @@ fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
             if let Some(k) = KMS.lock().as_mut() {
                 if b == LX_OBJ_KIND_DRM as u64 {
                     k.close(slot);
+                } else if b == LX_OBJ_KIND_SYNCFILE as u64 {
+                    k.syncfd_closed(slot); // w31-g
                 } else {
                     k.dmabuf_closed(slot);
                 }
@@ -577,10 +749,15 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
             match kind {
                 Some(LX_OBJ_KIND_DRM) => drm_call(&cx, slot, n),
                 Some(LX_OBJ_KIND_DMABUF) => (dmabuf_call(&cx, slot, n), 0),
+                Some(LX_OBJ_KIND_SYNCFILE) => (syncfd_call(&cx, slot, n), 0), // w31-g
                 _ => (EBADF, 0),
             }
         }
     };
+    // w31-g: sync files whose fences finished become readable
+    if let Some(k) = KMS.lock().as_mut() {
+        sync_look(k);
+    }
     objs::flush();
     r
 }
@@ -622,20 +799,82 @@ fn open_file(cx: &Cx) -> i64 {
     }
 }
 
+/// w31-g review 3: a worker waits out an EAGAIN of the render node (one at a time).
+static BACKING_OFF: AtomicBool = AtomicBool::new(false);
+
 /// A call on DRM file `slot`.
 fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
     match nr {
         16 => {
-            let env = CxEnv { cx };
-            let (mut r, flip, woke, shot) = {
-                let mut g = KMS.lock();
-                let Some(k) = g.as_mut() else { return (ENODEV, 0) };
-                let before = k.pending.len();
-                // wave13 GFG: a FreeBSD caller's command word in Linux's encoding
-                let r = k.ioctl(&env, slot, fbsd::command(cx.c.pers, cx.args[1]), cx.args[2]);
-                // (wave11 GD: or a flip's copy to make)
-                (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke), k.shot_job.take())
-            };
+            let env = CxEnv::new(cx);
+            // w31-g review 3: GEM_WAIT, SET_DOMAIN and syncobj WAIT wait without the KMS
+            // lock: the call takes the tickets under it and ends with EDEFER; this worker
+            // waits in the driver, then runs the call again (under the lock: done, the
+            // time up, or the next ticket). Review 4: the loop is `kms::call_with_waits`
+            // (host-tested): the first run's tickets are kept, a signal answers EINTR, a
+            // restart (ESTALE) runs the call again, another error is the answer; at most
+            // all workers but one wait (else EAGAIN).
+            env.defer_ok.set(true);
+            let mut last = (0i64, false, Vec::new(), None, false);
+            let mut gone = false;
+            let busy = core::cell::Cell::new(false);
+            let mut r = kms::call_with_waits(
+                || {
+                    let out = {
+                        let mut g = KMS.lock();
+                        let Some(k) = g.as_mut() else {
+                            gone = true;
+                            return ENODEV;
+                        };
+                        let before = k.pending.len();
+                        // wave13 GFG: a FreeBSD caller's command word in Linux's encoding
+                        let r = k.ioctl(&env, slot, fbsd::command(cx.c.pers, cx.args[1]), cx.args[2]);
+                        // (wave11 GD: or a flip's copy to make)
+                        (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke), k.shot_job.take(), k.take_i915_backoff())
+                    };
+                    env.again.set(true);
+                    if out.0 == kms::EDEFER {
+                        deliver(&out.2);
+                        if out.1 {
+                            sys::screen(SCREEN_KICK, 0, 0);
+                        }
+                        return kms::EDEFER;
+                    }
+                    let r = out.0;
+                    last = out;
+                    r
+                },
+                || {
+                    let d = env.deferred.take();
+                    busy.set(d.is_some_and(|d| d.busy));
+                    d
+                },
+                |t, ms, run| gpu::wait_ticket(t, ms, run),
+                || now_ns() / 1_000_000,
+                || env.interrupted(),
+            );
+            if gone {
+                return (ENODEV, 0);
+            }
+            let (_, flip, woke, shot, mut backoff) = last;
+            // (review 4: no place among the waiting workers: this one yields before the
+            // EAGAIN, as a submit over its limit)
+            if busy.get() {
+                backoff = true;
+            }
+            // w31-g review 2: a render context with its most batches out: Mesa repeats the
+            // EAGAIN at once, so this worker waits a millisecond first, with the KMS lock
+            // free (the driver answers at once; the compositor's calls go on meanwhile)
+            // Review 3: one worker at a time (two hogs must not leave the compositor's
+            // calls without a worker for a millisecond): the other one only yields
+            if backoff {
+                if BACKING_OFF.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    sys::sleep_ms(1);
+                    BACKING_OFF.store(false, Ordering::Release);
+                } else {
+                    sys::yield_now();
+                }
+            }
             // w19-b: a screen shot is made without the lock (review 1)
             if let Some(job) = shot.filter(|_| r == 1) {
                 if let Err(e) = job.finish(&env) {
@@ -691,13 +930,31 @@ fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
     }
 }
 
+/// w31-g: a call on sync or syncobj descriptor `slot` (ioctl; read and write are refused,
+/// as Linux's).
+fn syncfd_call(cx: &Cx, slot: u32, nr: u64) -> i64 {
+    match nr {
+        16 => {
+            let env = CxEnv::new(cx);
+            match KMS.lock().as_mut() {
+                Some(k) => k.syncfd_ioctl(&env, slot, cx.args[1], cx.args[2]).unwrap_or_else(|e| e),
+                None => ENODEV,
+            }
+        }
+        0 | 1 => EINVAL,
+        _ => ENOSYS,
+    }
+}
+
 /// A call on DMA-BUF `slot`.
 fn dmabuf_call(cx: &Cx, slot: u32, nr: u64) -> i64 {
     match nr {
         16 => match cx.args[1] {
             0x4008_6200 => 0,                // DMA_BUF_IOCTL_SYNC: memory is always coherent
             0x4008_6201 | 0x4004_6201 => 0, // DMA_BUF_SET_NAME
-            _ => ENOTTY,                     // no sync files
+            // w31-g: the render engine's fences on the buffer, out and in
+            kms::i915::DMA_BUF_IOCTL_EXPORT_SYNC_FILE | kms::i915::DMA_BUF_IOCTL_IMPORT_SYNC_FILE => dmabuf_sync(cx, slot),
+            _ => ENOTTY,
         },
         9 => {
             let (len, offset) = (cx.args[1], cx.args[5]);
@@ -713,6 +970,36 @@ fn dmabuf_call(cx: &Cx, slot: u32, nr: u64) -> i64 {
         }
         0 | 1 => EINVAL,
         _ => ENOSYS,
+    }
+}
+
+/// w31-g: `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / `IMPORT_SYNC_FILE` ({flags, fd}) on DMA-BUF `slot`.
+fn dmabuf_sync(cx: &Cx, slot: u32) -> i64 {
+    let (cmd, arg) = (cx.args[1], cx.args[2]);
+    let mut a = match cx.copy_in(arg, 8) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let env = CxEnv::new(cx);
+    let r = {
+        let mut g = KMS.lock();
+        let Some(k) = g.as_mut() else { return ENODEV };
+        let Some(bo) = k.dmabufs.get(&slot).cloned() else { return EBADF };
+        let flags = u32::from_le_bytes(a[0..4].try_into().unwrap());
+        if cmd == kms::i915::DMA_BUF_IOCTL_EXPORT_SYNC_FILE {
+            k.dmabuf_export_sync(&env, &bo, flags)
+        } else {
+            let fd = u32::from_le_bytes(a[4..8].try_into().unwrap());
+            k.dmabuf_import_sync(&env, &bo, flags, fd).map(|_| -1)
+        }
+    };
+    match r {
+        Ok(fd) if fd >= 0 => {
+            a[4..8].copy_from_slice(&(fd as u32).to_le_bytes());
+            cx.copy_out(arg, &a).map(|()| 0).unwrap_or_else(|e| e)
+        }
+        Ok(_) => 0,
+        Err(e) => e,
     }
 }
 

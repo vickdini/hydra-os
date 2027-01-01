@@ -747,6 +747,36 @@ pub mod blockdev {
     pub fn powered_off(idx: usize) -> bool {
         POWERED_OFF.with_borrow(|p| p.contains(&idx))
     }
+    thread_local! {
+        /// w31-s: the disks that take discards (their index) and the discards made.
+        pub static DISCARDING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    /// w31-s: *mirror* (disks in [`DISCARDING`] take 1 GiB per request)
+    pub fn discard_max(idx: usize) -> u64 {
+        if DISCARDING.with_borrow(|d| d.contains(&idx)) {
+            1 << 30
+        } else {
+            0
+        }
+    }
+    /// w31-s: *mirror* (by disk id)
+    pub fn discard_max_of_id(id: u64) -> u64 {
+        DISKS.with_borrow(|d| d.iter().position(|x| x.disk.id == id)).map_or(0, discard_max)
+    }
+    /// w31-s: *mirror* (the range made 0xDD, so tests see it; recorded as an op)
+    pub fn discard(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
+        fail(idx)?;
+        if discard_max(idx) == 0 {
+            return Err(-95);
+        }
+        op(format!("discard {idx} {offset} {len}"));
+        DISKS.with_borrow_mut(|d| {
+            let data = &mut d[idx].data;
+            let end = ((offset + len) as usize).min(data.len());
+            data[offset as usize..end].fill(0xDD);
+        });
+        Ok(())
+    }
     pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
         fail(idx)?;
         op(format!("zero {idx} {offset} {len}"));
