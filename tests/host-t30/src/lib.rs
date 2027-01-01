@@ -907,6 +907,10 @@ pub mod compat {
     pub mod linux {
         use core::sync::atomic::Ordering;
 
+        /// *stub* w31-q: the name calls `magic2` makes again on the locked path.
+        pub mod magic2 {
+            pub const NUMBERS: [u64; 14] = [82, 86, 264, 265, 316, 88, 266, 83, 258, 84, 87, 263, 133, 259];
+        }
         /// *stub* w31-q: a client's RLIMIT_NOFILE soft limit (descriptor installs by services).
         pub mod limits {
             pub fn nofile_of(_tid: u64) -> usize {

@@ -213,6 +213,81 @@ Setup:
 
 ---
 
+## 10. Stage S4 reached (wave 31, group 31-Q, 2027-01-01)
+
+All numbers are from the QEMU/KVM test VM (4 vCPUs, 6 GB, shared with other groups' VMs, so
+frame rates vary by up to 2x between runs), Xvfb with llvmpipe (GL) and lavapipe (Vulkan
+1.4), Hydra's Wine 11.0 (new WoW64) and our own test programs (`tools/steam/wintests`,
+GPL-3.0: a D3D9 and a D3D11 demo that read their first frame back and check it, and a Win32
+synchronization test), 32- and 64-bit each.
+
+**Done:**
+- **`/dev/ntsync`** (misc 10:125, `src/compat/linux/ntsync.rs` + `ntsync_core.rs`), written
+  from the uAPI header and the kernel's userspace-api document: semaphores, mutexes, events,
+  wait-any, wait-all (atomic), mutex abandonment, alerts, timeouts. Host tests
+  `tests/host-w31-q` (26); VM test `ntsync_test` passes; Linux 6.18's own selftest passes 10
+  of 11 (the 11th checks `objs[3] == 0` where the test itself means `<=`, an upstream typo).
+  Wine 11 uses it with no setting: `[ntsync] instance 1 opened by pid 79`, the wineserver
+  holds 500-600 ntsync descriptors in a prefix start.
+- **ntsync against wineserver synchronization** (synctest, round trips or hand-overs per
+  second, 64-bit): event ping-pong 15 280 against 538; semaphore ring of 8 threads 31 096
+  against 707; mutex, 8 threads 26 824 against 1 417; 5 philosophers (wait-all) 35 429 against
+  1 084; 16 threads in pairs 22 601 against 1 673. 32-bit is similar. A real program: 7-Zip
+  26.07's 32-bit `7zr b -mmt4` benchmark 1 802 MIPS with ntsync, 1 058 without.
+- **Direct3D through Wine** (frames per second, ntsync on / off, WineD3D on llvmpipe):
+  D3D9 64-bit 25 / 7, 32-bit 24 / 10; D3D11 (feature level 11_0) 64-bit 38 / 12, 32-bit 24 /
+  20. Every readback correct.
+- **DXVK 3.2.1 on lavapipe** (app-local DLLs): D3D9 and D3D11, 32- and 64-bit, every
+  readback correct; D3D11 84-108 fps against WineD3D's 35-78; D3D9 about the same as
+  WineD3D for 64-bit, slower for 32-bit (12-80 fps, very noisy). The first start in a new
+  prefix once gave `DxvkSubmissionQueue: Timeout occured, GPU likely hung` and
+  `VK_ERROR_DEVICE_LOST` (lavapipe compiling its first pipelines inside DXVK's timeout);
+  later starts were fine.
+- **RLIMIT_NOFILE**: the hard limit 524288 was already the default (wave 16), but
+  descriptors that services install for a client (SCM_RIGHTS, lx-proc snapshots, vfs-server
+  handles) were capped by the *service's* soft limit, 1024. The wineserver, which raises
+  its own soft limit and receives every client's descriptors over SCM_RIGHTS, got `recvmsg:
+  Too many open files` and killed Windows programs at random. Fixed (`alloc_fd_limit`,
+  `limits::nofile_of`); `nofile_test` checks it.
+- **Steam Linux Runtime 4 starts** (`SteamLinuxRuntime_4/run -- sh -c ...` prints `in: Steam
+  Runtime 4 uid 1000 nofile 524288`). pressure-vessel, its container tool, needed three path
+  fixes, each found by strace in the VM and checked against Linux with `opath_test`:
+  - `open(dir, O_RDWR | O_PATH | O_DIRECTORY)`: Linux ignores the access mode (and O_CREAT,
+    O_TRUNC, O_EXCL) with O_PATH; Hydra said `EISDIR` (`capsule-capture-libs: error: opening
+    ".../vdpau": Is a directory`);
+  - `readlinkat(fd, "")` on an `O_PATH | O_NOFOLLOW` descriptor of a symbolic link; Hydra
+    said `ENOENT` (`"/lib64" is not a directory (type 0o120000)`);
+  - rename, symlink (and link, mkdir, unlink, mknod) through its own
+    `/proc/self/fd/N/...`: the file service saw a `/proc` name and said `EXDEV` / `EINVAL`
+    (`Unable to rename "/proc/self/fd/22/from-host/bin/pressure-vessel-unruntime.T4F903" ...:
+    Invalid cross-device link`). The kernel now makes such a call relative to descriptor N.
+- User namespaces (`unshare -Ur`) and bubblewrap 0.11.1 work as the desktop user.
+- Scripts: `tools/steam/install-proton.sh` (Steam Linux Runtime 4 from
+  repo.steampowered.com, SHA-256 checked; Proton from a directory; `hydra-proton`) and
+  `tools/steam/s4-test.sh` (checks, then every test program with ntsync on and off; last line
+  `S4-TEST-DONE pass=P fail=F`). In the VM with Wine: `S4-TEST-DONE pass=15 fail=0`.
+
+**Proton itself.** Valve publishes no Proton binary outside Steam (the GitHub releases of
+ValveSoftware/Proton have no files). Agents do not log in to Steam, so 31-Q built
+proton-11.0-3 from Valve's public source with Valve's public Proton SDK image
+(`registry.gitlab.steamos.cloud/proton/steamrt4/sdk`, pulled anonymously). Proton's Wine
+has ntsync (`PROTON_NO_NTSYNC=1` turns it off, then fsync on `futex_waitv`).
+PROTON_STATUS_PLACEHOLDER
+
+**The NUC.** DXVK cannot run there (hasvk is Vulkan 1.2/1.3 without what DXVK 3 needs), so
+Proton games use `PROTON_USE_WINED3D=1` (`hydra-proton --wined3d`) on crocus GL. This waits
+for group 31-G's crocus rendering; the test is `s4-test.sh --wined3d` in the desktop
+session (not `--xvfb`, which is software GL).
+
+**Left for S5 and later:**
+- A game from the user's Steam library through the Steam client's own Proton (needs the
+  user's login, the 32-bit client pieces of S1/S2, and `steam-runtime` launch through
+  `_v2-entry-point`); anti-cheat stays out of scope (section 5).
+- Real GPU: RADV on an AMD machine (DXVK and VKD3D-Proton at full speed; D3D12 needs it).
+- fsync's `futex_waitv` under load was only run through Proton's fallback path
+  (`--no-ntsync`), not with a game.
+- DXVK's first-start timeout on lavapipe (software only; not a Hydra bug).
+
 ## 9. Sources (read 2026-12-09)
 
 - **Steam client and requirements:**
