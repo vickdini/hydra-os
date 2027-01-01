@@ -4,6 +4,7 @@
 use super::common::*;
 use crate::arch::segments::UserDesc;
 use crate::compat::linux::ldt::*;
+use crate::compat::linux::ldt::int80 as int80_at;
 use crate::memory::vm::Mm;
 use std::sync::Arc;
 
@@ -28,6 +29,11 @@ fn desc(entry: u32, base: u32, limit: u32) -> [u8; 16] {
         lm: false,
     }
     .bytes()
+}
+
+/// `int $0x80` with `ebx` only; three-argument form: from `rip`.
+fn int80(eax: u64, ebx: u64, rip: u64) -> i64 {
+    int80_at(eax, [ebx, 0, 0, 0, 0, 0], rip)
 }
 
 fn proc_(pid: u64) {
@@ -171,16 +177,61 @@ fn int80_serves_thread_area_only() {
     let arena = Arena::new(29);
     let p = arena.base;
     unsafe { *(p as *mut [u8; 16]) = desc(u32::MAX, 0x1000, 0xfffff) };
-    assert_eq!(int80(243, p | 0xdead_0000_0000_0000), 0, "only the low 32 bits of ebx count");
-    assert_eq!(int80(244, p), 0);
+    assert_eq!(int80(243, p | 0xdead_0000_0000_0000, 0x40_1000), 0, "only the low 32 bits of ebx count");
+    assert_eq!(int80(244, p, 0x40_1000), 0);
     let u = UserDesc::parse(unsafe { &*(p as *const [u8; 16]) });
     assert_eq!((u.entry_number, u.base_addr), (12, 0x1000));
-    assert_eq!(int80(1, 0), ENOSYS, "everything else");
-    // A task with a seccomp filter gets ENOSYS for all of it
-    fake::task(820, |t| t.seccomp.mode = 2);
-    assert_eq!(int80(244, 0), ENOSYS);
+    assert_eq!(int80(1, 0, 0x40_1000), ENOSYS, "everything else");
     fake::switch_to(0);
-    assert_eq!(int80(244, 0), ENOSYS, "no task");
+    assert_eq!(int80(244, 0, 0x40_1000), ENOSYS, "no task");
+}
+
+/// w31-q: a task's seccomp filter judges a 64-bit program's `int $0x80` as an i386 call,
+/// with the whole instruction pointer (Proton's Wine: every call from its own code at
+/// 0x7000_0000_0000 and above is allowed, anything else traps).
+#[test]
+fn int80_under_seccomp_filter() {
+    let _g = setup();
+    proc_(821);
+    let arena = Arena::new(29);
+    let p = arena.base;
+    unsafe { *(p as *mut [u8; 16]) = desc(u32::MAX, 0x2000, 0xfffff) };
+    // ld [ip_hi]; jge 0x7000 ? allow : next; ld [arch]; jeq I386 ? errno(EPERM) : allow
+    let prog: [(u16, u8, u8, u32); 7] = [
+        (0x20, 0, 0, 12),
+        (0x35, 0, 1, 0x7000),
+        (0x06, 0, 0, 0x7fff_0000),
+        (0x20, 0, 0, 4),
+        (0x15, 0, 1, 0x4000_0003),
+        (0x06, 0, 0, 0x0005_0001),
+        (0x06, 0, 0, 0x7fff_0000),
+    ];
+    let code = p + 0x100;
+    for (i, &(c, jt, jf, k)) in prog.iter().enumerate() {
+        let mut b = [0u8; 8];
+        b[0..2].copy_from_slice(&c.to_le_bytes());
+        b[2] = jt;
+        b[3] = jf;
+        b[4..8].copy_from_slice(&k.to_le_bytes());
+        unsafe { *((code + i as u64 * 8) as *mut [u8; 8]) = b };
+    }
+    let fprog = p + 0x200;
+    unsafe {
+        *(fprog as *mut u64) = prog.len() as u64;
+        *((fprog + 8) as *mut u64) = code;
+    }
+    fake::task(821, |t| t.seccomp.no_new_privs = true);
+    assert_eq!(crate::compat::linux::seccomp::sys_seccomp(1, 0, fprog), 0, "filter installed");
+    // From Wine's own code (high addresses): allowed, the entry is allocated
+    assert_eq!(int80(243, p, 0x7fff_bf4d_0000), 0);
+    let u = UserDesc::parse(unsafe { &*(p as *const [u8; 16]) });
+    assert_eq!((u.entry_number, u.base_addr), (12, 0x2000));
+    // From low addresses: the filter's i386 rule answers (EPERM), not the call
+    unsafe { *(p as *mut [u8; 16]) = desc(u32::MAX, 0x3000, 0xfffff) };
+    assert_eq!(int80(243, p, 0x5555_5555_5000), EPERM);
+    assert_eq!(UserDesc::parse(unsafe { &*(p as *const [u8; 16]) }).entry_number, u32::MAX, "not run");
+    // Unknown calls stay ENOSYS when allowed
+    assert_eq!(int80(1, 0, 0x7fff_0000_0000), ENOSYS);
 }
 
 #[test]

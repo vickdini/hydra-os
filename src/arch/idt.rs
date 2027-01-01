@@ -1029,7 +1029,7 @@ fn dispatch_exception(ctx: &mut ExceptionContext) {
         }
         // wave16 GI end
         INT80_VECTOR if (ctx.cs & 3) == 3 && crate::task::current_personality() == crate::task::TaskPersonality::Linux => {
-            ctx.rax = crate::compat::linux::ldt::int80(ctx.rax, ctx.rbx) as u64;
+            ctx.rax = crate::compat::linux::ldt::int80(ctx.rax, [ctx.rbx, ctx.rcx, ctx.rdx, ctx.rsi, ctx.rdi, ctx.rbp], ctx.rip) as u64;
             // The call may have deleted the descriptor the caller's ss names
             crate::arch::segments::sanitize_frame(&mut ctx.cs, &mut ctx.ss, &mut ctx.rip);
         }

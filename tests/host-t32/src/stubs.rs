@@ -220,8 +220,8 @@ pub mod linux {
     }
     /// *stub*
     pub mod ldt {
-        pub fn int80(eax: u64, ebx: u64) -> i64 {
-            rec!("ldt::int80 {} {}", eax, ebx);
+        pub fn int80(eax: u64, args: [u64; 6], _rip: u64) -> i64 {
+            rec!("ldt::int80 {} {}", eax, args[0]);
             crate::stubs::ans("ldt::int80", -38)
         }
     }
