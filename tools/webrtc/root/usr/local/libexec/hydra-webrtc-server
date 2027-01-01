@@ -1,0 +1,1277 @@
+#!/usr/bin/python3 -I
+"""hydra-webrtc-server: the desktop in a web browser (wave 31, group 31-R; docs/webrtc-stream.md).
+
+Runs in the desktop user's Plasma session (started by hydra-webrtc-session). A browser on
+another computer of the same private network opens https://THIS-COMPUTER:PORT/, logs in with
+the desktop user's own password and then sees the screen (VP8 over WebRTC, DTLS-SRTP) and
+controls it with its keyboard, mouse and wheel (a WebRTC data channel); clipboard text goes
+both ways when the portal offers it.
+
+    hydra-webrtc-server --cert CRT --key KEY [--port 8443] [--viewers 1] [--fps 30]
+                        [--bitrate 3000] [--ice-ports 50000-50019] [--public] [--state FILE]
+
+Pieces: the screen comes from the XDG desktop portal (org.freedesktop.portal.RemoteDesktop +
+ScreenCast: a PipeWire stream and the input calls, the same portal KRdp uses), the video is
+encoded with libvpx (vp8enc, software) and sent by GStreamer's webrtcbin; this program is the
+HTTPS server that serves the page and exchanges the offer and the answer (one request each, no
+trickle), and checks the password with PAM.
+
+Protections: only private source addresses (unless --public), TLS only, the password before
+anything else (at most 5 failed logins per address in 5 minutes, 30 in all in 10 minutes, one
+check at a time), a session cookie bound to the address, one viewer at a time (--viewers), no
+STUN or TURN server, a notification in the session while someone watches, no secrets in the
+log. The media's DTLS fingerprints travel in the HTTPS answers, so only the browser that logged
+in can take the stream.
+"""
+import argparse
+import ctypes
+import ctypes.util
+import http.server
+import ipaddress
+import json
+import os
+import queue
+import re
+import secrets
+import socket
+import socketserver
+import ssl
+import sys
+import threading
+import time
+
+PRIVATE = [ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
+    "::1/128", "fe80::/10", "fc00::/7")]
+
+APP_ID = "org.hydra.webrtc"
+SHARE = "/usr/local/share/hydra-webrtc"
+COOKIE = "hydra_webrtc"
+TOKEN_LIFE = 12 * 3600
+
+
+def log(msg):
+    print(time.strftime("%F %T ") + "hydra-webrtc: " + msg, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- addresses and limits
+
+def ip_of(addr):
+    """An address (text, maybe IPv4-mapped IPv6 or with a zone) as an ip_address, or None."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%", 1)[0])
+    except ValueError:
+        return None
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def plain(addr):
+    """An address as it is shown in the log: IPv4-mapped IPv6 as IPv4, no zone."""
+    ip = ip_of(addr)
+    return str(ip) if ip is not None else str(addr)
+
+
+def allowed(addr):
+    """Whether a peer address may connect: private networks (as hydra-rdp-gate)."""
+    ip = ip_of(addr)
+    return ip is not None and any(ip.version == n.version and ip in n for n in PRIVATE)
+
+
+def key(addr):
+    """The address the limits count against: IPv4 alone, IPv6 by its /64."""
+    ip = ip_of(addr)
+    if ip is None:
+        return addr
+    if ip.version == 6:
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+class Window:
+    """Events per key in a sliding time window."""
+
+    def __init__(self, limit, window, clock=time.monotonic):
+        self.limit, self.window, self.clock = limit, window, clock
+        self.seen = {}
+
+    def _times(self, k):
+        now = self.clock()
+        t = [x for x in self.seen.get(k, []) if now - x < self.window]
+        if t:
+            self.seen[k] = t
+        else:
+            self.seen.pop(k, None)
+        return t
+
+    def full(self, k):
+        return len(self._times(k)) >= self.limit
+
+    def add(self, k):
+        t = self._times(k)
+        t.append(self.clock())
+        self.seen[k] = t
+        if len(self.seen) > 4096:
+            for x in list(self.seen):
+                self._times(x)
+
+    def clear(self, k):
+        self.seen.pop(k, None)
+
+
+class Logins:
+    """Password guessing: at most `per_addr` failures per address in `window` s, `total` in
+    `total_window` s from everyone; one check at a time (PAM's own delay on top)."""
+
+    def __init__(self, per_addr=5, window=300.0, total=30, total_window=600.0, clock=time.monotonic):
+        self.addr = Window(per_addr, window, clock)
+        self.all = Window(total, total_window, clock)
+        self.lock = threading.Lock()
+
+    def may_try(self, k):
+        return not self.addr.full(k) and not self.all.full("*")
+
+    def failed(self, k):
+        self.addr.add(k)
+        self.all.add("*")
+
+    def passed(self, k):
+        self.addr.clear(k)
+
+
+class Conns:
+    """Open connections per key (at most `cap`) and new ones a minute (at most `rate`)."""
+
+    def __init__(self, cap=8, rate=120, clock=time.monotonic):
+        self.cap = cap
+        self.rate = Window(rate, 60.0, clock)
+        self.open = {}
+        self.lock = threading.Lock()
+
+    def enter(self, k):
+        with self.lock:
+            if self.open.get(k, 0) >= self.cap or self.rate.full(k):
+                return False
+            self.rate.add(k)
+            self.open[k] = self.open.get(k, 0) + 1
+            return True
+
+    def leave(self, k):
+        with self.lock:
+            n = self.open.get(k, 0) - 1
+            if n > 0:
+                self.open[k] = n
+            else:
+                self.open.pop(k, None)
+
+
+def host_of(header):
+    """The host part of an HTTP Host header ("[::1]:8443", "192.168.1.5:8443", "name")."""
+    h = (header or "").strip()
+    if h.startswith("["):
+        return h[1:h.find("]")] if "]" in h else ""
+    if h.count(":") == 1:
+        return h.split(":", 1)[0]
+    return h
+
+
+def same_origin(origin, host):
+    """A POST's Origin header names this server (https, the Host it was sent to)."""
+    return bool(origin) and bool(host) and origin == "https://" + host
+
+
+# ---------------------------------------------------------------- SDP
+
+def sdp_candidates(sdp):
+    """The a=candidate lines of an SDP (text)."""
+    return [l for l in sdp.splitlines() if l.startswith("a=candidate:")]
+
+
+def sdp_with_candidates(sdp, cands, extra_ip=None):
+    """The offer with the gathered candidates in its first media section (webrtcbin's local
+    description may not list them all), plus, when the browser reached this server at an IP
+    address (the Host header), a host candidate at that address for each UDP port of the
+    same address family: behind address translation (a VM, a container) the page's address
+    is the one that works. Then one a=end-of-candidates."""
+    lines = [l for l in sdp.replace("\r\n", "\n").rstrip("\n").split("\n")
+             if l not in ("a=end-of-candidates", "a=", "a=candidate:")]
+    have = set(sdp_candidates(sdp))
+    add = []
+    for c in cands:
+        c = c.strip()
+        if not c or c in ("candidate:", "a=candidate:"):
+            continue  # (the end-of-candidates signal)
+        c = c if c.startswith("a=") else "a=" + c
+        if c not in have and c not in add:
+            add.append(c)
+    xip = ip_of(extra_ip) if extra_ip else None
+    if xip is not None:
+        ports, ips = [], set()
+        for c in list(have) + add:
+            f = c.split()
+            if len(f) >= 8 and f[2].upper() == "UDP" and f[7] == "host":
+                cip = ip_of(f[4])
+                ips.add(f[4])
+                if cip is not None and cip.version == xip.version and f[5] not in ports:
+                    ports.append(f[5])
+        if extra_ip not in ips:
+            for i, p in enumerate(ports):
+                add.append(f"a=candidate:99{i} 1 UDP {2015363327 - i} {extra_ip} {p} typ host")
+    add.append("a=end-of-candidates")
+    # at the end of the first media section (max-bundle: one transport for all)
+    idx = [i for i, l in enumerate(lines) if l.startswith("m=")]
+    if idx:
+        end = idx[1] if len(idx) > 1 else len(lines)
+        lines[end:end] = add
+    return "\r\n".join(lines) + "\r\n"
+
+
+# ---------------------------------------------------------------- input
+
+# KeyboardEvent.code -> Linux key code (input-event-codes.h); the key where it is on a US
+# keyboard: the desktop's own layout makes the character
+KEYS = {
+    "Escape": 1, "Digit1": 2, "Digit2": 3, "Digit3": 4, "Digit4": 5, "Digit5": 6, "Digit6": 7,
+    "Digit7": 8, "Digit8": 9, "Digit9": 10, "Digit0": 11, "Minus": 12, "Equal": 13,
+    "Backspace": 14, "Tab": 15, "KeyQ": 16, "KeyW": 17, "KeyE": 18, "KeyR": 19, "KeyT": 20,
+    "KeyY": 21, "KeyU": 22, "KeyI": 23, "KeyO": 24, "KeyP": 25, "BracketLeft": 26,
+    "BracketRight": 27, "Enter": 28, "ControlLeft": 29, "KeyA": 30, "KeyS": 31, "KeyD": 32,
+    "KeyF": 33, "KeyG": 34, "KeyH": 35, "KeyJ": 36, "KeyK": 37, "KeyL": 38, "Semicolon": 39,
+    "Quote": 40, "Backquote": 41, "ShiftLeft": 42, "Backslash": 43, "KeyZ": 44, "KeyX": 45,
+    "KeyC": 46, "KeyV": 47, "KeyB": 48, "KeyN": 49, "KeyM": 50, "Comma": 51, "Period": 52,
+    "Slash": 53, "ShiftRight": 54, "NumpadMultiply": 55, "AltLeft": 56, "Space": 57,
+    "CapsLock": 58, "F1": 59, "F2": 60, "F3": 61, "F4": 62, "F5": 63, "F6": 64, "F7": 65,
+    "F8": 66, "F9": 67, "F10": 68, "NumLock": 69, "ScrollLock": 70, "Numpad7": 71,
+    "Numpad8": 72, "Numpad9": 73, "NumpadSubtract": 74, "Numpad4": 75, "Numpad5": 76,
+    "Numpad6": 77, "NumpadAdd": 78, "Numpad1": 79, "Numpad2": 80, "Numpad3": 81,
+    "Numpad0": 82, "NumpadDecimal": 83, "IntlBackslash": 86, "F11": 87, "F12": 88,
+    "IntlRo": 89, "NumpadEnter": 96, "ControlRight": 97, "NumpadDivide": 98,
+    "PrintScreen": 99, "AltRight": 100, "Home": 102, "ArrowUp": 103, "PageUp": 104,
+    "ArrowLeft": 105, "ArrowRight": 106, "End": 107, "ArrowDown": 108, "PageDown": 109,
+    "Insert": 110, "Delete": 111, "NumpadEqual": 117, "Pause": 119, "IntlYen": 124,
+    "MetaLeft": 125, "MetaRight": 126, "ContextMenu": 127,
+}
+# mouse buttons: MouseEvent.button -> BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, BTN_EXTRA
+BUTTONS = {0: 0x110, 1: 0x112, 2: 0x111, 3: 0x113, 4: 0x114}
+
+
+def parse_input(text):
+    """One data-channel message -> an input event tuple, or None (anything else is ignored):
+    ("key", code, pressed) ("move", x, y) with x, y in 0..1, ("button", code, pressed),
+    ("wheel", steps_x, steps_y), ("release",), ("clip", text), ("ping",)."""
+    if not isinstance(text, str) or len(text) > 70000:
+        return None
+    try:
+        m = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(m, dict):
+        return None
+    t = m.get("t")
+    try:
+        if t == "k":
+            c = KEYS.get(m.get("c"))
+            return ("key", c, bool(m.get("d"))) if c else None
+        if t == "m":
+            x, y = float(m["x"]), float(m["y"])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                return None
+            return ("move", x, y)
+        if t == "b":
+            b = BUTTONS.get(m.get("b"))
+            return ("button", b, bool(m.get("d"))) if b else None
+        if t == "w":
+            sx, sy = int(m.get("x", 0)), int(m.get("y", 0))
+            sx, sy = max(-20, min(20, sx)), max(-20, min(20, sy))
+            return ("wheel", sx, sy) if sx or sy else None
+        if t == "r":
+            return ("release",)
+        if t == "clip":
+            s = m.get("s")
+            return ("clip", s) if isinstance(s, str) and len(s) <= 65536 else None
+        if t == "p":
+            return ("ping",)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+class Pressed:
+    """Keys and buttons a viewer holds down, to let go of them when it leaves."""
+
+    def __init__(self):
+        self.keys, self.buttons = set(), set()
+
+    def note(self, ev):
+        kind = ev[0]
+        s = self.keys if kind == "key" else self.buttons if kind == "button" else None
+        if s is None:
+            return True
+        if ev[2]:
+            s.add(ev[1])
+        elif ev[1] in s:
+            s.discard(ev[1])
+        else:
+            return False  # a release of something not pressed here: not passed on
+        return True
+
+    def release_all(self):
+        evs = [("key", k, False) for k in sorted(self.keys)] + [("button", b, False) for b in sorted(self.buttons)]
+        self.keys.clear()
+        self.buttons.clear()
+        return evs
+
+
+# ---------------------------------------------------------------- PAM
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_void_p), ("resp_retcode", ctypes.c_int)]
+
+
+_CONV = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+                         ctypes.POINTER(ctypes.POINTER(_PamResponse)), ctypes.c_void_p)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV), ("appdata_ptr", ctypes.c_void_p)]
+
+
+def pam_check(user, password, service="hydra-webrtc"):
+    """The user's password, checked by PAM (pam_unix's helper checks the caller's own)."""
+    libpam = ctypes.CDLL(ctypes.util.find_library("pam") or "libpam.so.0")
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
+    libc.calloc.restype = ctypes.c_void_p
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.strdup.restype = ctypes.c_void_p
+    libc.strdup.argtypes = [ctypes.c_char_p]
+    pw = password.encode("utf-8")
+
+    def conv(n, msgs, resp, _data):
+        arr = libc.calloc(n, ctypes.sizeof(_PamResponse))
+        if not arr:
+            return 5  # PAM_BUF_ERR
+        r = ctypes.cast(arr, ctypes.POINTER(_PamResponse))
+        for i in range(n):
+            if msgs[i].contents.msg_style == 1:  # PAM_PROMPT_ECHO_OFF
+                r[i].resp = libc.strdup(pw)
+        resp[0] = r
+        return 0
+
+    c = _PamConv(_CONV(conv), None)
+    h = ctypes.c_void_p()
+    libpam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_PamConv), ctypes.POINTER(ctypes.c_void_p)]
+    libpam.pam_authenticate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_acct_mgmt.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    if libpam.pam_start(service.encode(), user.encode(), ctypes.byref(c), ctypes.byref(h)) != 0:
+        return False
+    rc = libpam.pam_authenticate(h, 0x8000)  # PAM_DISALLOW_NULL_AUTHTOK
+    if rc == 0:
+        rc = libpam.pam_acct_mgmt(h, 0x8000)
+    libpam.pam_end(h, rc)
+    return rc == 0
+
+
+# ---------------------------------------------------------------- the desktop (runtime only)
+
+def keep_ref(obj):
+    """webrtcbin's "ice-agent" is a GstObject webrtcbin never sinks (still floating): when
+    PyGObject wraps it, it sinks the floating reference as its own, and its unref when the
+    Python object goes frees the agent under webrtcbin (GStreamer-WebRTC-CRITICAL
+    "GST_IS_WEBRTC_ICE (ice)" and a crash at the offer, seen on Ubuntu 26.04's 1.28.2 with
+    PyGObject 3.56). One more reference when the object has fewer than two (webrtcbin's and
+    Python's) balances it; a correct binding (two already) is left alone."""
+    try:
+        cap = obj.__gpointer__
+        api = ctypes.pythonapi
+        api.PyCapsule_GetPointer.restype = ctypes.c_void_p
+        api.PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+        ptr = api.PyCapsule_GetPointer(cap, None)
+        # GObject: GTypeInstance (one pointer), then guint ref_count
+        count = ctypes.c_uint.from_address(ptr + ctypes.sizeof(ctypes.c_void_p)).value
+        if count < 2:
+            go = ctypes.CDLL(ctypes.util.find_library("gobject-2.0") or "libgobject-2.0.so.0")
+            go.g_object_ref.argtypes = [ctypes.c_void_p]
+            go.g_object_ref.restype = ctypes.c_void_p
+            go.g_object_ref(ptr)
+        return count
+    except Exception as e:  # nothing better to do: the ports stay libnice's choice
+        log(f"ice agent reference: {e.__class__.__name__}")
+        return -1
+
+
+class Portal:
+    """A RemoteDesktop + ScreenCast session of the XDG desktop portal (in the GLib main loop)."""
+
+    def __init__(self, Gio, GLib):
+        self.Gio, self.GLib = Gio, GLib
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        self.session = None
+        self.node = None
+        self.size = (1280, 800)
+        self.fd = -1
+        self.clipboard = False
+        self.on_clip = None
+        self.subs = []
+        self.n = 0
+
+    def call(self, iface, method, args, reply=None, fds=None):
+        r = self.bus.call_with_unix_fd_list_sync(
+            "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal." + iface, method, args,
+            self.GLib.VariantType.new(reply) if reply else None,
+            self.Gio.DBusCallFlags.NONE, 10000, fds, None)
+        return r
+
+    def request(self, iface, method, build):
+        """Calls a method that answers through a Request object: its results (a dict)."""
+        self.n += 1
+        tok = f"hwr{os.getpid()}_{self.n}"
+        path = f"/org/freedesktop/portal/desktop/request/{self.sender}/{tok}"
+        got = {}
+        done = threading.Event()
+
+        def on_resp(_c, _s, _p, _i, _sig, params):
+            code, res = params.unpack()
+            got["code"], got["res"] = code, res
+            done.set()
+        sid = self.bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Request",
+                                        "Response", path, None, self.Gio.DBusSignalFlags.NONE, on_resp)
+        try:
+            self.call(iface, method, build(tok))
+            ctx = self.GLib.MainContext.default()
+            end = time.monotonic() + 60
+            main = threading.current_thread() is threading.main_thread()
+            while not done.is_set() and time.monotonic() < end:
+                if main:
+                    ctx.iteration(True)  # (in the main loop: let the signal come in)
+                else:
+                    done.wait(0.1)
+        finally:
+            self.bus.signal_unsubscribe(sid)
+        if got.get("code") != 0:
+            raise RuntimeError(f"portal {method} answered {got.get('code', 'nothing')}")
+        return got["res"]
+
+    def register(self):
+        try:
+            self.bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                               "org.freedesktop.host.portal.Registry", "Register",
+                               self.GLib.Variant("(sa{sv})", (APP_ID, {})), None,
+                               self.Gio.DBusCallFlags.NONE, 5000, None)
+            return True
+        except Exception as e:  # an older portal: the app ID stays empty (and is not allowed)
+            log(f"portal registry: {e.__class__.__name__}")
+            return False
+
+    def has_clipboard(self):
+        try:
+            v = self.bus.call_sync("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                   "org.freedesktop.DBus.Properties", "Get",
+                                   self.GLib.Variant("(ss)", ("org.freedesktop.portal.Clipboard", "version")),
+                                   None, self.Gio.DBusCallFlags.NONE, 3000, None)
+            return v.unpack()[0] >= 1
+        except Exception:
+            return False
+
+    def start(self):
+        V = self.GLib.Variant
+        res = self.request("RemoteDesktop", "CreateSession", lambda t: V("(a{sv})", ({
+            "handle_token": V("s", t), "session_handle_token": V("s", t + "s")},)))
+        self.session = res["session_handle"]
+        self.request("RemoteDesktop", "SelectDevices", lambda t: V("(oa{sv})", (self.session, {
+            "handle_token": V("s", t), "types": V("u", 3)})))  # keyboard + pointer
+        self.request("ScreenCast", "SelectSources", lambda t: V("(oa{sv})", (self.session, {
+            "handle_token": V("s", t), "types": V("u", 1), "multiple": V("b", False),
+            "cursor_mode": V("u", 2)})))  # one monitor, the pointer drawn into the picture
+        want_clip = self.has_clipboard()
+        if want_clip:
+            try:
+                self.call("Clipboard", "RequestClipboard", V("(oa{sv})", (self.session, {})))
+            except Exception as e:
+                log(f"clipboard: {e.__class__.__name__}")
+                want_clip = False
+        res = self.request("RemoteDesktop", "Start", lambda t: V("(osa{sv})", (self.session, "", {
+            "handle_token": V("s", t)})))
+        streams = res.get("streams") or []
+        if not streams:
+            raise RuntimeError("the portal gave no screen")
+        self.node, props = streams[0]
+        if "size" in props:
+            self.size = tuple(props["size"])
+        self.clipboard = bool(want_clip and res.get("clipboard_enabled"))
+        r = self.call("ScreenCast", "OpenPipeWireRemote", V("(oa{sv})", (self.session, {})), "(h)")
+        v, fdl = r
+        self.fd = fdl.get(v.unpack()[0])
+        if self.clipboard:
+            self._watch_clipboard()
+        log(f"screen: node {self.node}, {self.size[0]}x{self.size[1]}, devices {res.get('devices')}, clipboard {'on' if self.clipboard else 'off'}")
+
+    def stop(self):
+        for s in self.subs:
+            self.bus.signal_unsubscribe(s)
+        self.subs = []
+        if self.session:
+            try:
+                self.bus.call_sync("org.freedesktop.portal.Desktop", self.session, "org.freedesktop.portal.Session",
+                                   "Close", None, None, self.Gio.DBusCallFlags.NONE, 3000, None)
+            except Exception:
+                pass
+        self.session = None
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+        self.fd = -1
+
+    # input: one call at a time, in order (each waits for its answer)
+    def notify(self, ev):
+        if not self.session:
+            return
+        V = self.GLib.Variant
+        s = self.session
+        k = ev[0]
+        if k == "key":
+            m, a = "NotifyKeyboardKeycode", V("(oa{sv}iu)", (s, {}, ev[1], 1 if ev[2] else 0))
+        elif k == "move":
+            w, h = self.size
+            m, a = "NotifyPointerMotionAbsolute", V("(oa{sv}udd)", (s, {}, self.node, ev[1] * (w - 1), ev[2] * (h - 1)))
+        elif k == "button":
+            m, a = "NotifyPointerButton", V("(oa{sv}iu)", (s, {}, ev[1], 1 if ev[2] else 0))
+        elif k == "wheel":
+            if ev[2]:
+                self.call("RemoteDesktop", "NotifyPointerAxisDiscrete", V("(oa{sv}ui)", (s, {}, 0, ev[2])))
+            if ev[1]:
+                self.call("RemoteDesktop", "NotifyPointerAxisDiscrete", V("(oa{sv}ui)", (s, {}, 1, ev[1])))
+            return
+        else:
+            return
+        self.call("RemoteDesktop", m, a)
+
+    # clipboard text both ways (org.freedesktop.portal.Clipboard)
+    MIMES = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
+
+    def _watch_clipboard(self):
+        self.pending_text = None
+
+        def owner_changed(_c, _s, _p, _i, _sig, params):
+            sess, opts = params.unpack()
+            if sess != self.session or opts.get("session_is_owner"):
+                return
+            mimes = opts.get("mime_types") or []
+            mime = next((x for x in self.MIMES if x in mimes), None)
+            if mime:
+                threading.Thread(target=self._read_clip, args=(mime,), daemon=True).start()
+
+        def transfer(_c, _s, _p, _i, _sig, params):
+            sess, mime, serial = params.unpack()
+            if sess != self.session:
+                return
+            threading.Thread(target=self._write_clip, args=(serial,), daemon=True).start()
+        for name, cb in (("SelectionOwnerChanged", owner_changed), ("SelectionTransfer", transfer)):
+            self.subs.append(self.bus.signal_subscribe("org.freedesktop.portal.Desktop", "org.freedesktop.portal.Clipboard",
+                                                       name, "/org/freedesktop/portal/desktop", None, 0, cb))
+
+    def _read_clip(self, mime):
+        try:
+            v, fdl = self.call("Clipboard", "SelectionRead", self.GLib.Variant("(os)", (self.session, mime)), "(h)")
+            fd = fdl.get(v.unpack()[0])
+            data = b""
+            with os.fdopen(fd, "rb") as f:
+                while len(data) <= 65536:
+                    b = f.read(65537 - len(data))
+                    if not b:
+                        break
+                    data += b
+            if len(data) <= 65536 and self.on_clip:
+                self.on_clip(data.decode("utf-8", errors="replace"))
+        except Exception as e:
+            log(f"clipboard read: {e.__class__.__name__}")
+
+    def set_clip(self, text):
+        if not self.clipboard:
+            return
+        self.pending_text = text
+        try:
+            self.call("Clipboard", "SetSelection", self.GLib.Variant("(oa{sv})", (self.session, {
+                "mime_types": self.GLib.Variant("as", self.MIMES[:2])})))
+        except Exception as e:
+            log(f"clipboard set: {e.__class__.__name__}")
+
+    def _write_clip(self, serial):
+        ok = False
+        try:
+            v, fdl = self.call("Clipboard", "SelectionWrite", self.GLib.Variant("(ou)", (self.session, serial)), "(h)")
+            fd = fdl.get(v.unpack()[0])
+            with os.fdopen(fd, "wb") as f:
+                f.write((self.pending_text or "").encode("utf-8"))
+            ok = True
+        except Exception as e:
+            log(f"clipboard write: {e.__class__.__name__}")
+        try:
+            self.call("Clipboard", "SelectionWriteDone", self.GLib.Variant("(oub)", (self.session, serial, ok)))
+        except Exception:
+            pass
+
+
+class Notice:
+    """The sign in the session while someone watches (a resident notification)."""
+
+    def __init__(self, Gio, GLib):
+        self.Gio, self.GLib = Gio, GLib
+        self.id = 0
+
+    def show(self, text):
+        V = self.GLib.Variant
+        try:
+            bus = self.Gio.bus_get_sync(self.Gio.BusType.SESSION, None)
+            r = bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                              "org.freedesktop.Notifications", "Notify",
+                              V("(susssasa{sv}i)", ("Web remote desktop", self.id, "krfb", "Your screen is shared",
+                                                    text, [], {"resident": V("b", True), "urgency": V("y", 2)}, 0)),
+                              None, self.Gio.DBusCallFlags.NONE, 3000, None)
+            self.id = r.unpack()[0]
+        except Exception as e:
+            log(f"notification: {getattr(e, 'message', e.__class__.__name__)}")
+
+    def close(self):
+        if not self.id:
+            return
+        try:
+            bus = self.Gio.bus_get_sync(self.Gio.BusType.SESSION, None)
+            bus.call_sync("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                          "org.freedesktop.Notifications", "CloseNotification", self.GLib.Variant("(u)", (self.id,)),
+                          None, self.Gio.DBusCallFlags.NONE, 3000, None)
+        except Exception:
+            pass
+        self.id = 0
+
+
+class Desktop:
+    """The capture pipeline (portal screen -> VP8 -> RTP -> tee) and one webrtcbin a viewer."""
+
+    def __init__(self, args):
+        import gi
+        gi.require_version("Gst", "1.0")
+        gi.require_version("GstWebRTC", "1.0")
+        gi.require_version("GstSdp", "1.0")
+        from gi.repository import Gio, GLib, Gst, GstSdp, GstWebRTC
+        Gst.init(None)
+        self.Gio, self.GLib, self.Gst, self.GstSdp, self.GstWebRTC = Gio, GLib, Gst, GstSdp, GstWebRTC
+        self.args = args
+        self.portal = None
+        self.pipe = None
+        self.tee = None
+        self.viewers = {}
+        self.notice = Notice(Gio, GLib)
+        self.inputq = queue.Queue(maxsize=4096)
+        self.frames = self.captured = 0
+        self.passed = self.failed = self.received = 0
+        self.lock = threading.RLock()
+        threading.Thread(target=self._input_loop, daemon=True).start()
+        GLib.timeout_add_seconds(10, self._stats)
+        GLib.timeout_add_seconds(2, self._reap)
+
+    def on_main(self, fn, *a, timeout=30):
+        """Runs fn in the GLib main loop and waits for its result."""
+        box = {}
+        ev = threading.Event()
+
+        def run():
+            try:
+                box["r"] = fn(*a)
+            except Exception as e:
+                box["e"] = e
+            ev.set()
+            return False
+        self.GLib.idle_add(run)
+        if not ev.wait(timeout):
+            raise RuntimeError("timed out")
+        if "e" in box:
+            raise box["e"]
+        return box.get("r")
+
+    # -- capture
+    def _start_capture(self):
+        Gst = self.Gst
+        self.portal = Portal(self.Gio, self.GLib)
+        self.portal.register()
+        self.portal.on_clip = self._clip_to_viewers
+        self.portal.start()
+        a = self.args
+        desc = (f"pipewiresrc name=src fd={self.portal.fd} path={self.portal.node} do-timestamp=true keepalive-time=1000 "
+                f"! videorate drop-only=true max-rate={a.fps} ! videoconvert n-threads=2 ! video/x-raw,format=I420 "
+                f"! queue leaky=downstream max-size-buffers=2 max-size-time=0 max-size-bytes=0 "
+                f"! vp8enc name=enc deadline=1 cpu-used={a.cpu_used} threads=2 end-usage=cbr "
+                f"target-bitrate={a.bitrate * 1000} undershoot=95 buffer-size=1000 buffer-initial-size=500 "
+                f"buffer-optimal-size=600 keyframe-max-dist={a.fps * 10} lag-in-frames=0 error-resilient=default "
+                f"! rtpvp8pay name=pay pt=96 mtu=1200 picture-id-mode=15-bit "
+                f"! application/x-rtp,media=video,encoding-name=VP8,payload=96,clock-rate=90000 "
+                f"! tee name=t allow-not-linked=true")
+        self.pipe = Gst.parse_launch(desc)
+        self.tee = self.pipe.get_by_name("t")
+        enc = self.pipe.get_by_name("enc")
+        enc.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._count)
+        self.pipe.get_by_name("src").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._count_in)
+        bus = self.pipe.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::error", self._on_error)
+        self.pipe.set_state(Gst.State.PLAYING)
+
+    def _count(self, _pad, _info):
+        self.frames += 1
+        return self.Gst.PadProbeReturn.OK
+
+    def _count_in(self, _pad, _info):
+        self.captured += 1
+        return self.Gst.PadProbeReturn.OK
+
+    def _stats(self):
+        if self.pipe and self.viewers:
+            log(f"stats: {self.captured / 10:.1f} frames/s from the screen, {self.frames / 10:.1f} encoded, {len(self.viewers)} viewer(s); "
+                f"input events: {self.received} received, {self.passed} passed on, {self.failed} refused")
+        self.frames = self.captured = 0
+        return True
+
+    def _on_error(self, _bus, msg):
+        err, dbg = msg.parse_error()
+        log(f"pipeline error: {err.message}")
+        for vid in list(self.viewers):
+            self._drop(vid, "pipeline error")
+
+    def _stop_capture(self):
+        if self.pipe:
+            self.pipe.set_state(self.Gst.State.NULL)
+            self.pipe = None
+            self.tee = None
+        if self.portal:
+            self.portal.stop()
+            self.portal = None
+        self.notice.close()
+        log("screen released")
+
+    # -- viewers
+    def new_viewer(self, token, addr, host_ip):
+        """A new viewer for a logged-in browser: (id, offer SDP) or an error text."""
+        with self.lock:
+            for vid, v in list(self.viewers.items()):
+                if v["token"] == token:
+                    self.on_main(self._drop, vid, "the same browser connected again")
+            if len(self.viewers) >= self.args.viewers:
+                return None, "busy"
+            vid = secrets.token_hex(8)
+            v = {"token": token, "addr": addr, "cands": [], "gathered": threading.Event(), "offer": None,
+                 "channel": None, "pressed": Pressed(), "seen": time.monotonic(), "state": "new"}
+            self.viewers[vid] = v
+        try:
+            self.on_main(self._add_branch, vid, timeout=90)
+        except Exception as e:
+            log(f"viewer {vid}: could not start: {e}")
+            self.on_main(self._drop, vid, "start failed")
+            return None, "the screen could not be shared (see the log)"
+        if not v["gathered"].wait(15) or not v["offer"]:
+            self.on_main(self._drop, vid, "no offer")
+            return None, "no offer"
+        return vid, sdp_with_candidates(v["offer"], v["cands"], host_ip)
+
+    def _add_branch(self, vid):
+        Gst, GstWebRTC = self.Gst, self.GstWebRTC
+        if not self.pipe:
+            self._start_capture()
+        v = self.viewers[vid]
+        q = Gst.ElementFactory.make("queue", "q" + vid)
+        q.set_property("leaky", 2)
+        q.set_property("max-size-time", 200 * 1000 * 1000)
+        w = Gst.ElementFactory.make("webrtcbin", "w" + vid)
+        w.set_property("bundle-policy", GstWebRTC.WebRTCBundlePolicy.MAX_BUNDLE)
+        ice = w.get_property("ice-agent")
+        keep_ref(ice)
+        lo, hi = self.args.ice_ports
+        try:
+            ice.set_property("min-rtp-port", lo)
+            ice.set_property("max-rtp-port", hi)
+        except TypeError:
+            pass
+        del ice
+        v["q"], v["w"] = q, w
+        self.pipe.add(q)
+        self.pipe.add(w)
+        q.link(w)
+        tp = self.tee.request_pad_simple("src_%u")
+        v["teepad"] = tp
+        tp.link(q.get_static_pad("sink"))
+        w.connect("on-ice-candidate", lambda _w, _m, c: v["cands"].append(c))
+        w.connect("notify::ice-gathering-state", self._gathering, vid)
+        w.connect("notify::connection-state", lambda w, p: self.GLib.idle_add(self._conn_state, w, p, vid))
+        q.sync_state_with_parent()
+        w.sync_state_with_parent()
+        for t in range(8):
+            tr = w.emit("get-transceiver", t)
+            if tr is None:
+                break
+            tr.set_property("direction", GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY)
+        opts = Gst.Structure.new_from_string("o,ordered=true")
+        ch = w.emit("create-data-channel", "input", opts)
+        if ch is None:
+            raise RuntimeError("no data channel (sctp plugin?)")
+        v["channel"] = ch
+        ch.connect("on-message-string", lambda _c, s: self._message(vid, s))
+        ch.connect("on-open", lambda _c: log(f"viewer {vid}: input channel open"))
+        p = Gst.Promise.new_with_change_func(self._offered, vid)
+        v["promise"] = p
+        w.emit("create-offer", None, p)
+
+    def _offered(self, promise, vid):
+        v = self.viewers.get(vid)
+        if not v:
+            return
+        # (the reply stays in a variable while the offer is read: read through a temporary,
+        # PyGObject 3.56 frees it under the promise and the offer is garbage: a crash in
+        # gst_sdp_message_copy, seen in the VM)
+        r = promise.get_reply()
+        offer = r.get_value("offer") if r is not None else None
+        if offer is None:
+            v["gathered"].set()
+            return
+        v["w"].emit("set-local-description", offer, self.Gst.Promise.new())
+        v["offer_sdp"] = offer.sdp.as_text()
+        self._gathering(v["w"], None, vid)
+
+    def _gathering(self, w, _p, vid):
+        v = self.viewers.get(vid)
+        if not v or "offer_sdp" not in v:
+            return
+        if w.get_property("ice-gathering-state") == self.GstWebRTC.WebRTCICEGatheringState.COMPLETE:
+            desc = w.get_property("local-description")
+            v["offer"] = desc.sdp.as_text() if desc else v["offer_sdp"]
+            v["gathered"].set()
+
+    def answer(self, token, vid, sdp):
+        v = self.viewers.get(vid)
+        if not v or v["token"] != token or not isinstance(sdp, str) or len(sdp) > 100000:
+            return False
+
+        def apply():
+            ok, msg = self.GstSdp.SDPMessage.new_from_text(sdp)
+            if ok != self.GstSdp.SDPResult.OK:
+                return False
+            ans = self.GstWebRTC.WebRTCSessionDescription.new(self.GstWebRTC.WebRTCSDPType.ANSWER, msg)
+            v["w"].emit("set-remote-description", ans, self.Gst.Promise.new())
+            for line in sdp.splitlines():  # the browser's candidates in its answer (no trickle)
+                if line.startswith("a=candidate:"):
+                    v["w"].emit("add-ice-candidate", 0, line[2:])
+            return True
+        if not self.on_main(apply):
+            return False
+        v["seen"] = time.monotonic()
+        log(f"viewer {vid}: connecting from {v['addr']}")
+        return True
+
+    def _conn_state(self, w, _p, vid):
+        v = self.viewers.get(vid)
+        if not v:
+            return False
+        st = w.get_property("connection-state")
+        name = st.value_nick
+        if name == v["state"]:
+            return False
+        v["state"] = name
+        if name == "connected":
+            log(f"viewer {vid}: watching from {v['addr']}")
+            self.notice.show(f"A web browser at {v['addr']} sees and controls this desktop. "
+                             "To stop it: sudo hydra-webrtc off")
+            self._keyframe()
+        elif name in ("failed", "closed"):
+            self._drop(vid, name)
+        return False
+
+    def _keyframe(self):
+        if self.pipe:
+            s = self.Gst.Structure.new_from_string("GstForceKeyUnit,all-headers=true")
+            self.pipe.get_by_name("pay").send_event(self.Gst.Event.new_custom(self.Gst.EventType.CUSTOM_UPSTREAM, s))
+
+    def bye(self, token, vid):
+        v = self.viewers.get(vid)
+        if v and v["token"] == token:
+            self.on_main(self._drop, vid, "closed by the browser")
+
+    def _drop(self, vid, why):
+        v = self.viewers.pop(vid, None)
+        if not v:
+            return False
+        for ev in v["pressed"].release_all():
+            self._queue_input(ev)
+        log(f"viewer {vid} ({v['addr']}): gone ({why})")
+        if "w" in v:
+            tp = v.get("teepad")
+            if tp:
+                tp.unlink(v["q"].get_static_pad("sink"))
+                self.tee.release_request_pad(tp)
+            for e in (v["q"], v["w"]):
+                e.set_state(self.Gst.State.NULL)
+                self.pipe.remove(e)
+        if not self.viewers:
+            self._stop_capture()
+        elif self.notice.id:
+            left = next(iter(self.viewers.values()))
+            self.notice.show(f"A web browser at {left['addr']} sees and controls this desktop.")
+        return False
+
+    def _reap(self):
+        now = time.monotonic()
+        for vid, v in list(self.viewers.items()):
+            # a viewer that stopped talking (no ping for 20 s; 30 s to connect at first)
+            if now - v["seen"] > (20 if v["state"] == "connected" else 30):
+                self._drop(vid, "silent")
+        return True
+
+    def drop_all(self, why):
+        for vid in list(self.viewers):
+            self.on_main(self._drop, vid, why)
+
+    # -- input
+    def _message(self, vid, s):
+        v = self.viewers.get(vid)
+        if not v:
+            return
+        v["seen"] = time.monotonic()
+        self.received += 1
+        ev = parse_input(s)
+        if ev is None or ev[0] == "ping":
+            return
+        if ev[0] == "release":
+            for e in v["pressed"].release_all():
+                self._queue_input(e)
+            return
+        if ev[0] == "clip":
+            if self.portal:
+                p = self.portal
+                threading.Thread(target=p.set_clip, args=(ev[1],), daemon=True).start()
+            return
+        if self.args.view_only:
+            return
+        if not v["pressed"].note(ev):
+            return
+        self._queue_input(ev)
+
+    def _queue_input(self, ev):
+        try:
+            self.inputq.put_nowait(ev)
+        except queue.Full:
+            pass
+
+    def _input_loop(self):
+        pending = None
+        while True:
+            ev = pending or self.inputq.get()
+            pending = None
+            if ev[0] == "move":  # only the last of several moves in a row
+                while True:
+                    try:
+                        nxt = self.inputq.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt[0] != "move":
+                        pending = nxt
+                        break
+                    ev = nxt
+            p = self.portal
+            if p is None:
+                continue
+            try:
+                p.notify(ev)
+                self.passed += 1
+            except Exception as e:
+                self.failed += 1
+                if self.failed <= 3:  # (the portal's error text: no typed data in it)
+                    log(f"input: {ev[0]} refused: {getattr(e, 'message', e.__class__.__name__)}")
+
+    def _clip_to_viewers(self, text):
+        msg = json.dumps({"t": "clip", "s": text})
+
+        def send():
+            for v in self.viewers.values():
+                ch = v.get("channel")
+                if ch is not None and v["state"] == "connected":
+                    ch.emit("send-string", msg)
+            return False
+        self.GLib.idle_add(send)
+
+
+# ---------------------------------------------------------------- HTTPS
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, port, ctx, app):
+        self.ctx, self.app = ctx, app
+        self.conns = Conns()
+        try:
+            self.address_family = socket.AF_INET6
+            super().__init__(("::", port), Handler, bind_and_activate=False)
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except OSError:
+            self.address_family = socket.AF_INET
+            super().__init__(("0.0.0.0", port), Handler, bind_and_activate=False)
+        self.allow_reuse_address = True
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_bind()
+        self.server_activate()
+
+    def verify_request(self, request, client_address):
+        addr = plain(client_address[0])
+        if not self.app.public and not allowed(addr):
+            log(f"refused {addr}: not a private address")
+            return False
+        if not self.conns.enter(key(addr)):
+            log(f"refused {addr}: too many connections")
+            return False
+        return True
+
+    def process_request_thread(self, request, client_address):
+        try:
+            request.settimeout(20)
+            try:
+                tls = self.ctx.wrap_socket(request, server_side=True)
+            except (ssl.SSLError, OSError):
+                return
+            tls.settimeout(30)
+            self.finish_request(tls, client_address)
+            try:
+                tls.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            tls.close()
+        except Exception:
+            pass
+        finally:
+            self.conns.leave(key(client_address[0]))
+            self.shutdown_request(request)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "hydra-webrtc"
+    sys_version = ""
+    FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript"),
+             "/style.css": ("style.css", "text/css")}
+
+    def log_message(self, *a):  # nothing from the request line (no tokens in the log)
+        pass
+
+    def reply(self, code, body=b"", ctype="application/json", cookie=None):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        if cookie is not None:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def token(self):
+        raw = self.headers.get("Cookie", "")
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == COOKIE:
+                return self.server.app.valid(v, key(self.client_address[0]))
+        return None
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        f = self.FILES.get(path)
+        if not f:
+            return self.reply(404, {"error": "not found"})
+        try:
+            with open(os.path.join(self.server.app.share, f[0]), "rb") as fh:
+                body = fh.read()
+        except OSError:
+            return self.reply(500, {"error": "page missing"})
+        self.reply(200, body, f[1])
+
+    def do_POST(self):
+        app = self.server.app
+        path = self.path.split("?", 1)[0]
+        if not same_origin(self.headers.get("Origin"), self.headers.get("Host")):
+            return self.reply(403, {"error": "wrong origin"})
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = -1
+        if n < 0 or n > 200000:
+            return self.reply(413, {"error": "too big"})
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self.reply(400, {"error": "bad request"})
+        addr = plain(self.client_address[0])
+        if path == "/login":
+            return self.login(app, addr, body)
+        tok = self.token()
+        if not tok:
+            return self.reply(401, {"error": "log in first"})
+        if path == "/offer":
+            hip = host_of(self.headers.get("Host"))
+            hip = hip if ip_of(hip) is not None else None
+            vid, sdp = app.desktop.new_viewer(tok, addr, hip)
+            if vid is None:
+                if sdp == "busy":
+                    log(f"refused a second viewer from {addr} (at most {app.viewers})")
+                    return self.reply(409, {"error": "someone else is watching this desktop"})
+                return self.reply(503, {"error": sdp})
+            return self.reply(200, {"id": vid, "sdp": sdp})
+        if path == "/answer":
+            ok = app.desktop.answer(tok, body.get("id"), body.get("sdp"))
+            return self.reply(200 if ok else 400, {"ok": ok})
+        if path == "/bye":
+            app.desktop.bye(tok, body.get("id"))
+            return self.reply(200, {"ok": True})
+        if path == "/logout":
+            app.forget(tok)
+            return self.reply(200, {"ok": True}, cookie=f"{COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict")
+        return self.reply(404, {"error": "not found"})
+
+    def login(self, app, addr, body):
+        k = key(addr)
+        pw = body.get("password")
+        if not isinstance(pw, str) or not pw or len(pw) > 1024:
+            return self.reply(400, {"error": "bad request"})
+        with app.logins.lock:  # one check at a time, from everyone
+            if not app.logins.may_try(k):
+                log(f"login from {addr} refused: too many failed attempts")
+                return self.reply(429, {"error": "too many failed attempts: wait a few minutes"})
+            ok = app.check(pw)
+            if ok:
+                app.logins.passed(k)
+            else:
+                app.logins.failed(k)
+                time.sleep(app.fail_delay)
+        del pw, body
+        if not ok:
+            log(f"login from {addr}: wrong password")
+            return self.reply(403, {"error": "wrong password"})
+        tok = app.issue(k)
+        log(f"login from {addr}: ok")
+        return self.reply(200, {"ok": True, "user": app.user},
+                          cookie=f"{COOKIE}={tok}; Path=/; Secure; HttpOnly; SameSite=Strict")
+
+
+class App:
+    def __init__(self, a, desktop, check=None):
+        self.user = a.user
+        self.public = a.public
+        self.viewers = a.viewers
+        self.share = a.share
+        self.desktop = desktop
+        self.logins = Logins()
+        self.fail_delay = 1.0
+        self.tokens = {}
+        self.tlock = threading.Lock()
+        self.check = check or (lambda pw: pam_check(self.user, pw))
+
+    def issue(self, k):
+        t = secrets.token_urlsafe(32)
+        with self.tlock:
+            now = time.monotonic()
+            self.tokens = {x: v for x, v in self.tokens.items() if v[1] > now}
+            self.tokens[t] = (k, now + TOKEN_LIFE)
+        return t
+
+    def valid(self, t, k):
+        with self.tlock:
+            v = self.tokens.get(t)
+            if v and v[0] == k and v[1] > time.monotonic():
+                return t
+        return None
+
+    def forget(self, t):
+        with self.tlock:
+            self.tokens.pop(t, None)
+        for vid, v in list(self.desktop.viewers.items()):
+            if v["token"] == t:
+                self.desktop.bye(t, vid)
+
+
+def ports(s):
+    m = re.fullmatch(r"(\d+)-(\d+)", s)
+    if not m or not (1024 <= int(m.group(1)) <= int(m.group(2)) <= 65535):
+        raise argparse.ArgumentTypeError("ports: LOW-HIGH, 1024..65535")
+    return int(m.group(1)), int(m.group(2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8443)
+    ap.add_argument("--cert", required=True)
+    ap.add_argument("--key", required=True)
+    ap.add_argument("--user", default=None)
+    ap.add_argument("--viewers", type=int, default=1)
+    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--bitrate", type=int, default=3000, help="kbit/s")
+    ap.add_argument("--cpu-used", type=int, default=12, help="vp8enc speed (higher: faster, worse)")
+    ap.add_argument("--ice-ports", type=ports, default=(50000, 50019))
+    ap.add_argument("--public", action="store_true", help="also public source addresses (not advised)")
+    ap.add_argument("--view-only", action="store_true")
+    ap.add_argument("--share", default=SHARE)
+    ap.add_argument("--state", default=None)
+    a = ap.parse_args()
+    import pwd
+    a.user = a.user or pwd.getpwuid(os.getuid()).pw_name
+    a.viewers = max(1, min(8, a.viewers))
+    a.fps = max(1, min(60, a.fps))
+    a.bitrate = max(200, min(50000, a.bitrate))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(a.cert, a.key)
+    desktop = Desktop(a)
+    app = App(a, desktop)
+    try:
+        srv = Server(a.port, ctx, app)
+    except OSError as e:
+        log(f"cannot listen on port {a.port}: {e.strerror}")
+        sys.exit(3)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    if a.state:
+        with open(a.state + ".tmp", "w") as f:
+            f.write(f"listening {a.port}\n")
+        os.replace(a.state + ".tmp", a.state)
+    log(f"listening on port {a.port} (user {a.user}, {a.viewers} viewer(s), {a.fps} fps, {a.bitrate} kbit/s, "
+        f"ICE UDP {a.ice_ports[0]}-{a.ice_ports[1]}{', ANY address' if a.public else ', private addresses only'})")
+    loop = desktop.GLib.MainLoop()
+    import signal
+
+    def stop(*_):
+        log("stopping")
+        for vid in list(desktop.viewers):
+            desktop._drop(vid, "server stopping")
+        loop.quit()
+        return False
+    try:
+        __import__("gi").require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        add = lambda s: GLibUnix.signal_add(desktop.GLib.PRIORITY_DEFAULT, s, stop)
+    except (ImportError, ValueError):
+        add = lambda s: desktop.GLib.unix_signal_add(desktop.GLib.PRIORITY_DEFAULT, s, stop)
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        add(s)
+    loop.run()
+    srv.shutdown()
+
+
+if __name__ == "__main__":
+    main()

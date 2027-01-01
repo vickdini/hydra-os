@@ -1,0 +1,209 @@
+#!/bin/bash
+# hydra-webrtc: turns Hydra's web remote desktop on and off (wave 31, group 31-R;
+# docs/webrtc-stream.md). A web browser (Firefox, Chrome, Edge) on another computer of the
+# same private network opens https://THIS-COMPUTER:PORT/ and, after USER's password, sees and
+# controls USER's desktop.
+#
+#   sudo hydra-webrtc on [USER] [--port N] [--viewers N] [--fps N] [--bitrate KBITS]
+#                        [--ice-ports LOW-HIGH] [--view-only] [--public]
+#                                         on for USER's desktop (default: who ran sudo)
+#   sudo hydra-webrtc off                 nothing listens any more
+#   hydra-webrtc status                   on or off, for whom, listening, the fingerprint
+#
+# --public also lets public addresses in (not advised: use a VPN into your network instead).
+set -u
+CONF=/etc/hydra/webrtc
+fail() { echo "hydra-webrtc: $*" >&2; exit 1; }
+need_root() { [ "$(id -u)" = 0 ] || fail "run it with sudo"; }
+home_of() { getent passwd "$1" | cut -d: -f6; }
+session_env() {
+    local p
+    p=$(pgrep -u "$1" -x plasmashell | head -1)
+    [ -n "$p" ] || return 1
+    tr '\0' '\n' < "/proc/$p/environ" | grep -E '^(WAYLAND_DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|DISPLAY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|KDE_FULL_SESSION|XAUTHORITY|HOME|USER|LOGNAME|PATH|XDG_SESSION_ID|LANG)='
+}
+in_session() {
+    local u=$1 envs
+    shift
+    mapfile -t envs < <(session_env "$u") || return 1
+    [ ${#envs[@]} -gt 0 ] || return 1
+    sudo -u "$u" env "${envs[@]}" "$@"
+}
+addresses() { ip -o -4 addr show 2>/dev/null | awk '$2 != "lo" {split($4, a, "/"); print a[1]}'; }
+as_user() {
+    local u=$1
+    shift
+    if [ "$(id -u)" = 0 ]; then timeout 5 sudo -u "$u" "$@"; else timeout 5 "$@"; fi
+}
+web_state() {
+    local f=/run/user/$(id -u "$1")/hydra-webrtc.state
+    [ -f "$f" ] && [ ! -L "$f" ] || return 0
+    as_user "$1" head -c 200 "$f" 2>/dev/null | head -1
+}
+SRVPAT='^/usr/bin/python3 -I /usr/local/libexec/hydra-webrtc-server'
+SESSPAT='^/bin/bash /usr/local/libexec/hydra-webrtc-session'
+listening() {
+    pgrep -u "$1" -f "$SRVPAT" >/dev/null || return 1
+    [ "$(web_state "$1")" = "listening $2" ]
+}
+fingerprint() {
+    [ -f "$2" ] && [ ! -L "$2" ] || return 0
+    as_user "$1" openssl x509 -noout -fingerprint -sha256 -in "$2" 2>/dev/null | sed 's/^.*=//'
+}
+stop_user() {
+    local sig i
+    for sig in TERM KILL; do
+        pkill -"$sig" -u "$1" -f "$SESSPAT" 2>/dev/null
+        for i in $(seq 10); do pgrep -u "$1" -f "$SESSPAT" >/dev/null || break; sleep 0.5; done
+        pkill -"$sig" -u "$1" -f "$SRVPAT" 2>/dev/null
+        for i in 1 2 3 4 5 6; do
+            pgrep -u "$1" -f "$SESSPAT" >/dev/null || pgrep -u "$1" -f "$SRVPAT" >/dev/null || return 0
+            sleep 0.5
+        done
+    done
+    true
+}
+revoke() {
+    in_session "$1" gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore \
+        --object-path /org/freedesktop/impl/portal/PermissionStore \
+        --method org.freedesktop.impl.portal.PermissionStore.DeletePermission \
+        kde-authorized remote-desktop org.hydra.webrtc >/dev/null 2>&1
+    true
+}
+has_password() { [ "$(passwd -S "$1" 2>/dev/null | awk '{print $2}')" = P ]; }
+range() { [[ $1 =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+
+cmd=${1:-status}
+case $cmd in
+on)
+    need_root
+    shift
+    U=${SUDO_USER:-}
+    PORT=8443 VIEWERS=1 FPS=30 RATE=3000 ICE=50000-50019 PUBLIC="" VIEWONLY=""
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --port) PORT=${2:-}; shift 2 ;;
+            --viewers) VIEWERS=${2:-}; shift 2 ;;
+            --fps) FPS=${2:-}; shift 2 ;;
+            --bitrate) RATE=${2:-}; shift 2 ;;
+            --ice-ports) ICE=${2:-}; shift 2 ;;
+            --public) PUBLIC=1; shift ;;
+            --view-only) VIEWONLY=1; shift ;;
+            -*) fail "unknown option $1" ;;
+            *) U=$1; shift ;;
+        esac
+    done
+    [ -n "$U" ] && [ "$U" != root ] || fail "name the user whose desktop to share: sudo hydra-webrtc on USER"
+    uid=$(id -u "$U" 2>/dev/null) || fail "no user $U"
+    [ "$uid" -ge 1000 ] || fail "$U is a system account"
+    range "$PORT" 1024 65000 || fail "the port must be a number from 1024 to 65000"
+    range "$VIEWERS" 1 8 || fail "--viewers: 1 to 8"
+    range "$FPS" 1 60 || fail "--fps: 1 to 60"
+    range "$RATE" 200 50000 || fail "--bitrate: 200 to 50000 (kbit/s)"
+    lo=${ICE%%-*} hi=${ICE#*-}
+    [[ $ICE =~ ^[0-9]+-[0-9]+$ ]] && range "$lo" 1024 65535 && range "$hi" "$lo" 65535 ||
+        fail "--ice-ports: LOW-HIGH (UDP, 1024-65535)"
+    [ -x /usr/local/libexec/hydra-webrtc-server ] || fail "not installed (install-webrtc.sh)"
+    has_password "$U" || fail "$U has no password: set one first (passwd $U)"
+    H=$(home_of "$U")
+    [ -d "$H" ] || fail "$U has no home folder"
+    OLD=$(cat "$CONF/user" 2>/dev/null)
+    if [ -n "$OLD" ] && [ "$OLD" != "$U" ]; then
+        rm -f "$CONF/enabled"
+        stop_user "$OLD"
+        revoke "$OLD"
+    fi
+    # This computer's certificate (self-signed, ECDSA P-256, 10 years), made by the user in the
+    # user's own folder and kept
+    D=$H/.local/share/hydra-webrtc
+    sudo -u "$U" HOME="$H" sh -c '
+        umask 077
+        d=$1
+        mkdir -p "$d" && chmod 700 "$d" || exit 1
+        if [ ! -s "$d/web.crt" ] || [ ! -s "$d/web.key" ]; then
+            rm -f "$d/web.key" "$d/web.crt"
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -sha256 -days 3650 -nodes \
+                -keyout "$d/web.key" -out "$d/web.crt" -subj "/CN=$2 web remote desktop" \
+                -addext "subjectAltName=DNS:$2,DNS:$2.local" >/dev/null 2>&1 || exit 1
+        fi
+        chmod 600 "$d/web.key" && chmod 644 "$d/web.crt"
+    ' hydra-webrtc "$D" "$(hostname)" || fail "could not make the TLS certificate in $D"
+    install -d -m 755 "$CONF"
+    stop_user "$U"
+    echo "$U" > "$CONF/user"
+    echo "$PORT" > "$CONF/port"
+    echo "$VIEWERS" > "$CONF/viewers"
+    echo "$FPS" > "$CONF/fps"
+    echo "$RATE" > "$CONF/bitrate"
+    echo "$ICE" > "$CONF/ice-ports"
+    if [ -n "$PUBLIC" ]; then touch "$CONF/public"; else rm -f "$CONF/public"; fi
+    if [ -n "$VIEWONLY" ]; then touch "$CONF/view-only"; else rm -f "$CONF/view-only"; fi
+    touch "$CONF/enabled"
+    echo "Web remote desktop is ON for $U (HTTPS port $PORT, UDP $ICE, at most $VIEWERS viewer(s))."
+    echo "  In a browser on this network: $(addresses | sed "s|^|https://|; s|\$|:$PORT/|" | tr '\n' ' ')"
+    echo "  log in with $U's password; the certificate's SHA-256 fingerprint:"
+    echo "  $(fingerprint "$U" "$D/web.crt")"
+    [ -n "$PUBLIC" ] && echo "  WARNING: public addresses may connect too (--public)."
+    if session_env "$U" >/dev/null; then
+        k=$(pgrep -u "$U" -x kwin_wayland | head -1)
+        if [ -n "$k" ] && ! tr '\0' '\n' < "/proc/$k/environ" | grep -qx 'KWIN_COMPOSE=Q'; then
+            in_session "$U" /usr/local/libexec/hydra-webrtc-session </dev/null >/dev/null 2>&1
+            for i in $(seq 90); do
+                listening "$U" "$PORT" && break
+                case $(web_state "$U") in failed*) break ;; esac
+                sleep 1
+            done
+            if listening "$U" "$PORT"; then
+                echo "  $U's desktop is running and can be reached now."
+            else
+                st=$(web_state "$U")
+                echo "  $U's desktop is running, but the server did not start${st:+ ($st)}: see /run/user/$uid/hydra-webrtc.log" >&2
+                exit 1
+            fi
+        else
+            echo "  $U's desktop is running: it can be reached after $U logs out and in again (or after a restart)."
+            echo "  (The desktop must start with this on: it then draws with OpenGL, which screen sharing needs.)"
+        fi
+    else
+        echo "  It can be reached while $U is logged in."
+    fi
+    ;;
+off)
+    need_root
+    U=$(cat "$CONF/user" 2>/dev/null)
+    rm -f "$CONF/enabled"
+    if [ -n "$U" ]; then
+        stop_user "$U"
+        revoke "$U"
+    fi
+    echo "Web remote desktop is OFF: nothing listens. (The desktop draws as before from the next login.)"
+    ;;
+status)
+    U=$(cat "$CONF/user" 2>/dev/null)
+    PORT=$(cat "$CONF/port" 2>/dev/null || echo 8443)
+    if [ -f "$CONF/enabled" ]; then
+        echo "web remote desktop: ON for $U, port $PORT, UDP $(cat "$CONF/ice-ports" 2>/dev/null), at most $(cat "$CONF/viewers" 2>/dev/null || echo 1) viewer(s)$([ -f "$CONF/public" ] && echo ', PUBLIC addresses too')$([ -f "$CONF/view-only" ] && echo ', view only')"
+    else
+        echo "web remote desktop: OFF"
+    fi
+    if [ -n "$U" ]; then
+        H=$(home_of "$U")
+        fp=$(fingerprint "$U" "$H/.local/share/hydra-webrtc/web.crt")
+        [ -n "$fp" ] && echo "certificate SHA-256: $fp"
+        if listening "$U" "$PORT"; then
+            echo "port $PORT: listening"
+        else
+            st=$(web_state "$U")
+            case $st in failed*) echo "port $PORT: closed: $st" ;; *) echo "port $PORT: closed (it listens while $U is logged in)" ;; esac
+        fi
+        uid=$(id -u "$U" 2>/dev/null)
+        w=$(as_user "$U" grep -c 'watching from' "/run/user/$uid/hydra-webrtc.log" 2>/dev/null)
+        [ -n "$w" ] && echo "viewers since login: $w (log: /run/user/$uid/hydra-webrtc.log)"
+    fi
+    echo "addresses: $(addresses | tr '\n' ' ')"
+    ;;
+*)
+    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac
