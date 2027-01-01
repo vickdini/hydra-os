@@ -88,7 +88,20 @@ struct State {
 /// One open of `/dev/ntsync`.
 struct Instance {
     id: u64,
+    /// The process that opened it (for the log line).
+    pid: u64,
+    /// Waits made on it, and of those the ones that slept.
+    waits: AtomicU64,
+    slept: AtomicU64,
     st: Mutex<State>,
+}
+
+impl Drop for Instance {
+    /// Its device descriptor and every object's are closed: one line for the logs (the
+    /// NUC test plan looks for it to see that a Wine prefix used ntsync).
+    fn drop(&mut self) {
+        crate::kprintln!("[ntsync] instance {} (pid {}) closed: {} waits, {} slept", self.id, self.pid, self.waits.load(Ordering::Relaxed), self.slept.load(Ordering::Relaxed));
+    }
 }
 
 impl Instance {
@@ -124,7 +137,10 @@ impl Drop for ObjFile {
 
 /// Opens the device: a new instance.
 pub fn open(_flags: u32) -> Result<Arc<dyn CharDevice>, i64> {
-    let inst = Arc::new(Instance { id: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed), st: Mutex::new(State { core: Core::new(), queues: BTreeMap::new() }) });
+    let pid = super::proc::current_ids().1;
+    let id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    crate::kprintln!("[ntsync] instance {} opened by pid {}", id, pid);
+    let inst = Arc::new(Instance { id, pid, waits: AtomicU64::new(0), slept: AtomicU64::new(0), st: Mutex::new(State { core: Core::new(), queues: BTreeMap::new() }) });
     Ok(Arc::new(DevFile(inst)))
 }
 
@@ -231,6 +247,7 @@ impl DevFile {
             Some(timeout)
         };
         WAITS.fetch_add(1, Ordering::Relaxed);
+        self.0.waits.fetch_add(1, Ordering::Relaxed);
         let q = WaitQueue::new_shared();
         let begin = {
             let mut st = self.0.st.lock();
@@ -246,6 +263,7 @@ impl DevFile {
             Ok(Begin::Wait(id)) => id,
         };
         SLEPT.fetch_add(1, Ordering::Relaxed);
+        self.0.slept.fetch_add(1, Ordering::Relaxed);
         let mut waits = WaitSet::new();
         waits.add(QueueRef::Shared(q));
         let r = loop {
