@@ -91,7 +91,24 @@ static int fields(const char *s) {
     return n;
 }
 
-// The same lines, each starting with the same word (values may differ).
+// The form of a number word such as "949.81": the digit counts
+// before and after the dot. 0 when the word is not a plain decimal number.
+static int numform(const char *p, size_t k, int *before, int *after) {
+    int dot = -1, i;
+    if (!k) return 0;
+    for (i = 0; i < (int)k; i++) {
+        if (p[i] == '.' && dot < 0) dot = i;
+        else if (p[i] < '0' || p[i] > '9') return 0;
+    }
+    *before = dot < 0 ? (int)k : dot;
+    *after = dot < 0 ? -1 : (int)k - dot - 1;
+    return 1;
+}
+
+// The same lines, each starting with the same word (values may differ). A line that starts
+// with a number (/proc/uptime, /proc/loadavg) may start with a different value, read a tick
+// later (w31-m: '949.81' vs '949.82' failed once): the same form is asked for instead, and
+// for /proc/uptime the second read (b) is not before the first and less than 10 s after it.
 static void shape(const char *dir, const char *name) {
     int na, nb;
     int r = both(dir, name, &na, &nb);
@@ -102,7 +119,16 @@ static void shape(const char *dir, const char *name) {
     char *p = a, *q = b;
     while (*p && *q) {
         size_t ka = strcspn(p, " :\t\n"), kb = strcspn(q, " :\t\n");
-        CHECK(ka == kb && !strncmp(p, q, ka), "%s/%s: line starts '%.*s' vs '%.*s'", dir, name, (int)ka, p, (int)kb, q);
+        int ba, aa, bb, ab;
+        if (numform(p, ka, &ba, &aa) && numform(q, kb, &bb, &ab)) {
+            // two numbers: the same decimals; the integer part may grow by a digit at most
+            CHECK(aa == ab && (bb == ba || bb == ba + 1), "%s/%s: line starts '%.*s' vs '%.*s' (number form)", dir, name, (int)ka, p, (int)kb, q);
+            if (p == a && !strcmp(name, "uptime")) {
+                double x = strtod(p, 0), y = strtod(q, 0);
+                CHECK(y >= x && y - x < 10.0, "%s/%s: uptime %.2f then %.2f", dir, name, x, y);
+            }
+        } else
+            CHECK(ka == kb && !strncmp(p, q, ka), "%s/%s: line starts '%.*s' vs '%.*s'", dir, name, (int)ka, p, (int)kb, q);
         CHECK(fields(p) == fields(q), "%s/%s: field count of '%.*s'", dir, name, (int)ka, p);
         p = strchr(p, '\n');
         q = strchr(q, '\n');

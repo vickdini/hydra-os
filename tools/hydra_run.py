@@ -224,6 +224,9 @@ def main():
     ap.add_argument("--gap", type=float, default=1.0, help="seconds between commands")
     ap.add_argument("--prompt", default=None, help="wait for one more occurrence of this text before typing each command after the first")
     ap.add_argument("--prompt-timeout", type=float, default=60, help="longest wait for each prompt (seconds)")
+    # w31-m: the suite's commands run for minutes (dm, machello); with the 60 s timeout the
+    # next line was typed while the previous one still printed and the console lost it
+    ap.add_argument("--prompt-strict", action="store_true", help="with --prompt: \"~N\" pauses neither wait for a prompt nor count one, so each typed command waits for the prompt of the command typed before it")
     ap.add_argument("--extra-disk", default=None, help="a second disk (qcow2 or raw), on the same bus as the pool disk")
     ap.add_argument("--boot-dir", default=None, help="boot from a host directory (QEMU's virtual FAT, read-only) holding EFI/BOOT/BOOTX64.EFI and bin/ instead of the ISO")
     ap.add_argument("--no-cd", action="store_true", help="no boot ISO: the firmware boots from the disks (an installed system)")
@@ -458,12 +461,13 @@ def main():
             no_wait = c.startswith("@")  # "@cmd": type without waiting for a prompt
             if no_wait:
                 c = c[1:]
-            if a.prompt and i > 0 and not no_wait:
+            pause_free = a.prompt_strict and c.startswith("~")
+            if a.prompt and i > 0 and not no_wait and not pause_free:
                 # Wait until the program prints a new prompt after the previous command
                 deadline = time.time() + a.prompt_timeout
                 while time.time() < deadline and read_log(a.log)[start:].count(a.prompt) <= prompts_seen:
                     time.sleep(0.25)
-            if a.prompt:
+            if a.prompt and not pause_free:
                 prompts_seen = read_log(a.log)[start:].count(a.prompt)
             if c.startswith("~"):
                 # "~30": pause 30 seconds before the next item
