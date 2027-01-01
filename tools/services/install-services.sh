@@ -24,6 +24,7 @@
 #   powerdevil powerdevil, upower: KDE's power management (idle dimming and screen off, Sleep
 #              after an idle time, the battery applet's settings; w26-p, docs/sleep-power.md 7);
 #              powerdevil runs in the desktop session from the next login
+#              (w31-m: removes tools/power-button's shortcut: powerdevil handles the key)
 #   none       nothing: only writes the baseline (before packages are installed by hand)
 #
 # What it does:
@@ -101,7 +102,12 @@ for w in "$@"; do
     chrony) want="$want chrony" ;;
     timesyncd) want="$want systemd-timesyncd" ;;
     docker) want="$want docker.io" ;;
-    powerdevil) want="$want powerdevil upower" ;; # w26-p
+    powerdevil)
+        want="$want powerdevil upower" # w26-p
+        # w31-m: powerdevil handles the power button itself: the plain shortcut of
+        # tools/power-button goes (two handlers of one key would fight over it)
+        rm -f /usr/share/kglobalaccel/org.hydra.powerbutton.desktop /usr/local/libexec/hydra-power-button
+        ;;
     none) ;;
     *) fail "unknown: $w (avahi, cups, chrony, timesyncd, docker, powerdevil, none)" ;;
     esac

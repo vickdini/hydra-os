@@ -309,10 +309,31 @@ the key events it gets from KWin. Since wave 30 (`docs/aml.md` section 6) the po
 is such a key event: the kernel's "acpi" task (`src/arch/acpi_aml.rs`) polls the button's
 status every 200 ms and passes a press on as E0 5E / E0 DE, which input-server makes
 `KEY_POWER` (116) on the keyboard's event device (`aml.button=off`: not watched). Without
-powerdevil a press is only a key event nobody acts on. In S3 the power button wakes the
+powerdevil a press is only a key event nobody acts on, unless the power-button shortcut
+below is installed. In S3 the power button wakes the
 machine (fixed event, PWRBTN_EN set before sleeping). Still missing: the SCI interrupt, the
 lid (`_LID`), `_PRW` wake GPEs and the other ACPI notifications. `_PTS`/`_WAK` run only with
 the boot word `aml.pts` (section 12.6).
+
+**The power button without powerdevil (wave 31, group 31-M).**
+`tools/power-button/install-power-button.sh` (root, in the Ubuntu root; `--remove` takes it
+away; from the next login) writes `/usr/share/kglobalaccel/org.hydra.powerbutton.desktop`,
+a service shortcut of KDE's shortcut daemon (kglobalacceld, inside KWin) on the key
+"Power Off" (Qt's name of KEY_POWER), and `/usr/local/libexec/hydra-power-button`, which
+calls `org.kde.LogoutPrompt.promptAll` on the session bus: the logout screen Ctrl+Alt+Del
+opens (Sleep, Restart, Shut Down, Log Out, Cancel). Nothing else changes: no daemon, no idle
+action, logind's `HandlePowerKey` stays "ignore", and Sleep on that screen is what it was on
+Ctrl+Alt+Del's (off where a polkit rule says so, as on the NUC). Each press adds a line to
+`/run/user/UID/hydra-power-button.log` ("logout screen asked (call N)"). With powerdevil
+installed the script writes nothing (powerdevil handles the key, and `install-services.sh
+powerdevil` removes the shortcut). Findings in the VM (QEMU `system_powerdown` in a KDE
+session, 2027-01-01): kglobalacceld loads no component from a file with `NoDisplay=true`
+(the file has the form of Plasma's own touchpad shortcuts); with a fire-and-forget
+`dbus-send` the first press after a login showed nothing (2 of 2) while a second press
+did, so the helper waits for the answer (`--print-reply`) and asks again if a call fails
+(at most 5 times): 3 of 4 presses showed the screen (the first of a session included); the
+fourth, 8 s after Cancel, did not (the screen's program was still exiting; Ctrl+Alt+Del
+behaves the same). Not in the pool yet: the user decides.
 
 ## 7. Idle: dimming and blanking
 
