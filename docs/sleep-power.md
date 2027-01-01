@@ -330,8 +330,10 @@ powerdevil` removes the shortcut). Findings in the VM (QEMU `system_powerdown` i
 session, 2027-01-01): kglobalacceld loads no component from a file with `NoDisplay=true`
 (the file has the form of Plasma's own touchpad shortcuts); with a fire-and-forget
 `dbus-send` the first press after a login showed nothing (2 of 2) while a second press
-did, so the helper waits for the answer (`--print-reply`) and asks again if a call fails
-(at most 5 times): 3 of 4 presses showed the screen (the first of a session included); the
+did, so the helper waits for the answer (`--print-reply`) and asks again if a call was not
+delivered (UnknownObject, UnknownMethod or ServiceUnknown; at most 5 times; review 1: never
+after NoReply, and one press at a time under `flock -n` in `$XDG_RUNTIME_DIR`). In the VM
+every press got its answer on the first call: 3 of 4 presses showed the screen (the first of a session included); the
 fourth, 8 s after Cancel, did not (the screen's program was still exiting; Ctrl+Alt+Del
 behaves the same). Not in the pool yet: the user decides.
 
