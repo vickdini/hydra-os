@@ -2420,6 +2420,11 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
     if nr == crate::ipc::protocol::LX_VFS_WALK_NR {
         return None;
     }
+    // w31-q: the name calls take the locked path (`compat::linux::magic2`: a path through
+    // the caller's own /proc/self/fd/N is made relative to N there)
+    if crate::compat::linux::magic2::NUMBERS.contains(&nr) {
+        return None;
+    }
     let bits = entry(nr);
     if bits == 0 || crate::compat::linux::TRACE_SYSCALLS.load(Ordering::Relaxed) || crate::task::scheduler::handoff_active() {
         return None;

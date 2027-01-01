@@ -108,6 +108,17 @@ int main(void) {
         CHECK(renameat(AT_FDCWD, t2, root, "lib/f") == 0, "renameat magic to descriptor (replace)");
         CHECK(link(t1, t2) == 0, "link through the magic link");
         CHECK(unlink(t2) == 0, "unlink through the magic link");
+        char m[160], sl[160];
+        snprintf(m, sizeof m, "/proc/self/fd/%d/lib/newdir", root);
+        snprintf(sl, sizeof sl, "/proc/self/fd/%d/lib/sl", root);
+        CHECK(mkdir(m, 0755) == 0, "mkdir through the magic link");
+        CHECK(rmdir(m) == 0, "rmdir through the magic link");
+        CHECK(symlink("../x", sl) == 0, "symlink through the magic link");
+        memset(buf, 0, sizeof buf);
+        CHECK(readlinkat(root, "lib/sl", buf, sizeof buf) == 4 && memcmp(buf, "../x", 4) == 0, "the new link reads '%s'", buf);
+        CHECK(unlinkat(AT_FDCWD, sl, 0) == 0, "unlinkat through the magic link");
+        CHECK(mknod(m, S_IFIFO | 0600, 0) == 0, "mknod fifo through the magic link");
+        CHECK(unlink(m) == 0, "unlink fifo");
     }
     unlink(file);
     rmdir(sub);

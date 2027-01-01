@@ -2146,3 +2146,51 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   id before the definition; a store file that is no 16-hex id is made again.
   The reaper counts a start only until it sees a program after it (`seen`), so a connection
   goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).
+
+## w31-q
+
+Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.
+
+- `/dev/ntsync` (misc 10:125, mode 0666): `src/compat/linux/ntsync_core.rs` (the object and
+  wait state machine, no kernel types; host tests `tests/host-w31-q`, 26) and
+  `src/compat/linux/ntsync.rs` (the device: ioctls of `linux/ntsync.h`, written from the uAPI
+  header and Documentation/userspace-api/ntsync.rst, no Linux driver code). Signalling is
+  done on the waker's side like Linux: a release/set/unlock/kill hands objects to waiters in
+  FIFO order, wait-all waiters first, all under the instance lock, so a wait-all takes its
+  objects atomically; each waiter sleeps on its own WaitQueue. Abandoned mutexes (MUTEX_KILL)
+  give EOWNERDEAD; alert = index count; REALTIME timeouts converted through the RTC offset.
+  Log: `[ntsync] instance N opened by pid P` and on close `... closed: W waits, S slept`.
+- Shared files touched: `chardev.rs` (trait default `ntsync_obj()`; `open()` arm for minor
+  125), `mod.rs` (`pub mod ntsync; pub mod ntsync_core;`), `devices.rs` (`ntsync_node`:
+  /dev node, /sys/devices/virtual/misc/ntsync, /sys/dev/char/10:125, /sys/class/misc link),
+  `tests/host-t28` (ntsync stub), `tests/host-t30` (alloc_fd_limit, limits::nofile_of stubs).
+- RLIMIT_NOFILE bug (found with Wine: wineserver "recvmsg: Too many open files", Windows
+  programs killed): descriptors a service installs for its client (SCM_RIGHTS through
+  lx-ipc `LX_OBJ_GIVE`, `LX_OBJ_INSTALL`, lx-proc snapshots, vfs-server `LX_FH_INSTALL`) were
+  capped by the service's own soft limit (1024), not the client's. Now
+  `FdTable::alloc_fd_limit` (`src/fs/fd.rs`) with `limits::nofile_of(client)`
+  (`src/compat/linux/limits.rs`) in `src/lx/{obj,procsnap,fileh}.rs`; the limit is read
+  before the fd table lock. VM test `tests/linux/nofile_test.c` (fds above 2000 by open,
+  socketpair, SCM_RIGHTS and ntsync; EMFILE at the soft limit). The hard limit 524288 is
+  the wave-16 default (`NOFILE_HARD`).
+- Steam Linux Runtime 4 (pressure-vessel) needed two path fixes, both found by strace in the
+  VM and checked against Linux 5.15 with `tests/linux/opath_test.c`:
+  - O_PATH: Linux's open/openat keep only O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW beside
+    O_PATH (capsule-capture-libs opens directories `O_RDWR | O_PATH | O_DIRECTORY`; Hydra
+    said EISDIR). Masked in vfs-server `calls/open.rs`, lx-proc `procfs/path.rs`
+    (`open_flags`), kernel `vfs::open_path` (`opath_flags`); openat2 refuses the extra flags
+    (EINVAL, `recent.rs`).
+  - readlinkat(fd, "") reads the link an `O_PATH | O_NOFOLLOW` descriptor is (ENOENT for
+    another file): vfs-server `calls/stat.rs` `readlink`, kernel `vfs::readlink_at`.
+    pressure-vessel said `"/lib64" is not a directory (type 0o120000)`.
+  - rename/renameat/renameat2/link/linkat with a path through the caller's *own*
+    `/proc/{self,thread-self,<pid>}/fd/N/rest` are made again as the `*at` call relative to
+    descriptor N (`src/compat/linux/magic2.rs`, hooked in `mod.rs`
+    `dispatch_linux_syscall` before `lx::forward`; `lx::fast_entry` (`src/lx/mod.rs`) sends
+    these five numbers to the locked path; rule host-tested in `tests/host-w31-q`).
+    vfs-server saw `/proc` for one side and said EXDEV: pressure-vessel's `Unable to rename
+    "/proc/self/fd/22/from-host/bin/pressure-vessel-unruntime.T4F903" ...: Invalid
+    cross-device link`.
+- Tools: `tools/steam/install-proton.sh` (SLR4 from repo.steampowered.com, SHA-256 checked;
+  Proton from a directory; `/usr/local/bin/hydra-proton`), `tools/steam/s4-test.sh`,
+  `tools/steam/wintests/` (our own GPL-3.0 D3D9/D3D11 demos and synctest, mingw-w64).

@@ -632,3 +632,42 @@ fn threads_pulse_reaches_only_present_waiters() {
     }
     assert_eq!(hits.load(Ordering::Relaxed), woken_total, "every hit is a pulse's waiter, every such waiter a hit");
 }
+
+// w31-q: magic2's rule for /proc/self/fd/N/rest
+#[test]
+fn magic2_split_own_fd() {
+    use crate::magic2::split_own_fd as s;
+    assert_eq!(s(b"/proc/self/fd/22/from-host/bin/x", 7), Some((22, &b"from-host/bin/x"[..])));
+    assert_eq!(s(b"/proc/thread-self/fd/3/a", 7), Some((3, &b"a"[..])));
+    assert_eq!(s(b"/proc/7/fd/3/a", 7), Some((3, &b"a"[..])));
+    assert_eq!(s(b"/proc/self/fd/3//a", 7), Some((3, &b"a"[..])));
+    // another process, no rest, dot names, odd numbers: the ordinary path
+    assert_eq!(s(b"/proc/8/fd/3/a", 7), None);
+    assert_eq!(s(b"/proc/self/fd/3", 7), None);
+    assert_eq!(s(b"/proc/self/fd/3/", 7), None);
+    assert_eq!(s(b"/proc/self/fd/3/..", 7), None);
+    assert_eq!(s(b"/proc/self/fd/3/../x", 7), None);
+    assert_eq!(s(b"/proc/self/fd/3/./x", 7), None);
+    assert_eq!(s(b"/proc/self/fd/03/x", 7), None);
+    assert_eq!(s(b"/proc/self/fd/x/y", 7), None);
+    assert_eq!(s(b"/proc/self/cwd/x", 7), None);
+    assert_eq!(s(b"/tmp/self/fd/3/x", 7), None);
+    assert_eq!(s(b"proc/self/fd/3/x", 7), None);
+    assert_eq!(s(b"/proc/self/fd/99999999999/x", 7), None);
+}
+
+// w31-q: magic2's *at forms (the path slots the rule rewrites)
+#[test]
+fn magic2_at_form() {
+    use crate::magic2::{at_form, NUMBERS};
+    const AT: u64 = -100i64 as u64;
+    assert_eq!(at_form(82, [1, 2, 0, 0, 0, 0]), Some((316, [AT, 1, AT, 2, 0, 0], &[(0usize, 1usize), (2, 3)][..])));
+    assert_eq!(at_form(88, [9, 2, 0, 0, 0, 0]), Some((266, [9, AT, 2, 0, 0, 0], &[(1usize, 2usize)][..])));
+    assert_eq!(at_form(84, [5, 0, 0, 0, 0, 0]), Some((263, [AT, 5, 0x200, 0, 0, 0], &[(0usize, 1usize)][..])));
+    assert_eq!(at_form(133, [5, 0o10600, 0, 0, 0, 0]).map(|f| f.0), Some(259));
+    assert_eq!(at_form(265, [3, 4, 5, 6, 0x400, 0]).map(|f| f.1), Some([3, 4, 5, 6, 0x400, 0]));
+    for n in NUMBERS {
+        assert!(at_form(n, [0; 6]).is_some(), "{n}");
+    }
+    assert_eq!(at_form(2, [0; 6]), None);
+}

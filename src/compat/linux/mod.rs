@@ -153,6 +153,8 @@ pub mod uhid_xlate;
 #[cfg(target_os = "uefi")]
 pub mod ntsync;
 pub mod ntsync_core;
+// w31-q: rename/link through the caller's own /proc/self/fd/N/... (pressure-vessel)
+pub mod magic2;
 // w26-d: USB printers: usbfs on their /dev/bus/usb nodes, /dev/usb/lpN (usblp.rs; usbfs.rs is
 // its URB machine)
 pub mod usbfs;
@@ -396,7 +398,9 @@ pub fn dispatch_linux_syscall(frame: &mut SyscallFrame) -> i64 {
         set_frame_args(frame, &cut);
     }
     // Calls moved to the ring-3 Linux server (wave 3: the forwarding table, `crate::lx`)
-    let r = match crate::lx::forward(frame) {
+    // (w31-q: a name call (rename, link, symlink, mkdir, unlink, ...) through the caller's own
+    // /proc/self/fd/N/...: `magic2`)
+    let r = match magic2::two_path(frame, num).or_else(|| crate::lx::forward(frame)) {
         Some(r) => r,
         None => dispatch_checked(frame),
     };
