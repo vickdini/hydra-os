@@ -350,8 +350,8 @@ the GL drivers each one mapped; the kernel's profile (base run).
   all processes, 1.85 ms each on the VM's virtual disk; 5646 disk reads),
   29000 zero-page faults (2.6 s summed). Spread over two CPUs and several processes this is
   a few seconds of the 25-54 s; most of the time is the greeter's and the locker's own CPU
-  work. Hydra's `/proc/PID/stat` reports 0 page faults per process (a gap noted here, not
-  changed).
+  work. Hydra's `/proc/PID/stat` reported 0 page faults per process (a gap noted here, not
+  changed in wave 29; counted since wave 30: `docs/nuc-fixes-w30.md` section 5).
 - The greeter's compiled-QML cache exists (`/var/lib/sddm/.cache/sddm-greeter-qt6/qmlcache`);
   the screen locker has none (it runs under its own seccomp filter, as on Linux).
 

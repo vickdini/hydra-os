@@ -32,10 +32,12 @@ desktop, ranked by user impact, see `docs/feature-gaps.md`.
 
 - Hardware beyond the NUC: GPUs other than Haswell, Wi-Fi chips other than the RTL8821CU,
   Ethernet other than Intel.
-- ACPI AML interpreter: no power button or lid while running, no battery, no backlight;
-  no hibernation or s2idle; no CPU frequency scaling.
+- ACPI beyond sleep: an AML interpreter exists since wave 30 (`docs/aml.md`: `_S5`/`_S3`,
+  the power button as KEY_POWER, `_PTS`/`_WAK` only with `aml.pts`), but no lid, no
+  battery, no backlight; no hibernation or s2idle; no CPU frequency scaling.
 - GPU rendering by default, hardware Vulkan, video decoding; several monitors.
-- Webcams (UVC), game controllers, SCO Bluetooth audio (headset microphones), HDMI audio.
+- Webcams: UVC as `/dev/video0` since wave 30 (`docs/uvc.md`), untested on a real camera;
+  game controllers, SCO Bluetooth audio (headset microphones), HDMI audio.
 - Encrypted system disk, TPM, Secure Boot; AppArmor/SELinux.
 - Pool snapshots or boot environments for rollback; swap; a system journal.
 - IPv6 beyond link-local; WPA-Enterprise.

@@ -57,6 +57,9 @@ The HDMI link was cut by the reset itself.
    word `noigfxprobe` turns that off): the `[igfx] probe begin ... probe end` block in the boot log with what the
    firmware left programmed, the hot-plug state (`sdeisr`), and the monitor's EDID over each GMBUS pin and AUX channel.
    That tells the next case apart: monitor answers DDC (the firmware chose not to drive it) or not (monitor/KVM side).
+   Since wave 30 the probe is skipped whenever the Intel display driver runs, a start without a screen included
+   (`[igfx] probe skipped: the Intel display driver runs`): the driver logs the same evidence (`[intel-gpu] dark
+   start: ...`). Boot word `nointelgpu` gives the probe back.
 4. **Restart test words** (`acpi_s5::RestartTest`, `power::restart_test`): root writes
    `/run/hydra/restart-test` (root-owned, in the root-only `/run/hydra`); the next restart reads it once, removes it,
    and logs `[power] restart test words: ...` and the plan `[power] restart plan: [...]; display ...` (both in the boot
@@ -111,12 +114,13 @@ Needs a person only if a restart does not come back within ~2 minutes (power but
 The KVM switch: a person can tell whether it switched to its other input during the restart (an auto-switching KVM
 would explain "no monitor" at the firmware's look; the `[igfx]` EDID lines show it too).
 
-## If GOP still does not come: Hydra's own mode set (plan, not done)
+## If GOP still does not come: Hydra's own mode set (the plan as it was; done in wave 30: `docs/late-screen.md`)
 
 The driver already has the pieces (`userland/drivers/intel-gpu`: `modeset::enable` for HDMI through WRPLL 1 and
 DisplayPort with link training, EDID parsing, GTT, the power well). Without a GOP picture:
 
-1. kernel: `igfx::wanted()` also on a start without a framebuffer when the probe saw an EDID (today it refuses: 18-C);
+1. kernel: `igfx::wanted()` also on a start without a framebuffer when the probe saw an EDID (18-C refused it; since
+   wave 30 it starts the driver on any start without a screen, with `noscreen`);
 2. intel-gpu: no `fb=` argument -> EDID over the GMBUS pin of the VBT's HDMI port (NUC: DDI C), preferred mode,
    power well, a framebuffer in stolen memory mapped at GTT offset 0 (where the GOP's was) or a DMA buffer, then
    `modeset::enable`;

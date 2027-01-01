@@ -3,8 +3,10 @@
 # Runs inside an Ubuntu 26.04 build root, the release of Hydra's /ubuntu chroot, so Wine links
 # against the same libraries. Output: /root/wine-11.0-hydra-wow64.tar.xz (unpacks to opt/wine).
 #
-# Hydra has no 32-bit Linux system calls, so 32-bit Windows programs need Wine's "new WoW64"
-# (--enable-archs=i386,x86_64): 32-bit Windows code runs in 64-bit Linux processes.
+# 32-bit Windows programs use Wine's "new WoW64" (--enable-archs=i386,x86_64): 32-bit Windows
+# code runs in 64-bit Linux processes, so no i386 Linux libraries are needed. (Written when
+# Hydra had no 32-bit Linux system calls; i386 programs run through int $0x80 since wave 16,
+# src/compat/linux/ia32 and docs/ia32-design.md, but this build stays new WoW64.)
 #
 # Setting up the build root in WSL (as root: wsl -u root -e bash):
 #   1. debootstrap 1.0.142 or later (older ones fail on 26.04's merged /usr): fetch

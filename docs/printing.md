@@ -41,8 +41,11 @@ was the last OUT URB. An unplug ends every pending URB with `-ENODEV` and `poll`
 `POLLERR | POLLHUP`; the node disappears with the next device tree rewrite (the driver rings
 `USBLP_SIGNAL_LIST`, the kernel rereads the list in the task `usb-printers`).
 
-Other USB devices' `/dev/bus/usb` nodes stay read-only descriptor files: usbfs is offered for
-printers only.
+Since wave 28 (28-S, `docs/usbfs.md`) every other USB device that no native driver drives
+has a usbfs node of its own (`usbgen.rs`, `usbdevfs.rs`, device numbers 16-63); a printer
+usb-printer drives keeps this one (`usbdevfs.rs` leaves it out by `usblp::printer_places`).
+A printer usb-printer leaves alone (IPP over USB only, no bulk OUT, `nousblp`) is then a
+device like any other for that usbfs.
 
 **One holder at a time** (review 1): a printer is held by one open file: the usbfs file that
 claimed its interface (explicitly or by its first bulk URB), or an open `/dev/usb/lpN` (the
@@ -90,9 +93,12 @@ threads of the program waiting for it give up the kernel lock; `poll` does not w
 Boot word `nousblp`: the driver is not started, and usb-driver (which gets the word too)
 drives a printer's HID and storage interfaces as any device's.
 
-usb-driver drives a device whole or not at all (`internal`): it has no per-interface split.
-So an MFP whose printer interface usb-printer takes loses its card reader and HID buttons;
-one usb-printer leaves alone keeps them and its printer interface is unused (usb-driver logs
+For a printer usb-driver still drives a device whole or not at all: an MFP whose printer
+interface usb-printer takes loses its card reader and HID buttons (usb-driver `main.rs`, "a
+printer: its HID and storage interfaces are left to the printer driver"). One usb-printer
+leaves alone keeps them; with storage it is usb-driver's whole and its printer interface is
+unused, with HID only its other interfaces are offered to other drivers and usbfs (wave 28,
+`isoch::native_ifaces`) (usb-driver logs
 "has printer interface(s) ... driven here as HID/storage" with the reason, usb-printer "has a
 printer interface, but usb-driver drives the device itself"). Both judge the first
 configuration only (the one usb-driver sets up). A device another driver holds is looked at
@@ -101,34 +107,40 @@ again every second for 3 looks, then every 5 s.
 ### Not done
 
 - **IPP over USB** (protocol 4 interfaces, "driverless" USB printers): a device whose
-  printer interfaces are all IPP-over-USB is noted in the log and left alone. It needs
-  `ipp-usb` (a daemon that also uses libusb, several interfaces at once): the next step is
-  to let usbfs claim more than one interface of a printer.
-- Interrupt and isochronous URBs; usbfs for non-printers.
+  printer interfaces are all IPP-over-USB is noted in the log and left alone by usb-printer
+  (`lp.rs`: "IPP over USB only (not driven yet)"). It needs `ipp-usb` (a daemon that also
+  uses libusb, several interfaces at once), which `install-printing.sh` does not install.
+  Such a device now has the generic usbfs node of wave 28 (several interfaces, interrupt and
+  isochronous URBs: `docs/usbfs.md`); ipp-usb on it has not been tried.
+- Interrupt and isochronous URBs on a printer's own usbfs file (`usbfs.rs`: `EINVAL`,
+  printers have none); the generic usbfs (`usbgen.rs`) has them.
 - The fake printer covers one bidirectional (or `--unidir`) printer; real-printer quirks
   (CUPS' `/usr/share/cups/usb` list: soft reset, no reattach, delay close) are libusb-side
   and untested on hardware.
 
 ## Network printers
 
-Once mDNS works (see below), `cups-browsed` and avahi make a queue by themselves for each IPP Everywhere / AirPrint
+With mDNS (wave 27, see below), `cups-browsed` and avahi make a queue by themselves for each IPP Everywhere / AirPrint
 printer announced by mDNS (`_ipp._tcp`, `_ipps._tcp`); KDE's "Add Printer" lists them too
 (`lpinfo -v` runs the `dnssd`, `snmp`, `ipp` backends). The `snmp` backend broadcasts to the
 subnet (10.0.2.255 in QEMU): that send hung net-server for 15 s (it ARPed for the broadcast
 address) and the supervisor restarted it; after a restart, cupsd's listening sockets returned
 `ENETDOWN` forever and cupsd logged "Unable to accept client connection - Bad file
-descriptor" ~130 times a second. The broadcast is fixed (`l2dst.rs`); that old sockets never
-recover after a net-server restart remains an open item for the network stack owners.
+descriptor" ~130 times a second. The broadcast is fixed (`l2dst.rs`). Since wave 27 (27-M,
+`docs/net-discovery.md`) lx-net makes listening, bound and UDP sockets again after a
+net-server restart (`inet::revive_due`); TCP connections fail with `ECONNRESET`.
 
-**mDNS (open):** avahi ignored every netlink answer ("No sender credentials received"): lx-net
+**mDNS (done in wave 27):** avahi ignored every netlink answer ("No sender credentials received"): lx-net
 did not attach `SCM_CREDENTIALS` to routing sockets. Fixed (lx-net `netlink.rs`): avahi now
 lists eth0 and lo. But mDNS itself still does not work in the VM: `avahi-resolve -n linux.local`
 times out, and avahi does not list its own published `_ipp._tcp` service. Avahi needs
 multicast receive (`IP_ADD_MEMBERSHIP` on 224.0.0.251:5353) and multicast loopback; its IPv6
 socket also fails ("bind(): Address already in use": the IPv4 and IPv6 binds on 5353 collide).
-So network printers are found today only by their address (`ipp://HOST/ipp/print`,
-`lpadmin -m everywhere`) or by the `snmp` backend; driverless discovery needs the network stack
-owners' multicast work, then a NUC test.
+That was the state after wave 26. Wave 27 (27-M) added multicast and broadcast receive,
+IPv6 link-local UDP and Linux's bind sharing rules to net-server (`mcast.rs`, `mcnet.rs`,
+`ip6.rs`) and the membership options to lx-net: in the VM test (`docs/net-discovery.md`,
+"Results") avahi sees a peer's IPP printer, `lpinfo` lists it as `dnssd://...`, and
+cups-browsed makes its queue. A NUC test with a real network printer is still open.
 
 ## Install
 
@@ -145,6 +157,9 @@ to install a printer support package). Members of `sudo` join `lpadmin` (CUPS le
 and remove printers without a password, as on Ubuntu). The services are started through
 Hydra's system manager (`tools/services/install-services.sh` baseline). The queue `PDF`
 (cups-pdf, files in `~/PDF`) is added unless `--no-pdf`. Last line `HYDRA-PRINTING OK`.
+
+Other options: `--no-browsed` (no cups-browsed), `--remove` (removes what the script
+installed, as `/var/lib/hydra-printing/installed` says, if apt removes nothing else with it).
 
 Known log noise: `CreateProfile failed: ... org.freedesktop.ColorManager` (no colord; harmless),
 `cups-brf must be called as root` (the braille backend, harmless).
@@ -219,8 +234,7 @@ Needs: a USB printer plugged in by a person; the user's own network printer if a
    serial log lines `[usb-printer] printer 1: VVVV:PPPP ...` and `[usblp] printer 1`.
 3. `sudo /usr/lib/cups/backend/usb` → a `direct usb://MAKE/MODEL?serial=...` line.
 4. `lpinfo -v` returns within seconds (the snmp broadcast no longer stalls); `avahi-browse -art`
-   (expected to be empty until multicast works, see "mDNS"; record what it shows)
-   lists network printers; `lpstat -v` shows the queues cups-browsed made.
+   lists network printers (record what it shows); `lpstat -v` shows the queues cups-browsed made.
 5. Add the USB printer: `lpadmin -p USB -E -v 'usb://...' -m everywhere` (driverless
    printers) or the model's driver (`lpinfo -m | grep -i MODEL`; HP: `hplip` is an extra
    package), or from KDE's settings (screenshot over SSH: `spectacle -b -n -o /tmp/s.png`).

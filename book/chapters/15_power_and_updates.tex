@@ -65,8 +65,8 @@ Two devices needed more than a restart of their driver on the development machin
 
 \subsection{What is not done}
 \begin{itemize}
-    \item There is no AML interpreter, so the firmware's \texttt{\_PTS}, \texttt{\_WAK} and GPE methods are never run. On machines whose firmware relies on them, devices may not wake correctly.
-    \item The power button and the lid are not handled while the system runs (the power button does wake it from S3). There is no s2idle, no hibernation, no backlight control and no CPU frequency scaling.
+    \item Since wave~30 there is a bounded AML interpreter in the kernel (\texttt{src/arch/aml/}, \texttt{docs/aml.md}), but the firmware's \texttt{\_PTS} and \texttt{\_WAK} run only with the boot word \texttt{aml.pts} (off by default until tested on the NUC), and GPE methods are never run. On machines whose firmware relies on them, devices may not wake correctly.
+    \item The power button reaches the session as \texttt{KEY\_POWER} while the system runs (wave~30: the kernel polls its status; KDE acts on it with powerdevil installed); the lid is not handled. The power button also wakes the machine from S3. There is no s2idle, no hibernation, no backlight control and no CPU frequency scaling.
     \item Sleep can be turned off per machine with a local polkit rule. On 2026-12-30 the development machine ran the wave~29 kernel through five of five S3 cycles (three of 20~s, two idle ones of 3~minutes); each time the picture came back in about 2~s and the wired network received frames within the first 10~s without a re-init. Sleep nevertheless stays off in that machine's menu, through the polkit rule, by its owner's choice rather than because of a failing test. In QEMU, S3 is off unless the VM is started with it.
 \end{itemize}
 
@@ -77,7 +77,7 @@ Two devices needed more than a restart of their driver on the development machin
 
 Without systemd, the commands \texttt{reboot}, \texttt{poweroff}, \texttt{halt}, \texttt{shutdown} and the power verbs of \texttt{systemctl} are served by a small shell program, \texttt{hydra-power}, which asks \texttt{hydra-logind} (so polkit decides who may) and handles timed shutdowns.
 
-\textbf{Power-off} shows the shutdown screen, commits the pool, writes the boot log, prompts to remove the live stick if one was used, stops the watchdog, and enters ACPI S5. The \texttt{\textbackslash\_S5} sleep type is found by searching the DSDT for its package (\texttt{src/arch/acpi\_s5.rs}); the firmware's \texttt{ResetSystem} is the fallback.
+\textbf{Power-off} shows the shutdown screen, commits the pool, writes the boot log, prompts to remove the live stick if one was used, stops the watchdog, and enters ACPI S5. The \texttt{\textbackslash\_S5} sleep type is found by searching the DSDT for its package (\texttt{src/arch/acpi\_s5.rs}), or, when that search finds none, by the AML interpreter (wave~30); the firmware's \texttt{ResetSystem} is the fallback.
 
 \textbf{Restart} is harder than it looks, because firmware differs in which reset it honours and in what it leaves behind. Hydra first stops the other processors and quiesces DMA, turns the Haswell display fully off (planes, pipes, the DDI ports and their clocks, as Linux's i915 does at shutdown) so that the firmware finds it in a state it can light again, and then tries several resets in turn: the chipset's full reset through port \texttt{0xCF9}, the reset register of the FADT, the keyboard controller, a warm \texttt{0xCF9} reset, and a triple fault as the last resort. A test file \texttt{/run/hydra/restart-test} and the boot words \texttt{reset=} and \texttt{display=} pick another order for tests.
 

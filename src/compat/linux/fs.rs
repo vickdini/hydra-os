@@ -1,7 +1,12 @@
-//! # Linux Compatibility: Pseudo-Filesystem Emulation (`/dev` & `/proc`)
+//! # Linux Compatibility: Pseudo-Filesystem Emulation (`/dev`, `/sys`, parts of `/proc`)
 //!
-//! Provides synthetic in-memory emulation for essential Linux virtual filesystems
-//! (`/dev/null`, `/dev/zero`, `/dev/urandom`, and `/proc/*` informational nodes).
+//! Provides synthetic in-memory emulation for essential Linux virtual files (`/dev/null`,
+//! `/dev/zero`, `/dev/full`, `/dev/urandom`, the CPU ranges under `/sys/devices/system/cpu`,
+//! the cgroup v2 interface files, the `/proc/<pid>/ns/*` descriptors). Since wave 13 the
+//! `/proc` files themselves are lx-proc's (every `/proc` path call goes there); what stays
+//! here is the kernel's text lx-proc asks for or other kernel code reads:
+//! [`proc_pid_file_text`] (per-process files such as `comm` and `status`),
+//! [`mountinfo_for`] / [`mounts_for`] (through `lx::procx`), [`uuid_text`] (the boot ID).
 //!
 //! ## Architectural Role & Design Rationale
 //! Standard C libraries (`musl`, `glibc`), dynamic linkers, and system utilities query
@@ -17,8 +22,9 @@
 //!
 //! ## Hardware & Dependency Context
 //! - CPU Privilege Level: Ring 0 (Kernel)
-//! - Hardware Interaction: Reads PIT tick counter ([`crate::arch::pit::ticks`]) to seed PRNG
-//!   for `/dev/urandom`.
+//! - Randomness: `/dev/urandom` and `/dev/random` read the kernel generator
+//!   ([`crate::arch::random::fill`], ChaCha20 seeded from RDSEED/RDRAND, the TSC and the
+//!   PIT).
 //! - Concurrency: Stateless enum variants reading atomic/spinlock-guarded kernel metrics.
 
 use crate::compat::linux::types::*;

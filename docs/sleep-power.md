@@ -95,7 +95,8 @@ from `/run/hydra/sleep-words` when that file is root's and not writable by other
    saved registers: `hydra_s3_save` returns 1 and `platform_sleep` goes on.
 7. **The platform again:** LAPIC registers (xAPIC mode again: `smp::after_wake_bsp`), the
    boot CPU's MTRRs (set again if the firmware left others), the clock (section 4), the PIC
-   (the SCI's line kept masked: no AML answers it) and PIT, PM1a/PM1b and GPE0/GPE1 status
+   (the SCI's line kept masked: the SCI is not delivered; since wave 30 the kernel's "acpi"
+   task polls the power button instead, `docs/aml.md` section 6) and PIT, PM1a/PM1b and GPE0/GPE1 status
    cleared, the wall clock, **the IOMMU** (section 5) **before** PCI configuration (bridges
    first, D0, the header dwords 0x3C down to 0x10, then 0x0C, the PCIe control registers,
    MSI, the command register, the MSI-X entries and control): bus mastering comes back only
@@ -302,13 +303,16 @@ start times are monotonic here).
   others: unknown method.
 
 **Lid and power button.** logind's `HandlePowerKey`, `HandleLidSwitch` and friends stay
-"ignore": Hydra has no AML interpreter, so no lid device (`_LID`), no `_PRW` wake GPEs and no
-power button notifications reach programs. KDE (powerdevil, when installed) takes block
-locks on the keys and handles them itself through the key events it gets from KWin; with no
-key event for the ACPI power button, pressing it does nothing while the machine runs. In S3
-the power button wakes the machine (fixed event, PWRBTN_EN set before sleeping).
-Missing, for a later wave: an ACPI event path (SCI interrupt, fixed power button to a key
-event `KEY_POWER` on an input device, lid through AML), `_PTS`/`_WAK` methods.
+"ignore" (`hydra-logind.c`, the manager's properties): hydra-logind acts on no key. KDE
+(powerdevil, when installed) takes block locks on the keys and handles them itself through
+the key events it gets from KWin. Since wave 30 (`docs/aml.md` section 6) the power button
+is such a key event: the kernel's "acpi" task (`src/arch/acpi_aml.rs`) polls the button's
+status every 200 ms and passes a press on as E0 5E / E0 DE, which input-server makes
+`KEY_POWER` (116) on the keyboard's event device (`aml.button=off`: not watched). Without
+powerdevil a press is only a key event nobody acts on. In S3 the power button wakes the
+machine (fixed event, PWRBTN_EN set before sleeping). Still missing: the SCI interrupt, the
+lid (`_LID`), `_PRW` wake GPEs and the other ACPI notifications. `_PTS`/`_WAK` run only with
+the boot word `aml.pts` (section 12.6).
 
 ## 7. Idle: dimming and blanking
 
@@ -329,7 +333,7 @@ What powerdevil needs and what Hydra has:
 | logind `CanSuspend`/`Suspend`, inhibitors | this wave |
 | KWin's idle timeout and DPMS | yes (KWin) and the DRM DPMS property (display-server) |
 | `/sys/class/backlight` for dimming | **none**: no backlight driver (the NUC drives an external monitor anyway; DDC/CI brightness is not done). Dimming does nothing; turning the screen off works |
-| a power button key event | none (section 6) |
+| a power button key event | `KEY_POWER` since wave 30 (section 6, `docs/aml.md`) |
 
 ## 8. Where S3 is not possible
 
@@ -342,11 +346,12 @@ s2idle (suspend to idle) and hibernation are not built: S3 is available on the t
 
 ## 9. Risks on real hardware (the NUC)
 
-- **No AML is run: the main NUC risk.** No `_PTS`/`_WAK`, no `_PRW` wake setup. Firmware
-  that relies on `_PTS`/`_WAK` (fan, LEDs, embedded controller, chipset set-up the BIOS
-  expects the OS to ask for) may misbehave or not wake; there is no AML interpreter in
-  Hydra and none is built in this wave. On the NUC's Haswell board the power button wakes
-  through the PM1 fixed event, which needs no AML.
+- **No AML is run by default: the main NUC risk.** No `_PTS`/`_WAK` unless the boot word
+  `aml.pts` is given (wave 30's interpreter, `docs/aml.md`; default off until the NUC test),
+  no `_PRW` wake setup. Firmware that relies on `_PTS`/`_WAK` (fan, LEDs, embedded
+  controller, chipset set-up the BIOS expects the OS to ask for) may misbehave or not wake.
+  On the NUC's Haswell board the power button wakes through the PM1 fixed event, which
+  needs no AML.
 - **Low memory**: the waking code sits in the two start-up pages below 1 MiB the kernel
   took from UEFI as `LOADER_CODE` (`smp::low_pages`, below 0x9F000): the frame allocator only
   uses `CONVENTIONAL` memory, so nothing in Hydra reuses them, and firmware keeps its own S3

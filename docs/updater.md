@@ -85,9 +85,13 @@ about 160 MiB plus the legacy `\bin`; installed systems have 512 MiB.
 `hydra-kernel`'s postinst runs `hydra-update kernel-stage /usr/lib/hydra/kernel`:
 
 1. Not an installed system (no `/run/hydra/boot-disk` with an EFI partition holding
-   `\EFI\hydra\hydra.efi`, or `\hydra\live`: a stick, a chroot): the kernel stays in
-   `/usr/lib/hydra/kernel`, nothing on any EFI partition changes.
-2. The default kernel has this stamp already: its boot files are checked, nothing else.
+   `\EFI\hydra\hydra.efi`, or `/run/hydra/live` exists: a stick, a chroot, a live
+   session; `find_esp`): the kernel stays in `/usr/lib/hydra/kernel`, nothing on any EFI
+   partition changes.
+2. The default kernel has this stamp already: its boot files are written and checked
+   (`write_kbin`), the state says it is active, nothing else. A kernel staged before it
+   is cancelled (`hydra-trial cancel`, its `trial.efi` goes; event `canceled V (kernel W,
+   the default kernel, was installed again)`; `stage_locked`).
 3. Space: the kernel three times (`trial.efi`, then at the promotion the old default kept as
    `previous.efi` and one `.NEW` copy at a time) and its boot files, in 32 KiB clusters, plus
    2 MiB, against the free space plus the old `trial.efi` (about 82 MiB with a 14 MiB kernel
@@ -115,14 +119,18 @@ set (after a `hydra-trial cancel` or a used BootNext it sets them again).
 feeds it only until `trialwait` (600 s) unless the trial comes up (`docs/remote-access.md`).
 "Up" is `/run/hydra/trial-ok`, made by `hydra-remote-start` (run by the kernel and by
 `hydra-session` at every boot) when sshd answers, SDDM's greeter runs, or — new in w28-u —
-`plasmashell` runs (SDDM's autologin starts no greeter).
+`plasmashell` runs (SDDM's autologin starts no greeter), and — since w29-n — the network is
+proven: an inbound ssh connection is established, or the default gateway answers a ping
+(`net_proof`; `/etc/hydra/remote/trial-net-proof` saying `off` drops the need, for a
+machine with no network). A kernel whose network card is dead must not be promoted: SSH
+would be lost for good.
 
 **The boot step** (`hydra-update boot`, started detached by `hydra-remote-start`, once per
 boot: `boot_id` or `btime`, under a lock; logic `boot_action`, host-tested):
 
 | This boot | State | Action |
 |---|---|---|
-| a trial boot of the staged kernel (`/run/hydra/kernel-stamp` = its ID) | pending | wait for `trial-ok` and the kernel's `up=1`, then `PROMOTE_SETTLE` seconds (120, monotonic clock) in which the kernel must stay well (`/run/hydra/watchdog`: `up=1`, `feeding=yes`; else no promotion, and the watchdog falls back), then — only if the staged kernel is still this one (an `apt upgrade` in the meantime may have staged another: `boot: kernel V is no longer the staged kernel (now: W): not promoted`) — `hydra-trial promote`: `hydra.efi` = the trial, the old default kept as `previous.efi` (entry "Hydra previous"), `BOOTX64.EFI` updated; state `active`; `gc` |
+| a trial boot of the staged kernel (`/run/hydra/kernel-stamp` = its ID) | pending | wait (at most `trialwait` + 120 s) for `trial-ok` and the kernel's `up=1`, then `PROMOTE_SETTLE` seconds (120, monotonic clock) in which the kernel must stay well (`/run/hydra/watchdog`: `up=1`, `feeding=yes`; else no promotion, and the watchdog falls back), then — only if the staged kernel is still this one (an `apt upgrade` in the meantime may have staged another: `boot: kernel V is no longer the staged kernel (now: W): not promoted`) — `hydra-trial promote`: `hydra.efi` = the trial, the old default kept as `previous.efi` (entry "Hydra previous"), `BOOTX64.EFI` updated; state `active`; `gc` |
 | a normal boot, BootNext still the trial entry | pending | nothing (the restart has not happened) |
 | a normal boot, BootNext used, the old kernel runs | pending | **failed**: `hydra-trial cancel`, the reason (did not reach the Linux layer / did not come up in time / came up but did not stay well / the promotion failed), the trial boot's log lines into `/var/log/hydra-update.log`, `gc` (its boot files go), the notifier's "Hydra kernel update did not start" |
 | a normal boot of the staged kernel, which is also `hydra.efi` | pending | promoted by hand (`hydra-trial promote`): recorded |

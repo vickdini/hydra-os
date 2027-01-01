@@ -95,26 +95,32 @@ everything it pulls in through `Wants=`, `Requires=` and `*.wants/` links, but:
 1. **Units Hydra already provides** are never started by the manager. They show as
    `active` (sub-state `running`, status text "provided by Hydra: ..."), and
    `start`/`stop`/`restart` on them succeed and do nothing (logged in the manager log):
-   `dbus.service`, `dbus.socket`, `systemd-logind.service` (hydra-logind),
-   `display-manager.service` and `sddm.service`, `polkit.service`,
+   `dbus.service`, `dbus.socket`, `dbus-broker.service`, `systemd-logind.service`
+   (hydra-logind), `display-manager.service` and `sddm.service`, `polkit.service`,
    `NetworkManager.service`, `NetworkManager-wait-online.service`,
-   `wpa_supplicant.service` (hydra-nm does Wi-Fi), `bluetooth.service` (hydra-session's
-   bluetoothd supervisor), `systemd-udevd*` (hydra-udev), `systemd-journald*` (Hydra's
-   log reader), `ssh.service`, `ssh.socket` (hydra-remote-start), `getty@*`,
-   `user@*.service`, `systemd-user-sessions.service`, `polkit-agent-helper.socket`
-   (hydra-socket-activate). A `Type=dbus` unit whose `BusName=` already has an owner on
+   `NetworkManager-dispatcher.service`, `wpa_supplicant.service` (hydra-nm does Wi-Fi),
+   `bluetooth.service` (hydra-session's bluetoothd supervisor), `systemd-udevd.service` and
+   `systemd-udevd-*.socket` (hydra-udev), `systemd-journald.service` and
+   `systemd-journald*.socket` (Hydra's log reader), `ssh.service`, `ssh.socket`,
+   `sshd.service` (hydra-remote-start), `getty@*` and `serial-getty@*` (Hydra's console),
+   `user@*.service`, `user-runtime-dir@*.service`, `systemd-user-sessions.service`,
+   `polkit-agent-helper.socket` and `polkit-agent-helper@*.service`
+   (hydra-socket-activate); the list is `sys_provided` in `sdsystem.h`. A `Type=dbus` unit whose `BusName=` already has an owner on
    the system bus (udisks2, accounts-daemon, upower, which dbus-daemon starts itself) is
    shown the same way. Their D-Bus names stay where they are: the manager never takes
    them.
 2. **Units that do not run on Hydra** are not started: a start finishes "done" and the
    unit stays inactive, as when a `Condition` is not met, with a log line naming the
-   rule. These are: `systemd-*` except `systemd-timesyncd.service`, `plymouth*`,
-   `apparmor.service`, `snapd*`, `snap.*`, `ufw.service`, `lvm2-*`, `dm-event.*`,
-   `mdmonitor*`, `mdcheck*`, `multipathd*`, `blk-availability.service`,
-   `grub-*`, `grub2-*`, `nvmf-*`, `nvmefc-*`, `console-setup.service`,
-   `keyboard-setup.service`, `setvtrgb.service`, `cryptdisks*`, `e2scrub*`,
-   `rsyslog.service` (Hydra's log reader owns `/dev/log`), and all `*.mount`,
-   `*.automount`, `*.swap`, `*.device`, `*.path`, `*.timer` units (see "Not supported").
+   rule (`sys_notrun` in `sdsystem.h`). These are: `systemd-*` except
+   `systemd-timesyncd.service`, `plymouth*`, `apparmor.service`, `snapd*`, `snap.*`,
+   `snap-*`, `ufw.service`, `lvm2-*`, `dm-event.*`, `mdmonitor*`, `mdcheck*`,
+   `multipathd*`, `blk-availability.service`, `grub-*`, `grub2-*`, `nvmf-*`, `nvmefc-*`,
+   `console-setup.service`, `keyboard-setup.service`, `setvtrgb.service`, `cryptdisks*`,
+   `e2scrub*`, `rsyslog.service` and `syslog.socket` (Hydra's log reader owns `/dev/log`),
+   `emergency.service`, `rescue.service`, `kmod-static-nodes.service`, `ifupdown*`,
+   `networking.service`, `netplan-*`, `cloud-*`, `open-iscsi.service`, `iscsid*`,
+   `finalrd.service`, `casper*`, `ModemManager.service`, and all `*.mount`, `*.automount`,
+   `*.swap`, `*.device`, `*.path`, `*.timer` units (see "Not supported").
 3. **Units enabled before the manager came** are not started at boot. When the manager
    first runs on a system, it writes the enabled units it finds to
    `/var/lib/hydra-systemd/baseline` (the pool enables cron, smartmontools, lm-sensors,
@@ -212,27 +218,32 @@ in the child before `execve`):
 | `ReadOnlyPaths=`, `ReadWritePaths=`, `InaccessiblePaths=` | bind mounts; inaccessible directories get an empty mode-0 tmpfs |
 | `UMask=`, `Limit*=`, `OOMScoreAdjust=` | as above |
 
-Not enforced, logged at every start: `PrivateDevices=`, `PrivateNetwork=`,
-`PrivateUsers=`, `PrivateIPC=`, `ProtectKernelTunables=`, `ProtectKernelModules=`,
+Not enforced, logged at every start (`sd_sandbox_bool` and `sd_sandbox_any` in `sdunit.h`):
+`PrivateDevices=`, `PrivateNetwork=`, `PrivateUsers=`, `PrivateIPC=`, `PrivatePIDs=`,
+`ProtectKernelTunables=`, `ProtectKernelModules=`,
 `ProtectKernelLogs=`, `ProtectControlGroups=`, `ProtectClock=`, `ProtectHostname=`,
 `ProtectProc=`, `ProcSubset=`, `RestrictAddressFamilies=`, `RestrictNamespaces=`,
 `RestrictRealtime=`, `RestrictSUIDSGID=`, `LockPersonality=`, `MemoryDenyWriteExecute=`,
-`SystemCallFilter=`, `SystemCallArchitectures=`, `IPAddressDeny=`, `IPAddressAllow=`,
-`DeviceAllow=`, `DevicePolicy=`, `RemoveIPC=`, `KeyringMode=`, `NoExecPaths=`,
-`ExecPaths=`, `TemporaryFileSystem=`, `BindPaths=`, `BindReadOnlyPaths=`,
-`RootDirectory=`, `RootImage=`, `MemoryMax=`, `TasksMax=`, `CPUQuota=` and the other
-resource limits (Hydra's cgroups have no controllers yet), `Delegate=` (the cgroup is made
-but nothing is delegated). Settings that only relax a sandbox
-(`SystemCallErrorNumber=`, `PrivateMounts=`, `MountAPIVFS=`) are accepted silently when
-the directive they belong to is logged.
+`SystemCallFilter=`, `SystemCallArchitectures=`, `IPAddressDeny=`, `DeviceAllow=`,
+`DevicePolicy=`, `RemoveIPC=`, `NoExecPaths=`, `TemporaryFileSystem=`, `BindPaths=`,
+`BindReadOnlyPaths=`, `RootDirectory=`, `RootImage=`, `RestrictFileSystems=`,
+`SocketBindDeny=`, `SecureBits=`, `NetworkNamespacePath=`, `WatchdogSec=`, `MemoryMax=`,
+`TasksMax=`, `CPUQuota=` and the other resource limits, `Delegate=` (the cgroup is made
+but nothing is delegated). The kernel's cgroups have had the `cpu`, `memory` and `pids`
+controllers since w27-c (`src/compat/linux/cgroup.rs`), but the manager does not write a
+unit's limits into them. Settings that only relax or tune a sandbox, or have no meaning
+on Hydra (`SystemCallErrorNumber=`, `PrivateMounts=`, `MountAPIVFS=`, `IPAddressAllow=`,
+`ExecPaths=`, `KeyringMode=`, the `*Accounting=` and `*Weight=` keys and others:
+`sd_sandbox_quiet` in `sdunit.h`), are accepted silently.
 
 Another directive that is not supported (for example `TTYReset=`) is logged once per start
 as "not supported by Hydra's system manager, ignored", as the user manager does.
 
 Candidates to enforce next, without changing units: `PrivateDevices=` (a small `/dev`
 tmpfs), `ProtectKernelTunables=` (read-only `/proc/sys`, `/sys`),
-`ProtectControlGroups=`, `RestrictSUIDSGID=`. Seccomp (`SystemCallFilter=`) needs kernel
-work first.
+`ProtectControlGroups=`, `RestrictSUIDSGID=`. The kernel has seccomp filters now
+(`src/compat/linux/seccomp.rs`, classic BPF); `SystemCallFilter=` needs the manager to
+turn systemd's syscall sets into such a filter.
 
 ## sd_notify
 
@@ -258,11 +269,11 @@ without credentials, is dropped. A sender that is already gone when the datagram
 datagram counts for the one notify service waiting for its start, if there is exactly one,
 else it is dropped. The socket is open to every user, as systemd's.
 
-Unconnected Unix datagrams in lx-ipc (a bound `SOCK_DGRAM` socket with an inbox;
-`sendto`/`sendmsg` with an address, resolved by the kernel in the sender's file context as
-for `connect`) are the next step; the manager then uses them with no change. The same gap
-makes `chronyc` fall back from `/run/chrony/chronyd.sock` to UDP on 127.0.0.1:323 (its
-read-only commands work there; `chronyc` commands that change chronyd need the socket).
+Unconnected Unix datagrams (a bound `SOCK_DGRAM` socket with its own queue; `sendto`/
+`sendmsg` with an address, resolved in the sender's file context) came with w26-n
+(`docs/unix-dgram.md`). Before them `chronyc` fell back from `/run/chrony/chronyd.sock`
+to UDP on the loopback port 323 (the VM test below, of 2026-12-22); that has not been
+measured again since.
 
 ## Coexistence with Hydra's stand-ins
 
@@ -324,7 +335,9 @@ or over SSH: `ssh USER@HOST sudo bash -s -- avahi cups chrony < install-services
 1. writes the baseline first if there is none (`hydra-systemd-user --record-baseline`),
    so that the new packages' units are not in it;
 2. installs the chosen set (`avahi`: avahi-daemon, avahi-utils; `cups`: cups,
-   printer-driver-cups-pdf; `chrony`; `timesyncd`; `docker`: docker.io, experimental;
+   printer-driver-cups-pdf; `chrony`; `timesyncd`; `docker`: docker.io, experimental, with
+   `/usr/local/sbin/hydra-docker-start` and drop-ins for docker.service and
+   containerd.service; `powerdevil`: powerdevil, upower; `none`: the baseline only;
    default `avahi cups chrony`) with `apt-get install --no-install-recommends`; their
    postinst scripts enable the units;
 3. records them in `/var/lib/hydra-systemd/installed` before apt runs, so that a partial
@@ -372,6 +385,8 @@ KVM, 2 CPUs, user network; the pool after the wave-24 deploy):
   learnt to clamp it to `fs.nr_open`, and docker's `StartLimitBurst=` in `[Service]`
   (its old place) was ignored, so dockerd restarted every 2 s; both fixed (it now gives up
   after 3 starts in 60 s: `failed (Result: start-limit-hit)`, also after a reboot). Not fixed here (kernel side): netfilter, overlayfs.
+  Later waves made Docker run (`docs/containers-step1.md`, `docs/containers-step2.md`;
+  `install-services.sh docker` writes `hydra-docker-start`).
 - **KDE login** with the manager and the services running: `tools/test_session.py login`
   passed (SDDM login, the session's scope and processes, the polkit agent, pkexec, Restart).
 - **Boot time** to KDE's login screen (the `sddm-greeter` start after the kernel's start,

@@ -366,15 +366,22 @@ the script before 25-T) is judged by the old rule: its `pid` written before this
 
 ## 8. Known limits / next steps
 
-* Coexistence: the RTL8821CU shares its antenna. wifi-rtw88 sets up Wi-Fi-only coex; until
-  it hands the antenna to Bluetooth part of the time, BT range/throughput may be poor while
-  Wi-Fi is busy (watch on the NUC).
+* Coexistence: the RTL8821CU shares its antenna. wifi-rtw88 starts with Wi-Fi-only coex
+  (`coex.rs` `init_wifi_only`); since wave 25 (25-W, `docs/wifi-plan.md` 15.5) it reads
+  Bluetooth's scoreboard every 2 s and picks a shared table and TDMA case
+  (`link.rs` `coex_work`, `coex::choose`; boot word `rtwcoexwonly` keeps Wi-Fi only).
+  Bluetooth's profile reports are not ported (every "connected" case uses the idle tables)
+  and the scoreboard read is not checked on hardware: BT range/throughput while Wi-Fi is
+  busy is still to watch on the NUC.
 * No SCO/eSCO, so no HFP/HSP (calls, headset microphone). Plan: usb-driver must accept the
   HCI function's interface 1 (isochronous endpoints, alternate settings chosen by the number
   of SCO links and the air codec, CVSD 8 kHz / mSBC 16 kHz transparent); bt-hci then
   carries `BTPROTO_SCO` SEQPACKET sockets (`Setup Synchronous Connection`, `BT_VOICE`,
   `SCO_OPTIONS` mtu) and PipeWire's native HFP backend (`hfphsp-backend = native`) does AT
-  commands over RFCOMM, which already works. xHCI isochronous transfers are the big part.
+  commands over RFCOMM, which already works. xHCI isochronous transfers, once the big part,
+  exist since wave 28 (usb-driver `isoch.rs`, `xfer.rs`; used by USB audio and the kernel's
+  usbfs, `docs/usbfs.md`); bt-hci still uses interface 0 only (`usb.rs`: "The second
+  interface (isochronous SCO audio) is not used yet").
 * No L2CAP ERTM/streaming mode: OBEX over L2CAP (GoepL2capPsm) is not offered, obexd falls
   back to RFCOMM. No LE credit-based channels (CoC), no LE advertising/peripheral role (we are
   central only), no extended advertising, no LE audio, no `HCI_CHANNEL_USER` yet.
@@ -392,6 +399,7 @@ the script before 25-T) is judged by the old rule: its `pid` written before this
   install script therefore writes `Name = <host name>` under `[General]` in
   `/etc/bluetooth/main.conf` (marker `# hydra-bluetooth: name`; an admin's own `Name` line is
   left alone; `--remove` and a re-run take the line after the marker only while it is still a
-  `Name = ` line). The proc file (Linux layer) is still missing.
+  `Name = ` line). Since wave 25 (25-S) the proc file exists (lx-proc `procfs/path.rs`,
+  `sys/kernel/hostname`: the caller's UTS name); the script still writes the `Name` line.
 * No advertising (`READ_ADV_FEATURES` and the advertisement monitor commands answer Unknown
   Command; bluetoothd carries on without them).
