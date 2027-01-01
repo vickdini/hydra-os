@@ -192,7 +192,99 @@ passes more of them.
   for Testing's headless shell over the DevTools protocol through the real page, a third boot
   on a public test network checks the refusal.
 
-RESULTS
+### Results (VM, 2027-01-01)
+
+QEMU/KVM, 2 CPUs, KDE Plasma 6.6 at 1280x800 (KWin with llvmpipe), Ubuntu 26.04's GStreamer
+1.28.2; the browser is Chrome for Testing's headless shell 159 on the WSL side, over QEMU's
+user network (hostfwd TCP 18443 and UDP 50000-50019). Setup from a fresh pool overlay
+(`install-webrtc.sh` 183 s), then desktop boots; the last one passed 22 of 22 checks, the
+public-network boot its refusal check.
+
+| Check | Result |
+|---|---|
+| server on, page, wrong password refused (403) | passed |
+| stream connected | 2.0-2.5 s from the password to the first frame |
+| no UPnP thread in the server | passed (29 threads, none `gupnp`) |
+| second viewer refused | "someone else is watching this desktop" |
+| picture matches a QEMU screendump | mean gray difference 2.8 (of 255) |
+| a click opens the launcher; the browser's picture follows | passed |
+| a 56-character line typed through the page reaches Konsole in order (Shift included) | passed |
+| the wheel scrolls Konsole's history (screen and browser) | passed |
+| clipboard both ways | passed |
+| the log says who watches; the notification is shown | passed |
+| disconnect gives the screen back | passed |
+| no password in the log | passed |
+| a source address outside the private ranges (QEMU net 192.0.2.0/24) | connection closed before TLS, "not a private address" logged |
+
+Numbers vary a lot from boot to boot with the VM's 2 CPUs full (and other groups' VMs on the
+same host): the last run, the five desktop boots on the fresh overlay (one of them while the
+host ran the host tests), and the runs in a kept-running VM after the fixes:
+
+| | last run | fresh overlay, 5 boots | kept VM, 6 runs |
+|---|---|---|---|
+| key to picture in the browser, median of 10 | 328 ms (128-1176) | 163, 249, 328, 723, 1621 ms | 127-267 ms |
+| key to KWin's frame / to the encoded frame (server log) | 60-100 / 110-200 ms | 60-2400 / 110-2700 ms | 58-101 / 124-205 ms |
+| frames a second, Konsole printing the time every 10 ms | 7.5 (server 8.2) | 1.0-7.5 | 4.9-7.3 |
+| CPU, busy (of one CPU) | 98.6 % of 2: KWin 73 %, server 53 % | server 31-101 % | server 56-69 % |
+| CPU, idle screen | 11 % of 2: server 4 % | | server 5-8 % |
+| packets lost / resent | 0 / 0 | 0 / 0 | 0 / 0 (before the fixes: 2-5 % lost, none resent) |
+
+The frame rate is bound by the VM's CPUs (KWin's llvmpipe compositing and VP8 at 1280x800 share
+2 CPUs); the NUC (2 cores, 4 threads) with crocus (31-G) should do better. The slow samples are
+frames KWin gives late under that load.
+
+Packages (Ubuntu 26.04, from the VM's dpkg) and licences: gstreamer1.0-plugins-base
+1.28.2-1ubuntu0.6, -good 1.28.2-2ubuntu0.4, -bad 1.28.2-1ubuntu1.3 (LGPL-2.1+; webrtcbin,
+dtls, srtp, sctp with its bundled usrsctp BSD-3), gstreamer1.0-nice and libnice10 0.1.23-2
+(LGPL-2.1 / MPL-1.1), gstreamer1.0-pipewire 1.6.2-1ubuntu1.3 (MIT), libsrtp2-1 2.7.0-3build1
+(BSD-3), libvpx (BSD-3), OpenSSL (Apache-2.0), python3-gi 3.56.2-1 (LGPL-2.1+),
+xdg-desktop-portal 1.21.1 and xdg-desktop-portal-kde 6.6.6 (LGPL). All used as separate
+programs and libraries; nothing copied into the tree. Chrome for Testing (test only, never
+installed in Hydra) came from Google's public bucket, SHA-256 checked.
+
+### What went wrong on the way (kept for the NUC)
+
+* The picture froze after the first frame: the viewer's queue was leaky, packets dropped there
+  were gaps the browser asked for again (NACK) and the resender never saw, and a frame-count key
+  frame interval meant no recovery for minutes. Fixed (see "Encoder" above); the log line
+  `viewer ID: sent N packets, browser lost L, NACKs K, resent R of Q asked, key frame requests P`
+  shows it on a real network.
+* `videorate` delayed each frame until the next one (up to the 1 s keepalive on a quiet screen).
+* The wheel did nothing (KDE's portal; see "Input").
+* A webrtcbin race: connected but nothing sent (about 1 in 8, see above); handled by a new start.
+* PyGObject traps: webrtcbin's `ice-agent` is a floating object (read from Python it was freed
+  under webrtcbin: a crash in `gst_webrtc_ice_add_stream`); a promise reply read through a
+  temporary crashed in `gst_sdp_message_copy`. Both worked around in the server.
+
+## The NUC
+
+What only the NUC can show: the frame rate and CPU on the i5-4250U, Wi-Fi/Ethernet packet loss
+on a real LAN, and a person using the desktop from the Windows PC's browser (the one step that
+needs a person). The install (as the lab user, over SSH; DESKTOP_USER is the desktop's user):
+
+```
+ssh LAB@NUC 'rm -rf ~/w31r && mkdir -m 700 ~/w31r' && scp -r tools LAB@NUC:w31r/ &&
+    ssh LAB@NUC 'sudo bash ~/w31r/tools/webrtc/nuc-install.sh DESKTOP_USER'
+```
+
+It ends with `HYDRA-WEBRTC OK` (the packages and the files) and `W31R-INSTALL-OK`, and prints
+`hydra-webrtc status` (the addresses and the certificate's fingerprint). The user's desktop must
+start again once (log out and in, or restart the NUC). Then:
+
+1. Over SSH: `hydra-webrtc status` shows `port 8443: listening`; the user's log
+   `/run/user/UID/hydra-webrtc.log` has `listening on port 8443 (user ..., private addresses
+   only)`.
+2. A person at the Windows PC opens `https://NUC-ADDRESS:8443/` in Edge or Firefox, compares the
+   certificate's SHA-256 with `hydra-webrtc status`, logs in with the desktop user's password,
+   types in a Konsole, scrolls, clicks, copies text both ways.
+3. The log then has `login from ADDRESS: ok`, `viewer ID: watching from ADDRESS`,
+   `input channel open`, and every 10 s `stats: F frames/s from the screen, E encoded, 1
+   viewer(s); input events: ...; key to screen frame A ms, to encoded frame B ms` and
+   `viewer ID: sent N packets, browser lost L, ...`. Report F/E while a window moves, A/B, L, and
+   `top` for `python3` and `kwin_wayland`. `no picture went out in 6 s` lines count the
+   webrtcbin new starts.
+4. A wrong password: `login from ADDRESS: wrong password`; `sudo hydra-webrtc off` drops the
+   viewer (`gone (server stopping)`).
 
 ## Open points
 

@@ -2146,3 +2146,27 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   id before the definition; a store file that is no 16-hex id is made again.
   The reaper counts a start only until it sees a program after it (`seen`), so a connection
   goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).
+
+## w31-r
+
+Wave 31 group 31-R: web remote desktop (WebRTC screen stream), `docs/webrtc-stream.md`.
+- New: `tools/webrtc/` (hydra-webrtc, hydra-webrtc-session, hydra-webrtc-server, the page,
+  install-webrtc.sh, make-payload.sh, nuc-install.sh, test/test_server.py, test/vm_test.py,
+  test/vm-guest.sh). Nothing in the kernel, the RDP path or the shared hot files.
+- Shared file touched: `.gitattributes` (`tools/webrtc/** text eol=lf`).
+- PyGObject 3.56 / GStreamer 1.28.2 traps (Ubuntu 26.04), both seen as crashes in the VM:
+  webrtcbin's `ice-agent` is a floating GstObject, so reading the property from Python frees
+  it under webrtcbin (`keep_ref` adds the missing reference); a promise reply read through a
+  temporary (`p.get_reply().get_value("offer")`) crashes in gst_sdp_message_copy (keep the
+  reply in a variable).
+- A viewer's new tee branch sent a RECONFIGURE upstream, and pipewiresrc disconnected from
+  KWin's stream and connected again: dropped at the pad that feeds pipewiresrc (videoconvert's
+  sink) once negotiated; a source pad flags itself for renegotiation before its own probes.
+- GStreamer lessons for streaming a damage-driven screen: no leaky queue after the encoder
+  (gaps the RTX resender never saw), key frames by time (frame counts are minutes apart), no
+  videorate (it holds each frame until the next), rtcp-fb nack/pli in the RTP caps plus
+  `do-nack` on the transceiver, libnice `upnp` off for LAN-only use.
+- KDE's portal (xdg-desktop-portal-kde 6.6) takes NotifyPointerAxisDiscrete's steps as a
+  scroll distance (1 step = 1/8 Konsole line) and ignores NotifyPointerAxis.
+- webrtcbin sometimes (about 1 in 8 in the VM, never with its debug log) connects but never
+  sends; the server re-starts such a viewer after 6 s through the data channel.
