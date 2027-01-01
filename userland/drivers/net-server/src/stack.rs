@@ -156,6 +156,9 @@ struct TcpConn {
     /// we advertise (the route's MTU less 40).
     mark: u32,
     adv_mss: usize,
+    /// w31-m review 1: when its last challenge ACK went out (`u64::MAX`: never), for the
+    /// per-connection limit ([`crate::tcpseq::conn_challenge_ok`]).
+    last_challenge: u64,
 }
 
 // wave11 GH begin: TCP counters for the log (NUC run 15: https failed while ping worked)
@@ -413,6 +416,23 @@ fn iss_secret() -> [u64; 2] {
     K1.store(k[1], Ordering::Relaxed);
     STATE.store(2, Ordering::Release);
     k
+}
+
+/// w31-m review 1: a new stack's salt for its challenge ACK allowance (RDRAND where the CPU
+/// has it, else a count and the time stamp counter hashed under the per-boot secret).
+fn stack_salt() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: cpuid and rdtsc only read; rdrand64 only runs when CPUID says the CPU has it
+    let hw = unsafe {
+        if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0 { rdrand64() } else { None }
+    };
+    let mut m = [0u8; 24];
+    m[..8].copy_from_slice(&N.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    // SAFETY: rdtsc only reads the time stamp counter
+    m[8..16].copy_from_slice(&unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
+    m[16..].copy_from_slice(&hw.unwrap_or(0).to_le_bytes());
+    crate::tcpseq::siphash24(iss_secret(), &m)
 }
 
 /// One RDRAND value (10 tries).
@@ -899,14 +919,21 @@ impl TcpConn {
     /// # Arguments
     /// * `seg` - Parsed incoming TCP segment.
     /// * `challenge` - The stack's challenge ACK allowance (w31-m, RFC 5961 7).
-    fn input(&mut self, seg: &TcpPacket, challenge: &mut crate::tcpseq::ChallengeLimit) {
+    ///
+    /// # Returns
+    ///
+    /// `true` if the segment is a new SYN that ended this TIME-WAIT connection and is for
+    /// the listeners now (w31-m review 1, [`crate::tcpseq::SegAct::Reuse`]).
+    fn input(&mut self, seg: &TcpPacket, challenge: &mut crate::tcpseq::ChallengeLimit) -> bool {
         let flags = seg.flags;
         if flags & TcpFlags::RST != 0 {
             stat(ST_RST_IN);
         }
         // w30-p review 1 (tcpseq.rs): RFC 5961 3.2 / RFC 9293 SYN-SENT, no blind resets;
-        // w31-m: RFC 1337 (an RST does not end TIME-WAIT), RFC 5961 4.2 (a SYN on a
-        // synchronized connection gets a challenge ACK), RFC 5961 7 (rate-limited)
+        // w31-m: TIME-WAIT as Linux's default (only an RST at RCV.NXT ends it; a new SYN
+        // above RCV.NXT reuses the 4-tuple), RFC 5961 4.2 (a SYN on a synchronized
+        // connection gets a challenge ACK), RFC 5961 7 (rate-limited per connection and
+        // per stack, the stack's randomness salted per stack)
         let phase = match self.state {
             TcpState::SynSent => crate::tcpseq::Phase::SynSent,
             TcpState::TimeWait => crate::tcpseq::Phase::TimeWait,
@@ -930,20 +957,39 @@ impl TcpConn {
         );
         match act {
             crate::tcpseq::SegAct::Pass => {}
-            crate::tcpseq::SegAct::Drop => return,
+            crate::tcpseq::SegAct::Drop => return false,
             crate::tcpseq::SegAct::ChallengeAck => {
-                if challenge.take(now(), crate::tcpseq::CHALLENGE_ACK_LIMIT, |sec| crate::tcpseq::siphash24(iss_secret(), &sec.to_le_bytes())) {
-                    self.send_ack();
+                let t = now();
+                if crate::tcpseq::conn_challenge_ok(&mut self.last_challenge, t) {
+                    let salt = challenge.salt(stack_salt);
+                    if challenge.take(t, crate::tcpseq::CHALLENGE_ACK_LIMIT, |sec| {
+                        let mut m = [0u8; 16];
+                        m[..8].copy_from_slice(&sec.to_le_bytes());
+                        m[8..].copy_from_slice(&salt.to_le_bytes());
+                        crate::tcpseq::siphash24(iss_secret(), &m)
+                    }) {
+                        self.send_ack();
+                    }
                 }
-                return;
+                return false;
+            }
+            crate::tcpseq::SegAct::Reuse => {
+                // the old connection is over (its FIN was acknowledged): no error for the app
+                self.state = TcpState::Closed;
+                return true;
             }
             crate::tcpseq::SegAct::Reset => {}
+        }
+        if act == crate::tcpseq::SegAct::Reset && self.state == TcpState::TimeWait {
+            // an RST at RCV.NXT ends TIME-WAIT early (Linux's tcp_rfc1337=0); no error
+            self.state = TcpState::Closed;
+            return false;
         }
         if act == crate::tcpseq::SegAct::Reset {
             stat(if self.state == TcpState::SynSent { ST_REFUSED } else { ST_RESET });
             self.error = Some(if self.state == TcpState::SynSent { ECONNREFUSED } else { ECONNRESET });
             self.state = TcpState::Closed;
-            return;
+            return false;
         }
         if self.state == TcpState::SynSent {
             // w30-p (tcpseq.rs): an ACK that is not for our SYN (a server's TIME-WAIT
@@ -951,7 +997,7 @@ impl TcpConn {
             if let Some(rseq) = crate::tcpseq::syn_sent_reset(flags & TcpFlags::ACK != 0, false, seg.ack_num, self.iss, self.snd_nxt) {
                 stat(ST_RST_OUT);
                 self.send_segment(TcpFlags::RST, rseq, &[]);
-                return;
+                return false;
             }
             if flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK != 0 && seg.ack_num == self.iss.wrapping_add(1) {
                 stat(ST_SYNACK);
@@ -968,17 +1014,17 @@ impl TcpConn {
                 self.send_ack();
                 self.output();
             }
-            return;
+            return false;
         }
         if self.state == TcpState::SynReceived {
             if flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK == 0 {
                 // The peer did not get our SYN-ACK: send it again
                 let iss = self.iss;
                 self.send_segment(TcpFlags::SYN | TcpFlags::ACK, iss, &[]);
-                return;
+                return false;
             }
             if flags & TcpFlags::ACK == 0 || seg.ack_num != self.iss.wrapping_add(1) {
-                return;
+                return false;
             }
             // The handshake is done; the segment may carry data too
             self.state = TcpState::Established;
@@ -1050,6 +1096,7 @@ impl TcpConn {
             };
         }
         self.output();
+        false
     }
 
     /// Returns `true` while a retransmission timer runs (data or `SYN` awaiting acknowledgment).
@@ -1325,7 +1372,7 @@ pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: 
                 let st = &mut *stack;
                 let c = st.tcp.get_mut(&id).unwrap();
                 let was = c.state;
-                c.input(&seg, &mut st.challenge);
+                let reuse = c.input(&seg, &mut st.challenge);
                 // A passively opened connection finished its handshake: ready to accept
                 if was == TcpState::SynReceived && c.state != TcpState::SynReceived {
                     if c.state == TcpState::Closed {
@@ -1336,7 +1383,10 @@ pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: 
                         }
                     }
                 }
-                return;
+                if !reuse {
+                    return;
+                }
+                // w31-m review 1: a new SYN ended that TIME-WAIT; a listener may take it
             }
             // A new connection to a listening port
             if seg.flags & TcpFlags::SYN != 0 && seg.flags & (TcpFlags::ACK | TcpFlags::RST) == 0 {
@@ -1379,6 +1429,7 @@ pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: 
                         // (w28-v: an accepted connection's replies pass the kill switch)
                         mark: crate::egress::INBOUND_MARK,
                         adv_mss: if is_local(src) { MSS } else { route_mss(src, crate::egress::INBOUND_MARK) },
+                        last_challenge: u64::MAX,
                     };
                     c.send_segment(TcpFlags::SYN | TcpFlags::ACK, iss, &[]);
                     stack.tcp.insert(id, c);
@@ -1558,6 +1609,7 @@ pub fn tcp_connect_hint(ip: [u8; 4], port: u16, local_port: Option<u16>, hint: H
         mss: if is_local(ip) { MSS } else { 536 },
         mark: hint.mark,
         adv_mss: if is_local(ip) { MSS } else { with_mark(hint.mark, || route_mss(ip, hint.mark)) },
+        last_challenge: u64::MAX,
     };
     c.send_segment(TcpFlags::SYN, iss, &[]);
     stack.tcp.insert(id, c);

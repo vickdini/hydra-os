@@ -140,8 +140,9 @@ pub fn rst_action(syn_sent: bool, ack_flag: bool, seq: u32, ack: u32, iss: u32, 
     if off < rcv_wnd.max(1) { RstAct::ChallengeAck } else { RstAct::Drop }
 }
 
-// w31-m begin: RFC 1337 (no RST ends TIME-WAIT), RFC 5961 4.2 (a SYN on a synchronized
-// connection gets a challenge ACK) and RFC 5961 7 (challenge ACKs rate-limited per stack).
+// w31-m begin: TIME-WAIT as Linux's default (tcp_rfc1337=0), RFC 5961 4.2 (a SYN on a
+// synchronized connection gets a challenge ACK) and RFC 5961 7 (challenge ACKs rate-limited,
+// per connection and per stack).
 
 /// The part of the state machine a segment meets, as the first checks see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,13 +169,21 @@ pub enum SegAct {
     ChallengeAck,
     /// Drop the segment.
     Drop,
+    /// TIME-WAIT only: a new SYN for the same 4-tuple (above the old connection's data).
+    /// The old connection ends and the segment goes to the listeners.
+    Reuse,
 }
 
 /// The first checks of an incoming segment:
-/// - RST in TIME-WAIT: dropped (RFC 1337 "TIME-WAIT assassination": a stray or forged RST
-///   must not end TIME-WAIT early, or an old duplicate could reach a new connection);
+/// - RST in TIME-WAIT: as Linux's default (`tcp_rfc1337=0`, review 1 of w31-m), an RST at
+///   exactly RCV.NXT ends TIME-WAIT ([`SegAct::Reset`]), any other is dropped. RFC 1337's
+///   "drop every RST" would also drop the RST a peer in SYN-SENT sends for our old ACK,
+///   which is what ends a server's TIME-WAIT in the w30-p case (the header above);
 /// - RST elsewhere: [`rst_action`] (RFC 9293 SYN-SENT, RFC 5961 3.2);
-/// - SYN (without RST) in a synchronized state, TIME-WAIT included: a challenge ACK
+/// - SYN without ACK in TIME-WAIT, above RCV.NXT: [`SegAct::Reuse`] (RFC 9293's "new
+///   connection from TIME-WAIT", as Linux's `TCP_TW_SYN`; before, it got a challenge ACK,
+///   the peer answered with an RST, that RST was dropped, and so on until the app closed);
+/// - any other SYN (without RST) in a synchronized state or TIME-WAIT: a challenge ACK
 ///   whatever its sequence number, and the segment is dropped (RFC 5961 4.2; before, an
 ///   in-window SYN was taken as a plain segment and a blind one went unanswered);
 /// - anything else: [`SegAct::Pass`].
@@ -182,13 +191,16 @@ pub enum SegAct {
 pub fn seg_action(phase: Phase, rst: bool, syn: bool, ack_flag: bool, seq: u32, ack: u32, iss: u32, snd_nxt: u32, rcv_nxt: u32, rcv_wnd: u32) -> SegAct {
     if rst {
         if phase == Phase::TimeWait {
-            return SegAct::Drop;
+            return if seq == rcv_nxt { SegAct::Reset } else { SegAct::Drop };
         }
         return match rst_action(phase == Phase::SynSent, ack_flag, seq, ack, iss, snd_nxt, rcv_nxt, rcv_wnd) {
             RstAct::Reset => SegAct::Reset,
             RstAct::ChallengeAck => SegAct::ChallengeAck,
             RstAct::Drop => SegAct::Drop,
         };
+    }
+    if syn && !ack_flag && phase == Phase::TimeWait && (seq.wrapping_sub(rcv_nxt) as i32) > 0 {
+        return SegAct::Reuse;
     }
     if syn && matches!(phase, Phase::Synchronized | Phase::TimeWait) {
         return SegAct::ChallengeAck;
@@ -199,22 +211,52 @@ pub fn seg_action(phase: Phase, rst: bool, syn: bool, ack_flag: bool, seq: u32, 
 /// Challenge ACKs a second by default (Linux's `net.ipv4.tcp_challenge_ack_limit`).
 pub const CHALLENGE_ACK_LIMIT: u32 = 1000;
 
-/// RFC 5961 7: at most about [`CHALLENGE_ACK_LIMIT`] challenge ACKs a second per stack. As
-/// Linux (since 4.7, after CVE-2016-5696: a fixed per-second count let an off-path
-/// attacker count the challenge ACKs it caused and learn a connection's 4-tuple and
-/// sequence numbers), each second's allowance is random: `limit/2 ..= limit/2 + limit - 1`.
+/// Ticks between two challenge ACKs of one connection (500 ms, Linux's default
+/// `net.ipv4.tcp_invalid_ratelimit`).
+pub const CHALLENGE_ACK_GAP: u64 = TICKS_PER_SEC / 2;
+
+/// The per-connection limit: whether a connection whose last challenge ACK went out at
+/// `*last` (`u64::MAX`: never) may send one at `ticks`; if so `*last` becomes `ticks`.
+/// Checked before the stack's [`ChallengeLimit`], as Linux's `tcp_oow_rate_limited`.
+pub fn conn_challenge_ok(last: &mut u64, ticks: u64) -> bool {
+    if *last != u64::MAX && ticks.wrapping_sub(*last) < CHALLENGE_ACK_GAP {
+        return false;
+    }
+    *last = ticks;
+    true
+}
+
+/// RFC 5961 7: at most about [`CHALLENGE_ACK_LIMIT`] challenge ACKs a second per stack (a
+/// stack is one network namespace). After CVE-2016-5696 (a fixed per-second count shared by
+/// all connections let an off-path attacker count the challenge ACKs it caused and learn a
+/// connection's 4-tuple and sequence numbers) Linux 4.7 made each second's allowance
+/// random: `limit/2 ..= limit/2 + limit - 1`; this does the same. Linux 6.0 went further:
+/// the global limit is per namespace and off by default, and only the per-socket limit
+/// ([`conn_challenge_ok`]) is left. Hydra keeps both: the per-connection one first, then
+/// this one with its randomness salted per stack ([`ChallengeLimit::salt`]), so a program
+/// in another namespace (`unshare -rn`) cannot work out this stack's allowance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChallengeLimit {
     /// The second the allowance is for (`u64::MAX`: none yet).
     sec: u64,
     /// Challenge ACKs still allowed in that second.
     left: u32,
+    /// This stack's random salt for the allowance (0: not chosen yet).
+    salt: u64,
 }
 
 impl ChallengeLimit {
     /// No second started yet.
     pub const fn new() -> Self {
-        ChallengeLimit { sec: u64::MAX, left: 0 }
+        ChallengeLimit { sec: u64::MAX, left: 0, salt: 0 }
+    }
+
+    /// This stack's salt, chosen by `make` the first time (a 0 from `make` becomes 1).
+    pub fn salt(&mut self, make: impl FnOnce() -> u64) -> u64 {
+        if self.salt == 0 {
+            self.salt = make().max(1);
+        }
+        self.salt
     }
 
     /// Whether one more challenge ACK may go out at `ticks` (100 Hz); `rand` is a random

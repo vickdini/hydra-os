@@ -3218,7 +3218,7 @@ static LAST_FSC: spin::Mutex<(u64, u64)> = spin::Mutex::new((u64::MAX, 0));
 /// What [`note_fschange_to`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FscPost {
-    /// Posted: the main thread is to be woken.
+    /// Posted as a new entry.
     Posted,
     /// The note posted last is for the same object and not read yet: it covers this change.
     Merged,

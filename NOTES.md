@@ -2181,3 +2181,20 @@ the notes ring).
 - Shared files: src/lx/mod.rs (one function and a static, `// w31-m` marked), src/lx/fileh.rs,
   hydra-rt svcrt.rs (`census`), vfs-server main.rs (`take_notes` log line). No protocol
   numbers taken; src/compat/linux/{mod,devices,chardev}.rs not touched.
+- Review 1:
+  - net-server TIME-WAIT now follows Linux's default (`tcp_rfc1337=0`), not RFC 1337:
+    - an RST at exactly RCV.NXT ends TIME-WAIT, with no error for the app; any other RST is dropped;
+    - a SYN without ACK above RCV.NXT ends it and goes to the listeners (`SegAct::Reuse`, like Linux's `TCP_TW_SYN`);
+    - other SYNs get a challenge ACK.
+  - Challenge ACKs are limited in two ways:
+    - per connection: one per 500 ms (`conn_challenge_ok`, `TcpConn::last_challenge`, like Linux's `tcp_invalid_ratelimit`);
+    - per stack: the random 500..1499 a second, now salted with a random value for each stack (`ChallengeLimit::salt`, `stack_salt`: RDRAND or a count and the TSC, hashed under the ISS secret). A program in another namespace can no longer work out this stack's allowance.
+    - Linux 6.x has only the per-socket limit; its global limit is per namespace and off by default. Hydra keeps both.
+  - Host tests: +2 in host-w30-p (12).
+  - install-services.sh removes the power-button shortcut only once powerdevil is installed.
+  - The power-button helper:
+    - asks again only when the call was not delivered (UnknownObject, UnknownMethod, ServiceUnknown), never after NoReply;
+    - takes `flock -n` on `$XDG_RUNTIME_DIR/hydra-power-button.lock`.
+  - pseudofs: the number-form check applies only to uptime and loadavg (loadavg less than 1.0 apart); all other files are compared exactly again.
+  - The host-t28 guard stub asserts that the guard is not taken while held.
+  - scratch/run_suite.py writes `suite_<tag>_expected_<smp>.txt`. The new scratch/suite_count.sh counts a test without a result as a failure (used by lead_check, suite_kvm, suite_kvm_x).

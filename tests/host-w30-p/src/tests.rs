@@ -112,12 +112,17 @@ fn rst_rules() {
     assert_eq!(rst_action(false, false, 5, 0, iss, nxt, r, wnd), RstAct::ChallengeAck);
 }
 
-// w31-m: RFC 1337, RFC 5961 4.2 and 7
+// w31-m: TIME-WAIT as Linux's default, RFC 5961 4.2 and 7
 #[test]
-fn time_wait_ignores_resets() {
+fn time_wait_takes_only_exact_resets() {
     let (iss, nxt, rcv, wnd) = (1000u32, 1200u32, 5000u32, 0u32);
-    // exact RCV.NXT, in the window, anywhere: TIME-WAIT drops every RST (no challenge ACK)
-    for seq in [rcv, rcv + 1, rcv + 60000, 7, rcv.wrapping_sub(1)] {
+    // an RST at exactly RCV.NXT ends TIME-WAIT (the w30-p case: a peer in SYN-SENT answers
+    // our old ACK with <SEQ=SEG.ACK><CTL=RST>); any other is dropped, no challenge ACK
+    for ack in [false, true] {
+        assert_eq!(seg_action(Phase::TimeWait, true, false, ack, rcv, nxt, iss, nxt, rcv, wnd), SegAct::Reset);
+        assert_eq!(seg_action(Phase::TimeWait, true, true, ack, rcv, nxt, iss, nxt, rcv, wnd), SegAct::Reset, "RST+SYN");
+    }
+    for seq in [rcv + 1, rcv + 60000, 7, rcv.wrapping_sub(1)] {
         for ack in [false, true] {
             assert_eq!(seg_action(Phase::TimeWait, true, false, ack, seq, nxt, iss, nxt, rcv, wnd), SegAct::Drop, "seq {seq}");
             assert_eq!(seg_action(Phase::TimeWait, true, true, ack, seq, nxt, iss, nxt, rcv, wnd), SegAct::Drop, "RST+SYN seq {seq}");
@@ -139,8 +144,14 @@ fn syn_on_synchronized_gets_challenge_ack() {
     for seq in [rcv, rcv + 1, rcv + wnd - 1, rcv + wnd, rcv.wrapping_sub(1), rcv.wrapping_add(0x8000_0000)] {
         for ack in [false, true] {
             assert_eq!(seg_action(Phase::Synchronized, false, true, ack, seq, nxt, iss, nxt, rcv, wnd), SegAct::ChallengeAck, "seq {seq}");
-            assert_eq!(seg_action(Phase::TimeWait, false, true, ack, seq, nxt, iss, nxt, rcv, 0), SegAct::ChallengeAck, "TIME-WAIT seq {seq}");
         }
+    }
+    // TIME-WAIT: a SYN with ACK, or not above RCV.NXT, still gets a challenge ACK
+    for seq in [rcv, rcv.wrapping_sub(1), rcv.wrapping_sub(70000), rcv.wrapping_add(0x8000_0000)] {
+        assert_eq!(seg_action(Phase::TimeWait, false, true, false, seq, nxt, iss, nxt, rcv, 0), SegAct::ChallengeAck, "TIME-WAIT seq {seq}");
+    }
+    for seq in [rcv, rcv + 1, rcv + 70000] {
+        assert_eq!(seg_action(Phase::TimeWait, false, true, true, seq, nxt, iss, nxt, rcv, 0), SegAct::ChallengeAck, "TIME-WAIT SYN+ACK seq {seq}");
     }
     // SYN-SENT and SYN-RECEIVED handle SYNs themselves (the SYN-ACK; a retransmitted SYN)
     assert_eq!(seg_action(Phase::SynSent, false, true, true, 0, iss + 1, iss, iss + 1, 0, 0), SegAct::Pass);
@@ -197,4 +208,72 @@ fn challenge_acks_rate_limited() {
     assert!(!l.take(1, 1, |_| 5));
     let mut l = ChallengeLimit::new();
     assert!(!l.take(0, 0, |_| 5));
+}
+
+/// Review 1 of w31-m: a new SYN for the 4-tuple in TIME-WAIT, above the old connection's
+/// RCV.NXT, reuses it (before: a challenge ACK, the peer's RST dropped, again and again).
+#[test]
+fn time_wait_reused_by_a_newer_syn() {
+    let (iss, nxt) = (1000u32, 1200u32);
+    for rcv in [5000u32, u32::MAX - 3, 0] {
+        for d in [1u32, 2, 2500, 250_000, 0x7fff_ffff] {
+            let seq = rcv.wrapping_add(d);
+            assert_eq!(seg_action(Phase::TimeWait, false, true, false, seq, nxt, iss, nxt, rcv, 0), SegAct::Reuse, "rcv {rcv} +{d}");
+            // only in TIME-WAIT: a synchronized connection challenges it
+            assert_eq!(seg_action(Phase::Synchronized, false, true, false, seq, nxt, iss, nxt, rcv, 8192), SegAct::ChallengeAck);
+        }
+    }
+    // the w30-p client: a later connection's ISS is above the old one's end, so a server in
+    // TIME-WAIT takes it as a new connection at once
+    let key = [0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210];
+    let old = iss_of(1000, key);
+    let old_end = old.wrapping_add(1 + 89 + 1);
+    let new = iss_of(1300, key);
+    assert_eq!(seg_action(Phase::TimeWait, false, true, false, new, 0, 0, 0, old_end, 0), SegAct::Reuse);
+}
+
+fn iss_of(t: u64, key: [u64; 2]) -> u32 {
+    iss(t, key, L, 49152, R, 8090)
+}
+
+/// Review 1 of w31-m: at most one challenge ACK per connection per 500 ms, as Linux's
+/// tcp_invalid_ratelimit; the stack's salt is chosen once and never 0.
+#[test]
+fn challenge_acks_limited_per_connection_and_salted() {
+    let mut last = u64::MAX;
+    assert!(conn_challenge_ok(&mut last, 7));
+    for t in 8..7 + CHALLENGE_ACK_GAP {
+        assert!(!conn_challenge_ok(&mut last, t), "tick {t}");
+    }
+    assert!(conn_challenge_ok(&mut last, 7 + CHALLENGE_ACK_GAP));
+    assert_eq!(last, 7 + CHALLENGE_ACK_GAP);
+    // a fresh connection at tick 0 may send one
+    let mut last = u64::MAX;
+    assert!(conn_challenge_ok(&mut last, 0));
+    assert!(!conn_challenge_ok(&mut last, 1));
+    // the salt
+    let mut l = ChallengeLimit::new();
+    let mut made = 0;
+    assert_eq!(l.salt(|| { made += 1; 0 }), 1, "0 becomes 1");
+    assert_eq!(l.salt(|| { made += 1; 99 }), 1);
+    assert_eq!(made, 1);
+    let mut l2 = ChallengeLimit::new();
+    assert_eq!(l2.salt(|| 0xdead_beef), 0xdead_beef);
+    // different salts give different allowances for the same second (two stacks)
+    let k = [3u64, 4u64];
+    let allowance = |salt: u64| {
+        let mut l = ChallengeLimit::new();
+        let mut n = 0;
+        while l.take(500, CHALLENGE_ACK_LIMIT, |sec| {
+            let mut m = [0u8; 16];
+            m[..8].copy_from_slice(&sec.to_le_bytes());
+            m[8..].copy_from_slice(&salt.to_le_bytes());
+            siphash24(k, &m)
+        }) {
+            n += 1;
+        }
+        n
+    };
+    let counts: std::collections::BTreeSet<u32> = (1..40u64).map(allowance).collect();
+    assert!(counts.len() > 30, "{} distinct allowances over 39 salts", counts.len());
 }

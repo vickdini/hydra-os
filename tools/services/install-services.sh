@@ -103,10 +103,7 @@ for w in "$@"; do
     timesyncd) want="$want systemd-timesyncd" ;;
     docker) want="$want docker.io" ;;
     powerdevil)
-        want="$want powerdevil upower" # w26-p
-        # w31-m: powerdevil handles the power button itself: the plain shortcut of
-        # tools/power-button goes (two handlers of one key would fight over it)
-        rm -f /usr/share/kglobalaccel/org.hydra.powerbutton.desktop /usr/local/libexec/hydra-power-button
+        want="$want powerdevil upower" # w26-p (the power-button shortcut: after apt, below)
         ;;
     none) ;;
     *) fail "unknown: $w (avahi, cups, chrony, timesyncd, docker, powerdevil, none)" ;;
@@ -171,6 +168,14 @@ if [ -n "$need" ]; then
     for p in $need; do installed "$p" || fail "$p not installed"; done
 elif [ -n "$want" ]; then
     say "installed already:$(printf ' %s' $want)"
+fi
+
+# 3a. w31-m: powerdevil handles the power button itself: the plain shortcut of
+# tools/power-button goes (two handlers of one key would fight over it). Only once powerdevil
+# is installed (review 1: not before the arguments were checked and apt ran: a typo or a
+# failed install would have left no handler)
+if installed powerdevil; then
+    rm -f /usr/share/kglobalaccel/org.hydra.powerbutton.desktop /usr/local/libexec/hydra-power-button
 fi
 
 # 3b. w26-k: Docker on Hydra (docs/containers-step1.md): containerd and dockerd share one

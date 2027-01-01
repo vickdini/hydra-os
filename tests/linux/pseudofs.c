@@ -105,10 +105,11 @@ static int numform(const char *p, size_t k, int *before, int *after) {
     return 1;
 }
 
-// The same lines, each starting with the same word (values may differ). A line that starts
-// with a number (/proc/uptime, /proc/loadavg) may start with a different value, read a tick
-// later (w31-m: '949.81' vs '949.82' failed once): the same form is asked for instead, and
-// for /proc/uptime the second read (b) is not before the first and less than 10 s after it.
+// The same lines, each starting with the same word (values may differ). Only /proc/uptime and
+// /proc/loadavg may start with a different value, read a tick later (w31-m: '949.81' vs
+// '949.82' failed once): there the same form is asked for instead, for uptime the second read
+// (b) not before the first and less than 10 s after it, for loadavg less than 1.0 apart.
+// Every other file (/proc/self/stat's PID, statm's size) must match word for word.
 static void shape(const char *dir, const char *name) {
     int na, nb;
     int r = both(dir, name, &na, &nb);
@@ -120,12 +121,16 @@ static void shape(const char *dir, const char *name) {
     while (*p && *q) {
         size_t ka = strcspn(p, " :\t\n"), kb = strcspn(q, " :\t\n");
         int ba, aa, bb, ab;
-        if (numform(p, ka, &ba, &aa) && numform(q, kb, &bb, &ab)) {
+        int ticky = !strcmp(name, "uptime") || !strcmp(name, "loadavg");
+        if (ticky && numform(p, ka, &ba, &aa) && numform(q, kb, &bb, &ab)) {
             // two numbers: the same decimals; the integer part may grow by a digit at most
             CHECK(aa == ab && (bb == ba || bb == ba + 1), "%s/%s: line starts '%.*s' vs '%.*s' (number form)", dir, name, (int)ka, p, (int)kb, q);
             if (p == a && !strcmp(name, "uptime")) {
                 double x = strtod(p, 0), y = strtod(q, 0);
                 CHECK(y >= x && y - x < 10.0, "%s/%s: uptime %.2f then %.2f", dir, name, x, y);
+            } else if (!strcmp(name, "loadavg")) {
+                double x = strtod(p, 0), y = strtod(q, 0);
+                CHECK(x - y < 1.0 && y - x < 1.0, "%s/%s: load %.2f then %.2f", dir, name, x, y);
             }
         } else
             CHECK(ka == kb && !strncmp(p, q, ka), "%s/%s: line starts '%.*s' vs '%.*s'", dir, name, (int)ka, p, (int)kb, q);

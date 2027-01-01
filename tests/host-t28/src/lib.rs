@@ -469,6 +469,10 @@ pub mod compat {
                 }
             }
             pub fn part_guard() -> PartGuard {
+                // (review 1 of w31-m: the kernel's guard is a spin lock: taken again while
+                // held, it would hang; the stub fails the test instead, as the old shared
+                // spin::Mutex stub caught it by hanging)
+                assert_eq!(GUARD_HELD.get(), 0, "partition guard taken while held (nested)");
                 GUARD_TAKEN.set(GUARD_TAKEN.get() + 1);
                 GUARD_HELD.set(GUARD_HELD.get() + 1);
                 PartGuard

@@ -47,7 +47,11 @@ command -v dbus-send > /dev/null || fail "no dbus-send"
 # logout screen's program (ksmserver-logout-greeter) is started by D-Bus activation gets no
 # screen on Hydra (VM 2027-01-01: the first press of a session showed nothing, the second
 # showed the screen; Ctrl+Alt+Del's first press is the same). With --print-reply a lost call
-# is an error (the object is not there yet), so it is asked again, at most 5 times.
+# is an error (the object is not there yet), so it is asked again, at most 5 times; only for
+# those errors (review 1: UnknownObject, UnknownMethod, ServiceUnknown: the call did not
+# arrive), never after NoReply or another answer (the screen may be up: asking again could
+# show it twice). One press at a time: a lock in $XDG_RUNTIME_DIR (flock -n); a press while
+# another one's call runs is logged and dropped.
 mkdir -p /usr/local/libexec
 cat > $H.tmp <<'EOH'
 #!/bin/sh
@@ -58,6 +62,11 @@ log() {
     echo "$(date '+%F %T') $*" >> "${XDG_RUNTIME_DIR:-/tmp}/hydra-power-button.log" 2>/dev/null
     logger -t hydra-power-button "$*" 2>/dev/null
 }
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/hydra-power-button.lock" || exit 1
+if ! flock -n 9; then
+    log "press dropped: the last press's call is still running"
+    exit 0
+fi
 i=1
 while [ $i -le 5 ]; do
     if err=$(dbus-send --session --print-reply --reply-timeout=30000 --type=method_call --dest=org.kde.LogoutPrompt \
@@ -65,7 +74,13 @@ while [ $i -le 5 ]; do
         log "logout screen asked (call $i)"
         exit 0
     fi
-    log "call $i refused: $err"
+    case $err in
+    *org.freedesktop.DBus.Error.UnknownObject* | *org.freedesktop.DBus.Error.UnknownMethod* | *org.freedesktop.DBus.Error.ServiceUnknown*)
+        log "call $i not delivered: $err" ;;
+    *)
+        log "call $i failed, not asked again: $err"
+        exit 1 ;;
+    esac
     i=$((i + 1))
     sleep 1
 done
