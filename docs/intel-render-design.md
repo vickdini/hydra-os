@@ -180,7 +180,10 @@ left for a later step (it needs no change to (b)).
 ## 4. Limits of this version
 
 - Waits for the GPU (SET_DOMAIN, GEM_WAIT longer than the status page answers) block one of
-  display-server's two workers while it holds the KMS lock.
+  display-server's two workers. w31-g review 3: without the KMS lock for programs' calls
+  (GEM_WAIT, SET_DOMAIN, syncobj WAIT end with the internal `EDEFER`; the worker waits
+  in the driver and runs the call again, the deadline kept from the call's start);
+  closing a file still waits under the lock (at most 5 s per ticket).
 - 16 MiB per buffer (DMA objects); 128 MiB of global GTT carved for page directories and
   shadows: about 60 address spaces (open render-node files) at once.
 - w31-g: sync objects and sync files cross processes (§7). Timeline syncobjs
@@ -392,7 +395,8 @@ outside the compositor's class 192 together (the compositor keeps the rest). A s
 over its limit gets EAGAIN from the driver at once (one look at what finished and one
 fill of the ring first, no wait: the driver serves one call at a time and display-server
 holds its KMS lock during the call). display-server then waits 1 ms with the KMS lock
-free before it answers, and Mesa's `intel_ioctl` repeats the call. So the program over
+free before it answers (review 3: one worker at a time; the other yields), and Mesa's
+`intel_ioctl` repeats the call. So the program over
 its limit slows down, and the compositor's calls, flips and the cursor go on meanwhile.
 (Before review round 1, one window for everybody let a long batch plus 191 small ones
 hold up the compositor's submits for 2 s and then fail them. In round 1 the driver waited
@@ -463,10 +467,20 @@ into the driver's report: `[intel-gpu] render totals: batches ..., switches ...,
 - Giving the engine up (S3, a failed start check, a failed bring-up) stops the ring and
   resets the engine first, then finishes every ticket (no sync file waits for ever), then
   frees its memory and the batches' shadows (kept if the reset did not finish), and
-  releases forcewake. A new display-server's `forget_all` keeps the same order.
+  releases forcewake. A new display-server's `forget_all` keeps the same order. The
+  trade-off when the reset does not finish: the tickets finish all the same (nothing
+  waits for ever on an engine that no longer answers), so display-server may free its
+  own buffers that a batch still running maps; only the driver's own memory is kept. A
+  reset that does not finish in 500 ms has not been seen on Haswell, and the driver logs
+  it (`the render engine did not stop`).
 - GEM_WAIT and SET_DOMAIN wait for all of a buffer's fences under one deadline (-ETIME
   when it passes). An address space the driver cannot free yet (a batch of it still
-  runs) keeps its buffers alive and is freed again at the next close.
+  runs) keeps its buffers alive and is tried again later: one space per close or reap,
+  without waiting (`MSG_GPU_I915_VM` op 2: `-EAGAIN` while a batch of it is in the
+  ring); a driver restart forgets the kept spaces (their ids are the old driver's).
+- A context's image counts as saved (`ran`: a reset's replay restores it) only once a
+  batch of another context finished after one of its own: the hardware writes the image
+  at the switch away, not at the end of the batch.
 - A sync file that starts to wait wakes display-server's screen thread at once (before,
   it could sleep up to a second until its next deadline): not host-testable (the screen
   thread), to check on the NUC with an idle desktop (FENCE_OUT, then poll).

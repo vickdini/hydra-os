@@ -2193,7 +2193,7 @@ switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
   a dropped batch's fence reads as success (Linux signals -EIO on it: needs an error
   per ticket); WAIT_FOR_SUBMIT on a shared syncobj nothing submitted yet answers ETIME at
   once (a wait would hold the KMS lock the submitter needs).
-- Pre-existing, not changed: the KMS lock is held through GPU waits (up to 60 s in 20 ms
+- Pre-existing, not changed (review 3: the waits are fixed, see below): the KMS lock is held through GPU waits (up to 60 s in 20 ms
   slices of the driver call); a DMA-BUF descriptor's poll is always ready; check_restart
   drops the syncobjs' fences but keeps their objects and references (a leak until close);
   `Ctx.innocent` stays 0 by design (innocent batches run again; comment in engine.rs).
@@ -2210,3 +2210,22 @@ switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
   buffers (`kept_vms`, retried in `reap_closing`). Tests: host-w14-r +5 (71); model:
   `runs_on_writes`, `freed_live`, `batch_gates`.
 
+- Review 3 (8 findings fixed): a driver restart forgets the kept spaces
+  (`check_restart`: `kept_vms.clear()`); `reap_closing` retries one kept space per look
+  with a non-waiting free (`I915Hw::vm_try_free`, `MSG_GPU_I915_VM` op 2, engine
+  `vm_free_now`: `Err::Again` while a batch of it is in the ring), drops it on ENOENT and
+  checks for a restart on other errors; `Ctx::ran` is set only when a later batch of
+  another context finished (`Engine::last_done`, `note_done`; reset and `start` clear
+  it); `Engine::new` takes the forcewake request back when no acknowledgement came; the
+  give-up trade-off (tickets finish even if the reset did not; display-server may free its
+  own buffers then) is written in `forget` and docs/intel-render-design.md; EAGAIN (and
+  EDEFER) do not count in `stats.errors`; one display-server worker backs off at a time
+  (main.rs `BACKING_OFF`, the other yields); the wait_all/wait_each comments fixed.
+  The pre-existing KMS-lock wait is fixed for programs' calls: GEM_WAIT, SET_DOMAIN and
+  syncobj WAIT end with `kms::EDEFER` (not an errno, never reaches a program) when the
+  caller can wait outside (`Env::defer_wait`, `Env::started_ns` keeps the deadline from
+  the call's first run); main.rs `drm_call` waits in the driver without the lock
+  (`gpu::wait_ticket`, the old `I915Dev::wait` loop) and runs the call again; a wait
+  error other than ETIME (a restart) runs it once more with the old wait under the lock.
+  Closing files still wait under the lock (`wait_each`, 5 s per ticket, pre-existing).
+  Tests: host-w14-r +4 (75).

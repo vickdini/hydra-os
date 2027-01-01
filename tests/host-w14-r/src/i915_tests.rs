@@ -32,6 +32,8 @@ struct Shared {
     release_on_wait: bool,
     /// The driver refuses to free address spaces (a batch of theirs still runs).
     vm_free_fails: bool,
+    /// w31-g review 3: the non-waiting frees asked for.
+    try_frees: u32,
 }
 
 struct ModelHw(Arc<Mutex<Shared>>);
@@ -63,6 +65,14 @@ impl I915Hw for ModelHw {
             return Err(-62);
         }
         s.e.vm_free(&mut s.g, vm).map_err(err)
+    }
+    fn vm_try_free(&mut self, vm: u32) -> Result<(), i64> {
+        let s = &mut *self.0.lock().unwrap();
+        s.try_frees += 1;
+        if s.vm_free_fails {
+            return Err(-11);
+        }
+        s.e.vm_free_now(&mut s.g, vm).map_err(err)
     }
     fn ctx_new(&mut self, vm: u32) -> Result<u32, i64> {
         let s = &mut *self.0.lock().unwrap();
@@ -154,6 +164,10 @@ struct TEnv {
     n: Cell<u64>,
     /// w31-g: the descriptors made: (fd, slot, kind: 0 DMA-BUF, 1 sync/syncobj).
     fds: std::cell::RefCell<Vec<(i64, u32, u8)>>,
+    /// w31-g review 3: the caller waits without the KMS lock (`drm_call`'s EDEFER).
+    defer: Cell<bool>,
+    deferred: Cell<Option<(u32, u64)>>,
+    started: Cell<u64>,
 }
 
 impl TEnv {
@@ -208,6 +222,18 @@ impl Env for TEnv {
         // (w31-g review 1: the model's clock, so deadlines pass as the model GPU waits)
         1_000_000_000 + self.hw.lock().unwrap().g.now * 1000
     }
+    fn started_ns(&self) -> u64 {
+        if self.started.get() == 0 {
+            self.started.set(self.now_ns());
+        }
+        self.started.get()
+    }
+    fn defer_wait(&self, t: u32, ms: u64) -> bool {
+        if self.defer.get() {
+            self.deferred.set(Some((t, ms)));
+        }
+        self.defer.get()
+    }
 }
 
 fn ioc(size: usize, nr: u64) -> u64 {
@@ -217,12 +243,12 @@ fn ioc(size: usize, nr: u64) -> u64 {
 fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
     let mut g = Gpu::new();
     let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).unwrap();
-    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false, deps_seen: Vec::new(), prios: Vec::new(), frozen: false, early_etime: 0, release_on_wait: false, vm_free_fails: false }));
+    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false, deps_seen: Vec::new(), prios: Vec::new(), frozen: false, early_etime: 0, release_on_wait: false, vm_free_fails: false, try_frees: 0 }));
     let (screen, _view) = crate::fakes::FakeScreen::new(64, 32, false);
     let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
     k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
     k.open_render(7);
-    (k, TEnv { hw: hw.clone(), n: Cell::new(0), fds: Default::default() }, hw)
+    (k, TEnv { hw: hw.clone(), n: Cell::new(0), fds: Default::default(), defer: Cell::new(false), deferred: Cell::new(None), started: Cell::new(0) }, hw)
 }
 
 fn call(k: &mut Kms, env: &TEnv, nr: u64, b: &mut [u8]) -> i64 {
@@ -1237,4 +1263,122 @@ fn a_space_the_driver_cannot_free_keeps_its_buffers_until_it_can() {
     k.close(9);
     assert_eq!(k.i915_kept_spaces(), 0);
     assert_eq!(Arc::strong_count(&bo), 1, "only the test holds it now");
+}
+
+#[test]
+fn a_kept_space_is_forgotten_when_the_driver_restarts() {
+    // w31-g review 3: the kept ids were the old driver's; after a restart the retry freed
+    // whatever the new driver had given that id to
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let ctx = ctx_create(&mut k, &env, 7);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8).0, 0);
+    let bo = k.files.get(&7).unwrap().handles.get(&batch).unwrap().clone();
+    hw.lock().unwrap().vm_free_fails = true;
+    k.close(7);
+    assert_eq!(k.i915_kept_spaces(), 1);
+    // the restart between the failed free and the retry
+    restart(&hw);
+    hw.lock().unwrap().vm_free_fails = false;
+    // another file gets the new driver's first space (the old id again)
+    k.open_render(9);
+    let b9 = batch_on(&mut k, &env, 9);
+    let c9 = ctx_create(&mut k, &env, 9);
+    assert_eq!(exec_on(&mut k, &env, 9, c9, &[(b9, vec![])], &[], 8).0, 0);
+    assert_eq!(k.i915_kept_spaces(), 0, "the restart forgot the old driver's kept spaces");
+    assert_eq!(Arc::strong_count(&bo), 1);
+    hw.lock().unwrap().try_frees = 0;
+    k.open_render(11);
+    k.close(11);
+    assert_eq!(hw.lock().unwrap().try_frees, 0, "no free of the old id reached the new driver");
+    // file 9's space still works
+    assert_eq!(exec_on(&mut k, &env, 9, c9, &[(b9, vec![])], &[], 8).0, 0);
+}
+
+#[test]
+fn kept_spaces_are_retried_one_per_look_without_waiting() {
+    // w31-g review 3: every close retried every kept space, each with a wait of up to 8 s
+    let (mut k, env, hw) = setup();
+    for f in [7u32, 9, 11] {
+        if f != 7 {
+            k.open_render(f);
+        }
+        let b = batch_on(&mut k, &env, f);
+        let c = ctx_create(&mut k, &env, f);
+        assert_eq!(exec_on(&mut k, &env, f, c, &[(b, vec![])], &[], 8).0, 0);
+    }
+    hw.lock().unwrap().vm_free_fails = true;
+    for f in [7u32, 9, 11] {
+        k.close(f);
+    }
+    assert_eq!(k.i915_kept_spaces(), 3);
+    hw.lock().unwrap().try_frees = 0;
+    k.open_render(13);
+    k.close(13);
+    assert_eq!(hw.lock().unwrap().try_frees, 1, "one retry per look");
+    assert_eq!(k.i915_kept_spaces(), 3, "still refused: kept");
+    hw.lock().unwrap().vm_free_fails = false;
+    for n in 0..3 {
+        k.open_render(20 + n);
+        k.close(20 + n);
+    }
+    assert_eq!(k.i915_kept_spaces(), 0);
+}
+
+#[test]
+fn waits_happen_without_the_kms_lock_when_the_caller_can() {
+    // w31-g review 3: GEM_WAIT, SET_DOMAIN and syncobj WAIT waited inside the call, with
+    // display-server's KMS lock held: every flip and other program's call waited too
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let ctx = ctx_create(&mut k, &env, 7);
+    ring(&hw, false);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    env.defer.set(true);
+    let t0 = env.now_ns();
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, data);
+    p64(&mut wt, 8, 200_000_000);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), EDEFER, "GEM_WAIT hands the wait to the caller");
+    assert_eq!(env.now_ns(), t0, "nothing waited inside the call");
+    let (t, ms) = env.deferred.take().expect("a ticket to wait for");
+    assert!(ms >= 199 && ms <= 200, "{}", ms);
+    // the caller waits (no lock), the time passes: the call again answers ETIME
+    assert_eq!(ModelHw(hw.clone()).wait(t, ms), Err(-62));
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), -62, "the deadline counts from the call's start");
+    assert!(env.deferred.take().is_none());
+    // SET_DOMAIN and syncobj WAIT hand theirs over too
+    env.started.set(0);
+    let mut sd = [0u8; 12];
+    p32(&mut sd, 0, data);
+    assert_eq!(call(&mut k, &env, 0x5f, &mut sd), EDEFER);
+    assert_eq!(env.deferred.take().map(|d| d.0), Some(t));
+    let s = syncobj(&mut k, &env, 7, false);
+    env.defer.set(false);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[(s, 2)], 8).0, 0);
+    env.defer.set(true);
+    let h = [s];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, h.as_ptr() as u64);
+    p64(&mut w, 8, env.now_ns() + 1_000_000_000);
+    p32(&mut w, 16, 1);
+    p32(&mut w, 20, 1);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), EDEFER);
+    assert!(env.deferred.take().is_some());
+    // the GPU runs; after the caller's wait the calls finish
+    ring(&hw, true);
+    env.started.set(0);
+    assert_eq!(ModelHw(hw.clone()).wait(t, 100), Ok(()));
+    assert_eq!(call(&mut k, &env, 0x5f, &mut sd), 0);
+    p64(&mut w, 8, env.now_ns() + 1_000_000_000);
+    assert!(matches!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0 | EDEFER));
+    if let Some((t2, ms2)) = env.deferred.take() {
+        assert_eq!(ModelHw(hw.clone()).wait(t2, ms2), Ok(()));
+        assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0);
+    }
+    // and an EDEFER is no error in the statistics
+    assert_eq!(k.i915_stats().errors, 1, "only the ETIME counted");
 }

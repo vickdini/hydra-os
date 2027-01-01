@@ -90,8 +90,9 @@ struct Ctx {
     innocent: u32,
     /// w31-g: its scheduling class (> 0: the compositor's, first; < 0: last).
     prio: i32,
-    /// w31-g: a batch of it finished since its image was made (the image holds a state to
-    /// restore; until then a replay after a reset starts it with restore inhibited again).
+    /// w31-g: its image holds a saved state (review 3: a batch of it finished and a later
+    /// one of another context did too, so the switch away wrote the image; until then a
+    /// replay after a reset starts it with restore inhibited again).
     ran: bool,
 }
 
@@ -203,6 +204,10 @@ pub struct Engine {
     /// w31-g review 1: a context waited for room lately (its context, when): contention
     /// for the watchdog.
     room_wait: Option<(u32, u64)>,
+    /// w31-g review 3: the context of the last finished batch: its image is written only at
+    /// the switch away, so it counts as having run (`Ctx::ran`) once a later batch of
+    /// another context finished (that batch's ring entry switched away from it).
+    last_done: u32,
     /// Freed contexts' images not given back yet.
     graves: Vec<Grave>,
     cur_ctx: u32,
@@ -254,6 +259,7 @@ impl Engine {
             next_ticket: 1,
             rr: BTreeMap::new(),
             room_wait: None,
+            last_done: 0,
             graves: Vec::new(),
             cur_ctx: 0,
             cur_vm: 0,
@@ -266,7 +272,12 @@ impl Engine {
             last_hang: None,
             swizzle_was: (0, 0, 0),
         };
-        forcewake(p)?;
+        if let Err(x) = forcewake(p) {
+            // w31-g review 3: the request is taken back too (no acknowledgement came: the
+            // GT must not stay awake for an engine that never starts)
+            p.w32(FORCEWAKE_MT, masked_off(1));
+            return Err(x);
+        }
         match e.bring_up(p) {
             Ok(()) => Ok(e),
             Err(x) => {
@@ -371,6 +382,7 @@ impl Engine {
         p.mem_w32(self.hws_dev + HWS_SEQNO as u64, self.seqno);
         self.cur_ctx = 0;
         self.cur_vm = 0;
+        self.last_done = 0;
         Ok(())
     }
 
@@ -439,6 +451,29 @@ impl Engine {
         // (w31-g review 1: its own batches only; a batch that does not end is the hang
         // detector's, which blames the batch for its own run time)
         self.quiesce_vm(p, vm)?;
+        self.drop_vm(p, vm)
+    }
+
+    /// w31-g review 3: [`Self::vm_free`] without the wait: `Err::Again` while a batch of
+    /// `vm` is still in the ring (display-server's retries of spaces it kept: they must not
+    /// hold its lock for up to 8 s each).
+    pub fn vm_free_now<P: Plat>(&mut self, p: &mut P, vm: u32) -> Result<(), Err> {
+        if self.ctxs.values().any(|c| c.vm == vm) {
+            return Err(Err::Invalid);
+        }
+        if !self.vms.contains_key(&vm) {
+            return Err(Err::NotFound);
+        }
+        self.pump(p);
+        self.retire(p);
+        if self.queue.iter().any(|r| r.vm == vm && r.job.is_some()) {
+            return Err(Err::Again);
+        }
+        self.drop_vm(p, vm)
+    }
+
+    /// The end of [`Self::vm_free`]: `vm`'s tables go (nothing of it runs).
+    fn drop_vm<P: Plat>(&mut self, p: &mut P, vm: u32) -> Result<(), Err> {
         let v = self.vms.remove(&vm).ok_or(Err::NotFound)?;
         for i in 0..PD_ENTRIES {
             p.w32(GTT_REGS + (v.pd_first + i) * 4, 0);
@@ -887,12 +922,21 @@ impl Engine {
             }
             let r = self.queue.pop_front().unwrap();
             if r.job.is_some() {
-                if let Some(x) = self.ctxs.get_mut(&r.ctx) {
-                    x.ran = true;
-                }
+                self.note_done(r.ctx);
             }
         }
         self.reap_graves(p);
+    }
+
+    /// w31-g review 3: a batch of `ctx` finished (the ring's order): the context of the one
+    /// before it, if another, was switched away from, so its image is written.
+    fn note_done(&mut self, ctx: u32) {
+        if self.last_done != ctx {
+            if let Some(x) = self.ctxs.get_mut(&self.last_done) {
+                x.ran = true;
+            }
+            self.last_done = ctx;
+        }
     }
 
     /// Whether batches wait for the ring (the driver then looks again soon).
@@ -1071,10 +1115,9 @@ impl Engine {
         for r in core::mem::take(&mut self.queue) {
             let Some(j) = r.job else { continue };
             if self.ticket_done(p, j.ticket) {
-                // (its batch finished: its context's image holds a state now)
-                if let Some(c) = self.ctxs.get_mut(&j.ctx) {
-                    c.ran = true;
-                }
+                // (its batch finished: the context before it, if another, has its image
+                // written now; w31-g review 3: its own is written only at a switch away)
+                self.note_done(j.ctx);
                 continue;
             }
             if j.ctx == guilty || !self.ctxs.contains_key(&j.ctx) {
@@ -1101,7 +1144,10 @@ impl Engine {
             self.ggtt_unmap(p, g.g as u64, CTX_BYTES);
             p.dma_free(g.dev);
         }
-        // A context that never finished a batch has no saved image yet: restore inhibited
+        // A context whose image was never written has nothing to restore: restore inhibited
+        // (the last one to run had its state in the engine only: the reset lost it, its
+        // image holds what an earlier switch away saved, if any)
+        self.last_done = 0;
         for c in self.ctxs.values_mut() {
             if !c.ran {
                 c.fresh = true;
@@ -1198,6 +1244,13 @@ impl Engine {
     fn forget<P: Plat>(&mut self, p: &mut P) -> bool {
         let stopped = self.stop_engine(p);
         // w31-g: every batch in the ring and waiting is over (its ticket counts as finished)
+        // Review 3, the trade-off when the reset did not finish: the tickets finish anyway,
+        // so display-server may free buffers (its own memory) a batch that still runs maps;
+        // this driver keeps what it owns (page tables, images, shadows), but not those.
+        // Keeping the tickets open instead would leave every waiter and closed file waiting
+        // on a GPU that no longer answers resets (a dead engine, given up next). A reset
+        // that does not finish in 500 ms has not been seen on Haswell; the line below
+        // names it in the log.
         self.finish_all(p);
         self.hang.clear();
         if !stopped {

@@ -30,6 +30,8 @@ fn bring_up_fails_cleanly() {
     let mut g = Gpu::new();
     g.no_forcewake = true;
     assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, 640 << 20)), Err(Err::Hardware(_))));
+    // (w31-g review 3: the forcewake request is taken back when no acknowledgement came)
+    assert_eq!(g.r32(FORCEWAKE_MT) & 1, 0);
     let mut g = Gpu::new();
     g.no_ring = true;
     assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, 640 << 20)), Err(Err::Hardware(_))));
@@ -793,4 +795,36 @@ fn a_hog_whose_batch_ends_just_before_the_stop_gets_nobody_banned() {
     assert_eq!(e.stats.replayed, 1, "the compositor's batch runs again");
     assert_eq!(g.rd(kb + 0x800), 2);
     assert!(e.submit(&mut g, kwin, 0x1000).is_ok());
+}
+
+#[test]
+fn a_context_s_image_counts_as_saved_only_after_the_switch_away() {
+    // w31-g review 3: `ran` was set when a batch finished, but the hardware writes the
+    // image only at the next switch away: a reset then restored an image never written
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    g.wr(b, MI_BATCH_BUFFER_END);
+    let a = e.ctx_new(&mut g, vm).unwrap();
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    // a alone: finished, but never switched away from
+    let s = e.submit(&mut g, a, 0x1000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    e.reset(&mut g).unwrap();
+    let s = e.submit(&mut g, a, 0x1000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    assert!(g.set_contexts.last().unwrap() & CTX_RESTORE_INHIBIT != 0, "a's image was never written: nothing to restore");
+    // a, then c: the switch to c wrote a's image; c's stays unwritten
+    let s = e.submit(&mut g, c, 0x1000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    e.reset(&mut g).unwrap();
+    let n = g.set_contexts.len();
+    let s = e.submit(&mut g, a, 0x1000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    let s = e.submit(&mut g, c, 0x1000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    assert_eq!(g.set_contexts.len(), n + 2);
+    assert!(g.set_contexts[n] & CTX_RESTORE_INHIBIT == 0, "a's image is restored");
+    assert!(g.set_contexts[n + 1] & CTX_RESTORE_INHIBIT != 0, "c was the last to run: its image was never written");
 }

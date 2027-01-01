@@ -1801,6 +1801,8 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
     match label {
         MSG_GPU_I915_VM => match a[0] {
             0 => e.vm_new(hw).map(|v| [v as u64, 0]).map_err(eng_err),
+            // w31-g review 3: without waiting (EAGAIN while a batch of it runs)
+            2 => e.vm_free_now(hw, a[1] as u32).map(|()| [0, 0]).map_err(eng_err),
             _ => {
                 let vm = a[1] as u32;
                 // (the space is idle when it goes)
@@ -1933,7 +1935,9 @@ fn render_up(d: &mut Drv, test: bool, quick: bool) -> Option<engine::Engine> {
             }
             println!("[intel-gpu] render: the start's check failed ({} tests): the render engine is given up, software rendering", o.failed);
             d.render_state = GPU_I915_CHECKED;
-            let _ = e.shut_down(&mut d.hw);
+            if !e.shut_down(&mut d.hw) {
+                println!("[intel-gpu] render: the render engine did not stop: its memory is kept");
+            }
             return None;
         }
         d.render_state |= GPU_I915_CHECKED | GPU_I915_PASSED;

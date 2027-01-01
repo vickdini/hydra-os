@@ -38,6 +38,11 @@ pub const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: u64 = 0x4008_6203;
 pub trait I915Hw: Send {
     fn vm_new(&mut self) -> Result<u32, i64>;
     fn vm_free(&mut self, vm: u32) -> Result<(), i64>;
+    /// w31-g review 3: [`Self::vm_free`] without waiting for its batches (-EAGAIN while one
+    /// runs): the retries of kept spaces.
+    fn vm_try_free(&mut self, vm: u32) -> Result<(), i64> {
+        self.vm_free(vm)
+    }
     fn ctx_new(&mut self, vm: u32) -> Result<u32, i64>;
     fn ctx_free(&mut self, ctx: u32) -> Result<(), i64>;
     /// (hangs it caused, resets it saw).
@@ -324,8 +329,11 @@ impl I915 {
         self.instance = now;
         self.hw.reattach();
         self.busy.clear();
-        // (the old driver's GPU work was stopped when it went: their buffers can go)
+        // (the old driver's GPU work was stopped when it went: their buffers can go; w31-g
+        // review 3: the kept spaces' ids are the old driver's too: the new one may have
+        // given them to others)
         self.closing.clear();
+        self.kept_vms.clear();
         let mut n = 0;
         for f in self.files.values_mut() {
             if f.vm.is_none() && f.ctxs.is_empty() {
@@ -427,9 +435,6 @@ impl I915 {
         v.iter().map(|&(t, _)| t).collect()
     }
 
-    /// w31-g: waits up to `ms` in all for every ticket of `ts` (review 2: one deadline for
-    /// all, on the driver's clock (the render engine's timestamp is not needed: the time
-    /// left is what the last wait did not use); -ETIME when the time is up first).
     /// Each ticket of `ts` with up to `ms` of its own (closing files: bounded per ticket).
     fn wait_each(&mut self, ts: &[u32], ms: u64) -> Result<(), i64> {
         for &t in ts {
@@ -438,8 +443,12 @@ impl I915 {
         Ok(())
     }
 
+    /// w31-g: waits up to `ms` in all for every ticket of `ts` (review 2: one deadline for
+    /// all, taken from [`Env::now_ns`]: each wait gets only the time the ones before it
+    /// left); -ETIME when the time is up first.
     fn wait_all(&mut self, env: &dyn Env, ts: &[u32], ms: u64) -> Result<(), i64> {
-        let deadline = env.now_ns() + ms * 1_000_000;
+        // (review 3: from the call's start: a run again after a wait outside the lock keeps it)
+        let deadline = env.started_ns() + ms * 1_000_000;
         for &t in ts {
             if self.done(t) {
                 continue;
@@ -448,7 +457,7 @@ impl I915 {
             if now >= deadline {
                 return Err(ETIME);
             }
-            self.wait_ms(t, (deadline - now).div_ceil(1_000_000))?;
+            self.wait_env(env, t, (deadline - now).div_ceil(1_000_000))?;
         }
         Ok(())
     }
@@ -521,6 +530,20 @@ impl I915 {
             return Ok(());
         }
         self.hw.wait(s, ms)
+    }
+
+    /// w31-g review 3: [`Self::wait_ms`] for a program's call: if the caller can, it waits
+    /// without the KMS lock ([`EDEFER`]: the call runs again after), so a long wait of one
+    /// program holds up no flip, cursor move or other program's call.
+    fn wait_env(&mut self, env: &dyn Env, s: u32, ms: u64) -> Result<(), i64> {
+        if self.done(s) {
+            self.stats.waits += 1;
+            return Ok(());
+        }
+        if env.defer_wait(s, ms) {
+            return Err(EDEFER);
+        }
+        self.wait_ms(s, ms)
     }
 
     /// File `id`'s address space (made on first use).
@@ -648,10 +671,18 @@ impl I915 {
     /// wave14 GR: the closed files whose last batch has ended now go.
     pub fn reap_closing(&mut self) {
         // (w31-g review 2: spaces kept after a failed free: tried again, their buffers go
-        // once it worked)
-        for (vm, bos) in core::mem::take(&mut self.kept_vms) {
-            if self.hw.vm_free(vm).is_err() {
-                self.kept_vms.push((vm, bos));
+        // once it worked. Review 3: one per look, without waiting (this runs under the KMS
+        // lock), the oldest first; a space the driver does not know (ENOENT) is gone
+        // already; another error may be a restart: its check forgets them all)
+        if !self.kept_vms.is_empty() {
+            let (vm, bos) = self.kept_vms.remove(0);
+            match self.hw.vm_try_free(vm) {
+                Ok(()) | Err(ENOENT) => drop(bos),
+                Err(_) => {
+                    if !self.check_restart() {
+                        self.kept_vms.push((vm, bos));
+                    }
+                }
             }
         }
         let mut i = 0;
@@ -796,7 +827,8 @@ impl Kms {
             i.files.entry(id).or_default().master = master;
         }
         let r = self.i915_call(env, id, nr, b);
-        if r.is_err() {
+        // w31-g review 3: EAGAIN (a full queue; Mesa repeats the call) is no error.
+        if r.is_err() && r != Err(-11) && r != Err(EDEFER) {
             if let Some(i) = self.i915.as_mut() {
                 i.stats.errors += 1;
             }
@@ -1313,7 +1345,10 @@ impl Kms {
                 }
                 // (w31-g review 1: an absolute deadline, at most 60 s away; the time left is
                 // recomputed at every pass: slices never end the wait early)
-                let deadline = if timeout <= now as i64 { now } else { (timeout as u64).min(now + 60_000_000_000) };
+                // (review 3: the 60 s from the call's start: runs again after waits outside
+                // the lock keep it)
+                let start = env.started_ns();
+                let deadline = if timeout <= now as i64 { now } else { (timeout as u64).min(start + 60_000_000_000) };
                 let all = flags & 1 != 0;
                 // w31-g: the scheduler finishes different contexts' tickets in any order: all
                 // of them for "all", any one object's for "any" (looked at in short slices)
@@ -1331,7 +1366,7 @@ impl Kms {
                     }
                     let t = seqs.iter().flatten().copied().find(|&t| !i.done(t)).unwrap_or(0);
                     let slice = if all { ms } else { ms.min(5) };
-                    match i.wait_ms(t, slice) {
+                    match i.wait_env(env, t, slice) {
                         Ok(()) => {}
                         Err(e) if e == ETIME => {}
                         Err(e) => return Err(e),

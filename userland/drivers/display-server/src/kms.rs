@@ -51,6 +51,10 @@ pub const ENOSPC: i64 = -28;
 pub const EOPNOTSUPP: i64 = -95;
 /// w19-b: `ENODATA`: the screen does not show a picture of this device now.
 pub const ENODATA: i64 = -61;
+/// w31-g review 3: not an errno: the render node's call waits for ticket
+/// [`Env::defer_wait`] took, without the KMS lock, then runs again (main.rs `drm_call`;
+/// never reaches a program).
+pub const EDEFER: i64 = -0x7FFF_0000;
 /// w19-b: Hydra's own call, `DRM_IOWR(0xF0, struct hydra_screen_shot)` (32 bytes: `u64
 /// data`, `u64 len`, out `u32 width`, `u32 height`, in `u32 flags`, `u32` 0), on the card
 /// and render nodes, `CAP_SYS_ADMIN` only: the picture the screen shows (the scanout, and
@@ -434,6 +438,16 @@ pub trait Env {
     /// The caller's process (the hang line names it).
     fn pid(&self) -> u64 {
         0
+    }
+    /// w31-g review 3: when the call began (its first run, if it ran again after a wait
+    /// outside the lock): GEM_WAIT's and SET_DOMAIN's deadlines count from here.
+    fn started_ns(&self) -> u64 {
+        self.now_ns()
+    }
+    /// w31-g review 3: whether the caller waits for ticket `t` (up to `ms`) without the
+    /// KMS lock and runs the call again: then the call ends with [`EDEFER`] at once.
+    fn defer_wait(&self, _t: u32, _ms: u64) -> bool {
+        false
     }
     /// Whether the caller holds `CAP_SYS_NICE` (Linux's test for a context priority above 0).
     fn nice(&self) -> bool {

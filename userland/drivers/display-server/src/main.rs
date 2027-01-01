@@ -47,7 +47,7 @@ pub mod proto {
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use hydra_rt::mem::{MemObj, PROT_RW};
 use hydra_rt::protocol::*;
@@ -66,6 +66,7 @@ const ENODEV: i64 = -19;
 const ENXIO: i64 = -6;
 const EBADF: i64 = -9;
 const EAGAIN: i64 = -11;
+const ETIME: i64 = -62;
 
 /// Character major of DRM.
 const DRM_MAJOR: u64 = 226;
@@ -211,6 +212,19 @@ impl Drop for MemBo {
 
 struct CxEnv<'a> {
     cx: &'a Cx,
+    // w31-g review 3: render-node waits without the KMS lock (`drm_call`)
+    /// Whether the call may end with `EDEFER` to wait outside the lock.
+    defer_ok: core::cell::Cell<bool>,
+    /// The ticket and time the call asked to wait for.
+    deferred: core::cell::Cell<Option<(u32, u64)>>,
+    /// When the call's first run began (0: not asked yet).
+    started: core::cell::Cell<u64>,
+}
+
+impl<'a> CxEnv<'a> {
+    fn new(cx: &'a Cx) -> CxEnv<'a> {
+        CxEnv { cx, defer_ok: core::cell::Cell::new(false), deferred: core::cell::Cell::new(None), started: core::cell::Cell::new(0) }
+    }
 }
 
 impl Env for CxEnv<'_> {
@@ -258,6 +272,21 @@ impl Env for CxEnv<'_> {
     // wave14 GR: syncobj waits' absolute timeouts
     fn now_ns(&self) -> u64 {
         now_ns()
+    }
+
+    fn started_ns(&self) -> u64 {
+        if self.started.get() == 0 {
+            self.started.set(now_ns().max(1));
+        }
+        self.started.get()
+    }
+
+    fn defer_wait(&self, t: u32, ms: u64) -> bool {
+        if !self.defer_ok.get() {
+            return false;
+        }
+        self.deferred.set(Some((t, ms)));
+        true
     }
 
     fn dmabuf_slot(&self, fd: u32) -> Result<u32, i64> {
@@ -710,25 +739,52 @@ fn open_file(cx: &Cx) -> i64 {
     }
 }
 
+/// w31-g review 3: a worker waits out an EAGAIN of the render node (one at a time).
+static BACKING_OFF: AtomicBool = AtomicBool::new(false);
+
 /// A call on DRM file `slot`.
 fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
     match nr {
         16 => {
-            let env = CxEnv { cx };
-            let (mut r, flip, woke, shot, backoff) = {
-                let mut g = KMS.lock();
-                let Some(k) = g.as_mut() else { return (ENODEV, 0) };
-                let before = k.pending.len();
-                // wave13 GFG: a FreeBSD caller's command word in Linux's encoding
-                let r = k.ioctl(&env, slot, fbsd::command(cx.c.pers, cx.args[1]), cx.args[2]);
-                // (wave11 GD: or a flip's copy to make)
-                (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke), k.shot_job.take(), k.take_i915_backoff())
+            let env = CxEnv::new(cx);
+            // w31-g review 3: GEM_WAIT, SET_DOMAIN and syncobj WAIT wait without the KMS
+            // lock: the call takes the tickets under it and ends with EDEFER; this worker
+            // waits in the driver, then runs the call again (under the lock: done, the
+            // time up, or the next ticket). A wait that fails otherwise (a restart: ESTALE)
+            // runs it once more with the wait under the lock, as before.
+            env.defer_ok.set(true);
+            let (mut r, flip, woke, shot, backoff) = loop {
+                let out = {
+                    let mut g = KMS.lock();
+                    let Some(k) = g.as_mut() else { return (ENODEV, 0) };
+                    let before = k.pending.len();
+                    // wave13 GFG: a FreeBSD caller's command word in Linux's encoding
+                    let r = k.ioctl(&env, slot, fbsd::command(cx.c.pers, cx.args[1]), cx.args[2]);
+                    // (wave11 GD: or a flip's copy to make)
+                    (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke), k.shot_job.take(), k.take_i915_backoff())
+                };
+                let Some((t, ms)) = env.deferred.take().filter(|_| out.0 == kms::EDEFER) else { break out };
+                deliver(&out.2);
+                if out.1 {
+                    sys::screen(SCREEN_KICK, 0, 0);
+                }
+                match gpu::wait_ticket(t, ms) {
+                    Ok(()) | Err(ETIME) => {}
+                    Err(_) => env.defer_ok.set(false),
+                }
             };
             // w31-g review 2: a render context with its most batches out: Mesa repeats the
             // EAGAIN at once, so this worker waits a millisecond first, with the KMS lock
             // free (the driver answers at once; the compositor's calls go on meanwhile)
+            // Review 3: one worker at a time (two hogs must not leave the compositor's
+            // calls without a worker for a millisecond): the other one only yields
             if backoff {
-                sys::sleep_ms(1);
+                if BACKING_OFF.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                    sys::sleep_ms(1);
+                    BACKING_OFF.store(false, Ordering::Release);
+                } else {
+                    sys::yield_now();
+                }
             }
             // w19-b: a screen shot is made without the lock (review 1)
             if let Some(job) = shot.filter(|_| r == 1) {
@@ -790,7 +846,7 @@ fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
 fn syncfd_call(cx: &Cx, slot: u32, nr: u64) -> i64 {
     match nr {
         16 => {
-            let env = CxEnv { cx };
+            let env = CxEnv::new(cx);
             match KMS.lock().as_mut() {
                 Some(k) => k.syncfd_ioctl(&env, slot, cx.args[1], cx.args[2]).unwrap_or_else(|e| e),
                 None => ENODEV,
@@ -835,7 +891,7 @@ fn dmabuf_sync(cx: &Cx, slot: u32) -> i64 {
         Ok(a) => a,
         Err(e) => return e,
     };
-    let env = CxEnv { cx };
+    let env = CxEnv::new(cx);
     let r = {
         let mut g = KMS.lock();
         let Some(k) = g.as_mut() else { return ENODEV };
