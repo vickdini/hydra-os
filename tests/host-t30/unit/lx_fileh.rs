@@ -561,6 +561,60 @@ fn the_kernels_changes_are_noted_for_the_service() {
     assert!(summary().contains("notes 2"));
 }
 
+/// w31-m: a change of an object whose last note is still unread posts none (dpkg's 4 KiB
+/// writes of one file filled the 4096-entry ring with its notes); a note the service read,
+/// or is reading, does not count; nor does another object's.
+#[test]
+fn repeated_changes_of_one_object_share_an_unread_note() {
+    let sim = world();
+    let s = start(&sim, LXS_VFS, 400, 1, true, handler(|_| (0, 0)));
+    let base = s.x.notes.load(Ordering::Acquire) as *mut u64;
+    // SAFETY: the ring header in the host's window (the test plays the service's reader)
+    let set_tail = |t: u64| unsafe { core::ptr::write_volatile(base.add(1), t) };
+    let (h0, _) = head_tail(base);
+    // the ring is empty: the first note lands at the tail (the service may read it at once),
+    // so the second change posts too; the rest merge into that second, unread note
+    for _ in 0..1002 {
+        kernel_changed(5);
+    }
+    assert_eq!(notes(s.x).iter().filter(|n| **n == [LX_NOTE_FSCHANGE, 5, 0, 0]).count(), 2);
+    assert_eq!(NOTES.load(Ordering::Relaxed), 2);
+    assert_eq!(NOTES_MERGED.load(Ordering::Relaxed), 1000);
+    assert_eq!(head_tail(base).0, h0 + 2);
+    // the service reached that note (tail = its position: maybe being read): a new one
+    set_tail(h0 + 1);
+    kernel_changed(5);
+    assert_eq!(head_tail(base).0, h0 + 3, "posted");
+    // read past all: at the tail again, then one more, then merged
+    set_tail(h0 + 3);
+    kernel_changed(5);
+    kernel_changed(5);
+    kernel_changed(5);
+    assert_eq!(head_tail(base).0, h0 + 5);
+    // another object's note in between: the last note is not 5's any more
+    kernel_changed(6);
+    kernel_changed(5);
+    assert_eq!(head_tail(base).0, h0 + 7);
+    let n = notes(s.x);
+    assert_eq!(&n[n.len() - 3..], &[[LX_NOTE_FSCHANGE, 5, 0, 0], [LX_NOTE_FSCHANGE, 6, 0, 0], [LX_NOTE_FSCHANGE, 5, 0, 0]]);
+    // a ring made again (a restarted service: head and tail back at 0) never merges with a
+    // position of the old one: the entry there is checked
+    kernel_changed(7);
+    let (h, _) = head_tail(base);
+    unsafe {
+        let e = (base as u64 + (LX_NOTES_ENTRY_OFF - LX_NOTES_OFF) as u64 + ((h - 1) % LX_NOTES) * 32) as *mut u64;
+        core::ptr::write_volatile(e.add(1), 99); // the entry now says another object
+    }
+    kernel_changed(7);
+    assert_eq!(head_tail(base).0, h + 1, "posted: the entry at the remembered place is not 7's");
+    assert!(summary().contains("(merged 1001)"), "{}", summary());
+}
+
+fn head_tail(base: *mut u64) -> (u64, u64) {
+    // SAFETY: the ring header in the host's window
+    unsafe { (core::ptr::read_volatile(base), core::ptr::read_volatile(base.add(1))) }
+}
+
 #[test]
 fn chroot_and_pivot_root_move_roots() {
     let sim = world();
@@ -736,6 +790,8 @@ fn a_device_answer_opens_the_device_on_the_ordinary_path() {
 
 #[test]
 fn the_initial_namespaces_fuse_mounts_are_written_through() {
+    // w31-m: it touches the fakes and globals the world tests use (the test lock)
+    let _serial = crate::world::serial();
     crate::fake::user_space_on();
     let mut m = LxNs0Fuse { req: 7, mountpoint: 40, root: (1 << 62) | (0x8001 << 40) | 1, flags: 6, uid: 1000, gid: 1000, other: 0, path_kind: LX_FHP_ABS, path_len: 0, fstype_len: 0, source_len: 0, blk: 0, path: [0; LX_FH_PATH_MAX], fstype: [0; LX_NS0FUSE_NAME_MAX], source: [0; LX_NS0FUSE_NAME_MAX] };
     let p = b"/run/user/1000/../1000/doc";
@@ -816,6 +872,8 @@ fn creating_opens_of_policy_callers_go_to_the_service() {
 // wave10 GV1 begin
 #[test]
 fn path_calls_are_counted_unclaimed_but_not_data_calls() {
+    // w31-m: it touches the fakes and globals the world tests use (the test lock)
+    let _serial = crate::world::serial();
     assert!(is_path_call(257) && is_path_call(133) && is_path_call(188) && is_path_call(80));
     assert!(!is_path_call(74) && !is_path_call(285) && !is_path_call(217) && !is_path_call(78), "data and directory reads");
     assert!(!is_path_call(0) && !is_path_call(202) && !is_path_call(600));
@@ -829,6 +887,8 @@ fn path_calls_are_counted_unclaimed_but_not_data_calls() {
 
 #[test]
 fn label_changes_reach_the_kernels_abac_caches() {
+    // w31-m: it touches the fakes and globals the world tests use (the test lock)
+    let _serial = crate::world::serial();
     crate::fake::reset();
     assert_eq!(changed(42, crate::ipc::protocol::LX_FHC_LABELS | LX_FHC_ATTR, 0), 0);
     crate::fake::rec(|r| {
@@ -839,6 +899,8 @@ fn label_changes_reach_the_kernels_abac_caches() {
 
 #[test]
 fn the_tmem_sub_ops_vfs_server_uses() {
+    // w31-m: it touches the fakes and globals the world tests use (the test lock)
+    let _serial = crate::world::serial();
     use crate::ipc::protocol::{LX_TMEM_MAY_MOVE, LX_TMEM_MNT, LX_TMEM_TIMES, LX_TMEM_TRUNC, LX_TMEM_UNLINKED};
     crate::fake::reset();
     // (no in-memory files here: the stub's tmem is off)
@@ -853,6 +915,8 @@ fn the_tmem_sub_ops_vfs_server_uses() {
 
 #[test]
 fn device_programs_mark_mknod_calls() {
+    // w31-m: it touches the fakes and globals the world tests use (the test lock)
+    let _serial = crate::world::serial();
     let mut c = LxCall::EMPTY;
     c.nr = 133;
     crate::fake::FS_FLAGS.store(64, Ordering::Release);
