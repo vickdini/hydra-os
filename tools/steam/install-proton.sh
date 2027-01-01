@@ -139,7 +139,14 @@ export STEAM_COMPAT_DATA_PATH=$DATA
 export STEAM_COMPAT_CLIENT_INSTALL_PATH=${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}
 mkdir -p "$STEAM_COMPAT_CLIENT_INSTALL_PATH"
 export PROTON_USE_WOW64=${PROTON_USE_WOW64:-1}
-export SteamAppId=${SteamAppId:-0} SteamGameId=${SteamGameId:-0}
+# (no SteamGameId/SteamAppId: with one Proton's steam.exe sets up a Steam game and needs the
+# client's steamclient.so: "steamclient_init unable to load native steamclient library")
+# pressure-vessel shows the container these host directories: Proton's, the program's
+export STEAM_COMPAT_TOOL_PATHS=$(readlink -f $S4/proton)
+case $1 in
+/*) [ -e "$1" ] && export STEAM_COMPAT_INSTALL_PATH=$(dirname "$(readlink -f "$1")") ;;
+*) [ -e "$1" ] && export STEAM_COMPAT_INSTALL_PATH=$(pwd) ;;
+esac
 if [ $RT = 1 ]; then
     [ -x $S4/SteamLinuxRuntime_4/run ] || { echo "hydra-proton: no $S4/SteamLinuxRuntime_4" >&2; exit 1; }
     exec $S4/SteamLinuxRuntime_4/run -- $S4/proton/proton waitforexitandrun "$@"

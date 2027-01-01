@@ -50,6 +50,10 @@ static int check(IDirect3DDevice9 *dev) {
 
 int main(int argc, char **argv) {
     int secs = argc > 1 ? atoi(argv[1]) : 5;
+    /* Proton's steam.exe starts a program on a new console: S4_OUT names a file for the
+     * result lines instead (s4-test.sh) */
+    const char *s4out = getenv("S4_OUT");
+    if (s4out && *s4out) freopen(s4out, "a", stdout);
     setvbuf(stdout, NULL, _IONBF, 0);
     WNDCLASSA wc = { 0 };
     wc.lpfnWndProc = wndproc;

@@ -2191,6 +2191,13 @@ Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.
     vfs-server saw `/proc` for one side and said EXDEV: pressure-vessel's `Unable to rename
     "/proc/self/fd/22/from-host/bin/pressure-vessel-unruntime.T4F903" ...: Invalid
     cross-device link`.
+- Proton's Wine: every child process died at its first syscall (`SIGSYS ... si_syscall=
+  __NR_arch_prctl` in strace; Wine: `Couldn't start services.exe: error 731`). Proton's ntdll
+  installs a seccomp filter that allows syscalls from above 0x7000_0000_0000 only (and the
+  old preloader range); its `wine-preloader` is a static PIE (ET_DYN, vaddr 0, no
+  PT_INTERP), which Linux loads in the mmap area (high) but Hydra loaded at PIE_BASE
+  (0x5555_5555_4000). `src/task/exec.rs`: a PIE without an interpreter is mapped like an
+  interpreter (top-down mmap area); PIEs with PT_INTERP stay at PIE_BASE.
 - Tools: `tools/steam/install-proton.sh` (SLR4 from repo.steampowered.com, SHA-256 checked;
   Proton from a directory; `/usr/local/bin/hydra-proton`), `tools/steam/s4-test.sh`,
   `tools/steam/wintests/` (our own GPL-3.0 D3D9/D3D11 demos and synctest, mingw-w64).

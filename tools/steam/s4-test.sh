@@ -95,8 +95,13 @@ for nt in $NTS; do
     kill_server
     for p in synctest64 synctest32 d3d9demo64 d3d9demo32 d3d11demo64 d3d11demo32; do
         case $p in synctest*) a=""; want="SYNCTEST PASS" ;; *) a=$SECS; want="readback OK" ;; esac
-        run $nt $W/$p.exe $a >/tmp/s4-$p.log 2>&1
+        # (the program's result lines: its own file too, Proton's steam.exe gives it a new
+        # console; Z: is the host's / in the prefix)
+        OUT=$HOME/.cache/s4-$p.txt
+        mkdir -p $HOME/.cache; rm -f $OUT
+        S4_OUT="Z:$OUT" run $nt $W/$p.exe $a >/tmp/s4-$p.log 2>&1
         rc=$?
+        [ -f $OUT ] && cat $OUT >>/tmp/s4-$p.log
         last=$(grep -a -E "^(SYNCTEST (PASS|FAIL) |D3D9DEMO|D3D11DEMO)" /tmp/s4-$p.log | tail -1)
         echo "S4: $MODE ntsync=$nt$([ $WD3D = 1 ] && echo ' wined3d') $p rc=$rc: $last"
         case $p in synctest*) grep -a "^SYNCTEST: .*/s" /tmp/s4-$p.log | sed "s/^/S4:   /" ;; esac

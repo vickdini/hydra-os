@@ -188,6 +188,10 @@ static void run(const char *name, int n, LPTHREAD_START_ROUTINE fn, void **args,
 }
 
 int main(int argc, char **argv) {
+    /* Proton's steam.exe starts a program on a new console: S4_OUT names a file for the
+     * result lines instead (s4-test.sh) */
+    const char *s4out = getenv("S4_OUT");
+    if (s4out && *s4out) freopen(s4out, "a", stdout);
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1)
         secs = atof(argv[1]);
