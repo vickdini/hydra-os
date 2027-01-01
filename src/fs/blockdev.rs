@@ -1122,9 +1122,9 @@ pub fn discard_max(idx: usize) -> u64 {
     let r = with_target_in(idx, false, |ep, unit| call(ep, MSG_BLOCK_DISCARD, [0, 0, 0, unit], |_| {}, |r, _| r.args[1]));
     let m = match r {
         Ok(blocks) => blocks.saturating_mul(BLOCK),
-        // (the driver away: not remembered)
-        Err(EAGAIN) | Err(ENODEV) => return 0,
-        Err(_) => 0,
+        // (review 1: only "no discards" is remembered; anything else is asked again)
+        Err(-95) | Err(-38) => 0, // EOPNOTSUPP, ENOSYS (a driver without MSG_BLOCK_DISCARD)
+        Err(_) => return 0,
     };
     let mut c = DISCARD_MAX.lock();
     if c.len() > 64 {

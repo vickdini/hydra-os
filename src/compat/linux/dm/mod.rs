@@ -27,7 +27,8 @@
 //! fetched from lx-sec with the loading task's keyrings ([`crate::lx::sec::kernel_key`],
 //! `MSG_LX_KEY_PAYLOAD`), so a key the caller cannot find or has revoked is refused; the table
 //! then shows the keyring name, as Linux. When the device is removed, the `cryptsetup:...`
-//! logon keys of that name the remover owns are invalidated (Hydra-only: cryptsetup leaves
+//! logon keys of that name owned by the remover's user are invalidated unless another table
+//! names them (Hydra-only: cryptsetup leaves
 //! them in the activating thread's keyring, a udisksd worker's until it ends). Keys are kept only in the target ([`crypt::Secret`],
 //! zeroed when the table goes), shown only to `CAP_SYS_ADMIN` through `DM_TABLE_STATUS` with
 //! `DM_STATUS_TABLE_FLAG` (as Linux, cryptsetup's `status --dump-volume-key` needs it); the
@@ -1215,8 +1216,20 @@ fn remove(minor: u32, deferred: bool) -> Result<(), i64> {
     // (`lx::sec::drop_volume_key`, in the remover's context, no lock held: Linux keeps them in
     // the activating thread's keyring until that thread ends; udisksd's workers live on after
     // the lock). (A deferred remove done later by the last closer leaves them, as Linux.)
+    // (review 1: not while another device's table names the same key: a cloned LUKS header
+    // has the same UUID, so another volume may be between its add_key and its table load, or
+    // still use it)
+    let named = |desc: &str| {
+        DEVS.lock().iter().any(|m| {
+            m.live.iter().chain(m.inactive.iter()).any(|t| {
+                t.targets.iter().any(|t| matches!(&t.kind, Kind::Crypt { params, .. } if params.keyring.as_ref().is_some_and(|k| k.desc == desc)))
+            })
+        })
+    };
     for desc in keys {
-        crate::lx::sec::drop_volume_key(&desc);
+        if !named(&desc) {
+            crate::lx::sec::drop_volume_key(&desc);
+        }
     }
     // (review 1: a table that went may have held a device whose deferred remove waits)
     retry_deferred();

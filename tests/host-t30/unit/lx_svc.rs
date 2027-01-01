@@ -254,9 +254,12 @@ fn as_test_service() -> Sim {
 fn svc_ctl_subscribe_and_whoami() {
     let _sim = as_test_service();
     assert_eq!(svc_ctl(LX_SVC_WHOAMI, 0, 0, 0), LXS_TEST as i64);
-    // Only the three process events are kept
+    // Only the process events are kept (w31-s: and thread ends, lx-sec's thread keyrings)
     assert_eq!(svc_ctl(LX_SVC_SUBSCRIBE, u64::MAX, 0, 0), 0);
-    assert_eq!(host(LXS_TEST).unwrap().subs.load(Ordering::Relaxed), 1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT);
+    assert_eq!(
+        host(LXS_TEST).unwrap().subs.load(Ordering::Relaxed),
+        1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT | 1 << crate::ipc::protocol::LX_NOTE_THREAD_EXIT
+    );
     assert_eq!(svc_ctl(99, 0, 0, 0), EINVAL);
     // Group 20's and Group 21's ranges reach their modules
     assert_eq!(svc_ctl(3, 0, 0, 0), EPERM);

@@ -1850,8 +1850,8 @@ pub const LX_PROC_KEYS_TEXT_MAX: usize = 0xF000;
 /// window's copy after use.
 pub const MSG_LX_KEY_PAYLOAD: u32 = 0xA00A;
 /// w31-s: kernel to the key service's main thread: a crypt device whose key was the
-/// `logon` key `desc` (`cryptsetup:...` only) went; the keys of that name the caller owns
-/// are invalidated (cryptsetup leaves the volume key in the activating thread's keyring).
+/// `logon` key `desc` (`cryptsetup:...` only) went and no other table names it; the keys of
+/// that name owned by the caller's user (uid, no administrator override) are invalidated (cryptsetup leaves the volume key in the activating thread's keyring).
 /// Request as [`MSG_LX_KEY_PAYLOAD`]; reply `args[0]` how many went or a negative errno.
 pub const MSG_LX_KEY_DROP: u32 = 0xA00B;
 

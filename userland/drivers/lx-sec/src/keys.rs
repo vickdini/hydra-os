@@ -398,7 +398,9 @@ pub fn restore() -> usize {
         return 0;
     };
     let alive = |tgid: u64| hydra_rt::sys::lx_proc_info(tgid).is_ok();
-    table.thread.retain(|_, (g, _)| alive(*g));
+    // (w31-s review 1: a thread keyring only while its thread lives: a thread end told while
+    // this service was away was lost)
+    table.thread.retain(|t, (g, _)| alive(*g) && hydra_rt::sys::lx_thread_alive(*g, *t));
     table.process.retain(|g, _| alive(*g));
     table.session.retain(|g, _| alive(*g));
     table.reqkey_dest.retain(|t, _| alive(*t));
@@ -885,9 +887,10 @@ pub fn kernel_key(c: &Caller, ty: &[u8], desc: &[u8], out: &mut [u8]) -> Result<
     Err(err)
 }
 
-/// w31-s: a crypt device whose key came from the keyring key `desc` (type logon) went: the
-/// volume keys cryptsetup left under that name (`cryptsetup:<uuid>-d<n>`) are invalidated,
-/// wherever they are linked, if caller `c` owns them (or is an administrator). Hydra-only:
+/// w31-s: a crypt device whose key came from the keyring key `desc` (type logon) went (the
+/// kernel asks only when no other table names it): the volume keys cryptsetup left under that
+/// name (`cryptsetup:<uuid>-d<n>`) and owned by the remover's user are invalidated, wherever
+/// they are linked. Hydra-only:
 /// Linux leaves the key in the thread keyring of the thread that activated the volume until
 /// that thread ends, which for udisksd's worker threads is not soon after the lock. Only names
 /// cryptsetup uses are touched. Returns how many went.
@@ -897,7 +900,7 @@ pub fn drop_volume_key(c: &Caller, desc: &[u8]) -> Result<usize, i64> {
         return Err(EINVAL);
     }
     let mut ks = KEYS.lock();
-    let gone: Vec<i32> = ks.keys.iter().filter(|(_, k)| k.ktype == Type::Logon && k.desc == desc && (k.uid == c.uid || c.admin)).map(|(&s, _)| s).collect();
+    let gone: Vec<i32> = ks.keys.iter().filter(|(_, k)| k.ktype == Type::Logon && k.desc == desc && k.uid == c.uid).map(|(&s, _)| s).collect();
     for &s in &gone {
         ks.km(s).invalid = true;
         for k in ks.keys.values_mut() {

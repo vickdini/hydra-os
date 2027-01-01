@@ -196,14 +196,23 @@ fn key_request(msg: u32, ktype: &str, desc: &str) -> Result<alloc::vec::Vec<u8>,
 }
 
 /// Threads that made a key call (`add_key`, `request_key`, `keyctl`): only they can have a
-/// thread keyring in lx-sec.
-static KEY_THREADS: spin::Mutex<alloc::collections::BTreeSet<u64>> = spin::Mutex::new(alloc::collections::BTreeSet::new());
+/// thread keyring in lx-sec. Lock-free and allocation-free (review 1: key calls take the
+/// forwarding fast path, which must not wait for kernel locks): a full table only means a
+/// thread's keyring stays until its process ends, as before.
+static KEY_THREADS: [core::sync::atomic::AtomicU64; 256] = [const { core::sync::atomic::AtomicU64::new(0) }; 256];
 
 /// A key call of the current thread goes to lx-sec: its end will be told
-/// ([`thread_gone`]).
+/// ([`thread_gone`]). Called on both forwarding paths (`fast_entry`, `forward`).
 pub fn key_call() {
-    if let Some(tid) = crate::task::with_current_task_mut(|t| t.id.0) {
-        KEY_THREADS.lock().insert(tid);
+    use core::sync::atomic::Ordering;
+    let tid = crate::task::CURRENT_TID.load(Ordering::Relaxed);
+    if tid == 0 || KEY_THREADS.iter().any(|s| s.load(Ordering::Relaxed) == tid) {
+        return;
+    }
+    for s in KEY_THREADS.iter() {
+        if s.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            return;
+        }
     }
 }
 
@@ -212,7 +221,17 @@ pub fn key_call() {
 /// with the process, so a daemon's worker thread (udisksd unlocking a LUKS2 volume through
 /// cryptsetup) kept cryptsetup's volume key in its thread keyring while the daemon ran.
 pub fn thread_gone(tid: u64, tgid: u64) {
-    if KEY_THREADS.lock().remove(&tid) {
+    use core::sync::atomic::Ordering;
+    if tid == 0 {
+        return;
+    }
+    let mut had = false;
+    for s in KEY_THREADS.iter() {
+        if s.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+            had = true;
+        }
+    }
+    if had {
         super::note(crate::ipc::protocol::LX_NOTE_THREAD_EXIT, tid, tgid, 0);
     }
 }

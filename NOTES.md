@@ -2166,11 +2166,24 @@ Encrypted disks: kernel keyring keys in dm-crypt (LUKS2, udisks2), AES-NI, disca
   partition records now take `usage()` too (was always `filesystem`).
 - Key lifetime: a thread keyring goes when its thread ends (new `LX_NOTE_THREAD_EXIT` 16,
   posted by `proc::thread_exited` via `lx::sec::thread_gone` only for threads that made key
-  calls, marked in `lx::forward` for 248-250; lx-sec subscribes, `keys::on_thread_exit`).
+  calls, marked in `lx::fast_entry` and `lx::forward` for 248-250; lx-sec subscribes, `keys::on_thread_exit`).
   When a mapped device is removed (DM_DEV_REMOVE, not a later deferred one) the
-  `cryptsetup:...` logon keys named by its crypt targets that the remover owns are
-  invalidated (new `MSG_LX_KEY_DROP` 0xA00B, `keys::drop_volume_key`): cryptsetup 2.8.4
-  leaves the LUKS2 volume key in the activating thread's keyring, and udisksd's workers live on.
+  `cryptsetup:...` logon keys named by its crypt targets, owned by the remover's uid, are
+  invalidated unless another table still names them (new `MSG_LX_KEY_DROP` 0xA00B,
+  `keys::drop_volume_key`): cryptsetup 2.8.4 leaves the LUKS2 volume key in the activating
+  thread's keyring, and udisksd's workers live on.
+- Review 1: `lx/svc.rs` LX_SVC_SUBSCRIBE kept only FORK/EXEC/EXIT, so the thread-end note
+  never reached lx-sec: bit 16 added; and the key calls take `lx::fast_entry`, where
+  `sec::key_call` was not called, so no thread was ever marked: now called there too, with a
+  lock-free 256-slot table (the fast path takes no kernel locks) instead of a BTreeSet
+  (host-t30 `svc_ctl_subscribe_and_whoami`, dm.elf
+  `thread_keyring`: a key a thread put in its thread keyring is gone after its end while the
+  process lives); `SYS_LX_PROC_INFO` with a tid in arg 2 says whether that thread lives
+  (`proc::thread_alive`, `hydra_rt::sys::lx_thread_alive`), lx-sec's `restore()` drops kept
+  thread keyrings of dead threads; the drop at device remove skips keys another table names
+  and has no administrator override; a failed discard probe is remembered as "none" only
+  for EOPNOTSUPP/ENOSYS. Shared files: `src/arch/syscall.rs` (proc_info's third argument),
+  `src/lx/svc.rs` (subscribe mask).
 - AES-NI (`dm/aesni.rs`, new): AESENC/AESDEC/AESKEYGENASSIST/AESIMC through inline asm that
   names xmm registers only in the template (the UEFI target is soft-float: no xmm clobbers
   can be declared; every block clears xmm0-15 at its end and never blocks). XTS (4 blocks at

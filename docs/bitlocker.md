@@ -154,8 +154,10 @@ thread keyring goes when its thread ends (`LX_NOTE_THREAD_EXIT`, sent only for t
 made key calls). Before, it went only with the process. cryptsetup 2.8.4 leaves the LUKS2
 volume key in the activating thread's keyring, and udisksd's worker threads live on after a
 lock, so on Linux the key stays there until that thread ends. Hydra goes further: when a crypt
-device is removed, the `cryptsetup:...` logon keys of its name that the remover owns are
-invalidated (`MSG_LX_KEY_DROP`). Nothing is logged.
+device is removed and no other table names the same key (a cloned LUKS header has the same
+UUID), the `cryptsetup:...` logon keys of that name owned by the remover's user are
+invalidated (`MSG_LX_KEY_DROP`). Thread keyrings lx-sec kept across its own restart are
+dropped when their thread is gone. Nothing is logged.
 
 Tested in a VM (`tools/luks/luks-test.sh`, cryptsetup 2.8.4): LUKS2 with Argon2id (the
 default; cryptsetup benchmarks it to ~100-200 MiB of memory in the VM, 1 s iteration time),

@@ -1194,7 +1194,7 @@ fn dispatch(frame: &mut SyscallFrame, fpu: *mut crate::arch::idt::FpuState) {
         }
         SYS_LX_PROC_INFO => {
             drop(stats);
-            crate::lx::proc_info(arg0, arg1)
+            crate::lx::proc_info(arg0, arg1, _arg2)
         }
         SYS_LX_OBJ => {
             drop(stats);

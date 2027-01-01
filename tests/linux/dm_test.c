@@ -487,6 +487,36 @@ static void disk_devs(void) {
     close(d);
 }
 
+// w31-s review 1: a thread's keyring goes when the thread ends (as Linux), while its process
+// lives: a key a thread added to its thread keyring is gone after the join (cryptsetup leaves
+// LUKS2 volume keys there; udisksd's worker threads end while udisksd runs)
+static void *key_thread(void *arg) {
+    long *kid = arg;
+    *kid = syscall(SYS_add_key, "logon", "cryptsetup:hydra-dmt-thread", "0123456789abcdef", 16, -1 /* KEY_SPEC_THREAD_KEYRING */);
+    return NULL;
+}
+static void thread_keyring(void) {
+    long kid = -1;
+    pthread_t t;
+    CHECK(pthread_create(&t, NULL, key_thread, &kid) == 0 && pthread_join(t, NULL) == 0, "key thread");
+    CHECK(kid > 0, "add_key in a thread: %s", strerror(errno));
+    if (kid <= 0) return;
+    char rd[128];
+    int gone = 0;
+    for (int i = 0; i < 40 && !gone; i++) { // (the thread's end reaches the key service shortly after)
+        gone = syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, kid, rd, sizeof rd) < 0;
+        if (!gone) usleep(50000);
+    }
+    CHECK(gone, "the ended thread's key %ld is still there", kid);
+    FILE *f = fopen("/proc/keys", "r");
+    char line[512], id[32];
+    snprintf(id, sizeof id, "%08lx ", kid);
+    int listed = 0;
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, id, strlen(id))) listed = 1;
+    if (f) fclose(f);
+    CHECK(!listed, "the ended thread's key %ld is still in /proc/keys", kid);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("dm: the device mapper\n");
@@ -500,6 +530,7 @@ int main(void) {
     const char *old[] = {"hydra-dmt-z", "hydra-dmt-z2", "hydra-dmt-e", "hydra-dmt-b", "hydra-dmt-l", "hydra-dmt-x", "hydra-dmt-y", "hydra-dmt-v"};
     for (unsigned i = 0; i < sizeof old / sizeof *old; i++) remove_dev(old[i]);
     basics();
+    thread_keyring(); // w31-s review 1
     zero_dev();
     error_dev();
     for (char c = 'a'; c <= 'h'; c++) {
