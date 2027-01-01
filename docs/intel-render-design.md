@@ -389,10 +389,15 @@ t mod 256; a new ticket skips a slot whose ticket is unfinished, so a slot is ne
 reused while its ticket is awaited); the ring's own sequence numbers stay internal.
 Limits (review round 1): one context has at most 48 unfinished tickets, and the contexts
 outside the compositor's class 192 together (the compositor keeps the rest). A submit
-over its limit waits up to 20 ms for its own batches and then answers EAGAIN, which
-Mesa's `intel_ioctl` repeats at once; the KMS lock is free in between, and no other
-program waits for it (before, one window for everybody let a long batch plus 191 small
-ones hold up the compositor's submits for 2 s and then fail them).
+over its limit gets EAGAIN from the driver at once (one look at what finished and one
+fill of the ring first, no wait: the driver serves one call at a time and display-server
+holds its KMS lock during the call). display-server then waits 1 ms with the KMS lock
+free before it answers, and Mesa's `intel_ioctl` repeats the call. So the program over
+its limit slows down, and the compositor's calls, flips and the cursor go on meanwhile.
+(Before review round 1, one window for everybody let a long batch plus 191 small ones
+hold up the compositor's submits for 2 s and then fail them. In round 1 the driver waited
+up to 20 ms for room inside the call, with the KMS lock held: review round 2 moved the
+wait out.)
 
 - Picking: the highest class first (the DRM master's contexts, KWin, get class 1; a
   program may lower its own priority, raising it needs the master or CAP_SYS_NICE, else
@@ -403,6 +408,9 @@ ones hold up the compositor's submits for 2 s and then fail them).
   most 2, so a compositor batch waits for at most two client batches. A compositor batch
   that arrives while one program alone filled the ring waits behind up to 8 of its
   batches once.
+- A reset blames the batch that was first unfinished when the hang was found: if it
+  ended just before the engine stopped, nobody is banned and everything unfinished runs
+  again.
 - Round robin keeps one position per class, so the compositor's turns do not reset the
   clients' order (review round 1: with ids A < B < compositor, B starved).
 - No priority inheritance: a compositor batch that depends on a client's batch waits
@@ -452,8 +460,13 @@ into the driver's report: `[intel-gpu] render totals: batches ..., switches ...,
   start check passed, kwingl=off not given: KWin GPU compositing ON`. It asks for at most
   20 s in all (a driver that never answers: the desktop starts 20 s later, in software).
   A KWin death by a signal sends new sessions back to software, as with `gltest`.
-- Giving the engine up (S3, a failed start check) finishes every ticket (no sync file
-  waits for ever), turns the ring off and releases forcewake.
+- Giving the engine up (S3, a failed start check, a failed bring-up) stops the ring and
+  resets the engine first, then finishes every ticket (no sync file waits for ever), then
+  frees its memory and the batches' shadows (kept if the reset did not finish), and
+  releases forcewake. A new display-server's `forget_all` keeps the same order.
+- GEM_WAIT and SET_DOMAIN wait for all of a buffer's fences under one deadline (-ETIME
+  when it passes). An address space the driver cannot free yet (a batch of it still
+  runs) keeps its buffers alive and is freed again at the next close.
 - A sync file that starts to wait wakes display-server's screen thread at once (before,
   it could sleep up to a second until its next deadline): not host-testable (the screen
   thread), to check on the NUC with an idle desktop (FENCE_OUT, then poll).

@@ -30,6 +30,8 @@ struct Shared {
     early_etime: u32,
     /// The first wait that is not answered early lets a busy GPU run again.
     release_on_wait: bool,
+    /// The driver refuses to free address spaces (a batch of theirs still runs).
+    vm_free_fails: bool,
 }
 
 struct ModelHw(Arc<Mutex<Shared>>);
@@ -57,6 +59,9 @@ impl I915Hw for ModelHw {
     }
     fn vm_free(&mut self, vm: u32) -> Result<(), i64> {
         let s = &mut *self.0.lock().unwrap();
+        if s.vm_free_fails {
+            return Err(-62);
+        }
         s.e.vm_free(&mut s.g, vm).map_err(err)
     }
     fn ctx_new(&mut self, vm: u32) -> Result<u32, i64> {
@@ -212,7 +217,7 @@ fn ioc(size: usize, nr: u64) -> u64 {
 fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
     let mut g = Gpu::new();
     let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).unwrap();
-    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false, deps_seen: Vec::new(), prios: Vec::new(), frozen: false, early_etime: 0, release_on_wait: false }));
+    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false, deps_seen: Vec::new(), prios: Vec::new(), frozen: false, early_etime: 0, release_on_wait: false, vm_free_fails: false }));
     let (screen, _view) = crate::fakes::FakeScreen::new(64, 32, false);
     let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
     k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
@@ -1171,4 +1176,65 @@ fn the_hang_line_names_the_process() {
     let notes = k.i915_notes();
     assert_eq!(notes.iter().filter(|l| l.contains("GPU hang") && l.contains("process 4242")).count(), 1, "{notes:?}");
     assert_eq!(k.i915_stats().banned, 1);
+}
+
+#[test]
+fn gem_wait_keeps_one_deadline_for_all_fences() {
+    // w31-g review 2: each fence had the whole time, so N fences finishing one after the
+    // other could take N times it and still report success
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let batch2 = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    let other = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    put_dwords(ptr(&k, batch2), &[MI_BATCH_BUFFER_END, 0]);
+    let a = ctx_create(&mut k, &env, 7);
+    let b = ctx_create(&mut k, &env, 7);
+    // the two batches start 90 ms and 180 ms from now
+    {
+        let s = &mut *hw.lock().unwrap();
+        let now = s.g.now;
+        s.g.batch_gates.extend([now + 90_000, now + 180_000]);
+    }
+    assert_eq!(exec(&mut k, &env, a, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    assert_eq!(exec(&mut k, &env, b, &[(batch2, vec![]), (other, vec![])], &[], 8).0, 0);
+    // data: a's ticket, then b's (imported)
+    let bo = k.files.get(&7).unwrap().handles.get(&data).unwrap().clone();
+    let ob = k.files.get(&7).unwrap().handles.get(&other).unwrap().clone();
+    let fd = k.dmabuf_export_sync(&env, &ob, 2).unwrap();
+    assert_eq!(k.dmabuf_import_sync(&env, &bo, 1, fd as u32), Ok(0));
+    let t0 = env.now_ns();
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, data);
+    p64(&mut wt, 8, 100_000_000);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), -62, "the second fence comes after the 100 ms");
+    let took = env.now_ns() - t0;
+    assert!(took < 130_000_000, "waited {} ms for a 100 ms timeout", took / 1_000_000);
+    // later both are done
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, data);
+    p64(&mut wt, 8, 1_000_000_000);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+}
+
+#[test]
+fn a_space_the_driver_cannot_free_keeps_its_buffers_until_it_can() {
+    // w31-g review 2: the error of vm_free was ignored and the buffers went
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let ctx = ctx_create(&mut k, &env, 7);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8).0, 0);
+    let bo = k.files.get(&7).unwrap().handles.get(&batch).unwrap().clone();
+    hw.lock().unwrap().vm_free_fails = true;
+    k.close(7);
+    assert_eq!(k.i915_kept_spaces(), 1);
+    assert!(Arc::strong_count(&bo) >= 2, "the space still holds the buffer");
+    // the next look frees it
+    hw.lock().unwrap().vm_free_fails = false;
+    k.open_render(9);
+    k.close(9);
+    assert_eq!(k.i915_kept_spaces(), 0);
+    assert_eq!(Arc::strong_count(&bo), 1, "only the test holds it now");
 }

@@ -715,15 +715,21 @@ fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
     match nr {
         16 => {
             let env = CxEnv { cx };
-            let (mut r, flip, woke, shot) = {
+            let (mut r, flip, woke, shot, backoff) = {
                 let mut g = KMS.lock();
                 let Some(k) = g.as_mut() else { return (ENODEV, 0) };
                 let before = k.pending.len();
                 // wave13 GFG: a FreeBSD caller's command word in Linux's encoding
                 let r = k.ioctl(&env, slot, fbsd::command(cx.c.pers, cx.args[1]), cx.args[2]);
                 // (wave11 GD: or a flip's copy to make)
-                (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke), k.shot_job.take())
+                (r, k.pending.len() > before || k.copy_pending(), core::mem::take(&mut k.woke), k.shot_job.take(), k.take_i915_backoff())
             };
+            // w31-g review 2: a render context with its most batches out: Mesa repeats the
+            // EAGAIN at once, so this worker waits a millisecond first, with the KMS lock
+            // free (the driver answers at once; the compositor's calls go on meanwhile)
+            if backoff {
+                sys::sleep_ms(1);
+            }
             // w19-b: a screen shot is made without the lock (review 1)
             if let Some(job) = shot.filter(|_| r == 1) {
                 if let Err(e) = job.finish(&env) {

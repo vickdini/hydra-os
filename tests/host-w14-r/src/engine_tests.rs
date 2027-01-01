@@ -33,6 +33,13 @@ fn bring_up_fails_cleanly() {
     let mut g = Gpu::new();
     g.no_ring = true;
     assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, 640 << 20)), Err(Err::Hardware(_))));
+    // (w31-g review 2: forcewake released, everything given back, the ring off)
+    assert_eq!(g.r32(FORCEWAKE_MT) & 1, 0);
+    assert_eq!(g.dma_live, 0);
+    let mut g = Gpu::new();
+    g.dma_left = Some(3);
+    assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, 640 << 20)), Err(Err::NoMemory)));
+    assert_eq!((g.r32(FORCEWAKE_MT) & 1, g.dma_live), (0, 0));
     let mut g = Gpu::new();
     assert!(matches!(Engine::new(&mut g, Space::new(512 << 20, (512 << 20) + 8192)), Err(Err::NoSpace)));
 }
@@ -556,13 +563,14 @@ fn outstanding_tickets_stay_below_the_slots() {
     for _ in 0..PER_CTX_MAX {
         ts.push(e.submit(&mut g, c, 0x1000).unwrap());
     }
+    // (review 2: at once: the driver never waits for room)
     let t0 = g.now;
     assert_eq!(e.submit(&mut g, c, 0x1000), Err(Err::Again));
-    assert!(g.now - t0 >= ROOM_WAIT_US && g.now - t0 < 100_000, "{} us", g.now - t0);
+    assert!(g.now - t0 < 1000, "{} us", g.now - t0);
     // the compositor is not held up by it
     let t0 = g.now;
     ts.push(e.submit(&mut g, kwin, 0x1000).unwrap());
-    assert!(g.now - t0 < ROOM_WAIT_US, "{} us", g.now - t0);
+    assert!(g.now - t0 < 1000, "{} us", g.now - t0);
     // plain programs share MAX_OUTSTANDING; the compositor keeps the rest
     let per = PER_CTX_MAX;
     let mut others = Vec::new();
@@ -595,29 +603,41 @@ fn outstanding_tickets_stay_below_the_slots() {
 
 #[test]
 fn a_slot_is_never_shared_by_two_unfinished_tickets() {
-    // one batch that does not finish, then hundreds that do: the new tickets skip its slot,
-    // so it never reads as finished while it runs
+    // review 2: a batch that stays unfinished while hundreds of others finish: it waits
+    // outside the ring for a low-priority batch that is never picked while a client keeps
+    // a backlog. Every new ticket skips its slot, so it never reads as finished
     let (mut g, mut e) = up();
-    let (slow, _) = store_ctx(&mut g, &mut e, 1);
-    let (c, _) = store_ctx(&mut g, &mut e, 2);
+    let (c, _) = store_ctx(&mut g, &mut e, 3);
+    let (low, _) = store_ctx(&mut g, &mut e, 1);
+    let (slow, _) = store_ctx(&mut g, &mut e, 2);
+    e.ctx_set_priority(low, -1).unwrap();
     stop(&mut g);
-    let s = e.submit(&mut g, slow, 0x1000).unwrap();
-    // (the slow one stays outside the ring: the others' batches go first here)
-    e.ctx_set_priority(slow, -1).unwrap();
-    let mut n = 0;
-    while n < 2 * TICKET_SLOTS {
-        let t = e.submit(&mut g, c, 0x1000).unwrap();
-        assert_ne!(t % TICKET_SLOTS, s % TICKET_SLOTS, "ticket {} took the slot of {}", t, s);
-        go(&mut g);
-        assert!(e.wait(&mut g, t, 100).is_ok());
-        stop(&mut g);
-        n += 1;
-        if e.ticket_done(&mut g, s) {
-            break;
-        }
+    for _ in 0..20 {
+        e.submit(&mut g, c, 0x1000).unwrap();
     }
+    let l = e.submit(&mut g, low, 0x1000).unwrap();
+    let (_, sg, _) = e.shadow_batch(&mut g, &[MI_BATCH_BUFFER_END, MI_NOOP]).unwrap();
+    let s = e.submit_checked_after(&mut g, slow, sg, &[l]).unwrap();
+    let mut skipped = 0;
+    let mut last = s;
+    for _ in 0..(2 * TICKET_SLOTS) {
+        // a frame: the ring runs its two batches; the client hands in two more
+        go(&mut g);
+        stop(&mut g);
+        for _ in 0..2 {
+            let t = e.submit(&mut g, c, 0x1000).unwrap();
+            assert_ne!(t % TICKET_SLOTS, s % TICKET_SLOTS, "ticket {} took the slot of {}", t, s);
+            if t.wrapping_sub(last) > 1 {
+                skipped += 1;
+            }
+            last = t;
+        }
+        assert!(!e.ticket_done(&mut g, s), "the waiting batch reads as finished at ticket {}", last);
+    }
+    assert!(skipped >= 2, "slots were skipped ({})", skipped);
     go(&mut g);
-    assert!(e.wait(&mut g, s, 100).is_ok());
+    assert!(e.wait(&mut g, s, 1000).is_ok());
+    assert!(e.ticket_done(&mut g, l));
 }
 
 #[test]
@@ -719,4 +739,58 @@ fn giving_the_engine_up_finishes_every_ticket_and_releases_forcewake() {
     }
     assert_eq!(g.r32(FORCEWAKE_MT) & 1, 0, "forcewake released");
     assert_eq!(e.load(), (0, 0));
+}
+
+#[test]
+fn the_engine_stops_before_its_memory_goes() {
+    // w31-g review 2: shut_down and forget_all freed images and page tables while a batch
+    // could still run
+    let (mut g, mut e) = up();
+    let (a, _) = store_ctx(&mut g, &mut e, 1);
+    g.busy_forever = true;
+    let t = e.submit(&mut g, a, 0x1000).unwrap();
+    let _ = e.submit(&mut g, a, 0x1000).unwrap();
+    g.freed_live = 0;
+    assert!(e.shut_down(&mut g));
+    assert_eq!(g.freed_live, 0, "nothing freed while the ring could run");
+    assert!(e.ticket_done(&mut g, t));
+    let (mut g, mut e) = up();
+    let (a, _) = store_ctx(&mut g, &mut e, 1);
+    g.busy_forever = true;
+    let _ = e.submit(&mut g, a, 0x1000).unwrap();
+    g.freed_live = 0;
+    e.forget_all(&mut g).unwrap();
+    assert_eq!(g.freed_live, 0);
+    // a reset that does not finish: the memory stays, the tickets still finish
+    let (a, _) = store_ctx(&mut g, &mut e, 1);
+    g.busy_forever = true;
+    let t = e.submit(&mut g, a, 0x1000).unwrap();
+    g.stuck_reset = true;
+    let live = g.dma_live;
+    assert!(!e.shut_down(&mut g));
+    assert_eq!(g.dma_live, live, "kept");
+    assert!(e.ticket_done(&mut g, t));
+}
+
+#[test]
+fn a_hog_whose_batch_ends_just_before_the_stop_gets_nobody_banned() {
+    // w31-g review 2: the hog's batch ended just before the stop and the compositor's had
+    // begun: the compositor was taken for the guilty one
+    let (mut g, mut e) = up();
+    let (hog, _) = store_ctx(&mut g, &mut e, 1);
+    let (kwin, kb) = store_ctx(&mut g, &mut e, 2);
+    let h = e.submit(&mut g, hog, 0x1000).unwrap();
+    g.busy_forever = true;
+    let h2 = e.submit(&mut g, hog, 0x1000).unwrap();
+    let k = e.submit(&mut g, kwin, 0x1000).unwrap();
+    // at the reset: the hog's batch ends (its ticket and sequence number), the compositor's
+    // begins, then the engine stops
+    g.runs_on_writes = Some(2);
+    assert!(e.wait(&mut g, k, 10_000).is_ok());
+    assert!(e.ticket_done(&mut g, h) && e.ticket_done(&mut g, h2));
+    assert_eq!(e.ctx_resets(kwin), Some((0, 0)), "the compositor is not guilty");
+    assert_eq!(e.ctx_resets(hog), Some((0, 0)), "the hog's batch ended: nobody is");
+    assert_eq!(e.stats.replayed, 1, "the compositor's batch runs again");
+    assert_eq!(g.rd(kb + 0x800), 2);
+    assert!(e.submit(&mut g, kwin, 0x1000).is_ok());
 }

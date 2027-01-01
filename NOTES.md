@@ -2197,4 +2197,16 @@ switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
   slices of the driver call); a DMA-BUF descriptor's poll is always ready; check_restart
   drops the syncobjs' fences but keeps their objects and references (a leak until close);
   `Ctx.innocent` stays 0 by design (innocent batches run again; comment in engine.rs).
+- Review 2 (8 findings fixed): `make_room` answers `Err::Again` at once (one prune and
+  one pump; `ROOM_WAIT_US` gone), display-server sleeps 1 ms after an EAGAIN with the KMS
+  lock free (`I915::backoff`, `Kms::take_i915_backoff`, main.rs `drm_call`); the slot test
+  keeps its batch really waiting (fails without the skip); `forget` stops and resets the
+  engine first (`stop_engine`), then finishes tickets, then frees (kept if the reset did
+  not finish; `shut_down` returns whether it stopped); suspend and a new display-server
+  free the shadows after the stop; the reset's guilty one is the head recorded before the
+  stop (nobody if it ended), finished jobs set `ran`; `Engine::new` releases forcewake,
+  the ring and its allocations on failure (`bring_up`); `wait_all` has one deadline
+  (closing files keep `wait_each`, 5 s per ticket); a failed vm_free keeps the space's
+  buffers (`kept_vms`, retried in `reap_closing`). Tests: host-w14-r +5 (71); model:
+  `runs_on_writes`, `freed_live`, `batch_gates`.
 

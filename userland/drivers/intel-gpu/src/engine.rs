@@ -112,10 +112,10 @@ pub const TICKET_SLOTS: u32 = 256;
 /// rest of the slots stays for the compositor).
 pub const MAX_OUTSTANDING: u32 = 192;
 /// w31-g review 1: unfinished tickets of one context at most: a program that queues more
-/// waits for its own (EAGAIN after [`ROOM_WAIT_US`]), no other one does.
+/// gets EAGAIN at once (display-server waits a millisecond with its lock free, Mesa repeats
+/// it), no other one waits.
 pub const PER_CTX_MAX: usize = 48;
-/// How long a submit waits for room before it answers [`Err::Again`].
-pub const ROOM_WAIT_US: u64 = 20_000;
+
 
 /// A batch waiting for the ring.
 #[derive(Debug, Clone)]
@@ -267,6 +267,30 @@ impl Engine {
             swizzle_was: (0, 0, 0),
         };
         forcewake(p)?;
+        match e.bring_up(p) {
+            Ok(()) => Ok(e),
+            Err(x) => {
+                // w31-g review 2: the ring off, forcewake released and what was made given
+                // back (the GT may power down; the driver goes on without rendering)
+                p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));
+                p.w32(reg(RING_CTL), 0);
+                p.w32(FORCEWAKE_MT, masked_off(1));
+                for (dev, g, bytes) in [(e.hws_dev, e.hws_g, 4096u64), (e.ring_dev, e.ring_g, RING_BYTES as u64), (e.scratch_dev, 0, 0), (e.scratch_pt, 0, 0)] {
+                    if g != 0 {
+                        e.ggtt_unmap(p, g as u64, bytes);
+                    }
+                    if dev != 0 {
+                        p.dma_free(dev);
+                    }
+                }
+                Err(x)
+            }
+        }
+    }
+
+    /// [`Engine::new`]'s steps after forcewake.
+    fn bring_up<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
+        let e = self;
         // A clean engine: a predecessor of ours (a restarted driver) may have left the ring
         // running; the kernel stopped it when that instance went (`igfx::render_stop`)
         p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));
@@ -290,8 +314,7 @@ impl Engine {
         for i in 0..PT_ENTRIES as u64 {
             p.mem_w32(e.scratch_pt + i * 4, s);
         }
-        e.start(p)?;
-        Ok(e)
+        e.start(p)
     }
 
     /// The engine's registers and ring from scratch (at start and after a reset).
@@ -722,31 +745,28 @@ impl Engine {
         self.live.retain(|&slot, &mut (t, _)| !seqno_passed(p.mem_r32(hws + HWS_TICKETS as u64 + slot as u64 * 8), t));
     }
 
-    /// Waits (at most [`ROOM_WAIT_US`]) until `ctx` may have one more ticket out: fewer than
-    /// [`PER_CTX_MAX`] of its own, and a free slot in its class's share (the compositor may
-    /// use every slot, the others [`MAX_OUTSTANDING`] together). w31-g review 1: the window
-    /// was global, so one program's long batch made every other one wait, the compositor too.
+    /// Whether `ctx` may have one more ticket out: fewer than [`PER_CTX_MAX`] of its own,
+    /// and a free slot in its class's share (the compositor may use every slot, the others
+    /// [`MAX_OUTSTANDING`] together); else [`Err::Again`] at once. w31-g review 1: the
+    /// window was global, so one program's long batch made every other one wait, the
+    /// compositor too. Review 2: no wait here (the driver serves one call at a time and
+    /// display-server holds its KMS lock meanwhile): display-server backs off.
     fn make_room<P: Plat>(&mut self, p: &mut P, ctx: u32) -> Result<(), Err> {
         let hi = self.ctxs.get(&ctx).is_some_and(|c| c.prio > 0);
         let share = if hi { TICKET_SLOTS as usize } else { MAX_OUTSTANDING as usize };
-        let t0 = p.now_us();
-        loop {
+        for round in 0..2 {
             self.prune(p);
             let mine = self.live.values().filter(|x| x.1 == ctx).count();
             let others = if hi { self.live.len() } else { self.live.values().filter(|x| !self.ctxs.get(&x.1).is_some_and(|c| c.prio > 0)).count() };
             if mine < PER_CTX_MAX && others < share && self.live.len() < TICKET_SLOTS as usize {
                 return Ok(());
             }
-            let now = p.now_us();
-            self.room_wait = Some((ctx, now));
-            if now - t0 > ROOM_WAIT_US {
-                return Err(Err::Again);
-            }
-            self.pump(p);
-            if !self.check_hang(p) {
-                p.wait_irq(1);
+            if round == 0 {
+                self.pump(p);
             }
         }
+        self.room_wait = Some((ctx, p.now_us()));
+        Err(Err::Again)
     }
 
     /// Retires what the ring finished and fills it from the waiting batches: the scheduler.
@@ -1014,6 +1034,17 @@ impl Engine {
             self.completed(p),
             self.seqno
         );
+        // w31-g review 2: the batch the hang is about: the first unfinished one now, before
+        // the stop
+        let mut head = None;
+        for r in self.queue.iter() {
+            if let Some(j) = r.job.as_ref() {
+                if !self.ticket_done(p, j.ticket) {
+                    head = Some((j.ticket, j.ctx));
+                    break;
+                }
+            }
+        }
         p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));
         p.w32(GDRST, GRDOM_RENDER);
         let t0 = p.now_us();
@@ -1028,18 +1059,23 @@ impl Engine {
         // w31-g review 1: what finished is read only now the engine is stopped (before,
         // the head could still end and the next batch run: the wrong context was blamed and
         // a finished batch ran twice). A batch is over when its ticket is written.
-        let mut guilty = 0;
+        // Review 2: the head's context is guilty only if its batch still had not ended when
+        // the engine stopped; if it ended just then, nobody is (the batch after it ran for
+        // a moment only) and everything unfinished runs again
+        let guilty = match head {
+            Some((t, c)) if !self.ticket_done(p, t) => c,
+            _ => 0,
+        };
         let mut replay: Vec<Job> = Vec::new();
         let mut dropped = 0u64;
         for r in core::mem::take(&mut self.queue) {
             let Some(j) = r.job else { continue };
             if self.ticket_done(p, j.ticket) {
+                // (its batch finished: its context's image holds a state now)
+                if let Some(c) = self.ctxs.get_mut(&j.ctx) {
+                    c.ran = true;
+                }
                 continue;
-            }
-            if guilty == 0 {
-                // the guilty one: the first unfinished user batch (the driver's own work is
-                // never guilty: it has no job)
-                guilty = j.ctx;
             }
             if j.ctx == guilty || !self.ctxs.contains_key(&j.ctx) {
                 self.ticket_finish(p, j.ticket);
@@ -1122,24 +1158,54 @@ impl Engine {
     /// Forgets every address space and context (a new display-server: the buffers the old
     /// one's programs used are gone) and starts the engine afresh.
     pub fn forget_all<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
-        self.forget(p);
+        if !self.forget(p) {
+            return Err(Err::Hardware("render reset did not finish"));
+        }
         let _ = forcewake(p);
         self.start(p)
     }
 
     /// w31-g review 1: the engine is given up (the start's check failed, S3): everything
     /// forgotten, the ring off and forcewake released, so the GT may power down again.
-    pub fn shut_down<P: Plat>(&mut self, p: &mut P) {
-        self.forget(p);
+    /// Whether the engine stopped (review 2: if not, the memory it may use stays: the
+    /// caller keeps its shadows too).
+    pub fn shut_down<P: Plat>(&mut self, p: &mut P) -> bool {
+        let stopped = self.forget(p);
         p.w32(reg(RING_CTL), 0);
         p.w32(reg(RING_IMR), !0);
         p.w32(FORCEWAKE_MT, masked_off(1));
+        stopped
     }
 
-    /// Forgets every context and space (their tickets finished) and resets the engine.
-    fn forget<P: Plat>(&mut self, p: &mut P) {
+    /// Stops the ring and resets the engine (w31-g review 2: first, before any memory it may
+    /// use goes): whether the reset finished.
+    fn stop_engine<P: Plat>(&mut self, p: &mut P) -> bool {
+        p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));
+        p.w32(GDRST, GRDOM_RENDER);
+        let t0 = p.now_us();
+        while p.r32(GDRST) & GRDOM_RENDER != 0 {
+            if p.now_us() - t0 > 500_000 {
+                return false;
+            }
+            p.wait_irq(1);
+        }
+        true
+    }
+
+    /// Stops the engine, then forgets every context and space (their tickets finished).
+    /// Review 2: the memory goes only after the stop; if the reset did not finish, the
+    /// tickets still finish (nobody waits for ever) but the memory is kept (false).
+    fn forget<P: Plat>(&mut self, p: &mut P) -> bool {
+        let stopped = self.stop_engine(p);
         // w31-g: every batch in the ring and waiting is over (its ticket counts as finished)
         self.finish_all(p);
+        self.hang.clear();
+        if !stopped {
+            self.graves.clear();
+            self.ctxs.clear();
+            self.vms.clear();
+            return false;
+        }
         for g in core::mem::take(&mut self.graves) {
             self.ggtt_unmap(p, g.g as u64, CTX_BYTES);
             p.dma_free(g.dev);
@@ -1163,13 +1229,7 @@ impl Engine {
                 }
             }
         }
-        p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));
-        p.w32(GDRST, GRDOM_RENDER);
-        let t0 = p.now_us();
-        while p.r32(GDRST) & GRDOM_RENDER != 0 && p.now_us() - t0 < 500_000 {
-            p.wait_irq(1);
-        }
-        self.hang.clear();
+        true
     }
 
     /// w31-g review 1: every unfinished ticket counts as finished, the ring's and the waiting

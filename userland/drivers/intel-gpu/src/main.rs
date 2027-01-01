@@ -1343,8 +1343,16 @@ fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
             }
             if let Some(mut e) = d.engine.take() {
                 // (w31-g review 1: every ticket finished, so no sync file waits for ever, and
-                // forcewake released)
-                e.shut_down(&mut d.hw);
+                // forcewake released; review 2: the engine stops first, then its memory and
+                // the batches' shadows go, kept if it did not stop)
+                if e.shut_down(&mut d.hw) {
+                    for (dev, g, _, bytes) in d.shadows.drain(..) {
+                        e.shadow_free(&mut d.hw, dev, g, bytes);
+                    }
+                } else {
+                    println!("[intel-gpu] suspend: the render engine did not stop: its memory is kept");
+                    d.shadows.clear();
+                }
                 println!("[intel-gpu] suspend: the render engine is given up (not restored after S3)");
             }
             d.rmw(DEIER, DE_MASTER, 0);
@@ -1690,10 +1698,16 @@ fn staging(d: &mut Drv) -> Result<[u64; 2], i64> {
 /// the engine starts afresh (also when the kernel stopped it).
 fn render_new_client(d: &mut Drv) {
     let Some(e) = d.engine.as_mut() else { return };
-    for (dev, g, _, bytes) in d.shadows.drain(..) {
-        e.shadow_free(&mut d.hw, dev, g, bytes);
+    // (w31-g review 2: the engine stops first, then the shadows go; kept if it did not stop)
+    let r = e.forget_all(&mut d.hw);
+    if !matches!(r, Err(engine::Err::Hardware("render reset did not finish"))) {
+        for (dev, g, _, bytes) in d.shadows.drain(..) {
+            e.shadow_free(&mut d.hw, dev, g, bytes);
+        }
+    } else {
+        d.shadows.clear();
     }
-    if let Err(x) = e.forget_all(&mut d.hw) {
+    if let Err(x) = r {
         println!("[intel-gpu] render: restarting the engine for a new display-server failed: {:?}", x);
     }
 }
@@ -1919,7 +1933,7 @@ fn render_up(d: &mut Drv, test: bool, quick: bool) -> Option<engine::Engine> {
             }
             println!("[intel-gpu] render: the start's check failed ({} tests): the render engine is given up, software rendering", o.failed);
             d.render_state = GPU_I915_CHECKED;
-            e.shut_down(&mut d.hw);
+            let _ = e.shut_down(&mut d.hw);
             return None;
         }
         d.render_state |= GPU_I915_CHECKED | GPU_I915_PASSED;

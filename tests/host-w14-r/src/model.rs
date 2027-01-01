@@ -53,6 +53,13 @@ pub struct Gpu {
     pub runs_on_at_reset: bool,
     /// Global-GTT quadword writes of PIPE_CONTROL in order (address, value): the tickets.
     pub pc_writes: Vec<(u32, u32)>,
+    /// w31-g review 2: at the reset the engine runs on until this many more PIPE_CONTROL
+    /// writes happened, then a few commands more (the next batch has begun), then stops.
+    pub runs_on_writes: Option<usize>,
+    /// Memory freed while the ring could still run (enabled and not stopped).
+    pub freed_live: u32,
+    /// Times (us) before which the next user batches may not start, one per batch.
+    pub batch_gates: std::collections::VecDeque<u64>,
 }
 
 // SAFETY: the tests use the model from one thread at a time (behind a mutex)
@@ -87,6 +94,9 @@ impl Gpu {
             stuck_reset: false,
             runs_on_at_reset: false,
             pc_writes: Vec::new(),
+            runs_on_writes: None,
+            freed_live: 0,
+            batch_gates: Default::default(),
         }
     }
 
@@ -216,6 +226,13 @@ impl Gpu {
                         self.batch = Some((next, h & BB_NON_SECURE_HSW != 0, g));
                         continue;
                     }
+                    // (a slow batch: it starts at its time)
+                    if let Some(&at) = self.batch_gates.front() {
+                        if self.now < at {
+                            return;
+                        }
+                        self.batch_gates.pop_front();
+                    }
                     // Without the PPGTT bit: from the global GTT (privileged unless non-secure)
                     self.regs.insert(RCS_BASE + RING_HEAD, (addr + 8 - self.reg(RCS_BASE + RING_START)) % self.ring_size());
                     self.batch = Some((c[1], h & BB_NON_SECURE_HSW != 0, h & BB_PPGTT_HSW == 0));
@@ -282,6 +299,18 @@ impl Plat for Gpu {
                 self.regs.insert(GDRST, v);
             }
             GDRST if v & GRDOM_RENDER != 0 => {
+                if let Some(n) = self.runs_on_writes.take() {
+                    self.busy_forever = false;
+                    let mode = self.reg(RCS_BASE + RING_MI_MODE);
+                    self.regs.insert(RCS_BASE + RING_MI_MODE, mode & !MI_MODE_STOP_RING);
+                    let base = self.pc_writes.len();
+                    let mut k = 0;
+                    while self.pc_writes.len() < base + n && k < 10_000 {
+                        self.run(1);
+                        k += 1;
+                    }
+                    self.run(3);
+                }
                 if self.runs_on_at_reset {
                     self.runs_on_at_reset = false;
                     self.busy_forever = false;
@@ -344,6 +373,9 @@ impl Plat for Gpu {
     }
 
     fn dma_free(&mut self, dev: u64) {
+        if self.reg(RCS_BASE + RING_CTL) & 1 != 0 && self.reg(RCS_BASE + RING_MI_MODE) & MI_MODE_STOP_RING == 0 {
+            self.freed_live += 1;
+        }
         let mut k = dev >> 12;
         while self.mem.remove(&k).is_some() {
             k += 1;

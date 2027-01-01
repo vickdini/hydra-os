@@ -258,6 +258,9 @@ pub struct I915 {
     pub syncfds: BTreeMap<u32, SyncFd>,
     /// w31-g: driver contexts already named in a hang line.
     hung_named: alloc::collections::BTreeSet<u32>,
+    /// w31-g review 2: the driver answered EAGAIN (a context with its most tickets out):
+    /// the worker waits a little after the call, with the KMS lock free.
+    pub backoff: bool,
     /// Tiling (mode, stride) and caching of buffers (by address).
     tiling: BTreeMap<usize, (u32, u32)>,
     caching: BTreeMap<usize, u32>,
@@ -273,6 +276,10 @@ pub struct I915 {
     /// (a hang the driver has not reset yet): their space and buffers stay until it has, so
     /// no page the GPU may still write goes back to the allocator.
     closing: Vec<(Vec<u32>, I915File)>,
+    /// w31-g review 2: address spaces the driver could not free yet (a batch of theirs
+    /// still ran and no reset ended it), with the buffers they had: kept alive and freed
+    /// again at the next look ([`I915::reap_closing`]).
+    kept_vms: Vec<(u32, Vec<Arc<Bo>>)>,
 }
 
 fn key(bo: &Arc<Bo>) -> usize {
@@ -292,6 +299,7 @@ impl I915 {
             next_gid: 1,
             syncfds: BTreeMap::new(),
             hung_named: Default::default(),
+            backoff: false,
             tiling: BTreeMap::new(),
             caching: BTreeMap::new(),
             scanout: BTreeMap::new(),
@@ -299,6 +307,7 @@ impl I915 {
             stats: I915Stats::default(),
             instance,
             closing: Vec::new(),
+            kept_vms: Vec::new(),
         }
     }
 
@@ -418,10 +427,28 @@ impl I915 {
         v.iter().map(|&(t, _)| t).collect()
     }
 
-    /// w31-g: waits up to `ms` for every ticket of `ts` (in slices, as [`I915::wait_ms`]).
-    fn wait_all(&mut self, ts: &[u32], ms: u64) -> Result<(), i64> {
+    /// w31-g: waits up to `ms` in all for every ticket of `ts` (review 2: one deadline for
+    /// all, on the driver's clock (the render engine's timestamp is not needed: the time
+    /// left is what the last wait did not use); -ETIME when the time is up first).
+    /// Each ticket of `ts` with up to `ms` of its own (closing files: bounded per ticket).
+    fn wait_each(&mut self, ts: &[u32], ms: u64) -> Result<(), i64> {
         for &t in ts {
             self.wait_ms(t, ms)?;
+        }
+        Ok(())
+    }
+
+    fn wait_all(&mut self, env: &dyn Env, ts: &[u32], ms: u64) -> Result<(), i64> {
+        let deadline = env.now_ns() + ms * 1_000_000;
+        for &t in ts {
+            if self.done(t) {
+                continue;
+            }
+            let now = env.now_ns();
+            if now >= deadline {
+                return Err(ETIME);
+            }
+            self.wait_ms(t, (deadline - now).div_ceil(1_000_000))?;
         }
         Ok(())
     }
@@ -609,7 +636,7 @@ impl I915 {
         last.dedup();
         if !last.is_empty() {
             // wave14 GR: still running after the wait (a hang not reset yet): keep it all
-            if self.wait_all(&last, 5000).is_err() && !self.all_done(&last) && !self.check_restart() {
+            if self.wait_each(&last, 5000).is_err() && !self.all_done(&last) && !self.check_restart() {
                 self.notes.push(alloc::format!("[display] i915: file {} closed with work still running (tickets {:?}): its buffers stay until it ends", id, &last[..last.len().min(4)]));
                 self.closing.push((last, f));
                 return;
@@ -620,6 +647,13 @@ impl I915 {
 
     /// wave14 GR: the closed files whose last batch has ended now go.
     pub fn reap_closing(&mut self) {
+        // (w31-g review 2: spaces kept after a failed free: tried again, their buffers go
+        // once it worked)
+        for (vm, bos) in core::mem::take(&mut self.kept_vms) {
+            if self.hw.vm_free(vm).is_err() {
+                self.kept_vms.push((vm, bos));
+            }
+        }
         let mut i = 0;
         while i < self.closing.len() {
             if self.all_done(&self.closing[i].0) {
@@ -637,6 +671,12 @@ impl I915 {
         self.closing.len()
     }
 
+    /// w31-g review 2: address spaces kept after a failed free (tests).
+    #[allow(dead_code)] // (the host tests)
+    pub fn kept_spaces(&self) -> usize {
+        self.kept_vms.len()
+    }
+
     /// The end of [`Self::close`]: the space unmapped, contexts and space freed, buffers let go.
     fn finish_close(&mut self, f: I915File) {
         // w31-g: its handles on sync objects (descriptors may still hold them)
@@ -650,7 +690,13 @@ impl I915 {
             for &c in f.ctxs.values().filter(|&&c| c != 0) {
                 let _ = self.hw.ctx_free(c);
             }
-            let _ = self.hw.vm_free(vm);
+            // (w31-g review 2: a space the driver cannot free yet keeps its buffers alive:
+            // a batch of it may still reach them; freed again at the next look)
+            if self.hw.vm_free(vm).is_err() && !self.check_restart() {
+                let bos: Vec<Arc<Bo>> = f.binds.values().map(|b| b.bo.clone()).collect();
+                self.notes.push(alloc::format!("[display] i915: an address space could not be freed yet (its batch still runs): {} buffers kept until it can", bos.len()));
+                self.kept_vms.push((vm, bos));
+            }
         }
         for (k, b) in f.binds {
             if Arc::strong_count(&b.bo) <= 1 {
@@ -677,6 +723,18 @@ impl Kms {
     #[allow(dead_code)] // (the host tests)
     pub fn i915_closing(&self) -> usize {
         self.i915.as_ref().map_or(0, |i| i.closing_files())
+    }
+
+    /// w31-g review 2: address spaces the driver could not free yet (tests).
+    #[allow(dead_code)] // (the host tests)
+    pub fn i915_kept_spaces(&self) -> usize {
+        self.i915.as_ref().map_or(0, |i| i.kept_spaces())
+    }
+
+    /// w31-g review 2: whether the last call got EAGAIN from the driver (the worker then
+    /// waits a little with the KMS lock free).
+    pub fn take_i915_backoff(&mut self) -> bool {
+        self.i915.as_mut().is_some_and(|i| core::mem::take(&mut i.backoff))
     }
 
     /// wave14 GR: a render-engine buffer becomes a framebuffer: uncached from now on, and
@@ -800,7 +858,7 @@ impl Kms {
                 // (w31-g review 1: every unfinished ticket: after IMPORT_SYNC_FILE a buffer
                 // holds several, finished in any order)
                 let ts = i.bo_busy_all(&bo);
-                i.wait_all(&ts, 60_000)?;
+                i.wait_all(env, &ts, 60_000)?;
                 Ok(0)
             }
             0x57 => {
@@ -823,7 +881,7 @@ impl Kms {
                     return Err(ETIME);
                 }
                 let ms = if t < 0 { 60_000 } else { (t as u64).div_ceil(1_000_000) };
-                i.wait_all(&ts, ms)?;
+                i.wait_all(env, &ts, ms)?;
                 if t > 0 {
                     put64(b, 8, (t as u64 / 2) as u64);
                 }
@@ -1159,6 +1217,9 @@ impl Kms {
             Err(e) => {
                 // w31-g: one line per context that hung the GPU, naming its process (Mesa
                 // makes a new context and goes on; its later batches here fail with EIO)
+                if e == -11 {
+                    i.backoff = true; // EAGAIN
+                }
                 if e == EIO && i.hung_named.insert(ctx) {
                     i.stats.banned += 1;
                     let pid = i.files.get(&id).and_then(|f| f.owner.get(&ctx)).copied().unwrap_or_else(|| env.pid());
