@@ -2164,26 +2164,29 @@ Encrypted disks: kernel keyring keys in dm-crypt (LUKS2, udisks2), AES-NI, disca
 - LUKS probe: `fsprobe.rs` `luks` (TYPE=crypto_LUKS, USAGE=crypto, version, UUID, LUKS2
   label); without it udisks2 called a LUKS partition "not an encrypted device". NVMe
   partition records now take `usage()` too (was always `filesystem`).
-- Key lifetime: a thread keyring goes when its thread ends (new `LX_NOTE_THREAD_EXIT` 16,
-  posted by `proc::thread_exited` via `lx::sec::thread_gone` only for threads that made key
-  calls, marked in `lx::fast_entry` and `lx::forward` for 248-250; lx-sec subscribes, `keys::on_thread_exit`).
-  When a mapped device is removed (DM_DEV_REMOVE, not a later deferred one) the
+- Key lifetime: a thread keyring goes within about a second of its thread's end: lx-sec's
+  main loop (`keys::prune_threads`, at most once a second) asks the kernel whether each
+  thread-keyring owner lives (`SYS_LX_PROC_INFO` with a tid, `hydra_rt::sys::lx_thread_alive`).
+  When a mapped device is removed (DM_DEV_REMOVE, or a deferred one done by the last closer,
+  with the closer's uid; not one done by `retry_deferred`) the
   `cryptsetup:...` logon keys named by its crypt targets, owned by the remover's uid, are
   invalidated unless another table still names them (new `MSG_LX_KEY_DROP` 0xA00B,
   `keys::drop_volume_key`): cryptsetup 2.8.4 leaves the LUKS2 volume key in the activating
   thread's keyring, and udisksd's workers live on.
-- Review 1: `lx/svc.rs` LX_SVC_SUBSCRIBE kept only FORK/EXEC/EXIT, so the thread-end note
-  never reached lx-sec: bit 16 added; and the key calls take `lx::fast_entry`, where
-  `sec::key_call` was not called, so no thread was ever marked: now called there too, with a
-  lock-free 256-slot table (the fast path takes no kernel locks) instead of a BTreeSet
-  (host-t30 `svc_ctl_subscribe_and_whoami`, dm.elf
-  `thread_keyring`: a key a thread put in its thread keyring is gone after its end while the
-  process lives); `SYS_LX_PROC_INFO` with a tid in arg 2 says whether that thread lives
+- Review 1: the first design (a kernel list of threads that made key calls and a
+  thread-end note, `LX_NOTE_THREAD_EXIT`) never worked: the subscribe mask dropped the note,
+  and the key calls take `lx::fast_entry`, which did not mark threads. Review 2 then found the
+  fixed list could fill or leak slots (a killed thread's late key call); it is gone, with the
+  note, in favour of lx-sec asking about its few thread-keyring owners (above). dm.elf
+  `thread_keyring` (a key a thread put in its thread keyring is seen by it, then gone with
+  ENOKEY after its end while the process lives; failed on the old kernels) and `key_storm`
+  (3 x 100 threads in key calls ended by exit_group, then `thread_keyring` again);
+  `SYS_LX_PROC_INFO` with a tid in arg 2 says whether that thread lives
   (`proc::thread_alive`, `hydra_rt::sys::lx_thread_alive`), lx-sec's `restore()` drops kept
   thread keyrings of dead threads; the drop at device remove skips keys another table names
   and has no administrator override; a failed discard probe is remembered as "none" only
-  for EOPNOTSUPP/ENOSYS. Shared files: `src/arch/syscall.rs` (proc_info's third argument),
-  `src/lx/svc.rs` (subscribe mask).
+  for EOPNOTSUPP/ENOSYS. Shared files: `src/arch/syscall.rs` (proc_info's third argument);
+  `src/lx/svc.rs` is back to its original mask.
 - AES-NI (`dm/aesni.rs`, new): AESENC/AESDEC/AESKEYGENASSIST/AESIMC through inline asm that
   names xmm registers only in the template (the UEFI target is soft-float: no xmm clobbers
   can be declared; every block clears xmm0-15 at its end and never blocks). XTS (4 blocks at
@@ -2205,12 +2208,11 @@ Encrypted disks: kernel keyring keys in dm-crypt (LUKS2, udisks2), AES-NI, disca
   There is no fstrim: every block-device file system here is FUSE and vfs-server sends no
   FUSE_IOCTL (FITRIM); ZFS pool TRIM not done either.
 - Shared files touched: `src/ipc/protocol.rs` (MSG_LX_KEY_PAYLOAD 0xA00A and MSG_LX_KEY_DROP
-  0xA00B after LX_PROC_KEYS_TEXT_MAX; LX_NOTE_THREAD_EXIT 16 after NOTIFY_LX_NOTES;
-  MSG_BLOCK_DISCARD 0x200B before BLOCK_READV_MAX);
+  0xA00B after LX_PROC_KEYS_TEXT_MAX; MSG_BLOCK_DISCARD 0x200B before BLOCK_READV_MAX);
   `src/compat/linux/devices.rs` (sd `block_tree` and `dm_tree`: queue/discard_granularity,
   discard_max_bytes, new discard_max_hw_bytes from the probed limits; the NVMe partition
-  record's ID_FS_USAGE; marked `// w31-s`); `src/lx/mod.rs` (`forward`: key_call for 248-250);
-  `src/compat/linux/proc.rs` (`thread_exited`: `lx::sec::thread_gone`);
+  record's ID_FS_USAGE; marked `// w31-s`); `src/lx/mod.rs` (`proc_info`'s tid);
+  `src/compat/linux/proc.rs` (`thread_alive`);
   `userland/drivers/hydra-rt/src/svcrt.rs` (`Cx::wipe_in`); `src/fs/blockdev.rs` and
   `src/lx/sec.rs` (blocks between `w31-s begin/end`); host-t28 fakes (`discard_max*`,
   `discard`, dm `discard_max_bytes`).

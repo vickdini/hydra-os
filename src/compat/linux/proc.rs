@@ -519,7 +519,6 @@ pub fn thread_alive(tgid: u64, tid: u64) -> bool {
 /// * `cred` - The thread's real and saved uid (a zombie's, for signal permission checks).
 pub fn thread_exited(pid: u64, tid: u64, run: u64, sys: u64, cred: (u32, u32)) {
     super::mount::forget_thread(tid);
-    crate::lx::sec::thread_gone(tid, pid); // w31-s: its thread keyring
     #[cfg(target_os = "uefi")]
     super::ioacct::TABLE.thread_exited(pid, tid); // wave13 G13C: its I/O counts stay the process's
     // wave10 G7b-1: an approval lx-proc left for this thread goes with it

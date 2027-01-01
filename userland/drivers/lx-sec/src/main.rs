@@ -51,7 +51,7 @@ fn main(args: &[&str]) {
         name: "lx-sec",
         endpoint: ENDPOINT_LX_SEC,
         workers: svcrt::workers_arg(args, 2),
-        subscribe: Some(1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT | 1 << LX_NOTE_THREAD_EXIT), // (w31-s: thread ends)
+        subscribe: Some(1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT),
     };
     let mut svc = match svcrt::start(&cfg, serve) {
         Ok(s) => s,
@@ -89,6 +89,7 @@ fn main(args: &[&str]) {
         }
         svcrt::notes::drain_all();
         svcrt::objs::flush();
+        keys::prune_threads(); // w31-s: keyrings of threads that ended
     }
 }
 
@@ -125,7 +126,6 @@ fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
         LX_NOTE_FORK => keys::on_fork(a, b),
         LX_NOTE_EXEC => keys::on_exec(a, b),
         LX_NOTE_EXIT => keys::on_exit(a),
-        LX_NOTE_THREAD_EXIT => keys::on_thread_exit(a), // w31-s
         LX_NOTE_CLOSE => obj::closed(a as u32, b as u32),
         _ => {}
     }

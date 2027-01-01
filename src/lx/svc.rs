@@ -495,7 +495,7 @@ pub fn svc_ctl(op: u64, a: u64, b: u64, _c: u64) -> i64 {
     match op {
         LX_SVC_SUBSCRIBE => {
             let Some(x) = host(h) else { return EINVAL };
-            x.subs.store(a & (1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT | 1 << crate::ipc::protocol::LX_NOTE_THREAD_EXIT), Ordering::Release); // (w31-s review 1: thread ends)
+            x.subs.store(a & (1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT), Ordering::Release);
             0
         }
         LX_SVC_CLAIM_MAJOR => {

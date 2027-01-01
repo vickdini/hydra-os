@@ -150,8 +150,8 @@ and Dolphin offered nothing.
 
 Key hygiene: lx-sec wipes payloads when a key goes (`Payload`), the copied-in `add_key`/update
 argument page, the window's request/payload copies, and the old half of its kept-state. A
-thread keyring goes when its thread ends (`LX_NOTE_THREAD_EXIT`, sent only for threads that
-made key calls). Before, it went only with the process. cryptsetup 2.8.4 leaves the LUKS2
+thread keyring goes within about a second of its thread's end (lx-sec asks the kernel
+whether each thread-keyring owner still lives). Before, it went only with the process. cryptsetup 2.8.4 leaves the LUKS2
 volume key in the activating thread's keyring, and udisksd's worker threads live on after a
 lock, so on Linux the key stays there until that thread ends. Hydra goes further: when a crypt
 device is removed and no other table names the same key (a cloned LUKS header has the same

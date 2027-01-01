@@ -1215,10 +1215,14 @@ fn remove(minor: u32, deferred: bool) -> Result<(), i64> {
     // w31-s: the volume keys cryptsetup left in the keyring for this device go too
     // (`lx::sec::drop_volume_key`, in the remover's context, no lock held: Linux keeps them in
     // the activating thread's keyring until that thread ends; udisksd's workers live on after
-    // the lock). (A deferred remove done later by the last closer leaves them, as Linux.)
+    // the lock). A deferred remove done by the last closer (`DmFile::drop`) drops them with
+    // the closer's uid, so only its owner's keys go; one done by `retry_deferred` (a holding
+    // table went) leaves them, as Linux does.
     // (review 1: not while another device's table names the same key: a cloned LUKS header
-    // has the same UUID, so another volume may be between its add_key and its table load, or
-    // still use it)
+    // has the same UUID. This does not cover a clone between its add_key and its table load:
+    // the key is fetched before that table is in DEVS, so a remove of the original in that
+    // window can still make the clone's load ENOKEY; cryptsetup reports it and the open can
+    // be repeated. Two volumes with one UUID are already ambiguous to udev and udisks.)
     let named = |desc: &str| {
         DEVS.lock().iter().any(|m| {
             m.live.iter().chain(m.inactive.iter()).any(|t| {

@@ -166,8 +166,3 @@ pub mod magic {
     pub fn on_fork(_parent: u64, _child: u64) {}
     pub fn forget_thread(_tid: u64) {}
 }
-
-/// w31-s: *stub* of the key service's thread-keyring notice (`src/lx/sec.rs`)
-pub mod sec {
-    pub fn thread_gone(_tid: u64, _tgid: u64) {}
-}

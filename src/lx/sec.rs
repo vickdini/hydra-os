@@ -194,45 +194,4 @@ fn key_request(msg: u32, ktype: &str, desc: &str) -> Result<alloc::vec::Vec<u8>,
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     out
 }
-
-/// Threads that made a key call (`add_key`, `request_key`, `keyctl`): only they can have a
-/// thread keyring in lx-sec. Lock-free and allocation-free (review 1: key calls take the
-/// forwarding fast path, which must not wait for kernel locks): a full table only means a
-/// thread's keyring stays until its process ends, as before.
-static KEY_THREADS: [core::sync::atomic::AtomicU64; 256] = [const { core::sync::atomic::AtomicU64::new(0) }; 256];
-
-/// A key call of the current thread goes to lx-sec: its end will be told
-/// ([`thread_gone`]). Called on both forwarding paths (`fast_entry`, `forward`).
-pub fn key_call() {
-    use core::sync::atomic::Ordering;
-    let tid = crate::task::CURRENT_TID.load(Ordering::Relaxed);
-    if tid == 0 || KEY_THREADS.iter().any(|s| s.load(Ordering::Relaxed) == tid) {
-        return;
-    }
-    for s in KEY_THREADS.iter() {
-        if s.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            return;
-        }
-    }
-}
-
-/// Thread `tid` of process `tgid` ended: if it made key calls, lx-sec drops its thread
-/// keyring (`LX_NOTE_THREAD_EXIT`), as Linux does when a thread exits; until now it went only
-/// with the process, so a daemon's worker thread (udisksd unlocking a LUKS2 volume through
-/// cryptsetup) kept cryptsetup's volume key in its thread keyring while the daemon ran.
-pub fn thread_gone(tid: u64, tgid: u64) {
-    use core::sync::atomic::Ordering;
-    if tid == 0 {
-        return;
-    }
-    let mut had = false;
-    for s in KEY_THREADS.iter() {
-        if s.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-            had = true;
-        }
-    }
-    if had {
-        super::note(crate::ipc::protocol::LX_NOTE_THREAD_EXIT, tid, tgid, 0);
-    }
-}
 // w31-s end

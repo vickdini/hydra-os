@@ -490,31 +490,60 @@ static void disk_devs(void) {
 // w31-s review 1: a thread's keyring goes when the thread ends (as Linux), while its process
 // lives: a key a thread added to its thread keyring is gone after the join (cryptsetup leaves
 // LUKS2 volume keys there; udisksd's worker threads end while udisksd runs)
+struct kt { long kid; int seen; };
 static void *key_thread(void *arg) {
-    long *kid = arg;
-    *kid = syscall(SYS_add_key, "logon", "cryptsetup:hydra-dmt-thread", "0123456789abcdef", 16, -1 /* KEY_SPEC_THREAD_KEYRING */);
+    struct kt *k = arg;
+    char rd[128];
+    k->kid = syscall(SYS_add_key, "logon", "cryptsetup:hydra-dmt-thread", "0123456789abcdef", 16, -1 /* KEY_SPEC_THREAD_KEYRING */);
+    // (the positive control: the key is there while its thread lives)
+    k->seen = k->kid > 0 && syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, k->kid, rd, sizeof rd) > 0;
     return NULL;
 }
-static void thread_keyring(void) {
-    long kid = -1;
+static void thread_keyring(const char *when) {
+    struct kt k = {-1, 0};
     pthread_t t;
-    CHECK(pthread_create(&t, NULL, key_thread, &kid) == 0 && pthread_join(t, NULL) == 0, "key thread");
-    CHECK(kid > 0, "add_key in a thread: %s", strerror(errno));
-    if (kid <= 0) return;
+    CHECK(pthread_create(&t, NULL, key_thread, &k) == 0 && pthread_join(t, NULL) == 0, "key thread (%s)", when);
+    CHECK(k.kid > 0, "add_key in a thread (%s): %s", when, strerror(errno));
+    CHECK(k.seen, "the thread did not see its own key (%s)", when);
+    if (k.kid <= 0) return;
     char rd[128];
-    int gone = 0;
-    for (int i = 0; i < 40 && !gone; i++) { // (the thread's end reaches the key service shortly after)
-        gone = syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, kid, rd, sizeof rd) < 0;
+    int gone = 0, err = 0;
+    for (int i = 0; i < 100 && !gone; i++) { // (lx-sec looks for ended threads once a second)
+        gone = syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, k.kid, rd, sizeof rd) < 0;
+        err = errno;
         if (!gone) usleep(50000);
     }
-    CHECK(gone, "the ended thread's key %ld is still there", kid);
+    CHECK(gone && err == ENOKEY, "the ended thread's key %ld is still there (%s; errno %d)", k.kid, when, err);
     FILE *f = fopen("/proc/keys", "r");
+    CHECK(f != NULL, "/proc/keys: %s", strerror(errno));
     char line[512], id[32];
-    snprintf(id, sizeof id, "%08lx ", kid);
+    snprintf(id, sizeof id, "%08lx ", k.kid);
     int listed = 0;
     while (f && fgets(line, sizeof line, f)) if (!strncmp(line, id, strlen(id))) listed = 1;
     if (f) fclose(f);
-    CHECK(!listed, "the ended thread's key %ld is still in /proc/keys", kid);
+    CHECK(!listed, "the ended thread's key %ld is still in /proc/keys (%s)", k.kid, when);
+}
+
+// w31-s review 2: many threads in key calls when their process ends (exit_group while they
+// run): nothing of theirs stays, and a later thread's keyring still goes when it ends
+static void *key_spin(void *arg) {
+    (void)arg;
+    for (;;) syscall(SYS_keyctl, 0 /* KEYCTL_GET_KEYRING_ID */, -1 /* thread */, 1 /* create */);
+    return NULL;
+}
+static void key_storm(void) {
+    for (int round = 0; round < 3; round++) {
+        pid_t p = fork();
+        if (p == 0) {
+            pthread_t t;
+            for (int i = 0; i < 100; i++) pthread_create(&t, NULL, key_spin, NULL);
+            usleep(300000);
+            syscall(SYS_exit_group, 0);
+        }
+        int st = 0;
+        CHECK(p > 0 && waitpid(p, &st, 0) == p, "key storm child");
+    }
+    thread_keyring("after 300 threads in key calls ended by exit_group");
 }
 
 int main(void) {
@@ -530,7 +559,8 @@ int main(void) {
     const char *old[] = {"hydra-dmt-z", "hydra-dmt-z2", "hydra-dmt-e", "hydra-dmt-b", "hydra-dmt-l", "hydra-dmt-x", "hydra-dmt-y", "hydra-dmt-v"};
     for (unsigned i = 0; i < sizeof old / sizeof *old; i++) remove_dev(old[i]);
     basics();
-    thread_keyring(); // w31-s review 1
+    thread_keyring("first"); // w31-s review 1
+    key_storm(); // w31-s review 2
     zero_dev();
     error_dev();
     for (char c = 'a'; c <= 'h'; c++) {

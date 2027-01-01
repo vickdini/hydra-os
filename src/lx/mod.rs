@@ -785,9 +785,6 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
         }
     }
     // wave16 GS end
-    if matches!(nr, 248..=250) {
-        sec::key_call(); // w31-s: the thread's keyring goes when it ends
-    }
     let r = forward_svc(frame, nr, e)?;
     if r == fileh::LX_TO_KERNEL {
         return None;
@@ -2414,10 +2411,6 @@ pub fn fast_entry(frame: &SyscallFrame) -> Option<Fast> {
             }
         }
     }
-    // w31-s (review 1): key calls mostly go this way: the thread's keyring goes when it ends
-    if matches!(nr, 248..=250) {
-        sec::key_call();
-    }
     // wave15 GO: mach-server's numbers take the locked path (macOS callers only, checked in
     // `dispatch_linux_syscall`)
     if (crate::ipc::protocol::LX_MACH_MSG..=crate::ipc::protocol::LX_MACH_MSG + 0xF).contains(&nr) {
@@ -3146,8 +3139,8 @@ pub fn client_mem(op: MemOp, id: u64, addr: u64, len: u64, buf: u64) -> i64 {
 
 /// `SYS_LX_PROC_INFO`: process `tgid`'s parent and credentials, stored at `out` as seven
 /// u64: `[ppid, uid, euid, suid, gid, egid, sgid]` (`KEYCTL_SESSION_TO_PARENT`).
-/// w31-s review 1: `tid` non-zero only asks whether that thread of `tgid` lives (0 or
-/// `ESRCH`, nothing stored).
+/// w31-s: `tid` non-zero only asks whether that thread of `tgid` lives (0 or `ESRCH`,
+/// nothing stored): lx-sec drops the keyrings of threads that ended.
 pub fn proc_info(tgid: u64, out: u64, tid: u64) -> i64 {
     if let Err(e) = server_caller() {
         return e;

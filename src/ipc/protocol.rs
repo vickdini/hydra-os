@@ -1823,9 +1823,6 @@ pub const LX_NOTE_INTERRUPT: u64 = 4;
 pub const LX_NOTE_CLOSE: u64 = 5;
 /// Notification bit ([`MSG_SVC_NOTIFY`]): notifications were posted to the ring.
 pub const NOTIFY_LX_NOTES: u64 = 2;
-/// w31-s: notification: thread `a` of process `b` ended (only for threads that made key
-/// calls: lx-sec drops its thread keyring). The last thread's end is [`LX_NOTE_EXIT`] too.
-pub const LX_NOTE_THREAD_EXIT: u64 = 16;
 
 /// Kernel to linux-server's main thread: the text of `/proc/keys` for the caller. `args`:
 /// `[0]` tid, `[1]` tgid, `[2]` `euid | egid << 32`, `[3]` effective capabilities. The

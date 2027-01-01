@@ -783,15 +783,32 @@ pub fn on_exec(tid: u64, tgid: u64) {
     }
 }
 
-/// w31-s: thread `tid` ended (it made key calls): its thread keyring goes, and the keys only
-/// it reached (Linux drops a thread keyring when its thread exits; cryptsetup leaves a LUKS2
-/// volume key in the thread keyring of the thread that activated the volume).
-pub fn on_thread_exit(tid: u64) {
-    let mut ks = KEYS.lock();
-    if ks.thread.remove(&tid).is_some() {
-        ks.dirty = true;
-        ks.collect();
+/// w31-s: the thread keyrings of threads that ended go, and the keys only they reached
+/// (Linux drops a thread keyring when its thread exits; cryptsetup leaves a LUKS2 volume key
+/// in the thread keyring of the thread that activated the volume, and a daemon's worker
+/// thread may end long before its process). Called from the main loop (at least every
+/// 100 ms when idle), at most once a second; one kernel question (`lx_thread_alive`) per
+/// thread keyring, of which there are few. Review 2: no kernel-side list of key threads (it
+/// could fill or leak a slot when a killed thread's key call came after its end), and a
+/// keyring a dying thread's late call made is dropped here too.
+pub fn prune_threads() {
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let t = now();
+    if t.saturating_sub(LAST.load(core::sync::atomic::Ordering::Relaxed)) < 1000 {
+        return;
     }
+    LAST.store(t, core::sync::atomic::Ordering::Relaxed);
+    let threads: Vec<(u64, u64)> = KEYS.lock().thread.iter().map(|(&t, &(g, _))| (t, g)).collect();
+    let dead: Vec<u64> = threads.into_iter().filter(|&(t, g)| !hydra_rt::sys::lx_thread_alive(g, t)).map(|(t, _)| t).collect();
+    if dead.is_empty() {
+        return;
+    }
+    let mut ks = KEYS.lock();
+    for t in dead {
+        ks.thread.remove(&t);
+    }
+    ks.dirty = true;
+    ks.collect();
 }
 
 /// Process `tgid` ended (its last thread): its thread, process and session anchors go,
