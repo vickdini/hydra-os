@@ -38,6 +38,7 @@ import signal
 import socket
 import socketserver
 import statistics
+import subprocess
 import ssl
 import sys
 import threading
@@ -50,14 +51,75 @@ PRIVATE = [ipaddress.ip_network(n) for n in (
 APP_ID = "org.hydra.webrtc"
 SHARE = "/usr/local/share/hydra-webrtc"
 COOKIE = "hydra_webrtc"
-TOKEN_LIFE = 12 * 3600
+TOKEN_LIFE = 12 * 3600  # seconds a login lasts at most
+TOKEN_IDLE = 30 * 60  # seconds a login lasts without a viewer
+PAM_SLOTS, PAM_QUEUE = 2, 8  # password checks at once, and waiting
 WHEEL_UNITS = 24  # portal scroll units a wheel notch (see Portal.notify)
 FLOW_CHECK = 6  # seconds after "connected" to look for packets sent (see Desktop._check_flow)
+REQUEST_DEADLINE = 30  # seconds for a connection's handshake and whole request
 KEY_EVERY = 4  # seconds between key frames while someone watches (see Desktop._keyframe)
 
 
+LOG_MAX = 1 << 20  # bytes: then the log becomes LOG.1 (one old copy) and a new one starts
+_log_lock = threading.Lock()
+
+
+def _rotate(path, fd=2, limit=LOG_MAX):
+    """The log on fd (opened by hydra-webrtc-session at PATH, in the runtime tmpfs) past
+    `limit` bytes: PATH goes to PATH.1 and fd writes to a new PATH."""
+    try:
+        st = os.fstat(fd)
+        if st.st_size < limit:
+            return False
+        try:
+            same = os.stat(path).st_ino == st.st_ino
+        except FileNotFoundError:
+            same = False
+        if same:
+            os.replace(path, path + ".1")
+        n = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.dup2(n, fd)
+        os.close(n)
+        return True
+    except OSError:
+        return False
+
+
 def log(msg):
-    print(time.strftime("%F %T ") + "hydra-webrtc: " + msg, file=sys.stderr, flush=True)
+    with _log_lock:
+        path = os.environ.get("HYDRA_WEBRTC_LOG")
+        if path:
+            _rotate(path)
+        print(time.strftime("%F %T ") + "hydra-webrtc: " + msg, file=sys.stderr, flush=True)
+
+
+class LogLimit:
+    """At most `n` lines of a kind in `window` s; the ones left out are counted into the next
+    line of that kind (refused connections and logins from a loop must not fill the log)."""
+
+    def __init__(self, n=5, window=60.0, clock=time.monotonic):
+        self.w = Window(n, window, clock)
+        self.left = {}
+        self.lock = threading.Lock()
+
+    def line(self, kind, msg):
+        """The line to log now, or None (left out and counted)."""
+        with self.lock:
+            if self.w.full(kind):
+                self.left[kind] = self.left.get(kind, 0) + 1
+                return None
+            self.w.add(kind)
+            n = self.left.pop(kind, 0)
+        return msg + (f" (and {n} more like it left out of the log)" if n else "")
+
+
+LIMIT = None  # a LogLimit, made once Window is defined
+
+
+def log_some(kind, msg):
+    m = LIMIT.line(kind, msg)
+    if m is not None:
+        log(m)
 
 
 # ---------------------------------------------------------------- addresses and limits
@@ -86,11 +148,15 @@ def allowed(addr):
 
 
 def key(addr):
-    """The address the limits count against: IPv4 alone, IPv6 by its /64."""
+    """The address the limits count against: IPv4 alone, global and unique-local IPv6 by its
+    /64 (one machine may use many), link-local IPv6 by the full address (every machine of the
+    link shares fe80::/64), every loopback address as one ("loopback": any local user)."""
     ip = ip_of(addr)
     if ip is None:
         return addr
-    if ip.version == 6:
+    if ip.is_loopback:
+        return "loopback"
+    if ip.version == 6 and not ip.is_link_local:
         return str(ipaddress.ip_network(f"{ip}/64", strict=False))
     return str(ip)
 
@@ -126,38 +192,61 @@ class Window:
         self.seen.pop(k, None)
 
 
-class Logins:
-    """Password guessing: at most `per_addr` failures per address in `window` s, `total` in
-    `total_window` s from everyone; one check at a time (PAM's own delay on top)."""
+LIMIT = LogLimit()
 
-    def __init__(self, per_addr=5, window=300.0, total=30, total_window=600.0, clock=time.monotonic):
+
+class Logins:
+    """Password guessing: at most `per_addr` failures per address key in `window` s. After
+    `total` failures from everyone in `total_window` s, addresses that never logged in get one
+    try every `throttle` s between them (a slower pace, not a lock-out of the real user);
+    addresses that logged in before (since the server started) keep only their own limit."""
+
+    def __init__(self, per_addr=5, window=300.0, total=30, total_window=600.0, throttle=10.0, clock=time.monotonic):
         self.addr = Window(per_addr, window, clock)
         self.all = Window(total, total_window, clock)
+        self.throttle, self.clock = throttle, clock
+        self.known = set()
+        self.last_unknown = None
         self.lock = threading.Lock()
 
     def may_try(self, k):
-        return not self.addr.full(k) and not self.all.full("*")
+        """Whether key k may try a password now (and counts the try against the pace)."""
+        with self.lock:
+            if self.addr.full(k):
+                return False
+            if k in self.known or not self.all.full("*"):
+                return True
+            now = self.clock()
+            if self.last_unknown is not None and now - self.last_unknown < self.throttle:
+                return False
+            self.last_unknown = now
+            return True
 
     def failed(self, k):
-        self.addr.add(k)
-        self.all.add("*")
+        with self.lock:
+            self.addr.add(k)
+            self.all.add("*")
 
     def passed(self, k):
-        self.addr.clear(k)
+        with self.lock:
+            self.addr.clear(k)
+            if len(self.known) < 256:
+                self.known.add(k)
 
 
 class Conns:
-    """Open connections per key (at most `cap`) and new ones a minute (at most `rate`)."""
+    """Open connections per key (at most `cap`) and from everyone (at most `total`), and new
+    ones a minute per key (at most `rate`)."""
 
-    def __init__(self, cap=8, rate=120, clock=time.monotonic):
-        self.cap = cap
+    def __init__(self, cap=8, rate=120, total=32, clock=time.monotonic):
+        self.cap, self.total = cap, total
         self.rate = Window(rate, 60.0, clock)
         self.open = {}
         self.lock = threading.Lock()
 
     def enter(self, k):
         with self.lock:
-            if self.open.get(k, 0) >= self.cap or self.rate.full(k):
+            if self.open.get(k, 0) >= self.cap or self.rate.full(k) or sum(self.open.values()) >= self.total:
                 return False
             self.rate.add(k)
             self.open[k] = self.open.get(k, 0) + 1
@@ -192,6 +281,26 @@ def same_origin(origin, host):
 def sdp_candidates(sdp):
     """The a=candidate lines of an SDP (text)."""
     return [l for l in sdp.splitlines() if l.startswith("a=candidate:")]
+
+
+def lan_candidates(sdp, public=False):
+    """The browser's answer without the candidates this LAN-only server must not try: a
+    candidate address outside the private ranges (unless `public`), or a host name other than
+    an mDNS one (NAME.local). Returns (sdp, how many were left out)."""
+    out, dropped = [], 0
+    for l in sdp.replace("\r\n", "\n").split("\n"):
+        if l.startswith("a=candidate:"):
+            f = l.split()
+            a = f[4] if len(f) >= 8 else ""
+            if ip_of(a) is not None:
+                ok = public or allowed(a)
+            else:
+                ok = bool(re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.local", a))
+            if not ok:
+                dropped += 1
+                continue
+        out.append(l)
+    return "\r\n".join(out), dropped
 
 
 def sdp_with_candidates(sdp, cands, extra_ip=None):
@@ -347,7 +456,12 @@ class _PamConv(ctypes.Structure):
     _fields_ = [("conv", _CONV), ("appdata_ptr", ctypes.c_void_p)]
 
 
-def pam_check(user, password, service="hydra-webrtc"):
+PAM_SILENT = 0x8000
+PAM_DISALLOW_NULL_AUTHTOK = 0x0001
+PAM_FLAGS = PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK
+
+
+def pam_check(user, password, service="hydra-webrtc", flags=PAM_FLAGS):
     """The user's password, checked by PAM (pam_unix's helper checks the caller's own)."""
     libpam = ctypes.CDLL(ctypes.util.find_library("pam") or "libpam.so.0")
     libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
@@ -376,11 +490,35 @@ def pam_check(user, password, service="hydra-webrtc"):
     libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
     if libpam.pam_start(service.encode(), user.encode(), ctypes.byref(c), ctypes.byref(h)) != 0:
         return False
-    rc = libpam.pam_authenticate(h, 0x8000)  # PAM_DISALLOW_NULL_AUTHTOK
+    rc = libpam.pam_authenticate(h, flags)
     if rc == 0:
-        rc = libpam.pam_acct_mgmt(h, 0x8000)
+        rc = libpam.pam_acct_mgmt(h, flags)
     libpam.pam_end(h, rc)
     return rc == 0
+
+
+def passwd_status(text):
+    """`passwd -S USER`'s answer: True for a usable password ("P"), False for none ("NP") or a
+    locked one ("L"), None when it is no such answer."""
+    f = (text or "").split()
+    if len(f) < 2:
+        return None
+    return {"P": True, "NP": False, "L": False}.get(f[1])
+
+
+def has_password(user):
+    """Whether USER's account has a password. An account without one (after `passwd -d`)
+    would let pam_unix's `nullok` accept any password without PAM_DISALLOW_NULL_AUTHTOK, and
+    the server refuses to serve it at all. `passwd -S` (a user may ask about their own
+    account); without an answer there, PAM itself: an empty password lets a random one in."""
+    try:
+        r = subprocess.run(["/usr/bin/passwd", "-S", user], capture_output=True, text=True, timeout=10)
+        st = passwd_status(r.stdout) if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        st = None
+    if st is not None:
+        return st
+    return not pam_check(user, secrets.token_urlsafe(24), flags=PAM_SILENT)
 
 
 # ---------------------------------------------------------------- the desktop (runtime only)
@@ -486,7 +624,31 @@ class Portal:
         except Exception:
             return False
 
+    def permit(self, on):
+        """The portal's advance "yes" for this app ID (KDE keeps it in the permission store
+        as kde-authorized / remote-desktop), given only while a session starts: any program
+        of the same user could register under this app ID, and the yes would serve it too."""
+        V = self.GLib.Variant
+        try:
+            if on:
+                m, args = "SetPermission", V("(sbssas)", ("kde-authorized", True, "remote-desktop", APP_ID, ["yes"]))
+            else:
+                m, args = "DeletePermission", V("(sss)", ("kde-authorized", "remote-desktop", APP_ID))
+            self.bus.call_sync("org.freedesktop.impl.portal.PermissionStore", "/org/freedesktop/impl/portal/PermissionStore",
+                               "org.freedesktop.impl.portal.PermissionStore", m, args, None,
+                               self.Gio.DBusCallFlags.NONE, 5000, None)
+        except Exception as e:
+            if on:
+                log(f"portal permission: {getattr(e, 'message', e.__class__.__name__)}")
+
     def start(self):
+        self.permit(True)
+        try:
+            self._start()
+        finally:
+            self.permit(False)
+
+    def _start(self):
         V = self.GLib.Variant
         res = self.request("RemoteDesktop", "CreateSession", lambda t: V("(a{sv})", ({
             "handle_token": V("s", t), "session_handle_token": V("s", t + "s")},)))
@@ -680,6 +842,9 @@ class Desktop:
         self.viewers = {}
         self.notice = Notice(Gio, GLib)
         self.inputq = queue.Queue(maxsize=4096)
+        self.clip_cv = threading.Condition()
+        self.clip_next = None
+        threading.Thread(target=self._clip_loop, daemon=True).start()
         self.frames = self.captured = 0
         self.passed = self.failed = self.received = 0
         self.reconfigs = 0
@@ -855,6 +1020,7 @@ class Desktop:
             self.pipe = None
             self.tee = None
         if self.portal:
+            self._flush_input()  # (a leaving viewer's key and button releases first)
             self.portal.stop()
             self.portal = None
         self.notice.close()
@@ -996,6 +1162,10 @@ class Desktop:
         if not v or v["token"] != token or not isinstance(sdp, str) or len(sdp) > 100000:
             return False
 
+        sdp, dropped = lan_candidates(sdp, self.args.public)
+        if dropped:
+            log(f"viewer {vid}: {dropped} candidate(s) of the browser left out (not a private address)")
+
         def apply():
             ok, msg = self.GstSdp.SDPMessage.new_from_text(sdp)
             if ok != self.GstSdp.SDPResult.OK:
@@ -1112,7 +1282,10 @@ class Desktop:
 
     def drop_all(self, why):
         for vid in list(self.viewers):
-            self.on_main(self._drop, vid, why)
+            if threading.current_thread() is threading.main_thread():
+                self._drop(vid, why)
+            else:
+                self.on_main(self._drop, vid, why)
 
     # -- input
     def _message(self, vid, s):
@@ -1128,16 +1301,36 @@ class Desktop:
             for e in v["pressed"].release_all():
                 self._queue_input(e)
             return
-        if ev[0] == "clip":
-            if self.portal:
-                p = self.portal
-                threading.Thread(target=p.set_clip, args=(ev[1],), daemon=True).start()
-            return
         if self.args.view_only:
+            return  # (no keys, pointer or clipboard text into the desktop)
+        if ev[0] == "clip":
+            with self.clip_cv:  # one worker, only the latest text
+                self.clip_next = ev[1]
+                self.clip_cv.notify()
             return
         if not v["pressed"].note(ev):
             return
         self._queue_input(ev)
+
+    def _clip_loop(self):
+        while True:
+            with self.clip_cv:
+                while self.clip_next is None:
+                    self.clip_cv.wait()
+                text, self.clip_next = self.clip_next, None
+            p = self.portal
+            if p is not None:
+                try:
+                    p.set_clip(text)
+                except Exception as e:
+                    log(f"clipboard: {getattr(e, 'message', e.__class__.__name__)}")
+
+    def _flush_input(self, timeout=2.0):
+        """Waits (up to `timeout` s) until the input queue is done, e.g. the key and button
+        releases of a viewer that left, before the portal session goes."""
+        end = time.monotonic() + timeout
+        while self.inputq.unfinished_tasks and time.monotonic() < end:
+            time.sleep(0.02)
 
     def _queue_input(self, ev):
         try:
@@ -1148,8 +1341,11 @@ class Desktop:
     def _input_loop(self):
         pending = None
         while True:
-            ev = pending or self.inputq.get()
-            pending = None
+            if pending is not None:
+                ev, pending = pending, None
+            else:
+                ev = self.inputq.get()
+            taken = 1  # (queue items this pass finishes: task_done for each, see _flush_input)
             if ev[0] == "move":  # only the last of several moves in a row
                 while True:
                     try:
@@ -1160,18 +1356,23 @@ class Desktop:
                         pending = nxt
                         break
                     ev = nxt
-            p = self.portal
-            if p is None:
-                continue
+                    taken += 1
             try:
-                p.notify(ev)
-                self.passed += 1
-                if ev[0] == "key" and ev[2] and self.key_t is None:
-                    self.key_t = time.monotonic()
-            except Exception as e:
-                self.failed += 1
-                if self.failed <= 3:  # (the portal's error text: no typed data in it)
-                    log(f"input: {ev[0]} refused: {getattr(e, 'message', e.__class__.__name__)}")
+                p = self.portal
+                if p is None:
+                    continue
+                try:
+                    p.notify(ev)
+                    self.passed += 1
+                    if ev[0] == "key" and ev[2] and self.key_t is None:
+                        self.key_t = time.monotonic()
+                except Exception as e:
+                    self.failed += 1
+                    if self.failed <= 3:  # (the portal's error text: no typed data in it)
+                        log(f"input: {ev[0]} refused: {getattr(e, 'message', e.__class__.__name__)}")
+            finally:
+                for _ in range(taken):
+                    self.inputq.task_done()
 
     def _clip_to_viewers(self, text):
         msg = json.dumps({"t": "clip", "s": text})
@@ -1194,6 +1395,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def __init__(self, port, ctx, app):
         self.ctx, self.app = ctx, app
         self.conns = Conns()
+        self.local = threading.local()
         try:
             self.address_family = socket.AF_INET6
             super().__init__(("::", port), Handler, bind_and_activate=False)
@@ -1209,20 +1411,35 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     def verify_request(self, request, client_address):
         addr = plain(client_address[0])
         if not self.app.public and not allowed(addr):
-            log(f"refused {addr}: not a private address")
+            log_some("public", f"refused {addr}: not a private address")
             return False
         if not self.conns.enter(key(addr)):
-            log(f"refused {addr}: too many connections")
+            log_some("conns", f"refused {addr}: too many connections")
             return False
         return True
 
     def process_request_thread(self, request, client_address):
+        # one deadline for the TLS handshake, the request line, the headers and the body
+        # (a per-read timeout alone lets a slow sender hold the thread for ever); the handler
+        # stops it once the request is in
+        sock = [request]  # (the TLS socket once made: wrapping detaches the plain one)
+
+        def cut():
+            try:
+                socket.socket.shutdown(sock[0], socket.SHUT_RDWR)  # (not SSLSocket's: no TLS state touched)
+            except OSError:
+                pass
+        t = threading.Timer(REQUEST_DEADLINE, cut)
+        t.daemon = True
+        self.local.deadline = t
+        t.start()
         try:
             request.settimeout(20)
             try:
                 tls = self.ctx.wrap_socket(request, server_side=True)
             except (ssl.SSLError, OSError):
                 return
+            sock[0] = tls
             tls.settimeout(30)
             self.finish_request(tls, client_address)
             try:
@@ -1233,6 +1450,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         except Exception:
             pass
         finally:
+            t.cancel()
             self.conns.leave(key(client_address[0]))
             self.shutdown_request(request)
 
@@ -1267,10 +1485,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for part in raw.split(";"):
             k, _, v = part.strip().partition("=")
             if k == COOKIE:
-                return self.server.app.valid(v, key(self.client_address[0]))
+                return self.server.app.valid(v, self.client_address[0])
         return None
 
+    def request_in(self):
+        """The whole request is in: its deadline no longer applies (an offer may wait for
+        the portal)."""
+        t = getattr(self.server.local, "deadline", None)
+        if t is not None:
+            t.cancel()
+
     def do_GET(self):
+        self.request_in()
         path = self.path.split("?", 1)[0]
         f = self.FILES.get(path)
         if not f:
@@ -1285,8 +1511,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         app = self.server.app
         path = self.path.split("?", 1)[0]
-        if not same_origin(self.headers.get("Origin"), self.headers.get("Host")):
-            return self.reply(403, {"error": "wrong origin"})
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -1299,6 +1523,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self.reply(400, {"error": "bad request"})
+        self.request_in()
+        # (after the body is read: a refusal with the body still unread makes the socket
+        # close with a reset, and the browser may not see the answer)
+        if not same_origin(self.headers.get("Origin"), self.headers.get("Host")):
+            return self.reply(403, {"error": "wrong origin"})
         addr = plain(self.client_address[0])
         if path == "/login":
             return self.login(app, addr, body)
@@ -1331,28 +1560,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pw = body.get("password")
         if not isinstance(pw, str) or not pw or len(pw) > 1024:
             return self.reply(400, {"error": "bad request"})
-        with app.logins.lock:  # one check at a time, from everyone
-            if not app.logins.may_try(k):
-                log(f"login from {addr} refused: too many failed attempts")
-                return self.reply(429, {"error": "too many failed attempts: wait a few minutes"})
-            ok = app.check(pw)
-            if ok:
-                app.logins.passed(k)
+        if not app.logins.may_try(k):
+            log_some("login-limit", f"login from {addr} refused: too many failed attempts")
+            return self.reply(429, {"error": "too many failed attempts: wait a few minutes"})
+        # at most PAM_SLOTS checks at once, PAM_QUEUE more waiting: beyond that "try later"
+        # (no sleeping while others wait)
+        with app.qlock:
+            if app.waiting >= PAM_QUEUE:
+                busy = True
             else:
-                app.logins.failed(k)
-                time.sleep(app.fail_delay)
+                busy = False
+                app.waiting += 1
+        if busy:
+            log_some("login-busy", f"login from {addr} refused: too many logins at once")
+            return self.reply(429, {"error": "too many logins at once: try again"})
+        try:
+            if not app.slots.acquire(timeout=20):
+                return self.reply(429, {"error": "too many logins at once: try again"})
+        finally:
+            with app.qlock:
+                app.waiting -= 1
+        try:
+            nopw = not app.has_pw()
+            ok = False if nopw else app.check(pw)
+        finally:
+            app.slots.release()
         del pw, body
-        if not ok:
-            log(f"login from {addr}: wrong password")
+        if nopw:
+            app.end_all("the account has no password")
+            log_some("nopw", f"login from {addr} refused: {app.user} has no password (set one: passwd)")
+            return self.reply(403, {"error": "this account has no password: web remote desktop is off until it has one"})
+        if ok:
+            app.logins.passed(k)
+        else:
+            app.logins.failed(k)
+            time.sleep(app.fail_delay)  # (this connection only)
+            log_some("login-wrong", f"login from {addr}: wrong password")
             return self.reply(403, {"error": "wrong password"})
-        tok = app.issue(k)
+        tok = app.issue(addr)
         log(f"login from {addr}: ok")
         return self.reply(200, {"ok": True, "user": app.user},
                           cookie=f"{COOKIE}={tok}; Path=/; Secure; HttpOnly; SameSite=Strict")
 
 
 class App:
-    def __init__(self, a, desktop, check=None):
+    def __init__(self, a, desktop, check=None, has_pw=None):
         self.user = a.user
         self.public = a.public
         self.viewers = a.viewers
@@ -1360,22 +1612,36 @@ class App:
         self.desktop = desktop
         self.logins = Logins()
         self.fail_delay = 1.0
-        self.tokens = {}
+        self.tokens = {}  # token -> [full address, end of its 12 h, last use]
         self.tlock = threading.Lock()
+        self.slots = threading.BoundedSemaphore(PAM_SLOTS)
+        self.qlock = threading.Lock()
+        self.waiting = 0
         self.check = check or (lambda pw: pam_check(self.user, pw))
+        self.has_pw = has_pw or (lambda: has_password(self.user))
 
-    def issue(self, k):
+    def issue(self, addr):
         t = secrets.token_urlsafe(32)
         with self.tlock:
             now = time.monotonic()
-            self.tokens = {x: v for x, v in self.tokens.items() if v[1] > now}
-            self.tokens[t] = (k, now + TOKEN_LIFE)
+            self.tokens = {x: v for x, v in self.tokens.items() if self._live(x, v, now)}
+            self.tokens[t] = [plain(addr), now + TOKEN_LIFE, now]
         return t
 
-    def valid(self, t, k):
+    def _live(self, t, v, now):
+        """A session lasts TOKEN_LIFE at most, and TOKEN_IDLE without a viewer."""
+        if v[1] <= now:
+            return False
+        if now - v[2] < TOKEN_IDLE:
+            return True
+        return any(x.get("token") == t for x in list(self.desktop.viewers.values()))
+
+    def valid(self, t, addr):
         with self.tlock:
             v = self.tokens.get(t)
-            if v and v[0] == k and v[1] > time.monotonic():
+            now = time.monotonic()
+            if v and v[0] == plain(addr) and self._live(t, v, now):
+                v[2] = now
                 return t
         return None
 
@@ -1385,6 +1651,15 @@ class App:
         for vid, v in list(self.desktop.viewers.items()):
             if v["token"] == t:
                 self.desktop.bye(t, vid)
+
+    def end_all(self, why):
+        """Every session and viewer ends (no password any more, or the passwords changed)."""
+        with self.tlock:
+            had = bool(self.tokens)
+            self.tokens = {}
+        if had or self.desktop.viewers:
+            log(f"all sessions ended: {why}")
+        self.desktop.drop_all(why)
 
 
 def capture_test(a):
@@ -1447,6 +1722,9 @@ def main():
     a.viewers = max(1, min(8, a.viewers))
     a.fps = max(1, min(60, a.fps))
     a.bitrate = max(200, min(50000, a.bitrate))
+    if not has_password(a.user):
+        log(f"{a.user} has no password: not serving (set one with passwd, then: sudo hydra-webrtc on)")
+        sys.exit(4)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(a.cert, a.key)
@@ -1482,8 +1760,34 @@ def main():
         add = lambda s: desktop.GLib.unix_signal_add(desktop.GLib.PRIORITY_DEFAULT, s, stop)
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         add(s)
+    status = []
+
+    def watch_account():
+        """Each minute: no password any more ends everything and the server (status 4); a
+        changed password file (/etc/shadow's time: any account's) ends every session."""
+        def mtime():
+            try:
+                return os.stat("/etc/shadow").st_mtime_ns
+            except OSError:
+                return None
+        seen = mtime()
+        while True:
+            time.sleep(60)
+            if not has_password(a.user):
+                app.end_all("the account has no password")
+                log(f"{a.user} has no password: not serving")
+                status.append(4)
+                desktop.GLib.idle_add(stop)
+                return
+            m = mtime()
+            if m != seen:
+                seen = m
+                app.end_all("the passwords changed")
+    threading.Thread(target=watch_account, daemon=True).start()
     loop.run()
     srv.shutdown()
+    if status:
+        sys.exit(status[0])
 
 
 if __name__ == "__main__":

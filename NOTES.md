@@ -2170,3 +2170,10 @@ Wave 31 group 31-R: web remote desktop (WebRTC screen stream), `docs/webrtc-stre
   scroll distance (1 step = 1/8 Konsole line) and ignores NotifyPointerAxis.
 - webrtcbin sometimes (about 1 in 8 in the VM, never with its debug log) connects but never
   sends; the server re-starts such a viewer after 6 s through the data channel.
+- Security review round 1: PAM flags 0x8001 (PAM_SILENT|PAM_DISALLOW_NULL_AUTHTOK); no
+  service for an account without a password (`passwd -S`, checked at start, each login and
+  every 60 s; an /etc/shadow change ends all sessions); per-address login limit plus a slow
+  global throttle that lets known addresses through, a bounded PAM queue (429); 32
+  connections at most and 30 s per request; log lines rate-limited and the log capped at
+  1 MiB (one old copy); the portal permission is granted only around Start (KDE keeps the
+  session working after it is deleted, checked in the VM).

@@ -16,7 +16,9 @@ import subprocess
 import sys
 import tempfile
 sys.dont_write_bytecode = True  # (no __pycache__ beside the server in the tree)
+import socket
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,6 +51,11 @@ class Addresses(unittest.TestCase):
         self.assertEqual(hws.key("fd00::1:2:3:4"), "fd00::/64")
         self.assertEqual(hws.key("fd00::9"), hws.key("fd00::1"))
         self.assertNotEqual(hws.key("10.0.0.1"), hws.key("10.0.0.2"))
+        # every loopback address is one key (any local user); link-local IPv6 by the address
+        self.assertEqual(hws.key("127.0.0.5"), hws.key("127.0.0.1"))
+        self.assertEqual(hws.key("::1"), "loopback")
+        self.assertNotEqual(hws.key("fe80::1%eth0"), hws.key("fe80::2%eth0"))
+        self.assertEqual(hws.key("fe80::1%eth0"), "fe80::1")
 
     def test_host_origin(self):
         self.assertEqual(hws.host_of("192.168.1.5:8443"), "192.168.1.5")
@@ -88,12 +95,21 @@ class Limits(unittest.TestCase):
 
     def test_login_total(self):
         c = Clock()
-        l = hws.Logins(per_addr=5, total=30, clock=c)
+        l = hws.Logins(per_addr=5, total=30, throttle=10, clock=c)
+        l.passed("owner")  # logged in before
         for i in range(30):
             l.failed(f"h{i}")
-        self.assertFalse(l.may_try("fresh"))
-        c.t += 601
+        # everyone else: one try every 10 s, not a lock-out
         self.assertTrue(l.may_try("fresh"))
+        self.assertFalse(l.may_try("fresh2"))
+        c.t += 10
+        self.assertTrue(l.may_try("fresh2"))
+        # an address that logged in before is not slowed down
+        for _ in range(3):
+            self.assertTrue(l.may_try("owner"))
+        c.t += 601
+        self.assertTrue(l.may_try("a"))
+        self.assertTrue(l.may_try("b"))
 
     def test_conns(self):
         c = Clock()
@@ -112,6 +128,57 @@ class Limits(unittest.TestCase):
         self.assertFalse(n.enter("a"))  # rate
         c.t += 61
         self.assertTrue(n.enter("a"))
+
+    def test_conns_total(self):
+        n = hws.Conns(cap=8, rate=100, total=4, clock=Clock())
+        for k in "abcd":
+            self.assertTrue(n.enter(k))
+        self.assertFalse(n.enter("e"))
+        n.leave("a")
+        self.assertTrue(n.enter("e"))
+
+    def test_log_limit(self):
+        c = Clock()
+        l = hws.LogLimit(n=2, window=60, clock=c)
+        self.assertEqual(l.line("x", "one"), "one")
+        self.assertEqual(l.line("x", "two"), "two")
+        self.assertIsNone(l.line("x", "three"))
+        self.assertIsNone(l.line("x", "four"))
+        self.assertEqual(l.line("y", "other"), "other")
+        c.t += 61
+        self.assertEqual(l.line("x", "five"), "five (and 2 more like it left out of the log)")
+
+    @unittest.skipUnless(os.name == "posix", "an open file is not renamed on Windows")
+    def test_log_rotation(self):
+        d = tempfile.mkdtemp()
+        try:
+            path = os.path.join(d, "l.log")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            os.write(fd, b"x" * 100)
+            self.assertFalse(hws._rotate(path, fd, limit=1000))
+            os.write(fd, b"y" * 1000)
+            self.assertTrue(hws._rotate(path, fd, limit=1000))
+            os.write(fd, b"new")
+            os.close(fd)
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), b"new")
+            self.assertEqual(os.path.getsize(path + ".1"), 1100)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class Pam(unittest.TestCase):
+    def test_flags(self):
+        # PAM_SILENT | PAM_DISALLOW_NULL_AUTHTOK: an empty password never lets anyone in
+        self.assertEqual(hws.PAM_FLAGS, 0x8001)
+        self.assertEqual(hws.PAM_DISALLOW_NULL_AUTHTOK, 0x0001)
+
+    def test_passwd_status(self):
+        self.assertTrue(hws.passwd_status("hydra P 2026-12-31 0 99999 7 -1\n"))
+        self.assertFalse(hws.passwd_status("hydra NP 2026-12-31 0 99999 7 -1\n"))
+        self.assertFalse(hws.passwd_status("hydra L 2026-12-31 0 99999 7 -1\n"))
+        self.assertIsNone(hws.passwd_status(""))
+        self.assertIsNone(hws.passwd_status("passwd: You may not view"))
 
 
 OFFER = ("v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE video0 application1\r\n"
@@ -155,6 +222,26 @@ class Sdp(unittest.TestCase):
         eoc = lines.index("a=end-of-candidates")
         self.assertLess(lines.index("a=candidate:990 1 UDP 2015363327 127.0.0.1 50019 typ host"), eoc)
         self.assertLess(eoc, lines.index("m=application 0 UDP/DTLS/SCTP webrtc-datachannel"))
+
+    def test_answer_candidates_filtered(self):
+        ans = ("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+               "a=candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host\r\n"
+               "a=candidate:2 1 udp 1686052607 203.0.113.9 50001 typ srflx raddr 0.0.0.0 rport 0\r\n"
+               "a=candidate:3 1 udp 2122260223 4f9a3c1e-0d2b-4b8e-9d7a-1c2b3d4e5f60.local 50002 typ host\r\n"
+               "a=candidate:4 1 udp 2122260223 evil.example.com 50003 typ host\r\n"
+               "a=candidate:5 1 udp 2122260223 fe80::1 50004 typ host\r\n"
+               "a=mid:video0\r\n")
+        out, n = hws.lan_candidates(ans)
+        self.assertEqual(n, 2)
+        self.assertIn("192.168.1.20", out)
+        self.assertIn(".local 50002", out)
+        self.assertIn("fe80::1", out)
+        self.assertNotIn("203.0.113.9", out)
+        self.assertNotIn("evil.example.com", out)
+        self.assertIn("a=mid:video0", out)
+        out, n = hws.lan_candidates(ans, public=True)
+        self.assertEqual(n, 1)  # (a host name is never tried)
+        self.assertIn("203.0.113.9", out)
 
     def test_existing_candidates_kept(self):
         c1 = "a=candidate:1 1 UDP 2015363327 10.0.2.15 50001 typ host"
@@ -223,6 +310,9 @@ class FakeDesktop:
         if vid in self.viewers and self.viewers[vid]["token"] == token:
             del self.viewers[vid]
 
+    def drop_all(self, why):
+        self.viewers.clear()
+
 
 @unittest.skipUnless(shutil.which("openssl"), "no openssl")
 class Https(unittest.TestCase):
@@ -239,7 +329,8 @@ class Https(unittest.TestCase):
         class A:
             user, public, viewers, share = "u", False, 1, SHARE
         cls.desk = FakeDesktop()
-        cls.app = hws.App(A, cls.desk, check=lambda pw: pw == "right")
+        cls.has_pw = True
+        cls.app = hws.App(A, cls.desk, check=lambda pw: pw == "right", has_pw=lambda: cls.has_pw)
         cls.app.fail_delay = 0
         cls.srv = hws.Server(0, ctx, cls.app)
         cls.port = cls.srv.server_address[1]
@@ -309,6 +400,50 @@ class Https(unittest.TestCase):
             self.assertEqual(self.req("POST", "/login", {"password": "nope"})[0], 403)
         self.assertEqual(self.req("POST", "/login", {"password": "right"})[0], 429)
         self.app.logins = hws.Logins()
+
+    def test_no_password_refused(self):
+        # an account without a password: no login, whatever is typed, and every session ends
+        self.app.logins = hws.Logins()
+        st, ck, _, _ = self.req("POST", "/login", {"password": "right"})
+        self.assertEqual(st, 200)
+        cookie = ck.split(";")[0]
+        type(self).has_pw = False
+        try:
+            self.assertEqual(self.req("POST", "/login", {"password": "right"})[0], 403)
+            self.assertEqual(self.req("POST", "/login", {"password": "anything"})[0], 403)
+            self.assertEqual(self.req("POST", "/offer", {}, cookie=cookie)[0], 401)
+        finally:
+            type(self).has_pw = True
+
+    def test_session_idle_and_address(self):
+        t = self.app.issue("192.168.1.7")
+        self.assertEqual(self.app.valid(t, "192.168.1.7"), t)
+        self.assertEqual(self.app.valid(t, "::ffff:192.168.1.7"), t)
+        self.assertIsNone(self.app.valid(t, "192.168.1.8"))
+        t6 = self.app.issue("fd00::1")
+        self.assertIsNone(self.app.valid(t6, "fd00::2"))  # the full address, not the /64
+        self.app.tokens[t][2] -= hws.TOKEN_IDLE + 1  # idle, no viewer
+        self.assertIsNone(self.app.valid(t, "192.168.1.7"))
+
+    def test_request_deadline(self):
+        # a client that never finishes its request is cut at the deadline
+        old = hws.REQUEST_DEADLINE
+        hws.REQUEST_DEADLINE = 1.5
+        try:
+            ctx = ssl._create_unverified_context()
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+            t = ctx.wrap_socket(s)
+            t.sendall(b"POST /login HTTP/1.1\r\nHost: x\r\n")
+            t0 = time.time()
+            try:
+                got = t.recv(100)
+            except (OSError, ssl.SSLError):
+                got = b""
+            self.assertEqual(got, b"")
+            self.assertLess(time.time() - t0, 8)
+            t.close()
+        finally:
+            hws.REQUEST_DEADLINE = old
 
     def test_public_refused(self):
         self.assertFalse(self.srv.verify_request(None, ("8.8.8.8", 1)))

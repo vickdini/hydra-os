@@ -17,12 +17,14 @@ Wave 31, group 31-R. The goal: watch and control a Hydra KDE desktop from a web 
 
 * **Capture: the XDG desktop portal**, the same one KRdp uses: `org.freedesktop.portal.RemoteDesktop`
   with `ScreenCast` (answered by xdg-desktop-portal-kde and KWin) gives a PipeWire stream of the
-  screen (the pointer drawn in) and the input calls. `hydra-webrtc-session` allows the server's
-  app ID (`org.hydra.webrtc`, registered through the portal's host registry; its desktop file
-  makes the registration succeed) in the portal's permission store while web remote desktop is
-  on, as `hydra-rdp-session` does for KRdp, and takes it back when it stops: nobody needs to be
-  at the screen to answer "allow remote control?". The password at the page stands in for that
-  question.
+  screen (the pointer drawn in) and the input calls. The server allows its own app ID
+  (`org.hydra.webrtc`, registered through the portal's host registry; its desktop file makes
+  the registration succeed) in the portal's permission store (`kde-authorized` /
+  `remote-desktop`) only while it starts a portal session, and takes it back as soon as the
+  session has started (KDE's portal asks at Start only; checked in the VM: input, picture and
+  clipboard keep working, and the store holds no entry while someone watches). Nobody needs to
+  be at the screen to answer "allow remote control?"; the password at the page stands in for
+  that question.
 * **Encoder: VP8 in software** (libvpx, GStreamer's `vp8enc`, real-time mode, CBR). VP8 is the
   codec every WebRTC browser must have (Firefox, Chrome, Edge, without extra downloads; Firefox
   gets H.264 only through the OpenH264 plug-in it downloads itself), and libvpx is BSD-licensed.
@@ -94,15 +96,19 @@ Wave 31, group 31-R. The goal: watch and control a Hydra KDE desktop from a web 
 | Off until turned on | nothing runs without `/etc/hydra/webrtc/enabled` (`sudo hydra-webrtc on`) |
 | HTTPS only | the server speaks only TLS (1.2 and later); a self-signed ECDSA P-256 certificate made by `hydra-webrtc on` (10 years, in `~USER/.local/share/hydra-webrtc/`, key readable by the user only); `hydra-webrtc on` and `status` print its SHA-256 fingerprint to compare with the browser's certificate viewer |
 | Media encrypted | WebRTC's DTLS-SRTP (video) and DTLS (data channel); each side's DTLS fingerprint travels in the HTTPS offer and answer, so only the browser that logged in can take the stream |
-| Password before any video | `/offer` (the only way to a stream) needs the session cookie that `/login` gives after PAM accepts the desktop user's own password; the screen is taken from the portal only then |
-| Password guessing | at most 5 failures per address (IPv6: per /64) in 5 minutes, 30 from everyone in 10 minutes; one check at a time; 1 s after each failure, on top of PAM's own delay |
-| Sessions | a random 256-bit cookie (`HttpOnly; Secure; SameSite=Strict`), bound to the source address, 12 hours at most, gone with the server; every POST must carry an `Origin` equal to `https://` + its `Host` (no cross-site requests) |
+| Password before any video | `/offer` (the only way to a stream) needs the session cookie that `/login` gives after PAM accepts the desktop user's own password (`PAM_SILENT \| PAM_DISALLOW_NULL_AUTHTOK`); the screen is taken from the portal only then |
+| No password, no service | an account without a password (`passwd -d`: pam_unix's `nullok` would take anything) is refused: the server does not start (`hydra-webrtc on` refuses too), each login checks it again (`passwd -S` for the own account), and a minute's check ends every session and the server when it happens while on |
+| Password guessing | at most 5 failures per address in 5 minutes (IPv4 by address, IPv6 by /64, link-local IPv6 by address, all of loopback as one); after 30 failures from everyone in 10 minutes, addresses that never logged in get one try every 10 s between them (those that did keep only their own limit: no lock-out of the owner); 2 password checks at once and 8 waiting, beyond that 429; 1 s after a failure for that connection only, on top of PAM's own delay |
+| Sessions | a random 256-bit cookie (`HttpOnly; Secure; SameSite=Strict`), bound to the full source address, 12 hours at most and 30 minutes without a viewer, gone with the server, all ended when `/etc/shadow` changes (any password change); every POST must carry an `Origin` equal to `https://` + its `Host` (no cross-site requests) |
 | Private addresses only | the TCP connection is closed before TLS unless it comes from 10/8, 172.16/12, 192.168/16, 169.254/16, 127/8, ::1, fe80::/10, fc00::/7 (the list of `hydra-rdp-gate`); `--public` lifts it (not advised) |
-| Connection limits | 8 open connections and 120 new ones a minute per address; 20 s for the TLS handshake, 30 s per request |
+| Connection limits | 8 open connections and 120 new ones a minute per address, 32 open from everyone; 30 s in all for the TLS handshake, the request line, the headers and the body |
+| The browser's candidates | those outside the private ranges (unless `--public`) and host names other than mDNS ones (`NAME.local`) are taken out of the answer before webrtcbin sees it |
+| View only | `--view-only`: no keys, pointer or clipboard text into the desktop (text copied on Hydra still shows in the page) |
 | One viewer at a time | a second one is refused ("someone else is watching this desktop") unless `--viewers N` |
 | A sign in the session | a notification "Your screen is shared: a web browser at ADDRESS sees and controls this desktop" stays while someone watches; Plasma also shows its own screen-sharing indicator |
 | LAN only | no STUN or TURN server on either side; ICE uses host candidates only; UDP ports 50000-50019 (`--ice-ports`); libnice's UPnP port mapping off (checked in the VM: no `gupnp` thread) |
 | No secrets in logs | the log has addresses and outcomes only: no passwords, cookies or SDP; the HTTP request lines are not logged |
+| The log (in the runtime tmpfs) | refused connections and logins: at most 5 lines of a kind a minute, the rest counted; at 1 MiB it becomes `hydra-webrtc.log.1` (one old copy). (`/etc/hydra/webrtc/gst-debug`, root's debugging switch, writes GStreamer's log unbounded.) |
 | Pages | `Content-Security-Policy: default-src 'self'`, no framing, `no-store`, `nosniff`, no referrer |
 
 **Do not forward the port on your router.** Address translation on the router can make outside
@@ -112,8 +118,11 @@ the desktop from outside, use a VPN into your network instead.
 Not covered: someone on the same private network who knows the password can connect; the
 self-signed certificate must be checked by hand the first time (browsers warn). Other users of
 the same Hydra computer can reach the port on 127.0.0.1; they still need the owner's password.
-Any program of the user's own could register with the portal under the server's app ID while it
-is allowed (as with KRdp's): the permission matters only against sandboxed programs.
+Any unsandboxed program of the same user can register with the portal under the server's app
+ID (the host registry takes the caller's word) and would get the advance "yes" if it started a
+session in the moment the server does; outside that moment the store has no entry and the
+portal asks at the screen. Such a program could as well read the user's files; the permission
+matters against sandboxed programs.
 
 ## Installing
 
@@ -140,7 +149,7 @@ turned on. Running it again is safe.
 | File | What it does |
 |---|---|
 | `/usr/local/sbin/hydra-webrtc` | `on`, `off`, `status` (with sudo) |
-| `/usr/local/libexec/hydra-webrtc-session` | started at login (`/etc/xdg/autostart/hydra-webrtc.desktop`): while it is on for this user, keeps the server running and the portal permission given; log `$XDG_RUNTIME_DIR/hydra-webrtc.log` |
+| `/usr/local/libexec/hydra-webrtc-session` | started at login (`/etc/xdg/autostart/hydra-webrtc.desktop`): while it is on for this user, keeps the server running (it stops for good when the account has no password); log `$XDG_RUNTIME_DIR/hydra-webrtc.log` (1 MiB, then `.log.1`) |
 | `/usr/local/libexec/hydra-webrtc-server` | the HTTPS server, signalling, PAM, portal, GStreamer |
 | `/usr/local/share/hydra-webrtc/{index.html,app.js,style.css}` | the page |
 | `/usr/local/share/applications/org.hydra.webrtc.desktop` | the server's portal app ID |
@@ -198,13 +207,16 @@ QEMU/KVM, 2 CPUs, KDE Plasma 6.6 at 1280x800 (KWin with llvmpipe), Ubuntu 26.04'
 1.28.2; the browser is Chrome for Testing's headless shell 159 on the WSL side, over QEMU's
 user network (hostfwd TCP 18443 and UDP 50000-50019). Setup from a fresh pool overlay
 (`install-webrtc.sh` 183 s), then desktop boots; the last one passed 22 of 22 checks, the
-public-network boot its refusal check.
+public-network boot its refusal check. After the security review (permission only around Start, the new limits): the first desktop
+boot after a fresh setup passed 25 of 28 (the click, the typed line and the latency samples
+failed while KDE's first-login work held the input about 10 s); the next boot passed 23 of 23.
 
 | Check | Result |
 |---|---|
 | server on, page, wrong password refused (403) | passed |
 | stream connected | 2.0-2.5 s from the password to the first frame |
 | no UPnP thread in the server | passed (29 threads, none `gupnp`) |
+| the portal permission is not kept while watching (PermissionStore Lookup) | passed (empty) |
 | second viewer refused | "someone else is watching this desktop" |
 | picture matches a QEMU screendump | mean gray difference 2.8 (of 255) |
 | a click opens the launcher; the browser's picture follows | passed |

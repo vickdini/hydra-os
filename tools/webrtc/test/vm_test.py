@@ -531,6 +531,11 @@ def phase_desktop(a, agent, held=None):
         up = agent.run("P=$(pgrep -u $(id -u) -f '^/usr/bin/python3 -I /usr/local/libexec/hydra-webrtc-server' | head -1); "
                        "echo threads $(ls /proc/$P/task | wc -l) upnp $(cat /proc/$P/task/*/comm 2>/dev/null | grep -ci upnp)") or ""
         check("no-upnp", "upnp 0" in up and "threads 0" not in up, up.strip())
+        # the portal's advance "yes" only while a session starts: gone while one watches
+        pm = agent.run("gdbus call --session --dest org.freedesktop.impl.portal.PermissionStore "
+                       "--object-path /org/freedesktop/impl/portal/PermissionStore "
+                       "--method org.freedesktop.impl.portal.PermissionStore.Lookup kde-authorized remote-desktop 2>&1") or ""
+        check("permission-not-kept", "org.hydra.webrtc" not in pm, pm.strip()[:200])
         # a second viewer while one watches
         tab = new_tab(cdp)
         tab.call("Page.navigate", {"url": url})

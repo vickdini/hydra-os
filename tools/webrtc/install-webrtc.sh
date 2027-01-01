@@ -57,12 +57,12 @@ tar -xzf "$W/p.tgz" -C "$W/x" || fail "unpacking the payload"
 cp -a "$W/x/root/." /
 chmod 755 /usr/local/sbin/hydra-webrtc /usr/local/libexec/hydra-webrtc-session /usr/local/libexec/hydra-webrtc-server \
     /etc/xdg/plasma-workspace/shutdown/hydra-webrtc-stop.sh
-python3 -c 'import ast,sys; ast.parse(open("/usr/local/libexec/hydra-webrtc-server").read())' || fail "hydra-webrtc-server does not parse"
+/usr/bin/python3 -I -c 'import ast,sys; ast.parse(open("/usr/local/libexec/hydra-webrtc-server").read())' || fail "hydra-webrtc-server does not parse"
 mkdir -p /etc/hydra/webrtc
 chmod 755 /etc/hydra /etc/hydra/webrtc
 
 # 3. Every piece loads
-python3 -I - <<'PY' || fail "GStreamer's WebRTC pieces do not load"
+/usr/bin/python3 -I - <<'PY' || fail "GStreamer's WebRTC pieces do not load"
 import gi
 gi.require_version("Gst", "1.0"); gi.require_version("GstWebRTC", "1.0"); gi.require_version("GstSdp", "1.0")
 from gi.repository import Gst, GstWebRTC, GstSdp

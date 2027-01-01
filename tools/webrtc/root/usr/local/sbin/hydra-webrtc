@@ -82,6 +82,9 @@ on)
     PORT=8443 VIEWERS=1 FPS=30 RATE=3000 ICE=50000-50019 PUBLIC="" VIEWONLY=""
     while [ $# -gt 0 ]; do
         case $1 in
+            --port|--viewers|--fps|--bitrate|--ice-ports) [ $# -ge 2 ] || fail "$1 needs a value" ;;
+        esac
+        case $1 in
             --port) PORT=${2:-}; shift 2 ;;
             --viewers) VIEWERS=${2:-}; shift 2 ;;
             --fps) FPS=${2:-}; shift 2 ;;
