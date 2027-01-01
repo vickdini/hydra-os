@@ -746,7 +746,7 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
 /// `None` when it was refused because the object number holds another object by now
 /// (`ESTALE`: the call is made again).
 fn install_answer(d: &LxFhDesc) -> Option<i64> {
-    match crate::task::with_current_fds_mut(|t| install_in(t, d, None)) {
+    match crate::task::with_current_fds_mut(|t| install_in(t, d)) {
         Err(ESTALE) => None,
         fd => {
             SERVED.fetch_add(1, Ordering::Relaxed);
@@ -1677,9 +1677,13 @@ fn read_desc(ptr: u64) -> Result<LxFhDesc, i64> {
 }
 
 /// Makes the handle `d` names in table `t`: returns the descriptor.
-/// `limit`: the descriptor limit when a service installs for its client (w31-q; `None`:
-/// the calling process's own).
-pub fn install_in(t: &mut FdTable, d: &LxFhDesc, limit: Option<usize>) -> Result<usize, i64> {
+pub fn install_in(t: &mut FdTable, d: &LxFhDesc) -> Result<usize, i64> {
+    install_in_limit(t, d, None)
+}
+
+/// [`install_in`] with `limit`: the descriptor limit when a service installs for its client
+/// (w31-q; `None`: the calling process's own).
+pub fn install_in_limit(t: &mut FdTable, d: &LxFhDesc, limit: Option<usize>) -> Result<usize, i64> {
     // wave9 G6b-2: or a file of a FUSE connection of vfs-server's (it counted the open)
     if !plain_ino(d.ino) && !crate::compat::linux::fuse_svc::is_remote(d.ino) {
         return Err(EINVAL);
@@ -2124,7 +2128,7 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
                     Ok((p, None)) => chdir_shown(&mut t, &d, p).map(|()| 0),
                     Err(e) => Err(e),
                 },
-                LX_FH_INSTALL => install_in(&mut t, &d, Some(limit)).map(|fd| fd as i64),
+                LX_FH_INSTALL => install_in_limit(&mut t, &d, Some(limit)).map(|fd| fd as i64),
                 // w27-c: a thread in a mount namespace of its own works from that namespace's
                 // root (`fill`): its chdir to that root (Moby's chroot after pivot_root) must
                 // not move the process's working directory into the other namespace
