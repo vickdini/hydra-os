@@ -746,7 +746,7 @@ pub(super) fn forward(frame: &SyscallFrame) -> Option<i64> {
 /// `None` when it was refused because the object number holds another object by now
 /// (`ESTALE`: the call is made again).
 fn install_answer(d: &LxFhDesc) -> Option<i64> {
-    match crate::task::with_current_fds_mut(|t| install_in(t, d)) {
+    match crate::task::with_current_fds_mut(|t| install_in(t, d, None)) {
         Err(ESTALE) => None,
         fd => {
             SERVED.fetch_add(1, Ordering::Relaxed);
@@ -1677,7 +1677,9 @@ fn read_desc(ptr: u64) -> Result<LxFhDesc, i64> {
 }
 
 /// Makes the handle `d` names in table `t`: returns the descriptor.
-pub fn install_in(t: &mut FdTable, d: &LxFhDesc) -> Result<usize, i64> {
+/// `limit`: the descriptor limit when a service installs for its client (w31-q; `None`:
+/// the calling process's own).
+pub fn install_in(t: &mut FdTable, d: &LxFhDesc, limit: Option<usize>) -> Result<usize, i64> {
     // wave9 G6b-2: or a file of a FUSE connection of vfs-server's (it counted the open)
     if !plain_ino(d.ino) && !crate::compat::linux::fuse_svc::is_remote(d.ino) {
         return Err(EINVAL);
@@ -1693,7 +1695,7 @@ pub fn install_in(t: &mut FdTable, d: &LxFhDesc) -> Result<usize, i64> {
     } else {
         None
     };
-    install_with(t, d, path, foreign)
+    install_with(t, d, path, foreign, limit)
 }
 
 // wave13 GKW begin
@@ -1712,7 +1714,7 @@ fn retext(req: u64, text: u64, w: u64) -> i64 {
 
 /// Makes the handle `d` names in table `t`, shown as `path`, in another root or namespace
 /// (`foreign`) or the table's own.
-fn install_with(t: &mut FdTable, d: &LxFhDesc, path: String, foreign: Option<(u64, u64, usize)>) -> Result<usize, i64> {
+fn install_with(t: &mut FdTable, d: &LxFhDesc, path: String, foreign: Option<(u64, u64, usize)>, limit: Option<usize>) -> Result<usize, i64> {
     if !plain_ino(d.ino) && !crate::compat::linux::fuse_svc::is_remote(d.ino) {
         return Err(EINVAL);
     }
@@ -1727,7 +1729,11 @@ fn install_with(t: &mut FdTable, d: &LxFhDesc, path: String, foreign: Option<(u6
         f.nonotify = d.flags & crate::ipc::protocol::LX_FH_NONOTIFY != 0;
         f.no_truncate = d.flags & crate::ipc::protocol::LX_FH_NOTRUNC != 0; // wave9 G6b-3
     }
-    let fd = t.alloc_fd(FileDescriptor::Vnode(file)).map_err(|_| EMFILE)?;
+    let fd = match limit {
+        Some(l) => t.alloc_fd_limit(FileDescriptor::Vnode(file), l),
+        None => t.alloc_fd(FileDescriptor::Vnode(file)),
+    }
+    .map_err(|_| EMFILE)?;
     t.set_cloexec(fd, d.flags & O_CLOEXEC != 0);
     Ok(fd)
 }
@@ -2098,11 +2104,13 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
                     }
                 }
             }
+            // w31-q: the client's descriptor limit (taken before the table is locked)
+            let limit = super::client_of(a).map_or(1024, crate::compat::linux::limits::nofile_of);
             let mut t = fds.lock();
             let r = match op {
                 LX_FH_INSTALL if d.path_kind == crate::ipc::protocol::LX_FHP_MAGIC => {
                     let cap_from = note.as_ref().and_then(|n| n.cap_from);
-                    magic_parts(&d, note).and_then(|(p, fr)| install_with(&mut t, &d, p, fr)).map(|fd| {
+                    magic_parts(&d, note).and_then(|(p, fr)| install_with(&mut t, &d, p, fr, Some(limit))).map(|fd| {
                         // (review: a re-opened descriptor keeps the Capsicum rights it had)
                         if let Some(from) = cap_from {
                             t.cap_copy(from, fd);
@@ -2116,7 +2124,7 @@ pub fn ctl(h: SvcId, op: u64, a: u64, b: u64, c: u64) -> i64 {
                     Ok((p, None)) => chdir_shown(&mut t, &d, p).map(|()| 0),
                     Err(e) => Err(e),
                 },
-                LX_FH_INSTALL => install_in(&mut t, &d).map(|fd| fd as i64),
+                LX_FH_INSTALL => install_in(&mut t, &d, Some(limit)).map(|fd| fd as i64),
                 // w27-c: a thread in a mount namespace of its own works from that namespace's
                 // root (`fill`): its chdir to that root (Moby's chroot after pivot_root) must
                 // not move the process's working directory into the other namespace

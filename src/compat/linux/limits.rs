@@ -173,6 +173,16 @@ pub fn nofile() -> usize {
     }
 }
 
+// w31-q begin
+/// The soft `RLIMIT_NOFILE` of the process thread `tid` belongs to: the limit for
+/// descriptors a service installs in its client's table (`FdTable::alloc_fd_limit`).
+/// Call without the table's lock (the process tables are taken).
+pub fn nofile_of(tid: u64) -> usize {
+    let pid = super::proc::tgid_of(tid).unwrap_or(tid);
+    PROCS.lock().get(&pid).map_or(1024, |p| p.limits[RLIMIT_NOFILE].0.min(crate::fs::MAX_FDS as u64) as usize)
+}
+// w31-q end
+
 /// The calling process's soft `RLIMIT_FSIZE` (`u64::MAX`: none).
 pub fn fsize() -> u64 {
     let Some(pid) = current_pid() else { return RLIM_INFINITY };

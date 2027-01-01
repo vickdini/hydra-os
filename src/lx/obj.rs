@@ -1056,9 +1056,10 @@ fn install(x: &Host, id: u64, desc: u64) -> i64 {
     });
     *obj.shared.me.lock() = Arc::downgrade(&obj);
     let dev: Arc<dyn CharDevice> = obj.clone();
+    let limit = crate::compat::linux::limits::nofile_of(client); // w31-q: the client's limit
     let r = {
         let mut t = fds.lock();
-        match t.alloc_fd(FileDescriptor::Device(dev)) {
+        match t.alloc_fd_limit(FileDescriptor::Device(dev), limit) {
             Ok(fd) => {
                 t.set_cloexec(fd, d.flags & O_CLOEXEC != 0);
                 Ok(fd)
@@ -1213,6 +1214,8 @@ fn give(x: &Host, id: u64, buf: u64, nf: u64) -> i64 {
     };
     let mut err = 0;
     let to = super::client_of(id).map_or(0, crate::personality::fbsd_jail::jail_of_task); // wave13 GFX
+    // w31-q: received descriptors count against the receiver's limit (not lx-ipc's)
+    let limit = super::client_of(id).map_or(1024, crate::compat::linux::limits::nofile_of);
     for e in raw.chunks_exact_mut(16) {
         let token = u64::from_le_bytes(e[0..8].try_into().unwrap());
         e[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
@@ -1229,7 +1232,7 @@ fn give(x: &Host, id: u64, buf: u64, nf: u64) -> i64 {
             continue;
         };
         let mut t = fds.lock();
-        match t.alloc_fd(d.clone()) {
+        match t.alloc_fd_limit(d.clone(), limit) {
             Ok(fd) => {
                 t.set_cloexec(fd, cloexec);
                 crate::personality::fbsd_cap::on_give(token, &mut t, fd); // wave13 GFX
