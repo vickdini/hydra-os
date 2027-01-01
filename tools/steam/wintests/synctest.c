@@ -98,10 +98,17 @@ static void checks(void) {
     CHECK(code == WAIT_IO_COMPLETION && ran, "alertable wait: %lu, apc ran %ld", code, ran);
     /* timeout */
     e = CreateEventA(NULL, FALSE, FALSE, NULL);
+    /* (measured with the performance counter: GetTickCount comes from the shared user
+       data page, which the wineserver updates and which may lag under load) */
+    LARGE_INTEGER f, q0, q1;
+    QueryPerformanceFrequency(&f);
     DWORD t0 = GetTickCount();
+    QueryPerformanceCounter(&q0);
     r = WaitForSingleObject(e, 100);
-    DWORD dt = GetTickCount() - t0;
-    CHECK(r == WAIT_TIMEOUT && dt >= 90 && dt < 1000, "timeout %lu after %lu ms", r, dt);
+    QueryPerformanceCounter(&q1);
+    DWORD dt = (DWORD)((q1.QuadPart - q0.QuadPart) * 1000 / f.QuadPart);
+    DWORD dtick = GetTickCount() - t0;
+    CHECK(r == WAIT_TIMEOUT && dt >= 90 && dt < 1000, "timeout %lu after %lu ms (GetTickCount %lu ms)", r, dt, dtick);
     CloseHandle(e);
 }
 
