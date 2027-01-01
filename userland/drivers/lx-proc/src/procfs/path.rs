@@ -673,12 +673,15 @@ pub fn access_rule(mode: u64, flags: u64, uid: u32, perm: u32, owner: u32) -> Re
 /// and `creat` (`O_CREAT | O_WRONLY | O_TRUNC`, as Linux turns it into an open; Chromium's
 /// `base::WriteFile` writes `/proc/<pid>/oom_score_adj` with it). `None`: not an open.
 pub fn open_flags(nr: u64, args: &[u64; 6]) -> Option<u64> {
-    match nr {
-        2 => Some(args[1]),
-        257 => Some(args[2]),
-        85 => Some(0o100 | 0o1 | 0o1000),
-        _ => None,
-    }
+    let f = match nr {
+        2 => args[1],
+        257 => args[2],
+        85 => 0o100 | 0o1 | 0o1000,
+        _ => return None,
+    };
+    // w31-q: beside O_PATH Linux ignores all but O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW
+    const O_PATH: u64 = 0o10000000;
+    Some(if f & O_PATH != 0 { f & (O_PATH | 0o2000000 | 0o200000 | 0o400000) } else { f })
 }
 
 fn pid_file(name: &str, in_task: bool) -> Option<PidFile> {

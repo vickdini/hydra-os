@@ -1096,6 +1096,7 @@ fn open_at(dirfd: i64, path_ptr: u64, flags: u32, mode: u32) -> i64 {
 /// # Errors
 /// Returns negative Linux error code on open failure.
 pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize, i64> {
+    let flags = opath_flags(flags); // w31-q
     // wave24 24-O: the object the walk found was removed and its number given to another
     // before the descriptor took its reference (`ESTALE`): the open is made again (a few
     // times; then the removal won: `ENOENT`)
@@ -1108,6 +1109,17 @@ pub fn open_path(dirfd: i64, path: &[u8], flags: u32, mode: u32) -> Result<usize
         }
     }
     Err(ENOENT)
+}
+
+/// w31-q: Linux's open and openat ignore every flag but O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW
+/// beside O_PATH (so `O_PATH | O_RDWR` of a directory is a descriptor, not `EISDIR`:
+/// pressure-vessel's capsule-capture-libs opens its provider's directories so).
+pub fn opath_flags(flags: u32) -> u32 {
+    if flags & O_PATH != 0 {
+        flags & (O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+    } else {
+        flags
+    }
 }
 
 /// wave24 24-O: [`open_path_once`]'s answer when the reference was refused for a newer object
