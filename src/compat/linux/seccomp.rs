@@ -452,7 +452,7 @@ pub fn check_ia32(nr: u32, a: [u32; 6], ip: u64) -> Verdict {
         RET_ALLOW | RET_LOG => Verdict::Allow,
         RET_ERRNO => Verdict::Return(-data.min(4095)),
         RET_TRAP => {
-            crate::compat::linux::proc::force_seccomp_sigsys(nr as i32, ip, data as i32);
+            crate::compat::linux::proc::force_seccomp_sigsys_i386(nr as i32, ip, data as i32);
             Verdict::Return(nr as i64)
         }
         RET_TRACE | RET_USER_NOTIF => Verdict::Return(ENOSYS),

@@ -421,6 +421,56 @@ static void t_fork(void) {
     close(e);
 }
 
+/* A process killed while it sleeps in a wait leaves it (w31-q review): a later set/unlock goes
+ * to the next waiter, not to the dead one; and its descriptors go, so the instance closes
+ * (the kernel log says "[ntsync] instance N (pid P) closed"). */
+static void t_killed_waiter(void) {
+    int d2 = open("/dev/ntsync", O_RDWR | O_CLOEXEC);
+    CHECK(d2 >= 0, "second instance");
+    if (d2 < 0)
+        return;
+    int e = mk_event(d2, 0, 0), m = mk_mutex(d2, 1, 1);
+    pid_t a = fork();
+    if (a == 0) {
+        int two[1] = { e };
+        do_wait(d2, 0, two, 1, 7, 0, 20000000000ull, NULL);
+        _exit(3);
+    }
+    pid_t a2 = fork();
+    if (a2 == 0) {
+        do_wait(d2, 0, &m, 1, 7, 0, 20000000000ull, NULL);
+        _exit(3);
+    }
+    usleep(200000);
+    kill(a, SIGKILL);
+    kill(a2, SIGKILL);
+    int st = 0;
+    waitpid(a, &st, 0);
+    CHECK(WIFSIGNALED(st), "first waiter killed (st %x)", st);
+    waitpid(a2, &st, 0);
+    CHECK(WIFSIGNALED(st), "mutex waiter killed (st %x)", st);
+    /* the event goes to a live waiter */
+    pid_t b = fork();
+    if (b == 0) {
+        int r = do_wait(d2, 0, &e, 1, 8, 0, 5000000000ull, NULL);
+        _exit(r == 0 ? 0 : 1);
+    }
+    usleep(100000);
+    unsigned v;
+    ioctl(e, NTSYNC_IOC_EVENT_SET, &v);
+    waitpid(b, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a live waiter got the event after the killed one (st %x)", st);
+    /* the mutex is not handed to the dead waiter */
+    struct ntsync_mutex_args ma = { .owner = 1 };
+    CHECK(ioctl(m, NTSYNC_IOC_MUTEX_UNLOCK, &ma) == 0, "unlock");
+    struct ntsync_mutex_args rd = { .owner = 0 };
+    ioctl(m, NTSYNC_IOC_MUTEX_READ, &rd);
+    CHECK(rd.owner == 0 && rd.count == 0, "mutex free after the unlock, not owned by the dead waiter (%u/%u)", rd.owner, rd.count);
+    close(e);
+    close(m);
+    close(d2);
+}
+
 /* ---- bench ---- */
 
 static volatile int bstop;
@@ -542,6 +592,7 @@ int main(int argc, char **argv) {
     t_conserve();
     t_signals();
     t_fork();
+    t_killed_waiter();
     if (fails) {
         printf("NTSYNC FAIL (%d)\n", fails);
         return 1;

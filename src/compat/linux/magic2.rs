@@ -120,10 +120,15 @@ pub fn two_path(frame: &crate::arch::syscall::SyscallFrame, num: u64) -> Option<
     if !hit {
         return None;
     }
-    let b = match super::xfer::Bounce::new(2 * PATH_MAX as u64) {
+    let b = match super::xfer::Bounce::new(2 * PATH_MAX as u64 + 4096) {
         Ok(b) => b,
         Err(e) => return Some(e),
     };
+    // (w31-q review: only when /proc at the caller's root is procfs; another file system
+    // there is asked as the path says)
+    if !proc_is_procfs(frame, b.addr + 2 * PATH_MAX as u64) {
+        return None;
+    }
     for (i, (&(_, pi), p)) in slots.iter().zip(paths.iter()).enumerate() {
         let mut z = p.clone();
         z.push(0);
@@ -140,6 +145,23 @@ pub fn two_path(frame: &crate::arch::syscall::SyscallFrame, num: u64) -> Option<
 #[cfg(not(target_os = "uefi"))]
 pub fn two_path(_frame: &crate::arch::syscall::SyscallFrame, _num: u64) -> Option<i64> {
     None
+}
+
+/// Whether `/proc`, as the caller's root and mount namespace show it, is procfs
+/// (`statfs`'s `f_type` PROC_SUPER_MAGIC), asked through the caller's own file calls with
+/// scratch memory at `at` (4096 bytes of the caller's).
+#[cfg(target_os = "uefi")]
+fn proc_is_procfs(frame: &crate::arch::syscall::SyscallFrame, at: u64) -> bool {
+    const NR_STATFS: u64 = 137;
+    const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+    let (path, buf) = (at + 256, at);
+    if super::vfs::copy_out(path, b"/proc\0").is_err() {
+        return false;
+    }
+    if super::nested_fs(frame, NR_STATFS, [path, buf, 0, 0, 0, 0]) != 0 {
+        return false;
+    }
+    super::vfs::copy_in(buf, 8).map_or(false, |v| u64::from_le_bytes(v[..8].try_into().unwrap()) == PROC_SUPER_MAGIC)
 }
 
 #[cfg(target_os = "uefi")]

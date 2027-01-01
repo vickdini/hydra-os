@@ -339,8 +339,10 @@ desktop session (not `--xvfb`, which is software GL). In the VM, Proton's WineD3
 every D3D9/D3D11 program, 32- and 64-bit, with ntsync on and off.
 
 **Installing** (pool or NUC, as root): Proton is not in the repository (1.4 GB built);
-`tools/steam/proton-build/build-proton.sh WORK` builds it from the tag (hours) and packs
-`WORK/proton-hydra-s4.tar.gz`, or a built tarball is copied over. Then
+`tools/steam/proton-build/build-proton.sh WORK` builds it (hours) from the pinned commit of
+the tag with the SDK image pinned by digest, and packs `WORK/proton-hydra-s4.tar.gz`; it
+runs as root with the host's /dev and /sys bound into the image's root, so it belongs on a
+disposable WSL instance. Or a built tarball is copied over. Then
 `install-proton.sh --proton DIR/dist --wintests DIR` (DIR/*.exe are the test programs;
 without them it installs mingw-w64 and builds them) installs Steam Linux Runtime 4 to
 `/opt/steam-s4`, Proton, the test programs and `/usr/local/bin/hydra-proton`; its last

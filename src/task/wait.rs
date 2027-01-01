@@ -315,6 +315,19 @@ impl WaitSet {
     /// As [`WaitSet::wait`], with a deadline in nanoseconds since boot (to within a
     /// fraction of a millisecond).
     pub fn wait_ns(&self, deadline_ns: Option<u64>) {
+        wait_ns(self.deadline_ns(deadline_ns));
+    }
+
+    /// w31-q: as [`Self::wait_ns`], for a wait that holds things on its stack (descriptors,
+    /// a waiter entry that wakers would satisfy): killed (retired) while asleep, the task is
+    /// woken to unwind, as a forwarded call's wait is, instead of dying where it sits. The
+    /// caller checks [`super::current_retired`] after each sleep.
+    pub fn wait_ns_unwinding(&self, deadline_ns: Option<u64>) {
+        wait_ns_unwinding(self.deadline_ns(deadline_ns));
+    }
+
+    /// The nearest of `deadline_ns` and this set's deadlines (and the next tick if polled).
+    fn deadline_ns(&self, deadline_ns: Option<u64>) -> Option<u64> {
         let tick_ns = crate::arch::pit::tick_ns();
         let mut deadline = deadline_ns;
         for d in &self.deadlines {
@@ -326,7 +339,7 @@ impl WaitSet {
             let next = (crate::arch::pit::ticks() + 1) * tick_ns;
             deadline = Some(deadline.map_or(next, |d| d.min(next)));
         }
-        wait_ns(deadline);
+        deadline
     }
 }
 
@@ -355,6 +368,36 @@ pub fn wait_ns(deadline_ns: Option<u64>) {
         return;
     }
     let sleeping = SCHEDULER.lock().event_wait_current_ns(deadline_ns);
+    if sleeping {
+        super::yield_now();
+    }
+}
+
+/// w31-q: [`wait_ns`] for a task that must unwind when it is killed while asleep
+/// ([`WaitSet::wait_ns_unwinding`]): marked as the scheduler's `lx_wait` in the same lock
+/// as it blocks, so `retire_task` wakes it instead of setting it dead; retired already, it
+/// does not sleep.
+pub fn wait_ns_unwinding(deadline_ns: Option<u64>) {
+    if !super::is_active() || !crate::arch::pit::is_active() {
+        crate::arch::pit::sleep_ticks(1);
+        return;
+    }
+    if deadline_ns.map_or(false, |d| crate::arch::pit::now_ns() >= d) {
+        return;
+    }
+    let sleeping = {
+        let mut s = SCHEDULER.lock();
+        s.event_wait_current_ns(deadline_ns)
+            && s.current_task_mut(|t| {
+                t.lx_wait = !t.retired;
+                if t.retired {
+                    t.state = super::TaskState::Running;
+                    t.event_wait = false;
+                }
+                !t.retired
+            })
+            .unwrap_or(false)
+    };
     if sleeping {
         super::yield_now();
     }

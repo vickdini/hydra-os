@@ -205,7 +205,7 @@ impl Default for ThreadSig {
 struct Senders(Option<alloc::boxed::Box<[SigSender; NSIG + 1]>>);
 
 /// The record of a signal nobody recorded a sender for.
-static NO_SENDER: SigSender = SigSender { code: 0, pid: 0, uid: 0, call_addr: 0, syscall: 0, errno: 0, value: 0, trapno: 0, err: 0, cr2: 0 };
+static NO_SENDER: SigSender = SigSender { code: 0, pid: 0, uid: 0, call_addr: 0, syscall: 0, errno: 0, arch: 0, value: 0, trapno: 0, err: 0, cr2: 0 };
 
 impl core::ops::Index<usize> for Senders {
     type Output = SigSender;
@@ -235,6 +235,9 @@ struct SigSender {
     syscall: i32,
     /// `SIGSYS` from seccomp: `si_errno`, the filter's return data.
     errno: i32,
+    /// `SIGSYS` from seccomp: `si_arch` (w31-q: `AUDIT_ARCH_I386` for a trapped `int $0x80`
+    /// of a 64-bit program; 0 means `AUDIT_ARCH_X86_64`).
+    arch: u32,
     /// `si_value` of a signal queued with `rt_sigqueueinfo` (`sigqueue`).
     value: u64,
     /// A fault's CPU exception: the vector, its error code and (page faults) CR2, for the
@@ -242,6 +245,13 @@ struct SigSender {
     trapno: u64,
     err: u64,
     cr2: u64,
+}
+
+impl SigSender {
+    /// `si_arch` of a seccomp `SIGSYS`.
+    fn si_arch(&self) -> u32 {
+        if self.arch != 0 { self.arch } else { super::seccomp::AUDIT_ARCH_X86_64 }
+    }
 }
 
 /// `si_code` of a signal sent by `kill`.
@@ -2319,7 +2329,7 @@ fn siginfo_of(sig: u32, s: &SigSender) -> [u8; 128] {
         f[4..8].copy_from_slice(&s.errno.to_le_bytes());
         f[16..24].copy_from_slice(&s.call_addr.to_le_bytes());
         f[24..28].copy_from_slice(&s.syscall.to_le_bytes());
-        f[28..32].copy_from_slice(&super::seccomp::AUDIT_ARCH_X86_64.to_le_bytes());
+        f[28..32].copy_from_slice(&s.si_arch().to_le_bytes());
     }
     f
 }
@@ -2678,6 +2688,16 @@ pub fn seccomp_kill_thread() -> ! {
 /// * `ip` - Address after the `syscall` instruction.
 /// * `errno` - Filter return data, reported as `si_errno`.
 pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
+    force_seccomp_sigsys_arch(nr, ip, errno, 0)
+}
+
+/// w31-q: [`force_seccomp_sigsys`] for an i386 call (`int $0x80`) of a 64-bit program:
+/// `si_arch` is `AUDIT_ARCH_I386`, as Linux reports a compat call's.
+pub fn force_seccomp_sigsys_i386(nr: i32, ip: u64, errno: i32) {
+    force_seccomp_sigsys_arch(nr, ip, errno, super::seccomp::AUDIT_ARCH_I386)
+}
+
+fn force_seccomp_sigsys_arch(nr: i32, ip: u64, errno: i32, arch: u32) {
     let (tid, pid) = current_ids();
     let mut procs = PROCS.lock();
     if let Some(p) = procs.get_mut(&pid) {
@@ -2687,7 +2707,7 @@ pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
         let Some(t) = own_thread_sig(&mut p.threads, p.zombie, tid) else { return };
         t.mask &= !bit(SIGSYS);
         t.pending |= bit(SIGSYS);
-        t.senders[SIGSYS as usize] = SigSender { code: SYS_SECCOMP, call_addr: ip, syscall: nr, errno, ..Default::default() };
+        t.senders[SIGSYS as usize] = SigSender { code: SYS_SECCOMP, call_addr: ip, syscall: nr, errno, arch, ..Default::default() };
     }
 }
 
@@ -2804,7 +2824,7 @@ fn build_frame_linux(regs: &mut UserRegs, fpu: &FpuState, sig: u32, act: &SigAct
         f[316..320].copy_from_slice(&sender.errno.to_le_bytes());
         put(&mut f, 328, sender.call_addr);
         f[336..340].copy_from_slice(&sender.syscall.to_le_bytes());
-        f[340..344].copy_from_slice(&super::seccomp::AUDIT_ARCH_X86_64.to_le_bytes());
+        f[340..344].copy_from_slice(&sender.si_arch().to_le_bytes());
     }
 
     if !write_bytes(fp_addr, &fp) || !write_bytes(frame, &f) {

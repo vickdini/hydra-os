@@ -436,6 +436,12 @@ pub fn load_linux_exec(
     let main = map_elf(&mut mm, &exe, main_base, exec_path)?;
 
     mm.brk_start = page_up(main.end);
+    // w31-q review: such a program's heap would start just below the stack (room for about
+    // 1 GiB and no gap); Linux moves it to ELF_ET_DYN_BASE, Hydra to PIE_BASE (free, as no
+    // program was put there)
+    if interp_path.is_none() && pers == crate::task::TaskPersonality::Linux && ElfBinary::parse(&exe.head)?.is_pie() {
+        mm.brk_start = PIE_BASE;
+    }
     mm.brk = mm.brk_start;
 
     let (entry, interp_base) = match interp_path {

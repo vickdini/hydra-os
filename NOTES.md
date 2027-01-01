@@ -2502,6 +2502,20 @@ Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.
   `seccomp::check_ia32`/`ia32_data` take a u64 IP); the first failures are logged
   (`[linux] int $0x80 call N ... of a 64-bit program at ...`). Host test
   `int80_under_seccomp_filter` (host-t29). Touches `src/arch/idt.rs` (one call line).
+  Such a trapped call's SIGSYS reports `si_arch` AUDIT_ARCH_I386 (`SigSender::arch`,
+  `proc::force_seccomp_sigsys_i386`).
+- Review round 1:
+  - A thread killed (retired) while asleep in an ntsync wait was set dead where it sat: its
+    waiter entry stayed (the next set/unlock went to it and was lost, a mutex could end up
+    owned by it) and the descriptors its wait held leaked with the instance. The wait now
+    sleeps with `task::wait::wait_ns_unwinding` (marked `lx_wait` in the lock it blocks
+    in), `retire_task` wakes such a task (also from `Sleeping`), and the wait loop leaves
+    on `current_retired()`, cancelling its entry. `ntsync_test` `t_killed_waiter`.
+  - A static PIE's brk starts at PIE_BASE (Linux: ELF_ET_DYN_BASE), not just below the stack.
+  - magic2 redirects only when `/proc` at the caller's root is procfs (`statfs` f_type).
+  - tools/steam/proton-build: Proton commit and SDK manifest digest pinned, python3 -I,
+    whiteouts kept inside the root, meant for a disposable WSL instance; install-proton.sh
+    unpacks the runtime and copies Proton aside and moves them into place.
 - Tools: `tools/steam/install-proton.sh` (SLR4 from repo.steampowered.com, SHA-256 checked;
   Proton from a directory; `/usr/local/bin/hydra-proton`), `tools/steam/s4-test.sh`,
   `tools/steam/wintests/` (our own GPL-3.0 D3D9/D3D11 demos and synctest, mingw-w64).

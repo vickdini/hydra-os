@@ -268,7 +268,9 @@ impl DevFile {
         waits.add(QueueRef::Shared(q));
         let r = loop {
             waits.register();
-            let interrupted = super::proc::signal_pending();
+            // (w31-q review: killed while asleep, it is woken to leave the wait here, so
+            // wakers no longer pick it and its descriptors in `held` are dropped)
+            let interrupted = super::proc::signal_pending() || crate::task::current_retired();
             let timed_out = deadline.is_some_and(|d| crate::arch::pit::now_ns() >= d);
             {
                 let mut st = self.0.st.lock();
@@ -285,7 +287,7 @@ impl DevFile {
                     };
                 }
             }
-            waits.wait_ns(deadline);
+            waits.wait_ns_unwinding(deadline);
         };
         drop(held);
         match r {

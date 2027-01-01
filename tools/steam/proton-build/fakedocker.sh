@@ -1,5 +1,5 @@
 #!/bin/bash
-# w31-q (tools/steam/proton-build): a stand-in for `docker run` (as Proton's build calls it) that runs the command in the
+# w31-q (tools/steam/proton-build; run it only on a disposable Linux, see build-proton.sh): a stand-in for `docker run` (as Proton's build calls it) that runs the command in the
 # pulled SDK root with a private mount namespace and chroot, as root on the WSL host:
 #   fakedocker run --rm [-v SRC:DST[:opts]] [-w DIR] [-e VAR[=VAL]] [-u UID:GID] IMAGE CMD...
 # The image name is ignored: the root is $FAKEDOCKER_ROOT.
@@ -7,7 +7,7 @@ ROOT=${FAKEDOCKER_ROOT:?FAKEDOCKER_ROOT (the pulled SDK root)}
 [ "$1" = run ] || { echo "fakedocker: only run" >&2; exit 1; }
 shift
 envs=()
-while IFS= read -r kv; do envs+=("$kv"); done < <(python3 -c 'import json,sys;[print(e) for e in json.load(open(sys.argv[1]))["config"].get("Env",[])]' "$ROOT.layers/config.json")
+while IFS= read -r kv; do envs+=("$kv"); done < <(python3 -I -c 'import json,sys;[print(e) for e in json.load(open(sys.argv[1]))["config"].get("Env",[])]' "$ROOT.layers/config.json")
 binds=()
 cwd=/
 while [ $# -gt 0 ]; do

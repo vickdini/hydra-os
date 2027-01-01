@@ -60,17 +60,23 @@ fi
 su -s /bin/bash nobody -c 'unshare -Ur true' 2>/dev/null || fail "unprivileged user namespaces do not work (unshare -Ur)"
 
 # Steam Linux Runtime 4
-if [ "$RUNTIME" = 1 ] && [ ! -x $S4/SteamLinuxRuntime_4/run ]; then
+# (installed = its VERSION.hydra.txt, written last: an interrupted install is redone)
+if [ "$RUNTIME" = 1 ] && [ ! -f $S4/SteamLinuxRuntime_4/VERSION.hydra.txt ]; then
     U=https://repo.steampowered.com/steamrt4/images/latest-public-stable
-    T=$(mktemp -d /var/tmp/proton-install.XXXXXX)
+    T=$(mktemp -d $S4/.install.XXXXXX)   # (on the same file system: the final mv is a rename)
     curl -fsSL -o $T/SHA256SUMS $U/SHA256SUMS || fail "cannot fetch $U/SHA256SUMS"
     curl -fsSL -o $T/VERSION.txt $U/VERSION.txt || fail "cannot fetch $U/VERSION.txt"
     curl -fsSL -o $T/SteamLinuxRuntime_4.tar.xz $U/SteamLinuxRuntime_4.tar.xz || fail "cannot fetch SteamLinuxRuntime_4.tar.xz"
     want=$(grep ' \*SteamLinuxRuntime_4.tar.xz$' $T/SHA256SUMS | cut -d' ' -f1)
     got=$(sha256sum $T/SteamLinuxRuntime_4.tar.xz | cut -d' ' -f1)
     [ -n "$want" ] && [ "$want" = "$got" ] || fail "SteamLinuxRuntime_4.tar.xz SHA-256 $got does not match SHA256SUMS ($want)"
-    tar -C $S4 -xJf $T/SteamLinuxRuntime_4.tar.xz || fail "unpacking SteamLinuxRuntime_4.tar.xz"
-    cp $T/VERSION.txt $S4/SteamLinuxRuntime_4/VERSION.hydra.txt
+    # unpacked aside, then moved into place whole (w31-q review)
+    mkdir -p $T/unpack
+    tar -C $T/unpack -xJf $T/SteamLinuxRuntime_4.tar.xz || fail "unpacking SteamLinuxRuntime_4.tar.xz"
+    [ -x $T/unpack/SteamLinuxRuntime_4/run ] || fail "SteamLinuxRuntime_4.tar.xz has no SteamLinuxRuntime_4/run"
+    cp $T/VERSION.txt $T/unpack/SteamLinuxRuntime_4/VERSION.hydra.txt
+    rm -rf $S4/SteamLinuxRuntime_4
+    mv $T/unpack/SteamLinuxRuntime_4 $S4/SteamLinuxRuntime_4 || fail "moving SteamLinuxRuntime_4 into $S4"
     rm -rf $T
     echo "runtime: SteamLinuxRuntime_4 $(cat $S4/SteamLinuxRuntime_4/VERSION.hydra.txt)"
 fi
@@ -78,10 +84,12 @@ fi
 # Proton
 if [ -n "$PROTON_SRC" ]; then
     [ -x "$PROTON_SRC/proton" ] && [ -d "$PROTON_SRC/files" ] || fail "$PROTON_SRC has no proton script and files/"
-    rm -rf $S4/proton
+    rm -rf $S4/proton $S4/proton.new
     case $PROTON_SRC in
     */steamapps/common/*) ln -s "$PROTON_SRC" $S4/proton ;;
-    *) cp -a "$PROTON_SRC" $S4/proton || fail "copying $PROTON_SRC" ;;
+    # (copied aside, then moved into place: an interrupted copy is never taken for Proton)
+    *) cp -a "$PROTON_SRC" $S4/proton.new || fail "copying $PROTON_SRC"
+       mv $S4/proton.new $S4/proton || fail "moving Proton into $S4" ;;
     esac
 fi
 [ -x $S4/proton/proton ] || echo "note: no Proton yet (pass --proton DIR); hydra-proton --wine uses /opt/wine meanwhile"

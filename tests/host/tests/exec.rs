@@ -219,11 +219,13 @@ fn bss_is_zero_including_the_tail_of_the_last_file_page() {
 }
 
 #[test]
-fn brk_starts_after_the_image() {
+fn brk_of_a_static_pie_is_at_pie_base() {
     isolated(|| {
         let img = exec(static_pie().bytes, &["app"], &[]);
-        let base = img.entry - 0x100;
-        assert_eq!((img.mm.brk_start, img.mm.brk), (base + 0x5000, base + 0x5000));
+        // w31-q review: a static PIE's heap is at PIE_BASE (Linux: ELF_ET_DYN_BASE), not
+        // after the image just below the stack
+        assert!(img.entry - 0x100 > PIE_BASE);
+        assert_eq!((img.mm.brk_start, img.mm.brk), (PIE_BASE, PIE_BASE));
     });
 }
 

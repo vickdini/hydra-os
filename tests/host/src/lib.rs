@@ -447,7 +447,7 @@ pub mod compat {
 
         /// *stub*
         pub mod proc {
-            pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, seccomp_kill_thread, Process, PROCS};
+            pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, force_seccomp_sigsys_i386, seccomp_kill_thread, Process, PROCS};
             pub fn sigkill_pending() -> bool {
                 crate::fake::SIGKILL_PENDING.get()
             }
