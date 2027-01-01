@@ -257,6 +257,27 @@ fn take_notes(seq: u64) {
         // with an older count never sets it back
         let dropped = unsafe { (*((ring as *const u64).add(2) as *const AtomicU64)).load(Ordering::Acquire) };
         if dropped != *seen {
+            // w31-m: what filled the ring (the entries still in it), once per loss
+            let (n, ino, k) = svcrt::notes::census(LX_NOTE_FSCHANGE);
+            let (ev, evino, evk) = svcrt::notes::census(LX_NOTE_FSEVENT);
+            println!(
+                "[vfs-server] notes ring: {} entries lost; in it: fschange {} (most: inode {:#x} x{}), fsevent {} + fsdata {} (most: inode {:#x} x{}), fork {} exec {} exit {} close {} mntns {} other {}",
+                dropped - *seen,
+                n[LX_NOTE_FSCHANGE as usize],
+                ino,
+                k,
+                ev[LX_NOTE_FSEVENT as usize],
+                ev[LX_NOTE_FSDATA as usize],
+                evino,
+                evk,
+                n[LX_NOTE_FORK as usize],
+                n[LX_NOTE_EXEC as usize],
+                n[LX_NOTE_EXIT as usize],
+                n[LX_NOTE_CLOSE as usize],
+                n[LX_NOTE_MNTNS as usize],
+                n.iter().sum::<u32>()
+                    - [LX_NOTE_FSCHANGE, LX_NOTE_FSEVENT, LX_NOTE_FSDATA, LX_NOTE_FORK, LX_NOTE_EXEC, LX_NOTE_EXIT, LX_NOTE_CLOSE, LX_NOTE_MNTNS].iter().map(|&x| n[x as usize]).sum::<u32>()
+            );
             CACHE.forget_all();
             policy::names_changed(0); // wave9 G6b-3
             // wave7 G7-3: lost namespace notes (wave7 G7-6: compared with the kernel's list of

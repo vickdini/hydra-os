@@ -606,6 +606,38 @@ pub mod notes {
         take(head());
     }
 
+    /// w31-m: what the entries not taken yet are (after a loss, to say what filled the
+    /// ring): the count of each kind (`[kind]`, 0..32; kinds above count in 31), and the
+    /// `a` word seen most often among entries of kind `top_kind` with its count (the inode
+    /// of `LX_NOTE_FSCHANGE`/`LX_NOTE_FSEVENT`). Only reads: the entries stay.
+    pub fn census(top_kind: u64) -> ([u32; 32], u64, u32) {
+        let mut n = [0u32; 32];
+        if BASE.load(Ordering::Acquire) == 0 {
+            return (n, 0, 0);
+        }
+        let (h, t0) = (head(), tail());
+        core::sync::atomic::fence(Ordering::Acquire);
+        // (a small table of the most frequent `a` values: 64 slots, evicting the smallest)
+        let mut tops = [(0u64, 0u32); 64];
+        let mut t = t0.max(h.saturating_sub(LX_NOTES));
+        while t < h {
+            let e = (BASE.load(Ordering::Acquire) - LX_NOTES_OFF as u64 + LX_NOTES_ENTRY_OFF as u64 + (t % LX_NOTES) * 32) as *const u64;
+            // SAFETY: the entry lies in the mapped window
+            let (kind, a) = unsafe { (core::ptr::read_volatile(e), core::ptr::read_volatile(e.add(1))) };
+            n[(kind as usize).min(31)] += 1;
+            if kind == top_kind {
+                if let Some(s) = tops.iter_mut().find(|s| s.1 != 0 && s.0 == a) {
+                    s.1 += 1;
+                } else if let Some(s) = tops.iter_mut().min_by_key(|s| s.1) {
+                    *s = (a, 1);
+                }
+            }
+            t += 1;
+        }
+        let best = tops.iter().max_by_key(|s| s.1).copied().unwrap_or((0, 0));
+        (n, best.0, best.1)
+    }
+
     fn take(seq: u64) {
         // wave10 GN: the holder may be waiting for another server (lx-net's main thread
         // closing sockets in net-server): spin a little, then give the CPU away, so that
