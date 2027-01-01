@@ -42,14 +42,21 @@ exec 9>"$XDG_RUNTIME_DIR/hydra-webrtc.lock"
 flock -w 10 9 || { echo "hydra-webrtc-session: another copy runs"; exit 0; }
 log() { echo "$(date '+%F %T') hydra-webrtc-session: $*"; }
 # The log is in the runtime tmpfs: at 1 MiB it becomes hydra-webrtc.log.1 (one old copy). The
-# server does the same on its own writes; this script follows it to the new file.
+# server does the same on its own writes; both hold $LOG.lock while they look and move (only
+# the side still writing to the big file moves it), and the other side follows to the new file.
 LOG=$XDG_RUNTIME_DIR/hydra-webrtc.log
 export HYDRA_WEBRTC_LOG=$LOG
 keep_log() {
-    local sz
-    sz=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
-    if [ "$sz" -ge 1048576 ]; then mv -f "$LOG" "$LOG.1"; exec >>"$LOG" 2>&1; return; fi
-    [ "$(stat -c %i "$LOG" 2>/dev/null)" = "$(stat -L -c %i /proc/$$/fd/1 2>/dev/null)" ] || exec >>"$LOG" 2>&1
+    local sz mine
+    mine=$(stat -L -c %i /proc/$$/fd/1 2>/dev/null)
+    sz=$(stat -L -c %s /proc/$$/fd/1 2>/dev/null || echo 0)
+    if [ "$sz" -ge 1048576 ]; then
+        {
+            flock -w 5 8
+            [ "$(stat -c %i "$LOG" 2>/dev/null)" = "$mine" ] && mv -f "$LOG" "$LOG.1"
+        } 8>"$LOG.lock"
+    fi
+    [ "$(stat -c %i "$LOG" 2>/dev/null)" = "$mine" ] || exec >>"$LOG" 2>&1
 }
 STATE=$XDG_RUNTIME_DIR/hydra-webrtc.state
 state() { echo "$*" > "$STATE.tmp" && mv -f "$STATE.tmp" "$STATE"; }
@@ -88,9 +95,10 @@ CRT=$DATA/web.crt
 KEY=$DATA/web.key
 
 SRV=""
+FAILED=""  # (a "failed: ..." state stays: stop_all does not write "stopped" over it)
 stop_all() {
     trap '' TERM INT HUP
-    state "stopped"
+    [ -n "$FAILED" ] || state "stopped"
     stop_pids $SRV
     perm DeletePermission remote-desktop org.hydra.webrtc
     log "stopped"
@@ -112,9 +120,12 @@ while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; d
             st=$?
             log "server ended (status $st)"
             SRV=""
+            # (a server killed while a portal session started leaves the portal's "yes")
+            perm DeletePermission remote-desktop org.hydra.webrtc
             if [ "$st" = 4 ]; then
                 log "$ME has no password: stopped (set one with passwd, then: sudo hydra-webrtc on)"
                 state "failed: $ME has no password"
+                FAILED=1
                 break
             fi
             if [ "$st" = 3 ]; then state "failed: port $PORT is in use by another program"; else state "starting"; fi
@@ -124,6 +135,7 @@ while [ -f "$CONF/enabled" ] && [ "$(cat "$CONF/user" 2>/dev/null)" = "$ME" ]; d
         if [ ! -r "$CRT" ] || [ ! -r "$KEY" ]; then
             log "no TLS certificate in $DATA (run: sudo hydra-webrtc on)"
             state "failed: no certificate"
+            FAILED=1
             break
         fi
         rm -f "$STATE.srv"

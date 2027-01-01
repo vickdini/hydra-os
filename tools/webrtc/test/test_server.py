@@ -111,6 +111,66 @@ class Limits(unittest.TestCase):
         self.assertTrue(l.may_try("a"))
         self.assertTrue(l.may_try("b"))
 
+    def test_login_in_flight(self):
+        # tries still being checked count: 10 at once do not get 10 guesses
+        l = hws.Logins(per_addr=5, clock=Clock())
+        for _ in range(5):
+            self.assertTrue(l.may_try("a"))
+        self.assertFalse(l.may_try("a"))
+        l.failed("a")
+        self.assertFalse(l.may_try("a"))
+        l.cancel("a")  # (one not made after all)
+        self.assertTrue(l.may_try("a"))
+
+    def test_login_turns_fair(self):
+        # many attacking addresses take turns with the real user instead of every try
+        c = Clock()
+        l = hws.Logins(per_addr=1000, total=30, throttle=10, clock=c)
+        for i in range(30):
+            l.failed(f"h{i}")
+        bots = [f"fe80::{i + 1}" for i in range(6)]
+        user_at = None
+        for sec in range(200):
+            for b in bots:
+                if l.may_try(b):
+                    l.failed(b)
+            if sec >= 5 and sec % 7 == 5 and l.may_try("192.168.1.50"):
+                user_at = sec
+                break
+            c.t += 1
+        self.assertIsNotNone(user_at)
+        self.assertLess(user_at, 5 + 7 * 10 + 7)  # (within about one round of 7 turns)
+
+    def test_login_busy_gives_back(self):
+        c = Clock()
+        l = hws.Logins(total=30, throttle=10, clock=c)
+        for i in range(30):
+            l.failed(f"h{i}")
+        self.assertTrue(l.may_try("x"))
+        l.cancel("x")  # (refused as busy: no try was made)
+        self.assertTrue(l.may_try("x"))
+        self.assertFalse(l.may_try("y"))
+
+    def test_login_known_by_full_address(self):
+        l = hws.Logins(per_addr=5, clock=Clock())
+        self.assertTrue(l.may_try("2001:db8::1"))
+        l.passed("2001:db8::1")
+        for _ in range(5):
+            l.failed("2001:db8::2")  # a neighbour in the same /64
+        self.assertFalse(l.may_try("2001:db8::3"))
+        self.assertTrue(l.may_try("2001:db8::1"))
+        self.assertTrue(l.is_known("2001:db8::1"))
+        self.assertFalse(l.is_known("2001:db8::2"))
+
+    def test_conns_reserve(self):
+        n = hws.Conns(cap=8, rate=100, total=6, reserve=2, clock=Clock())
+        for k in "abcd":
+            self.assertTrue(n.enter(k))
+        self.assertFalse(n.enter("e"))
+        self.assertTrue(n.enter("owner", known=True))
+        self.assertTrue(n.enter("owner", known=True))
+        self.assertFalse(n.enter("owner", known=True))
+
     def test_conns(self):
         c = Clock()
         n = hws.Conns(cap=2, rate=5, clock=c)
@@ -130,7 +190,7 @@ class Limits(unittest.TestCase):
         self.assertTrue(n.enter("a"))
 
     def test_conns_total(self):
-        n = hws.Conns(cap=8, rate=100, total=4, clock=Clock())
+        n = hws.Conns(cap=8, rate=100, total=4, reserve=0, clock=Clock())
         for k in "abcd":
             self.assertTrue(n.enter(k))
         self.assertFalse(n.enter("e"))
@@ -231,17 +291,42 @@ class Sdp(unittest.TestCase):
                "a=candidate:4 1 udp 2122260223 evil.example.com 50003 typ host\r\n"
                "a=candidate:5 1 udp 2122260223 fe80::1 50004 typ host\r\n"
                "a=mid:video0\r\n")
-        out, n = hws.lan_candidates(ans)
+        out, cands, n = hws.lan_candidates(ans)
         self.assertEqual(n, 2)
+        self.assertEqual(len(cands), 3)
+        self.assertTrue(all(c in out for c in cands))
         self.assertIn("192.168.1.20", out)
         self.assertIn(".local 50002", out)
         self.assertIn("fe80::1", out)
         self.assertNotIn("203.0.113.9", out)
         self.assertNotIn("evil.example.com", out)
         self.assertIn("a=mid:video0", out)
-        out, n = hws.lan_candidates(ans, public=True)
+        out, _, n = hws.lan_candidates(ans, public=True)
         self.assertEqual(n, 1)  # (a host name is never tried)
         self.assertIn("203.0.113.9", out)
+
+    def test_answer_filter_not_bypassed(self):
+        head = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
+        bad = "a=candidate:2 1 udp 1686052607 203.0.113.9 50001 typ host"
+        # a bare CR: splitlines() (and other parsers) would see a line the filter did not
+        out, cands, _ = hws.lan_candidates(head + "a=x:y\r" + bad + "\r\n")
+        self.assertIsNone(out)
+        self.assertEqual(cands, [])
+        # a tab inside the candidate: split() and libnice would read different fields
+        out, _, _ = hws.lan_candidates(head + bad.replace(" 203.0.113.9", "\t192.168.1.2 203.0.113.9") + "\r\n")
+        self.assertIsNone(out)
+        # a candidate in another form (two spaces: split() sees a private address first)
+        out, cands, n = hws.lan_candidates(head + "a=candidate:2 1 udp 1686052607  192.168.1.2 203.0.113.9 50001 typ host\r\n")
+        self.assertEqual((cands, n), ([], 1))
+        self.assertNotIn("203.0.113.9", out)
+        # leading white space on the line: stripped, then filtered like any other
+        out, cands, n = hws.lan_candidates(head + "  " + bad + "\r\n")
+        self.assertEqual((cands, n), ([], 1))
+        self.assertNotIn("203.0.113.9", out)
+        ok = " a=candidate:1 1 udp 2122260223 192.168.1.20 50000 typ host generation 0 "
+        out, cands, n = hws.lan_candidates(head + ok + "\r\n")
+        self.assertEqual((cands, n), ([ok.strip()], 0))
+        self.assertIn("\r\n" + ok.strip() + "\r\n", out + "\r\n")
 
     def test_existing_candidates_kept(self):
         c1 = "a=candidate:1 1 UDP 2015363327 10.0.2.15 50001 typ host"
@@ -294,9 +379,17 @@ class FakeDesktop:
     def __init__(self):
         self.viewers = {}
         self.calls = []
+        self.lock = threading.RLock()
+        self.token_seen = {}
+        self.token_alive = None
+        self.before_still = None
 
-    def new_viewer(self, token, addr, host_ip):
+    def new_viewer(self, token, addr, host_ip, still=None):
         self.calls.append(("offer", addr, host_ip))
+        if self.before_still:  # (a logout between the handler's check and this one)
+            self.before_still()
+        if still is not None and not still():
+            return None, "logged out"
         if self.viewers:
             return None, "busy"
         self.viewers["v1"] = {"token": token}
@@ -423,7 +516,29 @@ class Https(unittest.TestCase):
         t6 = self.app.issue("fd00::1")
         self.assertIsNone(self.app.valid(t6, "fd00::2"))  # the full address, not the /64
         self.app.tokens[t][2] -= hws.TOKEN_IDLE + 1  # idle, no viewer
+        self.desk.token_seen[t] = time.monotonic()  # ... but its viewer left just now
+        self.assertEqual(self.app.valid(t, "192.168.1.7"), t)
+        self.app.tokens[t][2] -= hws.TOKEN_IDLE + 1
+        self.desk.token_seen[t] -= hws.TOKEN_IDLE + 1
         self.assertIsNone(self.app.valid(t, "192.168.1.7"))
+        # a viewer's login past its 12 h: the desktop drops the viewer (_reap asks alive())
+        self.assertIs(self.desk.token_alive.__func__, hws.App.alive)
+        self.assertTrue(self.app.alive(t6))
+        self.app.tokens[t6][1] = time.monotonic() - 1
+        self.assertFalse(self.app.alive(t6))
+        self.assertFalse(self.app.alive("nope"))
+
+    def test_logout_during_offer(self):
+        self.app.logins = hws.Logins()
+        st, ck, _, _ = self.req("POST", "/login", {"password": "right"})
+        cookie = ck.split(";")[0]
+        tok = cookie.split("=", 1)[1]
+        self.desk.before_still = lambda: self.app.forget(tok)
+        try:
+            self.assertEqual(self.req("POST", "/offer", {}, cookie=cookie)[0], 401)
+        finally:
+            self.desk.before_still = None
+        self.assertEqual(self.desk.viewers, {})
 
     def test_request_deadline(self):
         # a client that never finishes its request is cut at the deadline

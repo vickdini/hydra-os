@@ -2177,3 +2177,12 @@ Wave 31 group 31-R: web remote desktop (WebRTC screen stream), `docs/webrtc-stre
   connections at most and 30 s per request; log lines rate-limited and the log capped at
   1 MiB (one old copy); the portal permission is granted only around Start (KDE keeps the
   session working after it is deleted, checked in the VM).
+- Security review round 2: the global login throttle takes turns per address key (a line;
+  only the front gets the next try; a busy refusal gives the try back); tries being checked
+  count against the limit; known addresses count by their full address; 4 of the 32
+  connections kept for known addresses; the answer's SDP: control characters refused, lines
+  stripped, candidates matched by a strict RFC 8839 regex, the same kept lines fed to
+  add-ice-candidate; the portal start keeps its half-built session local and defers stops
+  asked for meanwhile (Portal requests pump the main loop); the token is checked again under
+  the viewers' lock; the idle time counts from the last viewer leaving; viewers of a login
+  past 12 h dropped; the server and the session script take hydra-webrtc.log.lock to rotate.

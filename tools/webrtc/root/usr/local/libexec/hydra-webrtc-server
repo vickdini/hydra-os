@@ -66,11 +66,19 @@ _log_lock = threading.Lock()
 
 def _rotate(path, fd=2, limit=LOG_MAX):
     """The log on fd (opened by hydra-webrtc-session at PATH, in the runtime tmpfs) past
-    `limit` bytes: PATH goes to PATH.1 and fd writes to a new PATH."""
+    `limit` bytes: PATH goes to PATH.1 and fd writes to a new PATH. hydra-webrtc-session
+    rotates the same file from its side: both hold PATH.lock while they look and move, and
+    a log that the other side moved already is only reopened."""
     try:
-        st = os.fstat(fd)
-        if st.st_size < limit:
+        if os.fstat(fd).st_size < limit:
             return False
+        import fcntl
+        lk = os.open(path + ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    except (OSError, ImportError):
+        return False
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        st = os.fstat(fd)
         try:
             same = os.stat(path).st_ino == st.st_ino
         except FileNotFoundError:
@@ -83,6 +91,8 @@ def _rotate(path, fd=2, limit=LOG_MAX):
         return True
     except OSError:
         return False
+    finally:
+        os.close(lk)  # (and the lock with it)
 
 
 def log(msg):
@@ -196,57 +206,123 @@ LIMIT = LogLimit()
 
 
 class Logins:
-    """Password guessing: at most `per_addr` failures per address key in `window` s. After
-    `total` failures from everyone in `total_window` s, addresses that never logged in get one
-    try every `throttle` s between them (a slower pace, not a lock-out of the real user);
-    addresses that logged in before (since the server started) keep only their own limit."""
+    """Password guessing. Each address key (see key(); an address that logged in before counts
+    by its full address, so its /64 neighbours cannot use up its tries) has at most `per_addr`
+    tries in `window` s, the ones still being checked included.
 
-    def __init__(self, per_addr=5, window=300.0, total=30, total_window=600.0, throttle=10.0, clock=time.monotonic):
+    After `total` failures from everyone in `total_window` s, addresses that never logged in
+    share one try every `throttle` s, in turns: a key that asks joins the back of the line,
+    only the front of the line gets the next try, and after its try it goes to the back again
+    if it asks again. A key that stops asking for `stale` s leaves the line. So many attacking
+    addresses slow the real user down by one turn each, not for as long as the attack lasts.
+    Addresses that logged in before (since the server started) keep only their own limit.
+    A try refused afterwards (too many logins at once) is given back: cancel()."""
+
+    def __init__(self, per_addr=5, window=300.0, total=30, total_window=600.0, throttle=10.0,
+                 stale=120.0, clock=time.monotonic):
+        self.per_addr = per_addr
         self.addr = Window(per_addr, window, clock)
         self.all = Window(total, total_window, clock)
-        self.throttle, self.clock = throttle, clock
-        self.known = set()
-        self.last_unknown = None
+        self.throttle, self.stale, self.clock = throttle, stale, clock
+        self.known = set()  # full addresses that logged in
+        self.inflight = {}  # full address -> tries being checked (counted against its key)
+        self.turns = {}  # key -> when it last asked (in line order: dicts keep it)
+        self.last_grant = None  # when the front of the line last got a try
+        self.granted = {}  # key -> (last_grant before its try, its try's time): see cancel()
         self.lock = threading.Lock()
 
-    def may_try(self, k):
-        """Whether key k may try a password now (and counts the try against the pace)."""
+    def _key(self, addr):
+        full = plain(addr)
+        return full if full in self.known else key(full)
+
+    def is_known(self, addr):
         with self.lock:
-            if self.addr.full(k):
+            return plain(addr) in self.known
+
+    def may_try(self, addr):
+        """Whether addr may try a password now. A yes counts as a try in progress until
+        failed(), passed() or cancel()."""
+        with self.lock:
+            k = self._key(addr)
+            n = sum(c for x, c in self.inflight.items() if self._key(x) == k)
+            if self.addr.full(k) or len(self.addr._times(k)) + n >= self.per_addr:
                 return False
-            if k in self.known or not self.all.full("*"):
-                return True
-            now = self.clock()
-            if self.last_unknown is not None and now - self.last_unknown < self.throttle:
-                return False
-            self.last_unknown = now
+            if plain(addr) not in self.known and self.all.full("*"):
+                now = self.clock()
+                for x in [x for x, t in self.turns.items() if now - t > self.stale]:
+                    del self.turns[x]
+                if k in self.turns:
+                    self.turns[k] = now
+                elif len(self.turns) < 4096:
+                    self.turns[k] = now
+                else:
+                    return False
+                if next(iter(self.turns)) != k:
+                    return False
+                if self.last_grant is not None and now - self.last_grant < self.throttle:
+                    return False
+                del self.turns[k]
+                self.granted[k] = (self.last_grant, now)
+                self.last_grant = now
+            full = plain(addr)
+            self.inflight[full] = self.inflight.get(full, 0) + 1
             return True
 
-    def failed(self, k):
+    def _done(self, addr):
+        full = plain(addr)
+        n = self.inflight.get(full, 0) - 1
+        if n > 0:
+            self.inflight[full] = n
+        else:
+            self.inflight.pop(full, None)
+
+    def cancel(self, addr):
+        """A try that was not made after all: its place and the shared turn come back."""
         with self.lock:
+            k = self._key(addr)
+            self._done(addr)
+            g = self.granted.pop(k, None)
+            if g is not None:
+                if self.last_grant == g[1]:
+                    self.last_grant = g[0]
+                self.turns[k] = self.clock()
+                self.turns = {k: self.turns.pop(k), **self.turns}  # (to the front again)
+
+    def failed(self, addr):
+        with self.lock:
+            k = self._key(addr)
+            self._done(addr)
+            self.granted.pop(k, None)
             self.addr.add(k)
             self.all.add("*")
 
-    def passed(self, k):
+    def passed(self, addr):
         with self.lock:
+            k = self._key(addr)
+            self._done(addr)
+            self.granted.pop(k, None)
             self.addr.clear(k)
+            full = plain(addr)
             if len(self.known) < 256:
-                self.known.add(k)
+                self.known.add(full)
+                self.addr.clear(full)
 
 
 class Conns:
-    """Open connections per key (at most `cap`) and from everyone (at most `total`), and new
-    ones a minute per key (at most `rate`)."""
+    """Open connections per key (at most `cap`) and from everyone (at most `total`, the last
+    `reserve` of them only for addresses that logged in before), and new ones a minute per key
+    (at most `rate`)."""
 
-    def __init__(self, cap=8, rate=120, total=32, clock=time.monotonic):
-        self.cap, self.total = cap, total
+    def __init__(self, cap=8, rate=120, total=32, reserve=4, clock=time.monotonic):
+        self.cap, self.total, self.reserve = cap, total, reserve
         self.rate = Window(rate, 60.0, clock)
         self.open = {}
         self.lock = threading.Lock()
 
-    def enter(self, k):
+    def enter(self, k, known=False):
         with self.lock:
-            if self.open.get(k, 0) >= self.cap or self.rate.full(k) or sum(self.open.values()) >= self.total:
+            room = self.total if known else self.total - self.reserve
+            if self.open.get(k, 0) >= self.cap or self.rate.full(k) or sum(self.open.values()) >= room:
                 return False
             self.rate.add(k)
             self.open[k] = self.open.get(k, 0) + 1
@@ -283,24 +359,46 @@ def sdp_candidates(sdp):
     return [l for l in sdp.splitlines() if l.startswith("a=candidate:")]
 
 
+# a=candidate:FOUNDATION COMPONENT TRANSPORT PRIORITY ADDRESS PORT typ TYPE [more], one space
+# between fields (RFC 8839); anything else is not passed on
+CANDIDATE = re.compile(r"a=candidate:[A-Za-z0-9+/]{1,32} \d{1,3} [A-Za-z]{3} \d{1,10} ([A-Za-z0-9.:-]{1,253}) \d{1,5} typ [a-z]{1,8}( [ -~]*)?")
+
+
+def sdp_lines(sdp):
+    """An SDP's lines, or None when it holds a control character other than line ends (a
+    bare CR, a tab, a NUL: text that one parser splits or reads differently from another)."""
+    if re.search(r"[\x00-\x09\x0b-\x1f\x7f]|\r(?!\n)", sdp.replace("\r\n", "\n")):
+        return None
+    return sdp.replace("\r\n", "\n").split("\n")
+
+
 def lan_candidates(sdp, public=False):
     """The browser's answer without the candidates this LAN-only server must not try: a
-    candidate address outside the private ranges (unless `public`), or a host name other than
-    an mDNS one (NAME.local). Returns (sdp, how many were left out)."""
-    out, dropped = [], 0
-    for l in sdp.replace("\r\n", "\n").split("\n"):
-        if l.startswith("a=candidate:"):
-            f = l.split()
-            a = f[4] if len(f) >= 8 else ""
-            if ip_of(a) is not None:
+    candidate address outside the private ranges (unless `public`), a host name other than
+    an mDNS one (NAME.local), or a candidate line in any other form. Returns (sdp, the
+    candidate lines kept, how many were left out); sdp None: not a clean SDP (see sdp_lines).
+    The same kept lines go to set-remote-description and to add-ice-candidate."""
+    lines = sdp_lines(sdp)
+    if lines is None:
+        return None, [], 0
+    out, cands, dropped = [], [], 0
+    for l in lines:
+        l = l.strip(" ")
+        if l.startswith("a=candidate"):
+            m = CANDIDATE.fullmatch(l)
+            a = m.group(1) if m else ""
+            if not m:
+                ok = False
+            elif ip_of(a) is not None:
                 ok = public or allowed(a)
             else:
                 ok = bool(re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.local", a))
             if not ok:
                 dropped += 1
                 continue
+            cands.append(l)
         out.append(l)
-    return "\r\n".join(out), dropped
+    return "\r\n".join(out), cands, dropped
 
 
 def sdp_with_candidates(sdp, cands, extra_ip=None):
@@ -637,9 +735,12 @@ class Portal:
             self.bus.call_sync("org.freedesktop.impl.portal.PermissionStore", "/org/freedesktop/impl/portal/PermissionStore",
                                "org.freedesktop.impl.portal.PermissionStore", m, args, None,
                                self.Gio.DBusCallFlags.NONE, 5000, None)
+            self.permitted = on
         except Exception as e:
-            if on:
-                log(f"portal permission: {getattr(e, 'message', e.__class__.__name__)}")
+            # (a delete fails harmlessly when nothing was set; after a set it must not: the
+            # "yes" would stay in the store; hydra-webrtc-session deletes it again too)
+            if on or getattr(self, "permitted", False):
+                log(f"portal permission {'grant' if on else 'removal'} failed: {getattr(e, 'message', e.__class__.__name__)}")
 
     def start(self):
         self.permit(True)
@@ -853,6 +954,9 @@ class Desktop:
         self.key_t = self.key_enc = None  # when a key went to the desktop, and its frame's capture
         self.to_capture, self.to_encoded = [], []  # ms: key -> captured frame, key -> encoded frame
         self.lock = threading.RLock()
+        self.starting = self.stop_wanted = False
+        self.token_seen = {}  # token -> when its last viewer left (see App._live)
+        self.token_alive = None  # set by App: whether a token's session still lasts
         threading.Thread(target=self._input_loop, daemon=True).start()
         GLib.timeout_add_seconds(10, self._stats)
         GLib.timeout_add_seconds(2, self._reap)
@@ -879,13 +983,33 @@ class Desktop:
 
     # -- capture
     def _start_capture(self):
+        """The portal session and the capture pipeline. The portal's requests run the main
+        loop while they wait, so a viewer's _drop (or another viewer's start) can run in the
+        middle: the half-built portal stays in a local variable, a nested start is refused,
+        and a stop asked for meanwhile happens once the start is done."""
+        if self.starting:
+            raise RuntimeError("the screen is still being started")
+        self.starting, self.stop_wanted = True, False
+        p = Portal(self.Gio, self.GLib)
+        try:
+            p.register()
+            p.on_clip = self._clip_to_viewers
+            p.start()
+            self._build_pipe(p)
+        except Exception:
+            p.stop()
+            raise
+        finally:
+            self.starting = False
+        self.portal = p
+        self.pipe.set_state(self.Gst.State.PLAYING)
+        if self.stop_wanted and not self.viewers:
+            self._stop_capture()
+
+    def _build_pipe(self, portal):
         Gst = self.Gst
-        self.portal = Portal(self.Gio, self.GLib)
-        self.portal.register()
-        self.portal.on_clip = self._clip_to_viewers
-        self.portal.start()
         a = self.args
-        desc = (f"pipewiresrc name=src fd={self.portal.fd} path={self.portal.node} do-timestamp=true keepalive-time=1000 "
+        desc = (f"pipewiresrc name=src fd={portal.fd} path={portal.node} do-timestamp=true keepalive-time=1000 "
                 f"! videoconvert n-threads=2 ! video/x-raw,format=I420 "
                 f"! queue leaky=downstream max-size-buffers=2 max-size-time=0 max-size-bytes=0 "
                 f"! vp8enc name=enc deadline=1 cpu-used={a.cpu_used} threads=2 end-usage=cbr "
@@ -895,11 +1019,10 @@ class Desktop:
                 f"! application/x-rtp,media=video,encoding-name=VP8,payload=96,clock-rate=90000,"
                 f"rtcp-fb-nack-pli=(boolean)true,rtcp-fb-nack=(boolean)true "
                 f"! tee name=t allow-not-linked=true")
-        self.pipe = Gst.parse_launch(desc)
-        self.tee = self.pipe.get_by_name("t")
-        enc = self.pipe.get_by_name("enc")
+        pipe = Gst.parse_launch(desc)
+        enc = pipe.get_by_name("enc")
         enc.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._count)
-        srcpad = self.pipe.get_by_name("src").get_static_pad("src")
+        srcpad = pipe.get_by_name("src").get_static_pad("src")
         srcpad.add_probe(Gst.PadProbeType.BUFFER, self._count_in)
         # A viewer's new branch behind the tee sends a RECONFIGURE upstream; pipewiresrc then
         # disconnects from KWin's stream and connects again, and KWin's frames nearly stop
@@ -907,10 +1030,10 @@ class Desktop:
         # need not either: the event stops at the pad that would pass it into pipewiresrc
         # (a source pad marks itself for renegotiation before its own probes run)
         srcpad.get_peer().add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._no_reconfigure)
-        bus = self.pipe.get_bus()
+        bus = pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message::error", self._on_error)
-        self.pipe.set_state(Gst.State.PLAYING)
+        self.pipe, self.tee = pipe, pipe.get_by_name("t")
 
     def _count(self, _pad, _info):
         self.frames += 1
@@ -1015,6 +1138,9 @@ class Desktop:
             self._drop(vid, "pipeline error")
 
     def _stop_capture(self):
+        if self.starting:  # (called from inside _start_capture's portal requests)
+            self.stop_wanted = True
+            return
         if self.pipe:
             self.pipe.set_state(self.Gst.State.NULL)
             self.pipe = None
@@ -1027,9 +1153,13 @@ class Desktop:
         log("screen released")
 
     # -- viewers
-    def new_viewer(self, token, addr, host_ip):
-        """A new viewer for a logged-in browser: (id, offer SDP) or an error text."""
+    def new_viewer(self, token, addr, host_ip, still=None):
+        """A new viewer for a logged-in browser: (id, offer SDP) or an error text. `still`:
+        whether the login still holds, asked again under the lock (App.forget and end_all
+        take it too: a session ended meanwhile gets no viewer)."""
         with self.lock:
+            if still is not None and not still():
+                return None, "logged out"
             for vid, v in list(self.viewers.items()):
                 if v["token"] == token:
                     self.on_main(self._drop, vid, "the same browser connected again")
@@ -1046,7 +1176,7 @@ class Desktop:
             # sent, the capture stopped behind it)
             self.on_main(self._ensure_capture, timeout=90)
             end = time.monotonic() + 15
-            while time.monotonic() < end and not self._rtp_caps():
+            while time.monotonic() < end and (self.starting or not self._rtp_caps()):
                 time.sleep(0.05)
             if not self._rtp_caps():
                 log(f"viewer {vid}: no picture from the screen after 15 s")
@@ -1061,7 +1191,7 @@ class Desktop:
         return vid, sdp_with_candidates(v["offer"], v["cands"], host_ip)
 
     def _ensure_capture(self):
-        if not self.pipe:
+        if not self.pipe and not self.starting:  # (starting: another viewer's start runs)
             self._start_capture()
 
     def _rtp_caps(self):
@@ -1071,9 +1201,13 @@ class Desktop:
 
     def _add_branch(self, vid):
         Gst, GstWebRTC = self.Gst, self.GstWebRTC
+        v = self.viewers.get(vid)
+        if v is None:
+            raise RuntimeError("the viewer left while the screen was started")
         if not self.pipe:
             self._start_capture()
-        v = self.viewers[vid]
+            if vid not in self.viewers or not self.pipe:
+                raise RuntimeError("the viewer left while the screen was started")
         # (not leaky: a packet dropped here is a gap the browser asks for again, and the
         # resender never saw it; when the machine is too slow, whole frames go before the
         # encoder instead, at the leaky queue there; seen in the VM: 5 % "lost", none resent)
@@ -1162,7 +1296,10 @@ class Desktop:
         if not v or v["token"] != token or not isinstance(sdp, str) or len(sdp) > 100000:
             return False
 
-        sdp, dropped = lan_candidates(sdp, self.args.public)
+        sdp, cands, dropped = lan_candidates(sdp, self.args.public)
+        if sdp is None:
+            log(f"viewer {vid}: the browser's answer has control characters in it: refused")
+            return False
         if dropped:
             log(f"viewer {vid}: {dropped} candidate(s) of the browser left out (not a private address)")
 
@@ -1172,9 +1309,8 @@ class Desktop:
                 return False
             ans = self.GstWebRTC.WebRTCSessionDescription.new(self.GstWebRTC.WebRTCSDPType.ANSWER, msg)
             v["w"].emit("set-remote-description", ans, self.Gst.Promise.new())
-            for line in sdp.splitlines():  # the browser's candidates in its answer (no trickle)
-                if line.startswith("a=candidate:"):
-                    v["w"].emit("add-ice-candidate", 0, line[2:])
+            for line in cands:  # the browser's candidates in its answer (no trickle)
+                v["w"].emit("add-ice-candidate", 0, line[2:])
             return True
         if not self.on_main(apply):
             return False
@@ -1254,6 +1390,9 @@ class Desktop:
         v = self.viewers.pop(vid, None)
         if not v:
             return False
+        self.token_seen[v["token"]] = time.monotonic()  # (the idle time starts now: App._live)
+        if len(self.token_seen) > 256:
+            self.token_seen.pop(next(iter(self.token_seen)))
         for ev in v["pressed"].release_all():
             self._queue_input(ev)
         log(f"viewer {vid} ({v['addr']}): gone ({why})")
@@ -1278,6 +1417,8 @@ class Desktop:
             # a viewer that stopped talking (no ping for 20 s; 30 s to connect at first)
             if now - v["seen"] > (20 if v["state"] == "connected" else 30):
                 self._drop(vid, "silent")
+            elif self.token_alive is not None and not self.token_alive(v["token"]):
+                self._drop(vid, "the login ended")  # (its 12 h, a logout, end_all)
         return True
 
     def drop_all(self, why):
@@ -1413,7 +1554,7 @@ class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
         if not self.app.public and not allowed(addr):
             log_some("public", f"refused {addr}: not a private address")
             return False
-        if not self.conns.enter(key(addr)):
+        if not self.conns.enter(key(addr), self.app.logins.is_known(addr)):
             log_some("conns", f"refused {addr}: too many connections")
             return False
         return True
@@ -1537,8 +1678,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/offer":
             hip = host_of(self.headers.get("Host"))
             hip = hip if ip_of(hip) is not None else None
-            vid, sdp = app.desktop.new_viewer(tok, addr, hip)
+            vid, sdp = app.desktop.new_viewer(tok, addr, hip, still=lambda: app.valid(tok, self.client_address[0]))
             if vid is None:
+                if sdp == "logged out":
+                    return self.reply(401, {"error": "log in first"})
                 if sdp == "busy":
                     log(f"refused a second viewer from {addr} (at most {app.viewers})")
                     return self.reply(409, {"error": "someone else is watching this desktop"})
@@ -1556,44 +1699,50 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.reply(404, {"error": "not found"})
 
     def login(self, app, addr, body):
-        k = key(addr)
         pw = body.get("password")
         if not isinstance(pw, str) or not pw or len(pw) > 1024:
             return self.reply(400, {"error": "bad request"})
-        if not app.logins.may_try(k):
+        if not app.logins.may_try(addr):
             log_some("login-limit", f"login from {addr} refused: too many failed attempts")
             return self.reply(429, {"error": "too many failed attempts: wait a few minutes"})
-        # at most PAM_SLOTS checks at once, PAM_QUEUE more waiting: beyond that "try later"
-        # (no sleeping while others wait)
-        with app.qlock:
-            if app.waiting >= PAM_QUEUE:
-                busy = True
-            else:
-                busy = False
-                app.waiting += 1
-        if busy:
-            log_some("login-busy", f"login from {addr} refused: too many logins at once")
-            return self.reply(429, {"error": "too many logins at once: try again"})
+        done = False
         try:
-            if not app.slots.acquire(timeout=20):
-                return self.reply(429, {"error": "too many logins at once: try again"})
-        finally:
+            # at most PAM_SLOTS checks at once, PAM_QUEUE more waiting: beyond that "try later"
+            # (no sleeping while others wait; the try is given back)
             with app.qlock:
-                app.waiting -= 1
-        try:
-            nopw = not app.has_pw()
-            ok = False if nopw else app.check(pw)
+                if app.waiting >= PAM_QUEUE:
+                    busy = True
+                else:
+                    busy = False
+                    app.waiting += 1
+            if busy:
+                log_some("login-busy", f"login from {addr} refused: too many logins at once")
+                return self.reply(429, {"error": "too many logins at once: try again"})
+            try:
+                if not app.slots.acquire(timeout=20):
+                    return self.reply(429, {"error": "too many logins at once: try again"})
+            finally:
+                with app.qlock:
+                    app.waiting -= 1
+            try:
+                nopw = not app.has_pw()
+                ok = False if nopw else app.check(pw)
+            finally:
+                app.slots.release()
+            del pw, body
+            if nopw:
+                app.end_all("the account has no password")
+                log_some("nopw", f"login from {addr} refused: {app.user} has no password (set one: passwd)")
+                return self.reply(403, {"error": "this account has no password: web remote desktop is off until it has one"})
+            done = True
+            if ok:
+                app.logins.passed(addr)
+            else:
+                app.logins.failed(addr)
         finally:
-            app.slots.release()
-        del pw, body
-        if nopw:
-            app.end_all("the account has no password")
-            log_some("nopw", f"login from {addr} refused: {app.user} has no password (set one: passwd)")
-            return self.reply(403, {"error": "this account has no password: web remote desktop is off until it has one"})
-        if ok:
-            app.logins.passed(k)
-        else:
-            app.logins.failed(k)
+            if not done:
+                app.logins.cancel(addr)
+        if not ok:
             time.sleep(app.fail_delay)  # (this connection only)
             log_some("login-wrong", f"login from {addr}: wrong password")
             return self.reply(403, {"error": "wrong password"})
@@ -1619,6 +1768,9 @@ class App:
         self.waiting = 0
         self.check = check or (lambda pw: pam_check(self.user, pw))
         self.has_pw = has_pw or (lambda: has_password(self.user))
+        self.dlock = getattr(desktop, "lock", None) or threading.Lock()
+        if hasattr(desktop, "token_alive"):
+            desktop.token_alive = self.alive
 
     def issue(self, addr):
         t = secrets.token_urlsafe(32)
@@ -1629,12 +1781,20 @@ class App:
         return t
 
     def _live(self, t, v, now):
-        """A session lasts TOKEN_LIFE at most, and TOKEN_IDLE without a viewer."""
+        """A session lasts TOKEN_LIFE at most, and TOKEN_IDLE without a viewer (from its last
+        request or from when its last viewer left, whichever is later)."""
         if v[1] <= now:
             return False
-        if now - v[2] < TOKEN_IDLE:
+        last = max(v[2], getattr(self.desktop, "token_seen", {}).get(t, 0))
+        if now - last < TOKEN_IDLE:
             return True
         return any(x.get("token") == t for x in list(self.desktop.viewers.values()))
+
+    def alive(self, t):
+        """Whether a viewer's login still holds (not ended, not past TOKEN_LIFE)."""
+        with self.tlock:
+            v = self.tokens.get(t)
+            return v is not None and v[1] > time.monotonic()
 
     def valid(self, t, addr):
         with self.tlock:
@@ -1646,7 +1806,7 @@ class App:
         return None
 
     def forget(self, t):
-        with self.tlock:
+        with self.dlock, self.tlock:
             self.tokens.pop(t, None)
         for vid, v in list(self.desktop.viewers.items()):
             if v["token"] == t:
@@ -1654,7 +1814,7 @@ class App:
 
     def end_all(self, why):
         """Every session and viewer ends (no password any more, or the passwords changed)."""
-        with self.tlock:
+        with self.dlock, self.tlock:
             had = bool(self.tokens)
             self.tokens = {}
         if had or self.desktop.viewers:
@@ -1773,16 +1933,19 @@ def main():
         seen = mtime()
         while True:
             time.sleep(60)
-            if not has_password(a.user):
-                app.end_all("the account has no password")
-                log(f"{a.user} has no password: not serving")
-                status.append(4)
-                desktop.GLib.idle_add(stop)
-                return
-            m = mtime()
-            if m != seen:
-                seen = m
-                app.end_all("the passwords changed")
+            try:  # (one failed check must not end the checks for good)
+                if not has_password(a.user):
+                    app.end_all("the account has no password")
+                    log(f"{a.user} has no password: not serving")
+                    status.append(4)
+                    desktop.GLib.idle_add(stop)
+                    return
+                m = mtime()
+                if m != seen:
+                    seen = m
+                    app.end_all("the passwords changed")
+            except Exception as e:
+                log_some("watch", f"account check failed: {e.__class__.__name__}: {e}")
     threading.Thread(target=watch_account, daemon=True).start()
     loop.run()
     srv.shutdown()
