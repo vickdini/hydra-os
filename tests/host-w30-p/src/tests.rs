@@ -111,3 +111,90 @@ fn rst_rules() {
     let r = u32::MAX - 10;
     assert_eq!(rst_action(false, false, 5, 0, iss, nxt, r, wnd), RstAct::ChallengeAck);
 }
+
+// w31-m: RFC 1337, RFC 5961 4.2 and 7
+#[test]
+fn time_wait_ignores_resets() {
+    let (iss, nxt, rcv, wnd) = (1000u32, 1200u32, 5000u32, 0u32);
+    // exact RCV.NXT, in the window, anywhere: TIME-WAIT drops every RST (no challenge ACK)
+    for seq in [rcv, rcv + 1, rcv + 60000, 7, rcv.wrapping_sub(1)] {
+        for ack in [false, true] {
+            assert_eq!(seg_action(Phase::TimeWait, true, false, ack, seq, nxt, iss, nxt, rcv, wnd), SegAct::Drop, "seq {seq}");
+            assert_eq!(seg_action(Phase::TimeWait, true, true, ack, seq, nxt, iss, nxt, rcv, wnd), SegAct::Drop, "RST+SYN seq {seq}");
+        }
+    }
+    // a synchronized connection still takes an exact one, challenges an in-window one
+    assert_eq!(seg_action(Phase::Synchronized, true, false, true, rcv, nxt, iss, nxt, rcv, 8192), SegAct::Reset);
+    assert_eq!(seg_action(Phase::Synchronized, true, false, true, rcv + 9, nxt, iss, nxt, rcv, 8192), SegAct::ChallengeAck);
+    assert_eq!(seg_action(Phase::Synchronized, true, false, true, rcv + 9000, nxt, iss, nxt, rcv, 8192), SegAct::Drop);
+    // SYN-SENT keeps the RFC 9293 rule
+    assert_eq!(seg_action(Phase::SynSent, true, false, true, 0, nxt, iss, nxt, 0, 0), SegAct::Reset);
+    assert_eq!(seg_action(Phase::SynSent, true, false, false, 0, 0, iss, nxt, 0, 0), SegAct::Drop);
+}
+
+#[test]
+fn syn_on_synchronized_gets_challenge_ack() {
+    let (iss, nxt, rcv, wnd) = (1000u32, 1200u32, 5000u32, 8192u32);
+    // in the window, at RCV.NXT, outside it, with and without ACK: always a challenge ACK
+    for seq in [rcv, rcv + 1, rcv + wnd - 1, rcv + wnd, rcv.wrapping_sub(1), rcv.wrapping_add(0x8000_0000)] {
+        for ack in [false, true] {
+            assert_eq!(seg_action(Phase::Synchronized, false, true, ack, seq, nxt, iss, nxt, rcv, wnd), SegAct::ChallengeAck, "seq {seq}");
+            assert_eq!(seg_action(Phase::TimeWait, false, true, ack, seq, nxt, iss, nxt, rcv, 0), SegAct::ChallengeAck, "TIME-WAIT seq {seq}");
+        }
+    }
+    // SYN-SENT and SYN-RECEIVED handle SYNs themselves (the SYN-ACK; a retransmitted SYN)
+    assert_eq!(seg_action(Phase::SynSent, false, true, true, 0, iss + 1, iss, iss + 1, 0, 0), SegAct::Pass);
+    assert_eq!(seg_action(Phase::Other, false, true, false, 0, 0, iss, iss + 1, rcv, wnd), SegAct::Pass);
+    // plain segments pass
+    assert_eq!(seg_action(Phase::Synchronized, false, false, true, rcv, nxt, iss, nxt, rcv, wnd), SegAct::Pass);
+    assert_eq!(seg_action(Phase::TimeWait, false, false, true, rcv, nxt, iss, nxt, rcv, 0), SegAct::Pass);
+}
+
+#[test]
+fn challenge_acks_rate_limited() {
+    let mut l = ChallengeLimit::new();
+    // a burst in one second: between limit/2 and limit/2 + limit - 1 go out, the rest not
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    let mut next = move |_s: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut total = 0u64;
+    let mut seen = std::collections::BTreeSet::new();
+    for sec in 0..200u64 {
+        let t = 1000 + sec * TICKS_PER_SEC;
+        let mut n = 0u32;
+        for i in 0..5000u64 {
+            if l.take(t + i % TICKS_PER_SEC, CHALLENGE_ACK_LIMIT, &mut next) {
+                n += 1;
+            }
+        }
+        assert!((500..=1499).contains(&n), "second {sec}: {n}");
+        total += n as u64;
+        seen.insert(n);
+    }
+    // about the limit on average, and not the same number every second (CVE-2016-5696)
+    let avg = total / 200;
+    assert!((900..=1100).contains(&avg), "average {avg}");
+    assert!(seen.len() > 100, "{} distinct counts", seen.len());
+    // a new second gives a new allowance; the random source is read once a second
+    let mut calls = 0;
+    let mut l = ChallengeLimit::new();
+    for _ in 0..10 {
+        l.take(50, 10, |_| {
+            calls += 1;
+            0
+        });
+    }
+    assert_eq!(calls, 1);
+    assert!(!l.take(99, 10, |_| 0), "5 (limit/2 + 0) in the first second, then none");
+    assert!(l.take(100, 10, |_| 9));
+    // a limit of 0 or 1 still works
+    let mut l = ChallengeLimit::new();
+    assert!(l.take(0, 1, |_| 5));
+    assert!(!l.take(1, 1, |_| 5));
+    let mut l = ChallengeLimit::new();
+    assert!(!l.take(0, 0, |_| 5));
+}

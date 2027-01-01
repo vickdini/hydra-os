@@ -139,3 +139,104 @@ pub fn rst_action(syn_sent: bool, ack_flag: bool, seq: u32, ack: u32, iss: u32, 
     let off = seq.wrapping_sub(rcv_nxt);
     if off < rcv_wnd.max(1) { RstAct::ChallengeAck } else { RstAct::Drop }
 }
+
+// w31-m begin: RFC 1337 (no RST ends TIME-WAIT), RFC 5961 4.2 (a SYN on a synchronized
+// connection gets a challenge ACK) and RFC 5961 7 (challenge ACKs rate-limited per stack).
+
+/// The part of the state machine a segment meets, as the first checks see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// SYN-SENT.
+    SynSent,
+    /// ESTABLISHED, FIN-WAIT-1/2, CLOSE-WAIT, CLOSING, LAST-ACK (RFC 9293's synchronized
+    /// states but TIME-WAIT).
+    Synchronized,
+    /// TIME-WAIT.
+    TimeWait,
+    /// SYN-RECEIVED (and the rest: `input` handles their SYNs itself).
+    Other,
+}
+
+/// What an incoming segment does before the rest of the state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegAct {
+    /// Nothing special: go on.
+    Pass,
+    /// An acceptable RST: reset the connection.
+    Reset,
+    /// Send a challenge ACK (if [`ChallengeLimit`] allows) and drop the segment.
+    ChallengeAck,
+    /// Drop the segment.
+    Drop,
+}
+
+/// The first checks of an incoming segment:
+/// - RST in TIME-WAIT: dropped (RFC 1337 "TIME-WAIT assassination": a stray or forged RST
+///   must not end TIME-WAIT early, or an old duplicate could reach a new connection);
+/// - RST elsewhere: [`rst_action`] (RFC 9293 SYN-SENT, RFC 5961 3.2);
+/// - SYN (without RST) in a synchronized state, TIME-WAIT included: a challenge ACK
+///   whatever its sequence number, and the segment is dropped (RFC 5961 4.2; before, an
+///   in-window SYN was taken as a plain segment and a blind one went unanswered);
+/// - anything else: [`SegAct::Pass`].
+#[allow(clippy::too_many_arguments)]
+pub fn seg_action(phase: Phase, rst: bool, syn: bool, ack_flag: bool, seq: u32, ack: u32, iss: u32, snd_nxt: u32, rcv_nxt: u32, rcv_wnd: u32) -> SegAct {
+    if rst {
+        if phase == Phase::TimeWait {
+            return SegAct::Drop;
+        }
+        return match rst_action(phase == Phase::SynSent, ack_flag, seq, ack, iss, snd_nxt, rcv_nxt, rcv_wnd) {
+            RstAct::Reset => SegAct::Reset,
+            RstAct::ChallengeAck => SegAct::ChallengeAck,
+            RstAct::Drop => SegAct::Drop,
+        };
+    }
+    if syn && matches!(phase, Phase::Synchronized | Phase::TimeWait) {
+        return SegAct::ChallengeAck;
+    }
+    SegAct::Pass
+}
+
+/// Challenge ACKs a second by default (Linux's `net.ipv4.tcp_challenge_ack_limit`).
+pub const CHALLENGE_ACK_LIMIT: u32 = 1000;
+
+/// RFC 5961 7: at most about [`CHALLENGE_ACK_LIMIT`] challenge ACKs a second per stack. As
+/// Linux (since 4.7, after CVE-2016-5696: a fixed per-second count let an off-path
+/// attacker count the challenge ACKs it caused and learn a connection's 4-tuple and
+/// sequence numbers), each second's allowance is random: `limit/2 ..= limit/2 + limit - 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChallengeLimit {
+    /// The second the allowance is for (`u64::MAX`: none yet).
+    sec: u64,
+    /// Challenge ACKs still allowed in that second.
+    left: u32,
+}
+
+impl ChallengeLimit {
+    /// No second started yet.
+    pub const fn new() -> Self {
+        ChallengeLimit { sec: u64::MAX, left: 0 }
+    }
+
+    /// Whether one more challenge ACK may go out at `ticks` (100 Hz); `rand` is a random
+    /// value for the new second's allowance (only read when a new second starts).
+    pub fn take(&mut self, ticks: u64, limit: u32, rand: impl FnOnce(u64) -> u64) -> bool {
+        let sec = ticks / TICKS_PER_SEC;
+        if sec != self.sec {
+            self.sec = sec;
+            let half = (limit.saturating_add(1)) / 2;
+            self.left = half.saturating_add((rand(sec) % limit.max(1) as u64) as u32);
+        }
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
+
+impl Default for ChallengeLimit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+// w31-m end

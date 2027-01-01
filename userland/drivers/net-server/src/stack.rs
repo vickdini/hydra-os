@@ -340,6 +340,8 @@ struct Stack {
     next_gen: u32,
     /// Next candidate ephemeral port number.
     next_port: u16,
+    /// w31-m: the challenge ACKs this stack may still send this second (RFC 5961 7).
+    challenge: crate::tcpseq::ChallengeLimit,
 }
 
 /// Global spinlock-protected TCP/UDP transport state.
@@ -351,6 +353,7 @@ static STACK: Mutex<Stack> = Mutex::new(Stack {
     udp: BTreeMap::new(),
     next_gen: 1,
     next_port: 0, // w30-p: 0 = not chosen yet (alloc_port picks a random start)
+    challenge: crate::tcpseq::ChallengeLimit::new(),
 });
 
 /// Returns the current 100 Hz PIT tick counter.
@@ -489,7 +492,7 @@ impl Saved {
     /// start handles from).
     pub fn fresh(seed: u32) -> Saved {
         Saved {
-            stack: Stack { tcp: BTreeMap::new(), listeners: BTreeMap::new(), binds: BTreeMap::new(), icmp: BTreeMap::new(), udp: BTreeMap::new(), next_gen: seed, next_port: 0 },
+            stack: Stack { tcp: BTreeMap::new(), listeners: BTreeMap::new(), binds: BTreeMap::new(), icmp: BTreeMap::new(), udp: BTreeMap::new(), next_gen: seed, next_port: 0, challenge: crate::tcpseq::ChallengeLimit::new() },
             loopback: VecDeque::new(),
             iface: crate::iface::Interface::new(),
         }
@@ -895,21 +898,48 @@ impl TcpConn {
     ///
     /// # Arguments
     /// * `seg` - Parsed incoming TCP segment.
-    fn input(&mut self, seg: &TcpPacket) {
+    /// * `challenge` - The stack's challenge ACK allowance (w31-m, RFC 5961 7).
+    fn input(&mut self, seg: &TcpPacket, challenge: &mut crate::tcpseq::ChallengeLimit) {
         let flags = seg.flags;
         if flags & TcpFlags::RST != 0 {
             stat(ST_RST_IN);
-            // w30-p review 1 (tcpseq.rs): RFC 5961 3.2 / RFC 9293 SYN-SENT, no blind resets
-            let syn_sent = self.state == TcpState::SynSent;
-            let wnd = self.window() as u32;
-            match crate::tcpseq::rst_action(syn_sent, flags & TcpFlags::ACK != 0, seg.seq_num, seg.ack_num, self.iss, self.snd_nxt, self.rcv_nxt, wnd) {
-                crate::tcpseq::RstAct::Reset => {}
-                crate::tcpseq::RstAct::ChallengeAck => {
-                    self.send_ack();
-                    return;
-                }
-                crate::tcpseq::RstAct::Drop => return,
+        }
+        // w30-p review 1 (tcpseq.rs): RFC 5961 3.2 / RFC 9293 SYN-SENT, no blind resets;
+        // w31-m: RFC 1337 (an RST does not end TIME-WAIT), RFC 5961 4.2 (a SYN on a
+        // synchronized connection gets a challenge ACK), RFC 5961 7 (rate-limited)
+        let phase = match self.state {
+            TcpState::SynSent => crate::tcpseq::Phase::SynSent,
+            TcpState::TimeWait => crate::tcpseq::Phase::TimeWait,
+            TcpState::Established | TcpState::FinWait1 | TcpState::FinWait2 | TcpState::CloseWait | TcpState::Closing | TcpState::LastAck => {
+                crate::tcpseq::Phase::Synchronized
             }
+            _ => crate::tcpseq::Phase::Other,
+        };
+        let wnd = self.window() as u32;
+        let act = crate::tcpseq::seg_action(
+            phase,
+            flags & TcpFlags::RST != 0,
+            flags & TcpFlags::SYN != 0,
+            flags & TcpFlags::ACK != 0,
+            seg.seq_num,
+            seg.ack_num,
+            self.iss,
+            self.snd_nxt,
+            self.rcv_nxt,
+            wnd,
+        );
+        match act {
+            crate::tcpseq::SegAct::Pass => {}
+            crate::tcpseq::SegAct::Drop => return,
+            crate::tcpseq::SegAct::ChallengeAck => {
+                if challenge.take(now(), crate::tcpseq::CHALLENGE_ACK_LIMIT, |sec| crate::tcpseq::siphash24(iss_secret(), &sec.to_le_bytes())) {
+                    self.send_ack();
+                }
+                return;
+            }
+            crate::tcpseq::SegAct::Reset => {}
+        }
+        if act == crate::tcpseq::SegAct::Reset {
             stat(if self.state == TcpState::SynSent { ST_REFUSED } else { ST_RESET });
             self.error = Some(if self.state == TcpState::SynSent { ECONNREFUSED } else { ECONNRESET });
             self.state = TcpState::Closed;
@@ -1292,15 +1322,16 @@ pub(crate) fn handle_ip(src: [u8; 4], dst: [u8; 4], proto: IpProtocol, payload: 
                 })
                 .map(|(&id, _)| id);
             if let Some(id) = found {
-                let c = stack.tcp.get_mut(&id).unwrap();
+                let st = &mut *stack;
+                let c = st.tcp.get_mut(&id).unwrap();
                 let was = c.state;
-                c.input(&seg);
+                c.input(&seg, &mut st.challenge);
                 // A passively opened connection finished its handshake: ready to accept
                 if was == TcpState::SynReceived && c.state != TcpState::SynReceived {
                     if c.state == TcpState::Closed {
                         c.detached = true;
                     } else if let Some(lid) = c.listener {
-                        if let Some(l) = stack.listeners.get_mut(&lid) {
+                        if let Some(l) = st.listeners.get_mut(&lid) {
                             l.queue.push_back(id);
                         }
                     }
