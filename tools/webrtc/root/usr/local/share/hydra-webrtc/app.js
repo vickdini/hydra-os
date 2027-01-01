@@ -51,6 +51,16 @@
       ch = e.channel; hydra.channel = ch;
       ch.onmessage = (m) => {
         let j; try { j = JSON.parse(m.data); } catch (x) { return; }
+        if (j.t === "again") {  // the server saw no picture go out: a new connection
+          hydra.again = (hydra.again || 0) + 1;
+          setTimeout(async () => {
+            if (pc) pc.close();
+            let ok = false;
+            try { ok = await connect(); } catch (err) { hydra.error = String(err); setState("failed: " + err.message); }
+            if (!ok) { $("login").hidden = false; say(state.textContent); }
+          }, 500);
+          return;
+        }
         if (j.t === "clip" && typeof j.s === "string") {
           $("clip").value = j.s; hydra.clip = j.s;
           if (navigator.clipboard && document.hasFocus()) navigator.clipboard.writeText(j.s).catch(() => {});
@@ -114,7 +124,11 @@
     const u = e.deltaMode === 0 ? 100 : e.deltaMode === 1 ? 3 : 1;
     acc.x += e.deltaX / u; acc.y += e.deltaY / u;
     const sx = Math.trunc(acc.x), sy = Math.trunc(acc.y);
-    if (sx || sy) { acc.x -= sx; acc.y -= sy; send({ t: "w", x: sx, y: sy }); }
+    if (sx || sy) {
+      acc.x -= sx; acc.y -= sy;
+      const p = where(e); if (p) send({ t: "m", x: p.x, y: p.y });  // (the wheel acts where the pointer is)
+      send({ t: "w", x: sx, y: sy });
+    }
   }, { passive: false });
 
   // -- the bar

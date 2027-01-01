@@ -27,14 +27,32 @@ Wave 31, group 31-R. The goal: watch and control a Hydra KDE desktop from a web 
   codec every WebRTC browser must have (Firefox, Chrome, Edge, without extra downloads; Firefox
   gets H.264 only through the OpenH264 plug-in it downloads itself), and libvpx is BSD-licensed.
   The NUC's i5-4250U has no VA-API on Hydra yet, so the processor does it. Caps: at most 30
-  frames a second (`videorate max-rate`; `--fps`) and 3000 kbit/s (`--bitrate`). KWin sends a
-  frame only when the screen changes; `pipewiresrc keepalive-time=1000` repeats the last one
-  each second so that a new viewer gets a picture on an idle screen.
+  frames a second (`--fps`) and 3000 kbit/s (`--bitrate`). KWin sends a frame only when the
+  screen changes; `pipewiresrc keepalive-time=1000` repeats the last one each second so that a
+  new viewer gets a picture on an idle screen. The frame rate cap is a pad probe that leaves out
+  a frame sooner than 1/fps after the one before, not `videorate`: videorate holds each frame
+  until the next one arrives, which on a quiet screen is the keepalive a second later (key to
+  picture 1.1-2.4 s in the VM with it, 0.1-0.3 s without). A key frame every 4 s while someone
+  watches and at once when the browser asks (PLI); lost packets are sent again when the browser
+  asks (NACK, RTX). A frame-count key frame interval would be minutes apart on a quiet screen.
+  When the machine is too slow, whole raw frames are dropped before the encoder (a leaky queue
+  of 2); the packets after the encoder are never dropped (a dropped packet is a gap the
+  resender never saw: in the VM that froze the picture at 5 % "loss").
 * **WebRTC: GStreamer's `webrtcbin`** (gst-plugins-bad) from Ubuntu's packages: ICE by libnice,
   DTLS by OpenSSL, SRTP by libsrtp2, the data channel by usrsctp. One capture pipeline
-  (`pipewiresrc ! videorate ! videoconvert ! vp8enc ! rtpvp8pay ! tee`), one `webrtcbin` per
+  (`pipewiresrc ! videoconvert ! queue ! vp8enc ! rtpvp8pay ! tee`), one `webrtcbin` per
   viewer behind the tee; the screen is taken from the portal when the first viewer connects and
-  given back when the last one leaves.
+  given back when the last one leaves. libnice's UPnP is turned off (it would ask the router to
+  open the port to the internet). A viewer's branch is added after the first frame has gone
+  through the encoder. RECONFIGURE events from a new branch are stopped before `pipewiresrc`
+  (it would disconnect from KWin's stream and connect again; the caps after `videoconvert`
+  never change).
+* **A blocked webrtcbin:** in about 1 of 8 connections in the VM, the viewer's `webrtcbin`
+  connected (ICE, DTLS, the data channel) but never sent a packet; the capture then stopped
+  behind it. It never happened with webrtcbin's debug log on, so the cause is a race inside
+  webrtcbin that was not found. The server checks each viewer 6 s after it connects: no packet
+  sent yet, it tells the page over the data channel to connect again and drops the branch (at
+  most 3 times); the page does so by itself (`new start` in the log).
 * **Signalling: the same HTTPS server** that serves the page (`/`, `/app.js`, `/style.css`):
   `POST /login` (password), `/offer` (the server's offer, all candidates in it: no trickle),
   `/answer`, `/bye`, `/logout`. Plain Python (`http.server`, `ssl`), no framework.
@@ -43,6 +61,9 @@ Wave 31, group 31-R. The goal: watch and control a Hydra KDE desktop from a web 
   wheel steps as JSON over the ordered, reliable data channel "input". The server maps them to
   Linux key and button codes and calls the portal's `NotifyKeyboardKeycode`,
   `NotifyPointerMotionAbsolute`, `NotifyPointerButton` and `NotifyPointerAxisDiscrete`
+  (KDE's portal takes its "steps" as a distance, not as notches: one step scrolled Konsole 1/8
+  line, and `NotifyPointerAxis` nothing; the server sends 24 a notch, 3 lines as a real wheel;
+  the page moves the pointer to the wheel's place first)
   **one at a time, each after the answer to the one before**, from a single thread. KRdp 6.6's
   keys arrived out of order because it sent these calls without waiting (xdg-desktop-portal
   handles each call in a thread of its own); waiting for each answer keeps the order (tested
@@ -80,7 +101,7 @@ Wave 31, group 31-R. The goal: watch and control a Hydra KDE desktop from a web 
 | Connection limits | 8 open connections and 120 new ones a minute per address; 20 s for the TLS handshake, 30 s per request |
 | One viewer at a time | a second one is refused ("someone else is watching this desktop") unless `--viewers N` |
 | A sign in the session | a notification "Your screen is shared: a web browser at ADDRESS sees and controls this desktop" stays while someone watches; Plasma also shows its own screen-sharing indicator |
-| LAN only | no STUN or TURN server on either side; ICE uses host candidates only; UDP ports 50000-50019 (`--ice-ports`) |
+| LAN only | no STUN or TURN server on either side; ICE uses host candidates only; UDP ports 50000-50019 (`--ice-ports`); libnice's UPnP port mapping off (checked in the VM: no `gupnp` thread) |
 | No secrets in logs | the log has addresses and outcomes only: no passwords, cookies or SDP; the HTTP request lines are not logged |
 | Pages | `Content-Security-Policy: default-src 'self'`, no framing, `no-store`, `nosniff`, no referrer |
 
@@ -142,8 +163,8 @@ sudo hydra-webrtc on            # or: sudo hydra-webrtc on USER [--port 8443] [-
 
 It prints the addresses (`https://192.168.1.50:8443/`) and the certificate's fingerprint. The
 desktop must start with it on (it then draws with OpenGL): log out and in once, or restart. The
-user must be logged in (for a computer without a screen: `sudo hydra-rdp autologin on` also
-logs the user in at boot, locked).
+user must be logged in. For a computer without a screen, `sudo hydra-rdp autologin on` logs
+the user in at boot, locked, but only while RDP is on for that user (`sudo hydra-rdp on USER`).
 
 In the browser on the other computer:
 

@@ -15,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+sys.dont_write_bytecode = True  # (no __pycache__ beside the server in the tree)
 import threading
 import unittest
 

@@ -26,6 +26,7 @@ in can take the stream.
 import argparse
 import ctypes
 import ctypes.util
+import faulthandler
 import http.server
 import ipaddress
 import json
@@ -33,8 +34,10 @@ import os
 import queue
 import re
 import secrets
+import signal
 import socket
 import socketserver
+import statistics
 import ssl
 import sys
 import threading
@@ -48,6 +51,9 @@ APP_ID = "org.hydra.webrtc"
 SHARE = "/usr/local/share/hydra-webrtc"
 COOKIE = "hydra_webrtc"
 TOKEN_LIFE = 12 * 3600
+WHEEL_UNITS = 24  # portal scroll units a wheel notch (see Portal.notify)
+FLOW_CHECK = 6  # seconds after "connected" to look for packets sent (see Desktop._check_flow)
+KEY_EVERY = 4  # seconds between key frames while someone watches (see Desktop._keyframe)
 
 
 def log(msg):
@@ -546,10 +552,12 @@ class Portal:
         elif k == "button":
             m, a = "NotifyPointerButton", V("(oa{sv}iu)", (s, {}, ev[1], 1 if ev[2] else 0))
         elif k == "wheel":
-            if ev[2]:
-                self.call("RemoteDesktop", "NotifyPointerAxisDiscrete", V("(oa{sv}ui)", (s, {}, 0, ev[2])))
-            if ev[1]:
-                self.call("RemoteDesktop", "NotifyPointerAxisDiscrete", V("(oa{sv}ui)", (s, {}, 1, ev[1])))
+            # KDE's portal hands the "steps" on as a scroll distance, not as notches: one step
+            # scrolled Konsole 1/8 line, and NotifyPointerAxis (smooth) nothing at all (VM). So
+            # WHEEL_UNITS a notch: 3 lines in Konsole, as a real wheel
+            for axis, steps in ((0, ev[2]), (1, ev[1])):
+                if steps:
+                    self.call("RemoteDesktop", "NotifyPointerAxisDiscrete", V("(oa{sv}ui)", (s, {}, axis, steps * WHEEL_UNITS)))
             return
         else:
             return
@@ -674,10 +682,16 @@ class Desktop:
         self.inputq = queue.Queue(maxsize=4096)
         self.frames = self.captured = 0
         self.passed = self.failed = self.received = 0
+        self.reconfigs = 0
+        self.restarts = {}  # token -> new starts after a blocked webrtcbin (see _check_flow)
+        self.last_frame, self.min_gap = 0.0, 1.0 / max(1, args.fps) * 0.9
+        self.key_t = self.key_enc = None  # when a key went to the desktop, and its frame's capture
+        self.to_capture, self.to_encoded = [], []  # ms: key -> captured frame, key -> encoded frame
         self.lock = threading.RLock()
         threading.Thread(target=self._input_loop, daemon=True).start()
         GLib.timeout_add_seconds(10, self._stats)
         GLib.timeout_add_seconds(2, self._reap)
+        GLib.timeout_add_seconds(KEY_EVERY, self._key_timer)
 
     def on_main(self, fn, *a, timeout=30):
         """Runs fn in the GLib main loop and waits for its result."""
@@ -707,19 +721,27 @@ class Desktop:
         self.portal.start()
         a = self.args
         desc = (f"pipewiresrc name=src fd={self.portal.fd} path={self.portal.node} do-timestamp=true keepalive-time=1000 "
-                f"! videorate drop-only=true max-rate={a.fps} ! videoconvert n-threads=2 ! video/x-raw,format=I420 "
+                f"! videoconvert n-threads=2 ! video/x-raw,format=I420 "
                 f"! queue leaky=downstream max-size-buffers=2 max-size-time=0 max-size-bytes=0 "
                 f"! vp8enc name=enc deadline=1 cpu-used={a.cpu_used} threads=2 end-usage=cbr "
                 f"target-bitrate={a.bitrate * 1000} undershoot=95 buffer-size=1000 buffer-initial-size=500 "
                 f"buffer-optimal-size=600 keyframe-max-dist={a.fps * 10} lag-in-frames=0 error-resilient=default "
                 f"! rtpvp8pay name=pay pt=96 mtu=1200 picture-id-mode=15-bit "
-                f"! application/x-rtp,media=video,encoding-name=VP8,payload=96,clock-rate=90000 "
+                f"! application/x-rtp,media=video,encoding-name=VP8,payload=96,clock-rate=90000,"
+                f"rtcp-fb-nack-pli=(boolean)true,rtcp-fb-nack=(boolean)true "
                 f"! tee name=t allow-not-linked=true")
         self.pipe = Gst.parse_launch(desc)
         self.tee = self.pipe.get_by_name("t")
         enc = self.pipe.get_by_name("enc")
         enc.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._count)
-        self.pipe.get_by_name("src").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, self._count_in)
+        srcpad = self.pipe.get_by_name("src").get_static_pad("src")
+        srcpad.add_probe(Gst.PadProbeType.BUFFER, self._count_in)
+        # A viewer's new branch behind the tee sends a RECONFIGURE upstream; pipewiresrc then
+        # disconnects from KWin's stream and connects again, and KWin's frames nearly stop
+        # (seen in the VM). The caps after videoconvert never change, so the screen's format
+        # need not either: the event stops at the pad that would pass it into pipewiresrc
+        # (a source pad marks itself for renegotiation before its own probes run)
+        srcpad.get_peer().add_probe(Gst.PadProbeType.EVENT_UPSTREAM, self._no_reconfigure)
         bus = self.pipe.get_bus()
         bus.add_signal_watch()
         bus.connect("message::error", self._on_error)
@@ -727,18 +749,99 @@ class Desktop:
 
     def _count(self, _pad, _info):
         self.frames += 1
+        t = self.key_enc
+        if t is not None:
+            self.key_enc = None
+            self.to_encoded.append((time.monotonic() - t) * 1000)
         return self.Gst.PadProbeReturn.OK
 
+    def _no_reconfigure(self, _pad, info):
+        ev = info.get_event()
+        if ev is not None and ev.type == self.Gst.EventType.RECONFIGURE and self.negotiated(_pad):
+            self.reconfigs += 1
+            return self.Gst.PadProbeReturn.DROP
+        return self.Gst.PadProbeReturn.OK
+
+    @staticmethod
+    def negotiated(pad):
+        return pad.get_current_caps() is not None
+
     def _count_in(self, _pad, _info):
+        # the frame rate cap: a frame sooner than 1/fps after the last one is left out (not
+        # videorate: it holds each frame until the next one comes, and on a quiet screen that
+        # is a second later: key-to-picture times of 1.1-2.4 s in the VM)
         self.captured += 1
+        now = time.monotonic()
+        if now - self.last_frame < self.min_gap:
+            return self.Gst.PadProbeReturn.DROP
+        self.last_frame = now
+        t = self.key_t
+        if t is not None:
+            self.key_t = None
+            self.key_enc = t
+            self.to_capture.append((time.monotonic() - t) * 1000)
         return self.Gst.PadProbeReturn.OK
 
     def _stats(self):
-        if self.pipe and self.viewers:
+        if self.pipe:
             log(f"stats: {self.captured / 10:.1f} frames/s from the screen, {self.frames / 10:.1f} encoded, {len(self.viewers)} viewer(s); "
-                f"input events: {self.received} received, {self.passed} passed on, {self.failed} refused")
+                f"input events: {self.received} received, {self.passed} passed on, {self.failed} refused"
+                + (f"; {self.reconfigs} screen renegotiation(s) held back" if self.reconfigs else "")
+                + (f"; key to screen frame {statistics.median(self.to_capture):.0f} ms, to encoded frame "
+                   f"{statistics.median(self.to_encoded or [0]):.0f} ms (median of {len(self.to_capture)})" if self.to_capture else ""))
         self.frames = self.captured = 0
+        self.to_capture, self.to_encoded = [], []
+        for vid, v in list(self.viewers.items()):
+            if v["state"] == "connected":
+                self._net_stats(vid, v)
         return True
+
+    def _net_stats(self, vid, v, quiet=False, then=None):
+        """One line a viewer: what went out, what the browser reports lost, what it asked for
+        again (NACK) and how much of that was resent, its key frame requests (PLI)."""
+        rtx = [e for e in self._elements(v["w"]) if e.get_factory() and e.get_factory().get_name() == "rtprtxsend"]
+
+        def done(promise, _data):
+            try:
+                r = promise.get_reply()
+                if r is None:
+                    return
+                o = {}
+                for i in range(r.n_fields()):
+                    st = r.get_value(r.nth_field_name(i))
+                    if not isinstance(st, self.Gst.Structure):
+                        continue
+                    ty = st.get_value("type")
+                    nick = getattr(ty, "value_nick", str(ty))
+                    if nick in ("outbound-rtp", "remote-inbound-rtp"):
+                        for f in ("packets-sent", "nack-count", "pli-count", "packets-lost", "round-trip-time"):
+                            if st.has_field(f):
+                                o[f] = st.get_value(f)
+                resent = sum(e.get_property("num-rtx-packets") for e in rtx)
+                asked = sum(e.get_property("num-rtx-requests") for e in rtx)
+                rtt = o.get("round-trip-time")
+                if then is not None:
+                    self.GLib.idle_add(then, vid, o.get("packets-sent", 0))
+                if quiet:
+                    return
+                log(f"viewer {vid}: sent {o.get('packets-sent', '?')} packets, browser lost {o.get('packets-lost', '?')}, "
+                    f"NACKs {o.get('nack-count', '?')}, resent {resent} of {asked} asked, key frame requests {o.get('pli-count', '?')}"
+                    + (f", round trip {rtt * 1000:.0f} ms" if isinstance(rtt, float) else ""))
+            except Exception as e:
+                log(f"viewer {vid}: no statistics ({e.__class__.__name__})")
+        p = self.Gst.Promise.new_with_change_func(done, None)
+        v["stats_promise"] = p
+        v["w"].emit("get-stats", None, p)
+
+    def _elements(self, bin_):
+        out = []
+        it = bin_.iterate_recurse()
+        while True:
+            ok, e = it.next()
+            if ok != self.Gst.IteratorResult.OK:
+                break
+            out.append(e)
+        return out
 
     def _on_error(self, _bus, msg):
         err, dbg = msg.parse_error()
@@ -771,6 +874,16 @@ class Desktop:
                  "channel": None, "pressed": Pressed(), "seen": time.monotonic(), "state": "new"}
             self.viewers[vid] = v
         try:
+            # the screen's first frame through the encoder before the viewer's webrtcbin: with
+            # no caps (with their SSRC and offsets) behind the tee when the offer is made, the
+            # webrtcbin kept its input blocked for good in 2 of 5 connections in the VM (nothing
+            # sent, the capture stopped behind it)
+            self.on_main(self._ensure_capture, timeout=90)
+            end = time.monotonic() + 15
+            while time.monotonic() < end and not self._rtp_caps():
+                time.sleep(0.05)
+            if not self._rtp_caps():
+                log(f"viewer {vid}: no picture from the screen after 15 s")
             self.on_main(self._add_branch, vid, timeout=90)
         except Exception as e:
             log(f"viewer {vid}: could not start: {e}")
@@ -781,14 +894,27 @@ class Desktop:
             return None, "no offer"
         return vid, sdp_with_candidates(v["offer"], v["cands"], host_ip)
 
+    def _ensure_capture(self):
+        if not self.pipe:
+            self._start_capture()
+
+    def _rtp_caps(self):
+        pipe = self.pipe
+        pay = pipe.get_by_name("pay") if pipe else None
+        return pay is not None and pay.get_static_pad("src").get_current_caps() is not None
+
     def _add_branch(self, vid):
         Gst, GstWebRTC = self.Gst, self.GstWebRTC
         if not self.pipe:
             self._start_capture()
         v = self.viewers[vid]
+        # (not leaky: a packet dropped here is a gap the browser asks for again, and the
+        # resender never saw it; when the machine is too slow, whole frames go before the
+        # encoder instead, at the leaky queue there; seen in the VM: 5 % "lost", none resent)
         q = Gst.ElementFactory.make("queue", "q" + vid)
-        q.set_property("leaky", 2)
-        q.set_property("max-size-time", 200 * 1000 * 1000)
+        q.set_property("max-size-time", 2 * 1000 * 1000 * 1000)
+        q.set_property("max-size-buffers", 0)
+        q.set_property("max-size-bytes", 0)
         w = Gst.ElementFactory.make("webrtcbin", "w" + vid)
         w.set_property("bundle-policy", GstWebRTC.WebRTCBundlePolicy.MAX_BUNDLE)
         ice = w.get_property("ice-agent")
@@ -799,6 +925,14 @@ class Desktop:
             ice.set_property("max-rtp-port", hi)
         except TypeError:
             pass
+        # no UPnP: libnice would otherwise ask the router to open the ICE port to the
+        # internet (a "gupnp-igd" thread was seen in the VM); this is for the LAN only
+        agent = ice.get_property("agent") if ice.find_property("agent") else None
+        if agent is not None:
+            agent.set_property("upnp", False)
+            del agent
+        else:
+            log("warning: could not turn UPnP off in the ICE agent")
         del ice
         v["q"], v["w"] = q, w
         self.pipe.add(q)
@@ -817,6 +951,10 @@ class Desktop:
             if tr is None:
                 break
             tr.set_property("direction", GstWebRTC.WebRTCRTPTransceiverDirection.SENDONLY)
+            # a lost packet: the browser asks for it again (NACK, sent again over RTX) or for a
+            # key frame (PLI, which reaches the encoder as a key unit request); without these a
+            # single lost packet on the LAN froze the picture until the next key frame (VM)
+            tr.set_property("do-nack", True)
         opts = Gst.Structure.new_from_string("o,ordered=true")
         ch = w.emit("create-data-channel", "input", opts)
         if ch is None:
@@ -888,14 +1026,54 @@ class Desktop:
             self.notice.show(f"A web browser at {v['addr']} sees and controls this desktop. "
                              "To stop it: sudo hydra-webrtc off")
             self._keyframe()
+            self.GLib.timeout_add_seconds(FLOW_CHECK, self._check_flow, vid, w)
         elif name in ("failed", "closed"):
             self._drop(vid, name)
         return False
 
+    def _check_flow(self, vid, w):
+        """A viewer connected for FLOW_CHECK seconds that got no packet at all: its webrtcbin
+        kept its input blocked (seen in about 1 of 8 connections in the VM; the cause is in
+        webrtcbin, and gone under debug logging). The browser is told to connect again."""
+        v = self.viewers.get(vid)
+        if v and v.get("w") is w and v["state"] == "connected":
+            self._net_stats(vid, v, quiet=True, then=self._flow_result)
+        return False
+
+    def _flow_result(self, vid, sent):
+        v = self.viewers.get(vid)
+        if not v:
+            return False
+        if sent:
+            self.restarts.pop(v["token"], None)
+            return False
+        n = self.restarts.get(v["token"], 0) + 1
+        self.restarts[v["token"]] = n
+        if n > 3:
+            log(f"viewer {vid}: still no picture after 3 new starts")
+            return False
+        log(f"viewer {vid}: no picture went out in {FLOW_CHECK} s; the browser connects again ({n})")
+        ch = v.get("channel")
+        if ch is not None:
+            ch.emit("send-string", json.dumps({"t": "again"}))
+        self.GLib.timeout_add(300, lambda: (self._drop(vid, "a new start"), False)[1])
+        return False
+
     def _keyframe(self):
+        """Asks the encoder for a key frame now. The screen sends frames only when it changes, so
+        a key frame every N frames can be minutes apart: a new viewer (or one that lost a
+        packet and asked) would see nothing until then."""
         if self.pipe:
-            s = self.Gst.Structure.new_from_string("GstForceKeyUnit,all-headers=true")
-            self.pipe.get_by_name("pay").send_event(self.Gst.Event.new_custom(self.Gst.EventType.CUSTOM_UPSTREAM, s))
+            s = self.Gst.Structure.new_from_string("GstForceKeyUnit,all-headers=(boolean)true,count=(uint)0")
+            # (an upstream event sent into the encoder's source pad, the way a payloader's
+            # key unit request travels)
+            self.pipe.get_by_name("enc").get_static_pad("src").send_event(
+                self.Gst.Event.new_custom(self.Gst.EventType.CUSTOM_UPSTREAM, s))
+
+    def _key_timer(self):
+        if self.viewers:
+            self._keyframe()
+        return True
 
     def bye(self, token, vid):
         v = self.viewers.get(vid)
@@ -988,6 +1166,8 @@ class Desktop:
             try:
                 p.notify(ev)
                 self.passed += 1
+                if ev[0] == "key" and ev[2] and self.key_t is None:
+                    self.key_t = time.monotonic()
             except Exception as e:
                 self.failed += 1
                 if self.failed <= 3:  # (the portal's error text: no typed data in it)
@@ -1207,6 +1387,29 @@ class App:
                 self.desktop.bye(t, vid)
 
 
+def capture_test(a):
+    """Frames a second the portal's screen gives to `pipewiresrc ! PIPELINE` (no network)."""
+    import gi
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gio, GLib, Gst
+    Gst.init(None)
+    p = Portal(Gio, GLib)
+    p.register()
+    p.start()
+    pipe = Gst.parse_launch(f"pipewiresrc name=src fd={p.fd} path={p.node} {a.capture_pipeline}")
+    n = [0]
+    pipe.get_by_name("src").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, lambda *_: (n.__setitem__(0, n[0] + 1), Gst.PadProbeReturn.OK)[1])
+    pipe.set_state(Gst.State.PLAYING)
+    loop = GLib.MainLoop()
+    t0 = time.monotonic()
+    GLib.timeout_add(int(a.capture_test * 1000), loop.quit)
+    loop.run()
+    dt = time.monotonic() - t0
+    pipe.set_state(Gst.State.NULL)
+    p.stop()
+    print(f"capture-test: {n[0]} frames in {dt:.1f} s = {n[0] / dt:.1f} frames/s ({a.capture_pipeline})", flush=True)
+
+
 def ports(s):
     m = re.fullmatch(r"(\d+)-(\d+)", s)
     if not m or not (1024 <= int(m.group(1)) <= int(m.group(2)) <= 65535):
@@ -1215,6 +1418,8 @@ def ports(s):
 
 
 def main():
+    # (for a stuck server: kill -USR1 PID writes every thread's Python stack to the log)
+    faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8443)
     ap.add_argument("--cert", required=True)
@@ -1229,7 +1434,14 @@ def main():
     ap.add_argument("--view-only", action="store_true")
     ap.add_argument("--share", default=SHARE)
     ap.add_argument("--state", default=None)
+    ap.add_argument("--capture-now", action="store_true", help="(debugging) take the screen at the start, before any viewer")
+    ap.add_argument("--capture-test", type=float, default=0, metavar="SECS",
+                    help="(debugging) take the screen for SECS s with PIPELINE and print the frame rate")
+    ap.add_argument("--capture-pipeline", default="! videoconvert ! fakesink sync=false",
+                    help="what follows pipewiresrc's name, fd and path (its other properties, then ! ...)")
     a = ap.parse_args()
+    if a.capture_test:
+        return capture_test(a)
     import pwd
     a.user = a.user or pwd.getpwuid(os.getuid()).pw_name
     a.viewers = max(1, min(8, a.viewers))
@@ -1252,8 +1464,9 @@ def main():
         os.replace(a.state + ".tmp", a.state)
     log(f"listening on port {a.port} (user {a.user}, {a.viewers} viewer(s), {a.fps} fps, {a.bitrate} kbit/s, "
         f"ICE UDP {a.ice_ports[0]}-{a.ice_ports[1]}{', ANY address' if a.public else ', private addresses only'})")
+    if a.capture_now:
+        desktop.GLib.idle_add(lambda: (desktop._start_capture(), False)[1])
     loop = desktop.GLib.MainLoop()
-    import signal
 
     def stop(*_):
         log("stopping")

@@ -8,6 +8,7 @@ OUT=${1:-$HERE/../../scratch}
 S=$(mktemp -d)
 trap 'rm -rf "$S"' EXIT
 cp -a "$HERE/root" "$S/root"
+find "$S/root" -name __pycache__ -prune -exec rm -rf {} +
 find "$S/root" -type d -exec chmod 755 {} +
 find "$S/root" -type f -exec chmod 644 {} +
 chmod 755 "$S"/root/usr/local/sbin/* "$S"/root/usr/local/libexec/* "$S"/root/etc/xdg/plasma-workspace/shutdown/*

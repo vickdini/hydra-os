@@ -68,6 +68,7 @@ ICE=$(cat "$CONF/ice-ports" 2>/dev/null)
 EXTRA=()
 [ -f "$CONF/public" ] && EXTRA+=(--public)
 [ -f "$CONF/view-only" ] && EXTRA+=(--view-only)
+[ -f "$CONF/capture-now" ] && EXTRA+=(--capture-now)  # (debugging: frame rates before any viewer)
 # (debugging: /etc/hydra/webrtc/gst-debug holds a GST_DEBUG list, e.g. "pipewiresrc:4,webrtcbin:4";
 # GStreamer's messages go to $XDG_RUNTIME_DIR/hydra-webrtc-gst.log)
 GD=$(head -c 200 "$CONF/gst-debug" 2>/dev/null | tr -dc 'a-zA-Z0-9_*:,')
