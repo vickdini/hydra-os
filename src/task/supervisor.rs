@@ -658,10 +658,11 @@ fn input_server_args() -> Option<Vec<String>> {
 }
 // wave8 GI end
 // wave8 GD begin
-/// display-server (two workers): not started when the kernel's `drm.rs` serves the display
-/// (`lx.display=kernel`, `lx=kernel`); it would only exit again.
+/// display-server (four workers, w31-g review 4: GPU waits outside its lock take at most
+/// three): not started when the kernel's `drm.rs` serves the display (`lx.display=kernel`,
+/// `lx=kernel`); it would only exit again.
 fn display_server_args() -> Option<Vec<String>> {
-    Some(alloc::vec![String::from("workers=2")])
+    Some(alloc::vec![String::from("workers=4")])
 }
 // wave8 GD end
 

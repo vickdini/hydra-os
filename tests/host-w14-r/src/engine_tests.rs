@@ -828,3 +828,50 @@ fn a_context_s_image_counts_as_saved_only_after_the_switch_away() {
     assert!(g.set_contexts[n] & CTX_RESTORE_INHIBIT == 0, "a's image is restored");
     assert!(g.set_contexts[n + 1] & CTX_RESTORE_INHIBIT != 0, "c was the last to run: its image was never written");
 }
+
+#[test]
+fn a_context_before_a_hung_one_keeps_its_saved_image() {
+    // w31-g review 4: a's batch finished, b's began (its switch saved a's image) and hung:
+    // b never finished, so a counted as never saved and ran again with restore inhibited
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    let lp = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    e.map(&mut g, vm, 0x3000, lp, 4096, true).unwrap();
+    g.wr(b, MI_BATCH_BUFFER_END);
+    g.wr(lp, MI_BB_START | BB_PPGTT_HSW | BB_NON_SECURE_HSW);
+    g.wr(lp + 4, 0x3000);
+    let a = e.ctx_new(&mut g, vm).unwrap();
+    let h = e.ctx_new(&mut g, vm).unwrap();
+    let s = e.submit(&mut g, a, 0x1000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    let s = e.submit(&mut g, h, 0x3000).unwrap();
+    let _ = e.wait(&mut g, s, 20_000);
+    assert!(e.done(&mut g, s));
+    assert_eq!(e.stats.resets, 1);
+    let s = e.submit(&mut g, a, 0x1000).unwrap();
+    e.wait(&mut g, s, 100).unwrap();
+    assert!(g.set_contexts.last().unwrap() & CTX_RESTORE_INHIBIT == 0, "a's image was saved at the switch to the hung context");
+}
+
+#[test]
+fn a_space_is_not_freed_at_once_while_its_batch_is_in_the_ring() {
+    // w31-g review 4: vm_free_now answers Again instead of waiting
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    g.wr(b, MI_BATCH_BUFFER_END);
+    let c = e.ctx_new(&mut g, vm).unwrap();
+    g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+    let s = e.submit(&mut g, c, 0x1000).unwrap();
+    e.ctx_free(&mut g, c).unwrap();
+    let t0 = g.now;
+    assert_eq!(e.vm_free_now(&mut g, vm), Err(Err::Again));
+    assert_eq!(g.now, t0, "no wait");
+    g.w32(RCS_BASE + RING_MI_MODE, masked_off(MI_MODE_STOP_RING));
+    let _ = e.wait(&mut g, s, 100);
+    assert_eq!(e.vm_free_now(&mut g, vm), Ok(()));
+    assert_eq!(e.vm_free_now(&mut g, vm), Err(Err::NotFound));
+}

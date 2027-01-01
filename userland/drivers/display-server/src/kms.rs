@@ -55,6 +55,57 @@ pub const ENODATA: i64 = -61;
 /// [`Env::defer_wait`] took, without the KMS lock, then runs again (main.rs `drm_call`;
 /// never reaches a program).
 pub const EDEFER: i64 = -0x7FFF_0000;
+
+/// w31-g review 4: what a call that ended with [`EDEFER`] waits for: ticket `t`, up to
+/// `ms`, in the driver's run `run` (taken under the lock); `busy`: every worker but one
+/// already waits, so this call is answered EAGAIN (Mesa's `intel_ioctl` and libdrm's
+/// `drmIoctl` repeat it) and the last worker stays free for the compositor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Defer {
+    pub t: u32,
+    pub ms: u64,
+    pub run: u64,
+    pub busy: bool,
+}
+
+/// w31-g review 4: display-server's loop for a render-node call (main.rs `drm_call`):
+/// `call` runs it under the KMS lock; on [`EDEFER`] `take` gives what to wait for and
+/// `wait(t, ms, run)` waits in the driver without the lock, in slices of at most 20 ms,
+/// `interrupted` looked at between them (a signal: EINTR, which Mesa repeats); then the
+/// call runs again. ETIME ends the wait (the run again answers by its deadline), ESTALE
+/// (the driver restarted) runs it again at once, another error is the answer.
+pub fn call_with_waits(mut call: impl FnMut() -> i64, mut take: impl FnMut() -> Option<Defer>, mut wait: impl FnMut(u32, u64, u64) -> Result<(), i64>, now_ms: impl Fn() -> u64, interrupted: impl Fn() -> bool) -> i64 {
+    const EINTR: i64 = -4;
+    const EAGAIN: i64 = -11;
+    const ESTALE: i64 = -116;
+    const ETIME: i64 = -62;
+    loop {
+        let r = call();
+        if r != EDEFER {
+            return r;
+        }
+        let Some(d) = take() else { return EIO };
+        if d.busy {
+            return EAGAIN;
+        }
+        let end = now_ms().saturating_add(d.ms);
+        loop {
+            let slice = end.saturating_sub(now_ms()).min(20);
+            match wait(d.t, slice, d.run) {
+                Ok(()) | Err(ESTALE) => break,
+                Err(ETIME) => {
+                    if interrupted() {
+                        return EINTR;
+                    }
+                    if slice == 0 || now_ms() >= end {
+                        break;
+                    }
+                }
+                Err(e) => return e,
+            }
+        }
+    }
+}
 /// w19-b: Hydra's own call, `DRM_IOWR(0xF0, struct hydra_screen_shot)` (32 bytes: `u64
 /// data`, `u64 len`, out `u32 width`, `u32 height`, in `u32 flags`, `u32` 0), on the card
 /// and render nodes, `CAP_SYS_ADMIN` only: the picture the screen shows (the scanout, and
@@ -447,6 +498,18 @@ pub trait Env {
     /// w31-g review 3: whether the caller waits for ticket `t` (up to `ms`) without the
     /// KMS lock and runs the call again: then the call ends with [`EDEFER`] at once.
     fn defer_wait(&self, _t: u32, _ms: u64) -> bool {
+        false
+    }
+    /// w31-g review 4: the ticket sets the call's first run waited for (with the driver's
+    /// run they belong to): its runs again wait for these, not for what the buffer or the
+    /// sync objects hold by then (Linux waits on the fences it took first).
+    fn kept_waits(&self) -> Option<(u64, Vec<Vec<u32>>)> {
+        None
+    }
+    fn keep_waits(&self, _run: u64, _sets: Vec<Vec<u32>>) {}
+    /// w31-g review 4: whether this is a run again after a wait outside the lock (the
+    /// statistics count the call once).
+    fn again(&self) -> bool {
         false
     }
     /// Whether the caller holds `CAP_SYS_NICE` (Linux's test for a context priority above 0).
@@ -1703,9 +1766,12 @@ impl Kms {
         if (cmd >> 8) & 0xFF != 0x64 {
             return ENOTTY;
         }
-        self.stats.ioctls += 1;
-        if self.hidden() {
-            self.stats.ioctls_hidden += 1;
+        // (w31-g review 4: a run again after a wait outside the lock is the same call)
+        if !env.again() {
+            self.stats.ioctls += 1;
+            if self.hidden() {
+                self.stats.ioctls_hidden += 1;
+            }
         }
         let nr = cmd & 0xFF;
         let size = ((cmd >> 16) & 0x3FFF) as usize;

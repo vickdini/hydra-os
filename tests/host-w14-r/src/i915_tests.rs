@@ -166,8 +166,20 @@ struct TEnv {
     fds: std::cell::RefCell<Vec<(i64, u32, u8)>>,
     /// w31-g review 3: the caller waits without the KMS lock (`drm_call`'s EDEFER).
     defer: Cell<bool>,
-    deferred: Cell<Option<(u32, u64)>>,
+    deferred: Cell<Option<Defer>>,
     started: Cell<u64>,
+    kept: std::cell::RefCell<Option<(u64, Vec<Vec<u32>>)>>,
+    again: Cell<bool>,
+}
+
+impl TEnv {
+    /// w31-g review 4: a new call (drm_call makes a new environment for each).
+    fn fresh(&self) {
+        self.started.set(0);
+        self.deferred.set(None);
+        *self.kept.borrow_mut() = None;
+        self.again.set(false);
+    }
 }
 
 impl TEnv {
@@ -230,9 +242,19 @@ impl Env for TEnv {
     }
     fn defer_wait(&self, t: u32, ms: u64) -> bool {
         if self.defer.get() {
-            self.deferred.set(Some((t, ms)));
+            self.deferred.set(Some(Defer { t, ms, run: 0, busy: false }));
+            self.again.set(true);
         }
         self.defer.get()
+    }
+    fn kept_waits(&self) -> Option<(u64, Vec<Vec<u32>>)> {
+        self.kept.borrow().clone()
+    }
+    fn keep_waits(&self, run: u64, sets: Vec<Vec<u32>>) {
+        *self.kept.borrow_mut() = Some((run, sets));
+    }
+    fn again(&self) -> bool {
+        self.again.get()
     }
 }
 
@@ -248,7 +270,7 @@ fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
     let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
     k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
     k.open_render(7);
-    (k, TEnv { hw: hw.clone(), n: Cell::new(0), fds: Default::default(), defer: Cell::new(false), deferred: Cell::new(None), started: Cell::new(0) }, hw)
+    (k, TEnv { hw: hw.clone(), n: Cell::new(0), fds: Default::default(), defer: Cell::new(false), deferred: Cell::new(None), started: Cell::new(0), kept: Default::default(), again: Cell::new(false) }, hw)
 }
 
 fn call(k: &mut Kms, env: &TEnv, nr: u64, b: &mut [u8]) -> i64 {
@@ -1335,31 +1357,47 @@ fn waits_happen_without_the_kms_lock_when_the_caller_can() {
     let data = create(&mut k, &env, 4096);
     put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
     let ctx = ctx_create(&mut k, &env, 7);
+    let s = syncobj(&mut k, &env, 7, false);
     ring(&hw, false);
-    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![]), (data, vec![])], &[(s, 2)], 8).0, 0);
     env.defer.set(true);
+    let (ioctls, waits) = (k.stats.ioctls, k.i915_stats().waits);
     let t0 = env.now_ns();
     let mut wt = [0u8; 16];
     p32(&mut wt, 0, data);
     p64(&mut wt, 8, 200_000_000);
     assert_eq!(call(&mut k, &env, 0x6c, &mut wt), EDEFER, "GEM_WAIT hands the wait to the caller");
     assert_eq!(env.now_ns(), t0, "nothing waited inside the call");
-    let (t, ms) = env.deferred.take().expect("a ticket to wait for");
-    assert!(ms >= 199 && ms <= 200, "{}", ms);
+    let d = env.deferred.take().expect("a ticket to wait for");
+    assert!(!d.busy && d.ms >= 199 && d.ms <= 200, "{:?}", d);
+    let t = d.t;
     // the caller waits (no lock), the time passes: the call again answers ETIME
-    assert_eq!(ModelHw(hw.clone()).wait(t, ms), Err(-62));
+    assert_eq!(ModelHw(hw.clone()).wait(t, d.ms), Err(-62));
     assert_eq!(call(&mut k, &env, 0x6c, &mut wt), -62, "the deadline counts from the call's start");
     assert!(env.deferred.take().is_none());
-    // SET_DOMAIN and syncobj WAIT hand theirs over too
-    env.started.set(0);
+    // (review 4: one call, one wait in the statistics; the EDEFER is no error)
+    assert_eq!((k.stats.ioctls, k.i915_stats().waits), (ioctls + 1, waits + 1));
+    assert_eq!(k.i915_stats().errors, 1, "only the ETIME counted");
+
+    // SET_DOMAIN: review 4: while the lock is free the first batch ends and another is
+    // submitted on the buffer: the run again waits for the first run's ticket only
+    env.fresh();
     let mut sd = [0u8; 12];
     p32(&mut sd, 0, data);
     assert_eq!(call(&mut k, &env, 0x5f, &mut sd), EDEFER);
-    assert_eq!(env.deferred.take().map(|d| d.0), Some(t));
-    let s = syncobj(&mut k, &env, 7, false);
+    assert_eq!(env.deferred.take().map(|d| d.t), Some(t));
+    ring(&hw, true);
+    assert_eq!(ModelHw(hw.clone()).wait(t, 100), Ok(()));
+    ring(&hw, false);
     env.defer.set(false);
-    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[(s, 2)], 8).0, 0);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![]), (data, vec![])], &[(s, 2)], 8).0, 0);
     env.defer.set(true);
+    assert_eq!(call(&mut k, &env, 0x5f, &mut sd), 0, "the first run's work finished");
+    assert!(env.deferred.take().is_none());
+
+    // syncobj WAIT: review 4: the object is destroyed while the lock is free; the run
+    // again still waits for the fence the first run took (no EINVAL), then finishes
+    env.fresh();
     let h = [s];
     let mut w = [0u8; 40];
     p64(&mut w, 0, h.as_ptr() as u64);
@@ -1367,18 +1405,141 @@ fn waits_happen_without_the_kms_lock_when_the_caller_can() {
     p32(&mut w, 16, 1);
     p32(&mut w, 20, 1);
     assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), EDEFER);
-    assert!(env.deferred.take().is_some());
-    // the GPU runs; after the caller's wait the calls finish
+    let t4 = env.deferred.take().unwrap().t;
+    assert_ne!(t4, t);
+    let mut ds = [0u8; 8];
+    p32(&mut ds, 0, s);
+    env.defer.set(false);
+    assert_eq!(k.ioctl(&env, 7, ioc(8, 0xC0), ds.as_mut_ptr() as u64), 0);
+    env.defer.set(true);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), EDEFER, "still waiting for the first fence");
+    assert_eq!(env.deferred.take().map(|d| d.t), Some(t4));
     ring(&hw, true);
-    env.started.set(0);
+    assert_eq!(ModelHw(hw.clone()).wait(t4, 100), Ok(()));
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0, "the original fence finished");
+}
+
+#[test]
+fn a_syncobj_fenced_again_during_the_wait_does_not_change_it() {
+    // w31-g review 4: the run again took the object's new fence (not finished: ETIME)
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let ctx = ctx_create(&mut k, &env, 7);
+    let s = syncobj(&mut k, &env, 7, false);
+    ring(&hw, false);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[(s, 2)], 8).0, 0);
+    env.defer.set(true);
+    let h = [s];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, h.as_ptr() as u64);
+    p64(&mut w, 8, env.now_ns() + 50_000_000);
+    p32(&mut w, 16, 1);
+    p32(&mut w, 20, 1);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), EDEFER);
+    let t = env.deferred.take().unwrap().t;
+    // the first batch ends; a second one (never run) fences the object again
+    ring(&hw, true);
     assert_eq!(ModelHw(hw.clone()).wait(t, 100), Ok(()));
+    ring(&hw, false);
+    env.defer.set(false);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[(s, 2)], 8).0, 0);
+    env.defer.set(true);
+    assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0);
+}
+
+#[test]
+fn a_restart_during_the_outside_wait_ends_it() {
+    // w31-g review 4: the kept tickets are the old driver's: they count as finished
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let ctx = ctx_create(&mut k, &env, 7);
+    ring(&hw, false);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    env.defer.set(true);
+    let mut sd = [0u8; 12];
+    p32(&mut sd, 0, data);
+    assert_eq!(call(&mut k, &env, 0x5f, &mut sd), EDEFER);
+    restart(&hw);
     assert_eq!(call(&mut k, &env, 0x5f, &mut sd), 0);
-    p64(&mut w, 8, env.now_ns() + 1_000_000_000);
-    assert!(matches!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0 | EDEFER));
-    if let Some((t2, ms2)) = env.deferred.take() {
-        assert_eq!(ModelHw(hw.clone()).wait(t2, ms2), Ok(()));
-        assert_eq!(k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64), 0);
-    }
-    // and an EDEFER is no error in the statistics
-    assert_eq!(k.i915_stats().errors, 1, "only the ETIME counted");
+}
+
+#[test]
+fn the_call_loop_waits_runs_again_and_answers() {
+    // w31-g review 4: main.rs drm_call's loop (kms::call_with_waits) with fakes
+    use std::cell::RefCell;
+    let d = |ms| Some(Defer { t: 5, ms, run: 9, busy: false });
+    // a wait that finishes: the call runs again and answers
+    let runs = Cell::new(0);
+    let waits = RefCell::new(Vec::new());
+    let r = call_with_waits(
+        || {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 { EDEFER } else { 0 }
+        },
+        || d(100),
+        |t, ms, run| {
+            waits.borrow_mut().push((t, ms, run));
+            Ok(())
+        },
+        || 0,
+        || false,
+    );
+    assert_eq!((r, runs.get()), (0, 2));
+    assert_eq!(*waits.borrow(), vec![(5, 20, 9)], "in slices of at most 20 ms, with the run taken");
+    // ETIME slices up to the deadline, then the run again answers
+    let now = Cell::new(0u64);
+    let runs = Cell::new(0);
+    let slices = Cell::new(0);
+    let r = call_with_waits(
+        || {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 { EDEFER } else { -62 }
+        },
+        || d(50),
+        |_, ms, _| {
+            slices.set(slices.get() + 1);
+            now.set(now.get() + ms);
+            Err(-62)
+        },
+        || now.get(),
+        || false,
+    );
+    assert_eq!((r, runs.get(), now.get()), (-62, 2, 50));
+    assert_eq!(slices.get(), 3);
+    // a signal: EINTR between slices
+    let r = call_with_waits(|| EDEFER, || d(1000), |_, _, _| Err(-62), || 0, || true);
+    assert_eq!(r, -4);
+    // a restart (ESTALE): the call runs again at once; another error is the answer
+    let runs = Cell::new(0);
+    let r = call_with_waits(
+        || {
+            runs.set(runs.get() + 1);
+            if runs.get() < 3 { EDEFER } else { 0 }
+        },
+        || d(1000),
+        |_, _, _| Err(-116),
+        || 0,
+        || false,
+    );
+    assert_eq!((r, runs.get()), (0, 3));
+    let runs = Cell::new(0);
+    let r = call_with_waits(
+        || {
+            runs.set(runs.get() + 1);
+            EDEFER
+        },
+        || d(1000),
+        |_, _, _| Err(-19),
+        || 0,
+        || false,
+    );
+    assert_eq!((r, runs.get()), (-19, 1), "no run again under the lock");
+    // every other worker waits already: EAGAIN at once, no wait
+    let r = call_with_waits(|| EDEFER, || Some(Defer { t: 5, ms: 1000, run: 9, busy: true }), |_, _, _| panic!("no wait"), || 0, || false);
+    assert_eq!(r, -11);
+    // an answer that is no EDEFER comes back as it is
+    assert_eq!(call_with_waits(|| -22, || None, |_, _, _| Ok(()), || 0, || false), -22);
 }

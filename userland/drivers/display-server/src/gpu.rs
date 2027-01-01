@@ -174,12 +174,11 @@ pub fn probe() -> Option<(Dev, Vec<(u32, u32)>, Vec<u8>, u32)> {
 /// The driver's INFO flags at the probe.
 static INFO_FLAGS: AtomicU64 = AtomicU64::new(0);
 
-/// wave14 GR: the run of the driver the render node's ids belong to (its process id, the
-/// generation's top bits): the driver refuses a call for another run (ESTALE).
-/// Waits up to `ms` for render ticket `seqno` in the driver (-ETIME: not yet; -ESTALE: the
-/// driver restarted). w31-g review 3: needs no [`I915Dev`]: display-server's workers wait
-/// here without the KMS lock (main.rs `drm_call`).
-pub fn wait_ticket(seqno: u32, ms: u64) -> Result<(), i64> {
+/// Waits up to `ms` for render ticket `seqno` in the driver's run `run` (-ETIME: not yet;
+/// -ESTALE: the driver restarted). w31-g review 3: needs no [`I915Dev`]: display-server's
+/// workers wait here without the KMS lock (main.rs `drm_call`; review 4: with the run
+/// taken under the lock when the wait was handed over).
+pub fn wait_ticket(seqno: u32, ms: u64, run: u64) -> Result<(), i64> {
     // wave14 GR: in slices: the driver serves one call at a time, and a long wait held
     // up every flip and cursor move (NUC run C: "call to 0x33 ... no reply" while a
     // batch hung); between slices the screen goes on. The driver watches for hangs in
@@ -188,7 +187,7 @@ pub fn wait_ticket(seqno: u32, ms: u64) -> Result<(), i64> {
     let mut left = ms;
     loop {
         let now = left.min(SLICE_MS);
-        match call(MSG_GPU_I915_WAIT, [seqno as u64, now, run(), 0]) {
+        match call(MSG_GPU_I915_WAIT, [seqno as u64, now, run, 0]) {
             Ok(_) => return Ok(()),
             Err(-62) if left > now => left -= now,
             Err(e) => return Err(e),
@@ -196,7 +195,9 @@ pub fn wait_ticket(seqno: u32, ms: u64) -> Result<(), i64> {
     }
 }
 
-fn run() -> u64 {
+/// wave14 GR: the run of the driver the render node's ids belong to (its process id, the
+/// generation's top bits): the driver refuses a call for another run (ESTALE).
+pub fn run() -> u64 {
     GEN.load(Ordering::Acquire) >> 40
 }
 
@@ -302,7 +303,7 @@ impl kms::i915::I915Hw for I915Dev {
         call(MSG_GPU_I915_CTX, [3, ctx as u64, run(), prio as i64 as u64]).map(|_| ())
     }
     fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
-        wait_ticket(seqno, ms)
+        wait_ticket(seqno, ms, run())
     }
     fn timestamp(&mut self) -> Result<u64, i64> {
         call(MSG_GPU_I915_TIMESTAMP, [0; 4]).map(|[t, _]| t)

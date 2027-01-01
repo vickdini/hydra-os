@@ -2215,7 +2215,7 @@ switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
   with a non-waiting free (`I915Hw::vm_try_free`, `MSG_GPU_I915_VM` op 2, engine
   `vm_free_now`: `Err::Again` while a batch of it is in the ring), drops it on ENOENT and
   checks for a restart on other errors; `Ctx::ran` is set only when a later batch of
-  another context finished (`Engine::last_done`, `note_done`; reset and `start` clear
+  another context finished (`Engine::last_done`, `note_done`; reset and `forget` clear
   it); `Engine::new` takes the forcewake request back when no acknowledgement came; the
   give-up trade-off (tickets finish even if the reset did not; display-server may free its
   own buffers then) is written in `forget` and docs/intel-render-design.md; EAGAIN (and
@@ -2229,3 +2229,18 @@ switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
   error other than ETIME (a restart) runs it once more with the old wait under the lock.
   Closing files still wait under the lock (`wait_each`, 5 s per ticket, pre-existing).
   Tests: host-w14-r +4 (75).
+- Review 4 (8 findings fixed): display-server has 4 workers (`src/task/supervisor.rs`
+  `display_server_args`: `workers=4`; main.rs default 4, `WORKERS`), at most workers-1
+  wait outside the KMS lock (`WAITING`, held by the call's `CxEnv` until it ends; none
+  left: EAGAIN at once, the worker yields). The runs again wait for the first run's
+  ticket sets (`Env::kept_waits`/`keep_waits`, `I915::kept_sets`/`handed_over`; a
+  restart since: none). The loop is `kms::call_with_waits` (host-tested): 20 ms slices,
+  `LX_CALL_INTERRUPTED` read from the worker's page between them (EINTR), ESTALE runs
+  the call again, other errors are the answer; the driver's run is taken under the lock
+  (`kms::Defer::run`, `gpu::wait_ticket(t, ms, run)`). A guilty context's batch began at
+  a reset, so the context before it counts as saved (`note_done(guilty)`; `start` no
+  longer clears `last_done`, `forget` does). Statistics: a deferred wait counts once in
+  `waits`, a run again not in `ioctls` (`Env::again`). Tests: host-w14-r +5 (80):
+  vm_free_now Again, the context before a hung one, a syncobj destroyed or fenced again
+  during the wait, a restart during it, the call loop with fakes; the syncobj check in
+  the round-3 test asserts one outcome.

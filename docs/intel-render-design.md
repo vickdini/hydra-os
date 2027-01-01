@@ -180,10 +180,18 @@ left for a later step (it needs no change to (b)).
 ## 4. Limits of this version
 
 - Waits for the GPU (SET_DOMAIN, GEM_WAIT longer than the status page answers) block one of
-  display-server's two workers. w31-g review 3: without the KMS lock for programs' calls
+  display-server's workers. w31-g review 3: without the KMS lock for programs' calls
   (GEM_WAIT, SET_DOMAIN, syncobj WAIT end with the internal `EDEFER`; the worker waits
   in the driver and runs the call again, the deadline kept from the call's start);
-  closing a file still waits under the lock (at most 5 s per ticket).
+  closing a file still waits under the lock (at most 5 s per ticket). Review 4:
+  display-server has four workers (`workers=4` from the supervisor) and at most three
+  wait outside the lock at once: a fourth such call is answered EAGAIN at once (Mesa's
+  `intel_ioctl` and libdrm's `drmIoctl` repeat it), so the compositor always finds a
+  worker. The runs again wait for the tickets the first run took (a buffer submitted to
+  again, or a sync object destroyed, reset or fenced again meanwhile, changes nothing; a
+  driver restart ends the wait), a signal answers EINTR between 20 ms slices, a restart
+  (ESTALE) runs the call again and any other error of the wait is the answer. A GEM_WAIT
+  with a timeout that gets EAGAIN starts its timeout again when Mesa repeats it.
 - 16 MiB per buffer (DMA objects); 128 MiB of global GTT carved for page directories and
   shadows: about 60 address spaces (open render-node files) at once.
 - w31-g: sync objects and sync files cross processes (§7). Timeline syncobjs
@@ -479,8 +487,9 @@ into the driver's report: `[intel-gpu] render totals: batches ..., switches ...,
   without waiting (`MSG_GPU_I915_VM` op 2: `-EAGAIN` while a batch of it is in the
   ring); a driver restart forgets the kept spaces (their ids are the old driver's).
 - A context's image counts as saved (`ran`: a reset's replay restores it) only once a
-  batch of another context finished after one of its own: the hardware writes the image
-  at the switch away, not at the end of the batch.
+  batch of another context finished after one of its own, or began and was found guilty
+  at a reset (review 4): the hardware writes the image at the switch away, not at the end
+  of the batch.
 - A sync file that starts to wait wakes display-server's screen thread at once (before,
   it could sleep up to a second until its next deadline): not host-testable (the screen
   thread), to check on the NUC with an idle desktop (FENCE_OUT, then poll).

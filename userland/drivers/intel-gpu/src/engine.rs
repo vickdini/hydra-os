@@ -382,7 +382,6 @@ impl Engine {
         p.mem_w32(self.hws_dev + HWS_SEQNO as u64, self.seqno);
         self.cur_ctx = 0;
         self.cur_vm = 0;
-        self.last_done = 0;
         Ok(())
     }
 
@@ -1147,6 +1146,10 @@ impl Engine {
         // A context whose image was never written has nothing to restore: restore inhibited
         // (the last one to run had its state in the engine only: the reset lost it, its
         // image holds what an earlier switch away saved, if any)
+        // (review 4: the guilty batch began, so its switch saved the context before it)
+        if guilty != 0 {
+            self.note_done(guilty);
+        }
         self.last_done = 0;
         for c in self.ctxs.values_mut() {
             if !c.ran {
@@ -1253,6 +1256,7 @@ impl Engine {
         // names it in the log.
         self.finish_all(p);
         self.hang.clear();
+        self.last_done = 0;
         if !stopped {
             self.graves.clear();
             self.ctxs.clear();

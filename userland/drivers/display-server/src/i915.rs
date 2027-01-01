@@ -537,13 +537,32 @@ impl I915 {
     /// program holds up no flip, cursor move or other program's call.
     fn wait_env(&mut self, env: &dyn Env, s: u32, ms: u64) -> Result<(), i64> {
         if self.done(s) {
-            self.stats.waits += 1;
+            // (review 4: a deferred wait was counted when it was handed over)
+            if !env.again() {
+                self.stats.waits += 1;
+            }
             return Ok(());
         }
         if env.defer_wait(s, ms) {
             return Err(EDEFER);
         }
         self.wait_ms(s, ms)
+    }
+
+    /// w31-g review 4: the ticket sets of the call's first run, if this is a run again (a
+    /// restart since: none left, the old driver's work counts as finished).
+    fn kept_sets(&self, env: &dyn Env) -> Option<Vec<Vec<u32>>> {
+        env.kept_waits().map(|(run, sets)| if run == self.instance { sets } else { Vec::new() })
+    }
+
+    /// w31-g review 4: a wait handed to the caller keeps the first run's ticket sets (and
+    /// counts once).
+    fn handed_over<T>(&mut self, env: &dyn Env, r: Result<T, i64>, sets: &[Vec<u32>]) -> Result<T, i64> {
+        if matches!(r, Err(EDEFER)) && env.kept_waits().is_none() {
+            env.keep_waits(self.instance, sets.to_vec());
+            self.stats.waits += 1;
+        }
+        r
     }
 
     /// File `id`'s address space (made on first use).
@@ -885,12 +904,20 @@ impl Kms {
             0x5e => Err(EOPNOTSUPP), // legacy GEM_MMAP: MMAP_OFFSET instead
             0x5f => {
                 // SET_DOMAIN: the CPU waits for the GPU's work on it
-                let bo = self.bo_i915(id, get32(b, 0))?;
-                let i = self.i915.as_mut().ok_or(ENODEV)?;
                 // (w31-g review 1: every unfinished ticket: after IMPORT_SYNC_FILE a buffer
-                // holds several, finished in any order)
-                let ts = i.bo_busy_all(&bo);
-                i.wait_all(env, &ts, 60_000)?;
+                // holds several, finished in any order; review 4: a run again waits for the
+                // first run's)
+                let kept = self.i915.as_ref().ok_or(ENODEV)?.kept_sets(env);
+                let ts = match kept {
+                    Some(v) => v.concat(),
+                    None => {
+                        let bo = self.bo_i915(id, get32(b, 0))?;
+                        self.i915.as_mut().ok_or(ENODEV)?.bo_busy_all(&bo)
+                    }
+                };
+                let i = self.i915.as_mut().ok_or(ENODEV)?;
+                let r = i.wait_all(env, &ts, 60_000);
+                i.handed_over(env, r, &[ts])?;
                 Ok(0)
             }
             0x57 => {
@@ -902,10 +929,17 @@ impl Kms {
             }
             0x6c => {
                 // GEM_WAIT: timeout in ns (negative: forever); -ETIME when still busy
-                let bo = self.bo_i915(id, get32(b, 0))?;
                 let t = get64(b, 8) as i64;
+                // (review 4: a run again waits for the first run's tickets)
+                let kept = self.i915.as_ref().ok_or(ENODEV)?.kept_sets(env);
+                let ts = match kept {
+                    Some(v) => v.concat(),
+                    None => {
+                        let bo = self.bo_i915(id, get32(b, 0))?;
+                        self.i915.as_mut().ok_or(ENODEV)?.bo_busy_all(&bo)
+                    }
+                };
                 let i = self.i915.as_mut().ok_or(ENODEV)?;
-                let ts = i.bo_busy_all(&bo);
                 if ts.is_empty() {
                     return Ok(0);
                 }
@@ -913,7 +947,8 @@ impl Kms {
                     return Err(ETIME);
                 }
                 let ms = if t < 0 { 60_000 } else { (t as u64).div_ceil(1_000_000) };
-                i.wait_all(env, &ts, ms)?;
+                let r = i.wait_all(env, &ts, ms);
+                i.handed_over(env, r, &[ts])?;
                 if t > 0 {
                     put64(b, 8, (t as u64 / 2) as u64);
                 }
@@ -1333,16 +1368,25 @@ impl Kms {
                 if n == 0 || n > 4096 {
                     return Err(EINVAL);
                 }
-                let hs = env.copy_in(ptr, n * 4)?;
-                let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(n);
-                for h in hs.chunks(4) {
-                    let s = i.sync_of(id, get32(h, 0)).map(|o| o.fence.clone()).ok_or(EINVAL)?;
-                    if !s.submitted {
-                        // (nothing submits on our behalf later: waiting for submit times out)
-                        return Err(if flags & 2 != 0 { ETIME } else { EINVAL });
+                // (review 4: a run again waits for the fences the first run took: the
+                // objects may be gone, reset or fenced again meanwhile)
+                let seqs: Vec<Vec<u32>> = match i.kept_sets(env) {
+                    Some(v) if v.len() == n => v,
+                    Some(_) => alloc::vec![Vec::new(); n],
+                    None => {
+                        let hs = env.copy_in(ptr, n * 4)?;
+                        let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(n);
+                        for h in hs.chunks(4) {
+                            let s = i.sync_of(id, get32(h, 0)).map(|o| o.fence.clone()).ok_or(EINVAL)?;
+                            if !s.submitted {
+                                // (nothing submits on our behalf later: waiting for submit times out)
+                                return Err(if flags & 2 != 0 { ETIME } else { EINVAL });
+                            }
+                            seqs.push(s.seqs);
+                        }
+                        seqs
                     }
-                    seqs.push(s.seqs);
-                }
+                };
                 // (w31-g review 1: an absolute deadline, at most 60 s away; the time left is
                 // recomputed at every pass: slices never end the wait early)
                 // (review 3: the 60 s from the call's start: runs again after waits outside
@@ -1369,7 +1413,7 @@ impl Kms {
                     match i.wait_env(env, t, slice) {
                         Ok(()) => {}
                         Err(e) if e == ETIME => {}
-                        Err(e) => return Err(e),
+                        Err(e) => return i.handed_over(env, Err(e), &seqs),
                     }
                 }
             }
