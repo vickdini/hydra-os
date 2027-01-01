@@ -170,18 +170,33 @@ left for a later step (it needs no change to (b)).
 - **No DMAR** (above). A bug in the driver's page-table code can still point the GPU at any
   physical page.
 - **Denial of service:** a program can keep the GPU busy with long, legal batches; only
-  hangs (no progress) are cut. There is no time slicing between contexts.
-- **The blitter ring** is not brought up (crocus does not use it).
+  hangs (no progress) are cut. w31-g: the driver schedules between contexts at batch
+  boundaries (§7): the compositor goes first, the others take turns, and a batch that holds
+  the GPU for 2 s while another program waits is reset. Haswell cannot preempt inside a
+  batch, so one batch of up to 2 s can still delay the desktop.
+- **The blitter ring** is not brought up (crocus does not use it: w31-g checked Mesa
+  26.0.8's source, crocus and hasvk submit to the render ring only).
 
 ## 4. Limits of this version
 
 - Waits for the GPU (SET_DOMAIN, GEM_WAIT longer than the status page answers) block one of
-  display-server's two workers while it holds the KMS lock.
+  display-server's workers. w31-g review 3: without the KMS lock for programs' calls
+  (GEM_WAIT, SET_DOMAIN, syncobj WAIT end with the internal `EDEFER`; the worker waits
+  in the driver and runs the call again, the deadline kept from the call's start);
+  closing a file still waits under the lock (at most 5 s per ticket). Review 4:
+  display-server has four workers (`workers=4` from the supervisor) and at most three
+  wait outside the lock at once: a fourth such call is answered EAGAIN at once (Mesa's
+  `intel_ioctl` and libdrm's `drmIoctl` repeat it), so the compositor always finds a
+  worker. The runs again wait for the tickets the first run took (a buffer submitted to
+  again, or a sync object destroyed, reset or fenced again meanwhile, changes nothing; a
+  driver restart ends the wait), a signal answers EINTR between 20 ms slices, a restart
+  (ESTALE) runs the call again and any other error of the wait is the answer. A GEM_WAIT
+  with a timeout that gets EAGAIN starts its timeout again when Mesa repeats it.
 - 16 MiB per buffer (DMA objects); 128 MiB of global GTT carved for page directories and
   shadows: about 60 address spaces (open render-node files) at once.
-- Sync objects stay inside their file: HANDLE_TO_FD/FD_TO_HANDLE and sync files are
-  refused (EOPNOTSUPP); crocus needs them only to share fences with other processes
-  (needed for KWin in step 4).
+- w31-g: sync objects and sync files cross processes (§7). Timeline syncobjs
+  (TIMELINE_WAIT, QUERY, TRANSFER, the execbuffer's timeline-fence extension) are still
+  refused: crocus does not use them; hasvk (Vulkan) needs them (`docs/vulkan-plan.md`).
 - Swizzling is reported as none, and since run A3 it is turned off in the hardware too
   (TILECTL, ARB_MODE, DISP_ARB_CTL; the firmware's values are logged). There are no fence
   registers: every mmap kind, MMAP_GTT included, gives the buffer as it is in memory.
@@ -346,3 +361,152 @@ left for a later step (it needs no change to (b)).
   the i915 render node only with the boot word `intelrender`; KWin's GPU compositing only
   with `gltest kwingl` and now only when the whole GL test passed in both runs. Without
   `intelrender`, crocus clients (Firefox, apps) never reach the render engine.
+
+## 7. Wave 31 (31-G): sharing, fairness, hangs, the default switch
+
+What crocus really uses (Mesa 26.0.8's source, the version the pool's Ubuntu ships, read
+in w31-g): **sync files across processes** (KWin's `EGL_ANDROID_native_fence_sync` and
+Firefox's DMA-BUF surfaces: `crocus_fence_get_fd` = SYNCOBJ_HANDLE_TO_FD with
+EXPORT_SYNC_FILE, SYNC_IOC_MERGE, FD_TO_HANDLE with IMPORT_SYNC_FILE; the execbuffer's
+FENCE_IN/FENCE_OUT and fence array), **context priorities** (LOW/MEDIUM/HIGH through
+CONTEXT_SETPARAM PRIORITY; `EGL_IMG_context_priority`, KWin asks for HIGH), and **reset
+reports** (GET_RESET_STATS: a guilty context, or `-EIO` from the execbuffer, makes crocus
+replace its hardware context and report a reset to the program; any other error aborts).
+It uses neither the blitter ring nor timeline syncobjs. The DMA_BUF sync-file ioctls
+(EXPORT/IMPORT_SYNC_FILE) are used by Vulkan's window system code, zink, llvmpipe and
+Venus, not by crocus; they are served too (hasvk refuses to start without them).
+
+### Sync files and shared syncobjs
+
+- A syncobj holds a fence (the batch tickets it waits for, one per context). Its
+  descriptor (HANDLE_TO_FD without flags, `"/syncobj"`) can be imported by any process:
+  both files then name one object (reference counted, freed at the last close).
+- A sync file (HANDLE_TO_FD with EXPORT_SYNC_FILE, EXECBUFFER2's FENCE_OUT, DMA_BUF
+  EXPORT_SYNC_FILE, `"/sync_file"`) holds a copy of the fence. Both descriptors are
+  display-server objects of the new kind `LX_OBJ_KIND_SYNCFILE` (88); `poll` says POLLIN when every ticket is
+  done (display-server looks every 1 ms while one waits), SYNC_IOC_MERGE joins two,
+  SYNC_IOC_FILE_INFO reports the status. FENCE_IN, IMPORT_SYNC_FILE and DMA_BUF
+  IMPORT_SYNC_FILE make a later batch wait for it.
+- Implicit sync as Linux does it: a batch that uses a buffer another context wrote last
+  waits for that batch (EXEC_OBJECT_WRITE is not trusted: every use counts).
+
+### Fairness: the scheduler in `intel_gpu`
+
+Haswell's render engine has no resumable preemption, so the driver schedules at batch
+boundaries. A submit returns a **ticket** (what display-server and Mesa see as the
+sequence number); the batch waits in its context's queue and reaches the ring when it is
+picked. Tickets are written to 256 status-page slots (HWS 0x800, the slot of ticket t is
+t mod 256; a new ticket skips a slot whose ticket is unfinished, so a slot is never
+reused while its ticket is awaited); the ring's own sequence numbers stay internal.
+Limits (review round 1): one context has at most 48 unfinished tickets, and the contexts
+outside the compositor's class 192 together (the compositor keeps the rest). A submit
+over its limit gets EAGAIN from the driver at once (one look at what finished and one
+fill of the ring first, no wait: the driver serves one call at a time and display-server
+holds its KMS lock during the call). display-server then waits 1 ms with the KMS lock
+free before it answers (review 3: one worker at a time; the other yields), and Mesa's
+`intel_ioctl` repeats the call. So the program over
+its limit slows down, and the compositor's calls, flips and the cursor go on meanwhile.
+(Before review round 1, one window for everybody let a long batch plus 191 small ones
+hold up the compositor's submits for 2 s and then fail them. In round 1 the driver waited
+up to 20 ms for room inside the call, with the KMS lock held: review round 2 moved the
+wait out.)
+
+- Picking: the highest class first (the DRM master's contexts, KWin, get class 1; a
+  program may lower its own priority, raising it needs the master or CAP_SYS_NICE, else
+  EPERM), the others in turn (round robin). A batch whose dependencies (implicit or
+  explicit, other contexts' tickets) have not reached the ring waits, so the order the
+  programs asked for holds across contexts.
+- Depth: with one busy context up to 8 batches sit in the ring (no cost), with several at
+  most 2, so a compositor batch waits for at most two client batches. A compositor batch
+  that arrives while one program alone filled the ring waits behind up to 8 of its
+  batches once.
+- A reset blames the batch that was first unfinished when the hang was found: if it
+  ended just before the engine stopped, nobody is banned and everything unfinished runs
+  again.
+- Round robin keeps one position per class, so the compositor's turns do not reset the
+  clients' order (review round 1: with ids A < B < compositor, B starved).
+- No priority inheritance: a compositor batch that depends on a client's batch waits
+  until that batch reached the ring in the client's turn (at most one round).
+- Watchdog: a batch that runs for 2 s while another context's batch waits (or another
+  context waited for room in the last 50 ms) is a hang ("one batch held the GPU for 2 s
+  while another program waited"). A long batch alone is never cut.
+- Freeing (review round 1): a context that goes drops its waiting batches at once; the
+  ones in the ring run on, and its image is kept until the ring switched away from it
+  (or a reset). An address space waits only for its own batches; a batch that does not
+  end is left to the hang detector, which blames a batch for its own run time. Before,
+  every free waited up to 2 s for the whole engine and then reset and banned whatever ran.
+- The driver looks at the ring and the hang detector after every request too (frequent
+  requests, the cursor's, kept the 10 ms timeout from passing).
+
+### Hangs and resets
+
+One line per hang, from the driver: `[intel-gpu] render: GPU hang: engine reset: ...;
+guilty context N (reason); K batches of other contexts run again, D dropped; reset in X
+us`, and one from display-server naming the process: `[display] i915: GPU hang: a context
+of process PID (file F) hung the GPU and is banned: its batches fail with EIO (Mesa makes
+a new context)`. The engine reset (GDRST) comes first; if it fails nothing changes and
+the wait reports the failure. What finished is read only after the engine stopped (a
+batch is over when its ticket is written): the head may end just before the reset, and
+is then neither blamed nor run again. Then the guilty context's batches are dropped and it is
+banned (its later submits: `-EIO`, which makes crocus make a new context, and
+GET_RESET_STATS reports it guilty), and every other context's batches that were in the
+ring run again in their order (`run again`), so the desktop keeps what it drew. Totals go
+into the driver's report: `[intel-gpu] render totals: batches ..., switches ..., resets
+... (watchdog ...), run again ..., dropped ..., overtakes ..., longest wait for the ring
+... us (compositor ... us), now in the ring ..., waiting ...`.
+
+### The default switch
+
+- `src/arch/igfx.rs`: **`INTELRENDER_DEFAULT`** (committed `false`): the one constant to
+  flip once the NUC test passed.
+- Boot words: `intelrender=on` (or the default) runs the engine with a quick check at the
+  driver's start (`selftest::run_quick`: bring-up, isolation, switches, 50 batches; no
+  hang, well under a second on the model); a failure gives the engine up (`[intel-gpu]
+  render: the start's check failed (N tests): the render engine is given up, software
+  rendering`). `intelrender=off` and safe mode keep software rendering. `intelrender`
+  alone keeps its old meaning (engine, no check, KWin only with `gltest kwingl`),
+  `intelrender=test` runs the full self tests (with a hang).
+- The kernel's default gate (`admin::gltest::default_gate`, before the desktop) asks the
+  driver (`MSG_GPU_I915_STATE`) and lets KWin composite on the GPU when the engine is up
+  and the check passed, unless `kwingl=off`: `[gltest] default gate: render engine up,
+  start check passed, kwingl=off not given: KWin GPU compositing ON`. It asks for at most
+  20 s in all (a driver that never answers: the desktop starts 20 s later, in software).
+  A KWin death by a signal sends new sessions back to software, as with `gltest`.
+- Giving the engine up (S3, a failed start check, a failed bring-up) stops the ring and
+  resets the engine first, then finishes every ticket (no sync file waits for ever), then
+  frees its memory and the batches' shadows (kept if the reset did not finish), and
+  releases forcewake. A new display-server's `forget_all` keeps the same order. The
+  trade-off when the reset does not finish: the tickets finish all the same (nothing
+  waits for ever on an engine that no longer answers), so display-server may free its
+  own buffers that a batch still running maps; only the driver's own memory is kept. A
+  reset that does not finish in 500 ms has not been seen on Haswell, and the driver logs
+  it (`the render engine did not stop`).
+- GEM_WAIT and SET_DOMAIN wait for all of a buffer's fences under one deadline (-ETIME
+  when it passes). An address space the driver cannot free yet (a batch of it still
+  runs) keeps its buffers alive and is tried again later: one space per close or reap,
+  without waiting (`MSG_GPU_I915_VM` op 2: `-EAGAIN` while a batch of it is in the
+  ring); a driver restart forgets the kept spaces (their ids are the old driver's).
+- A context's image counts as saved (`ran`: a reset's replay restores it) only once a
+  batch of another context finished after one of its own, or began and was found guilty
+  at a reset (review 4): the hardware writes the image at the switch away, not at the end
+  of the batch.
+- A sync file that starts to wait wakes display-server's screen thread at once (before,
+  it could sleep up to a second until its next deadline): not host-testable (the screen
+  thread), to check on the NUC with an idle desktop (FENCE_OUT, then poll).
+
+### Proven on the host model, and what only the NUC can show
+
+- Host model (`tests/host-w14-r`): sync files and shared syncobjs between two files,
+  FENCE_IN/OUT, DMA_BUF sync files, the order of two contexts sharing a buffer, priority
+  rules, the compositor overtaking a client with many queued batches, turns between two
+  clients, dependencies across contexts, the watchdog (and a long batch alone not cut),
+  the ticket slots' limit, a hang's reset with the innocent batches run again in order,
+  the ban and its log line, the quick check (no hang, nothing left behind). The boot
+  words and the gate's decision: `tests/host-w14-i`, `tests/host-t34`.
+- Only the NUC: that KWin and Firefox actually run with these sync paths on crocus, the
+  real reset of a real hang (GDRST on HD 5000 while other contexts have work), the
+  timing (how long a reset takes, how much a compositor batch waits behind Firefox),
+  and whether 2 s is the right watchdog for real programs. The model's times are not
+  the hardware's.
+- No graphics DMAR: not needed for the NUC (the IOMMU suite runs with the graphics unit
+  off, as before); it stays defence in depth for later (§3).

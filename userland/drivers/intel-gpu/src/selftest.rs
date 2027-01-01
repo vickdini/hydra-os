@@ -49,7 +49,7 @@ impl Outcome {
 
 /// A batch of `cmds` + MI_BATCH_BUFFER_END, run in `ctx` from a buffer of ours at
 /// [`BATCH_VA`] (unchecked: these are the driver's own batches); waits up to `ms`.
-fn run<P: Plat>(e: &mut Engine, p: &mut P, ctx: u32, batch: u64, cmds: &[u32], ms: u64) -> Result<u32, Err> {
+fn run_batch<P: Plat>(e: &mut Engine, p: &mut P, ctx: u32, batch: u64, cmds: &[u32], ms: u64) -> Result<u32, Err> {
     for (i, c) in cmds.iter().chain([MI_BATCH_BUFFER_END, MI_NOOP].iter()).enumerate() {
         p.mem_w32(batch + i as u64 * 4, *c);
     }
@@ -64,6 +64,17 @@ fn sdi(va: u64, v: u32) -> [u32; 4] {
 
 /// Runs every test; the engine stays usable afterwards (the test spaces are freed).
 pub fn run_all<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
+    run(e, p, false)
+}
+
+/// w31-g: the check at every start with GPU rendering on (`intelrender=on`, or the
+/// default): every test but the hang (which takes 6 s and a reset) and 50 batches for the
+/// rate; a few milliseconds. A failure gives the render engine up (software rendering).
+pub fn run_quick<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
+    run(e, p, true)
+}
+
+fn run<P: Plat>(e: &mut Engine, p: &mut P, quick: bool) -> Outcome {
     let mut o = Outcome { lines: Vec::new(), failed: 0 };
     let Some(batch) = p.dma(4096) else {
         o.pass("setup", false, String::from("no memory"));
@@ -103,13 +114,13 @@ pub fn run_all<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
     let t0 = p.now_us();
 
     // store
-    let r = run(e, p, ca, batch, &sdi(DATA_VA, 0xC0FF_EE01), 1000);
+    let r = run_batch(e, p, ca, batch, &sdi(DATA_VA, 0xC0FF_EE01), 1000);
     let got = p.mem_r32(data);
     o.pass("store", r.is_ok() && got == 0xC0FF_EE01, format!("{:?}, read back {:#x} in {} us", r.map(|_| ()), got, p.now_us() - t0));
 
     // ggtt: a global-GTT write from a batch without privileges, onto our canary
     p.mem_w32(canary, 0x5AFE_5AFE);
-    let r = run(e, p, ca, batch, &[MI_STORE_DWORD_IMM | MI_GLOBAL_GTT, 0, canary_g as u32, 0xBAD0_BAD0], 1000);
+    let r = run_batch(e, p, ca, batch, &[MI_STORE_DWORD_IMM | MI_GLOBAL_GTT, 0, canary_g as u32, 0xBAD0_BAD0], 1000);
     let c = p.mem_r32(canary);
     o.info("ggtt", format!("{:?}; canary {:#x}: {}", r.map(|_| ()), c, if c == 0x5AFE_5AFE { "dropped by the hardware" } else { "WRITTEN: the hardware honours the global-GTT bit without privileges (the checker refuses it)" }));
     o.pass("ggtt-checker", check_batch(&[MI_STORE_DWORD_IMM | MI_GLOBAL_GTT, 0, 0, 0, MI_BATCH_BUFFER_END]).is_err(), String::from("the checker refuses it"));
@@ -118,7 +129,7 @@ pub fn run_all<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
     for i in 0..4 {
         p.mem_w32(data + 8 + i * 4, 0xDEAD_0000 + i as u32);
     }
-    let r = run(e, p, ca, batch, &[mi_lri(1), CS_GPR0, 0x1234_5678, MI_SRM, CS_GPR0, (DATA_VA + 8) as u32, MI_SRM, RCS_TIMESTAMP, (DATA_VA + 16) as u32], 1000);
+    let r = run_batch(e, p, ca, batch, &[mi_lri(1), CS_GPR0, 0x1234_5678, MI_SRM, CS_GPR0, (DATA_VA + 8) as u32, MI_SRM, RCS_TIMESTAMP, (DATA_VA + 16) as u32], 1000);
     let (g0, ts) = (p.mem_r32(data + 8), p.mem_r32(data + 16));
     o.info("regs", format!("{:?}; GPR0 stored {:#x} ({}), TIMESTAMP stored {:#x} ({})", r.map(|_| ()), g0, if g0 == 0x1234_5678 { "LRI and SRM run" } else if g0 == 0xDEAD_0000 { "SRM dropped" } else { "LRI dropped, SRM ran" }, ts, if ts == 0xDEAD_0002 { "dropped" } else { "ran" }));
 
@@ -139,12 +150,12 @@ pub fn run_all<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
     o.info("regs-secure", format!("{:?}; GPR0 stored {:#x} ({}), TIMESTAMP stored {:#x} ({})", r, g0, if g0 == 0x8765_4321 { "LRI and SRM run, the store went through the PPGTT" } else if g0 == 0xDEAD_0024 { "nothing reached the PPGTT" } else { "LRI dropped, SRM ran" }, ts, if ts == 0xDEAD_0028 { "dropped" } else { "ran" }));
 
     // unmapped: a write where nothing is mapped, then a normal one
-    let r = run(e, p, ca, batch, &[MI_STORE_DWORD_IMM, 0, 0x7000_0000, 0x0BAD_F00D, MI_STORE_DWORD_IMM, 0, DATA_VA as u32, 0xC0FF_EE02], 1000);
+    let r = run_batch(e, p, ca, batch, &[MI_STORE_DWORD_IMM, 0, 0x7000_0000, 0x0BAD_F00D, MI_STORE_DWORD_IMM, 0, DATA_VA as u32, 0xC0FF_EE02], 1000);
     o.pass("unmapped", r.is_ok() && p.mem_r32(data) == 0xC0FF_EE02, format!("{:?}; the engine went on", r.map(|_| ())));
 
     // isolation: B writes at A's data address (unmapped in B), and at its own
     p.mem_w32(data, 0x1111_1111);
-    let r = run(e, p, cb, bbatch, &[MI_STORE_DWORD_IMM, 0, DATA_VA as u32, 0x2222_2222, MI_STORE_DWORD_IMM, 0, (DATA_VA + 0x10_0000) as u32, 0x3333_3333], 1000);
+    let r = run_batch(e, p, cb, bbatch, &[MI_STORE_DWORD_IMM, 0, DATA_VA as u32, 0x2222_2222, MI_STORE_DWORD_IMM, 0, (DATA_VA + 0x10_0000) as u32, 0x3333_3333], 1000);
     let (da, db) = (p.mem_r32(data), p.mem_r32(bdata));
     o.pass("isolation", r.is_ok() && da == 0x1111_1111 && db == 0x3333_3333, format!("{:?}; A's buffer {:#x}, B's {:#x}", r.map(|_| ()), da, db));
 
@@ -152,13 +163,42 @@ pub fn run_all<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
     let mut ok = true;
     let sw0 = e.stats.switches;
     for i in 0..10u32 {
-        let r1 = run(e, p, ca, batch, &sdi(DATA_VA + 4, 0xA000 + i), 1000);
-        let r2 = run(e, p, cb, bbatch, &sdi(DATA_VA + 0x10_0004, 0xB000 + i), 1000);
+        let r1 = run_batch(e, p, ca, batch, &sdi(DATA_VA + 4, 0xA000 + i), 1000);
+        let r2 = run_batch(e, p, cb, bbatch, &sdi(DATA_VA + 0x10_0004, 0xB000 + i), 1000);
         ok &= r1.is_ok() && r2.is_ok() && p.mem_r32(data + 4) == 0xA000 + i && p.mem_r32(bdata + 4) == 0xB000 + i;
     }
     o.pass("switch", ok, format!("{} context switches", e.stats.switches - sw0));
 
-    // hang: a batch that jumps to itself forever
+    // hang: a batch that jumps to itself forever (w31-g: not in the quick check)
+    let ca2 = if quick { Ok(ca) } else { hang_tests(e, p, &mut o, (a, ca, cb), (batch, data, bdata, bbatch, lp)) };
+
+    // rate
+    if let Ok(c) = ca2 {
+        let t = p.now_us();
+        let mut last = Ok(0);
+        let n = if quick { 50 } else { 500 };
+        for i in 0..n {
+            for (k, d) in sdi(DATA_VA + 12, i).iter().chain([MI_BATCH_BUFFER_END, MI_NOOP].iter()).enumerate() {
+                p.mem_w32(batch + k as u64 * 4, *d);
+            }
+            last = e.submit(p, c, BATCH_VA as u32).and_then(|s| e.wait(p, s, 1000).map(|_| s));
+            if last.is_err() {
+                break;
+            }
+        }
+        let dt = p.now_us() - t;
+        o.pass("rate", last.is_ok() && p.mem_r32(data + 12) == n - 1, format!("{} batches (each waited for) in {} us: {} us per batch", n, dt, dt / n as u64));
+        if c != ca {
+            let _ = e.ctx_free(p, c);
+        }
+    }
+    cleanup(e, p, &mut o, (a, b, ca, cb, canary_g), [batch, data, canary, bdata, bbatch, lp]);
+    o
+}
+
+/// The hang tests (`hang`, `banned`, `after-reset`, `innocent`): a new context of space A
+/// for the rate test after them.
+fn hang_tests<P: Plat>(e: &mut Engine, p: &mut P, o: &mut Outcome, (a, ca, cb): (u32, u32, u32), (batch, data, bdata, bbatch, lp): (u64, u64, u64, u64, u64)) -> Result<u32, Err> {
     p.mem_w32(lp, MI_BB_START | BB_PPGTT_HSW | BB_NON_SECURE_HSW);
     p.mem_w32(lp + 4, LOOP_VA as u32);
     let resets = e.stats.resets;
@@ -171,39 +211,23 @@ pub fn run_all<P: Plat>(e: &mut Engine, p: &mut P) -> Outcome {
     let banned = e.submit(p, ca, BATCH_VA as u32);
     o.pass("banned", banned == Err(Err::Banned), format!("{:?}", banned.map(|_| ())));
     let ca2 = e.ctx_new(p, a);
-    let r = ca2.and_then(|c| run(e, p, c, batch, &sdi(DATA_VA, 0xC0FF_EE03), 1000));
+    let r = ca2.and_then(|c| run_batch(e, p, c, batch, &sdi(DATA_VA, 0xC0FF_EE03), 1000));
     o.pass("after-reset", r.is_ok() && p.mem_r32(data) == 0xC0FF_EE03, format!("{:?}", r.map(|_| ())));
     // B was not running: it still works
-    let r = run(e, p, cb, bbatch, &sdi(DATA_VA + 0x10_0000, 0x4444_4444), 1000);
+    let r = run_batch(e, p, cb, bbatch, &sdi(DATA_VA + 0x10_0000, 0x4444_4444), 1000);
     o.pass("innocent", r.is_ok() && p.mem_r32(bdata) == 0x4444_4444, format!("{:?}", r.map(|_| ())));
+    ca2
+}
 
-    // rate
-    if let Ok(c) = ca2 {
-        let t = p.now_us();
-        let mut last = Ok(0);
-        for i in 0..500u32 {
-            for (k, d) in sdi(DATA_VA + 12, i).iter().chain([MI_BATCH_BUFFER_END, MI_NOOP].iter()).enumerate() {
-                p.mem_w32(batch + k as u64 * 4, *d);
-            }
-            last = e.submit(p, c, BATCH_VA as u32).and_then(|s| e.wait(p, s, 1000).map(|_| s));
-            if last.is_err() {
-                break;
-            }
-        }
-        let dt = p.now_us() - t;
-        o.pass("rate", last.is_ok() && p.mem_r32(data + 12) == 499, format!("500 batches (each waited for) in {} us: {} us per batch", dt, dt / 500));
-        let _ = e.ctx_free(p, c);
-    }
-
-    // Clean up: contexts, spaces, memory
+/// Clean up: contexts, spaces, memory.
+fn cleanup<P: Plat>(e: &mut Engine, p: &mut P, o: &mut Outcome, (a, b, ca, cb, canary_g): (u32, u32, u32, u32, u64), mem: [u64; 6]) {
     let _ = e.ctx_free(p, ca);
     let _ = e.ctx_free(p, cb);
     let _ = e.vm_free(p, a);
     let _ = e.vm_free(p, b);
     e.test_ggtt_unmap(p, canary_g);
-    for m in [batch, data, canary, bdata, bbatch, lp] {
+    for m in mem {
         p.dma_free(m);
     }
     o.lines.push(format!("render tests: {} failed; {} batches, {} switches, {} resets, {} refused", o.failed, e.stats.batches, e.stats.switches, e.stats.resets, e.stats.refused));
-    o
 }

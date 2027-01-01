@@ -2290,3 +2290,106 @@ Encrypted disks: kernel keyring keys in dm-crypt (LUKS2, udisks2), AES-NI, disca
   to `esp/bin/lukschk.chk`).
 - Also: `tools/luks/luks-kde-test.sh` (+ `luks-kde-check.sh`, `esp/bin/lukskde.chk`): Dolphin
   with a LUKS2 stick and a LUKS1 partition, as tools/bitlocker/kde-test.sh.
+## w31-g
+
+Wave 31 group 31-G (GPU rendering on Haswell: sync files, fairness, hangs, the default
+switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
+- intel-gpu (own files): `engine.rs` scheduler (tickets in 256 status-page slots at HWS
+  0x800, per-context queues, classes + round robin, dependencies, ring depth 2 contended /
+  8 alone, 2 s watchdog while another context waits, reset replays the innocent in-ring
+  batches, drops and bans the guilty), `render.rs` (`finish_ticket`, `HangReason`),
+  `selftest.rs` (`run_quick`: no hang, 50 batches), `main.rs` (EXEC deps, CTX op 3
+  priority, HWS answer with the ticket table, `renderquick`, `MSG_GPU_I915_STATE`, hang and
+  totals lines).
+- display-server (own files): `i915.rs` sync files/syncobj descriptors, FENCE_IN/OUT,
+  fence arrays, implicit sync across contexts, priorities, DMA-BUF sync-file ioctls, ban log;
+  `gpu.rs` ticket slots, deps, priority; `main.rs` sync descriptors (kind 88), poll looks
+  every 1 ms while one waits; `kms.rs` `Env` trait: new default methods `install_syncfile`,
+  `install_syncobj`, `syncfile_slot`, `pid`, `nice` (other servers' Env impls unaffected).
+- Shared file `src/ipc/protocol.rs` (w31-g-marked): `LX_OBJ_KIND_SYNCFILE = 88`,
+  `MSG_GPU_I915_STATE = 0xB087` with `GPU_I915_UP/CHECKED/PASSED`; doc comments of
+  `MSG_GPU_I915_EXEC`/`HWS`/`CTX`/`WAIT` (tickets, deps, priority op).
+- Shared file `src/compat/linux/devices.rs`: only the comment line of
+  `/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh` (the default gate writes the marker too).
+- Kernel: `src/arch/igfx.rs` **`INTELRENDER_DEFAULT` (false)**, `RenderWords`,
+  `render_words_with`, words `intelrender=on`/`=off` (safe mode = off), arg `renderquick`,
+  host `render_offered` stub; `src/admin/gltest.rs` `default_gate`/`decide`/`gate_line`;
+  `src/admin/boot.rs` calls `default_gate` after `run_if_asked`.
+- Tests: `tests/host-w14-r` (+15: sync, fairness, watchdog, replay, quick check),
+  `tests/host-w14-i` (+1 and one extended, words), `tests/host-t34` (igfx.rs compiled in; +1 gate test in
+  `tests/admin_boot.rs`).
+- To turn GPU rendering on by default: `INTELRENDER_DEFAULT = true` in `src/arch/igfx.rs`
+  (and the assert in `tests/host-w14-i/src/igfx_tests.rs`).
+- Review 1 (8 findings fixed): per-context ticket cap `PER_CTX_MAX` 48 + the plain classes'
+  share `MAX_OUTSTANDING` 192, tickets skip busy slots, `Err::Again` = EAGAIN after 20 ms
+  (Mesa's intel_ioctl repeats it; a waiter counts as contention for 50 ms); ctx_free keeps
+  the image (`Grave`) until the switch away, no wait, no reset; vm_free waits for its own
+  batches only (`quiesce_vm`, hang detector, 8 s); `quiesce`/`park` gone; round robin per
+  class; reset reads finished tickets after GDRST, skips finished jobs; SET_DOMAIN and
+  GEM_WAIT wait for every ticket of a buffer; SYNCOBJ_WAIT with an absolute deadline;
+  display-server kicks the screen thread when sync files start to wait; intel-gpu looks at
+  the ring and hangs after every request; `shut_down` (S3, failed start check) finishes
+  every ticket and releases forcewake; banned check after make_room; gate asks for at most
+  20 s in all. Tests: host-w14-r +8 (67).
+- Open (cheap, not done): FENCE_OUT's descriptor is installed after the batch was queued
+  (EMFILE then fails an ioctl whose batch runs: reserving needs an Env "uninstall");
+  a dropped batch's fence reads as success (Linux signals -EIO on it: needs an error
+  per ticket); WAIT_FOR_SUBMIT on a shared syncobj nothing submitted yet answers ETIME at
+  once (a wait would hold the KMS lock the submitter needs).
+- Pre-existing, not changed (review 3: the waits are fixed, see below): the KMS lock is held through GPU waits (up to 60 s in 20 ms
+  slices of the driver call); a DMA-BUF descriptor's poll is always ready; check_restart
+  drops the syncobjs' fences but keeps their objects and references (a leak until close);
+  `Ctx.innocent` stays 0 by design (innocent batches run again; comment in engine.rs).
+- Review 2 (8 findings fixed): `make_room` answers `Err::Again` at once (one prune and
+  one pump; `ROOM_WAIT_US` gone), display-server sleeps 1 ms after an EAGAIN with the KMS
+  lock free (`I915::backoff`, `Kms::take_i915_backoff`, main.rs `drm_call`); the slot test
+  keeps its batch really waiting (fails without the skip); `forget` stops and resets the
+  engine first (`stop_engine`), then finishes tickets, then frees (kept if the reset did
+  not finish; `shut_down` returns whether it stopped); suspend and a new display-server
+  free the shadows after the stop; the reset's guilty one is the head recorded before the
+  stop (nobody if it ended), finished jobs set `ran`; `Engine::new` releases forcewake,
+  the ring and its allocations on failure (`bring_up`); `wait_all` has one deadline
+  (closing files keep `wait_each`, 5 s per ticket); a failed vm_free keeps the space's
+  buffers (`kept_vms`, retried in `reap_closing`). Tests: host-w14-r +5 (71); model:
+  `runs_on_writes`, `freed_live`, `batch_gates`.
+
+- Review 3 (8 findings fixed): a driver restart forgets the kept spaces
+  (`check_restart`: `kept_vms.clear()`); `reap_closing` retries one kept space per look
+  with a non-waiting free (`I915Hw::vm_try_free`, `MSG_GPU_I915_VM` op 2, engine
+  `vm_free_now`: `Err::Again` while a batch of it is in the ring), drops it on ENOENT and
+  checks for a restart on other errors; `Ctx::ran` is set only when a later batch of
+  another context finished (`Engine::last_done`, `note_done`; reset and `forget` clear
+  it); `Engine::new` takes the forcewake request back when no acknowledgement came; the
+  give-up trade-off (tickets finish even if the reset did not; display-server may free its
+  own buffers then) is written in `forget` and docs/intel-render-design.md; EAGAIN (and
+  EDEFER) do not count in `stats.errors`; one display-server worker backs off at a time
+  (main.rs `BACKING_OFF`, the other yields); the wait_all/wait_each comments fixed.
+  The pre-existing KMS-lock wait is fixed for programs' calls: GEM_WAIT, SET_DOMAIN and
+  syncobj WAIT end with `kms::EDEFER` (not an errno, never reaches a program) when the
+  caller can wait outside (`Env::defer_wait`, `Env::started_ns` keeps the deadline from
+  the call's first run); main.rs `drm_call` waits in the driver without the lock
+  (`gpu::wait_ticket`, the old `I915Dev::wait` loop) and runs the call again; a wait
+  error other than ETIME (a restart) runs it once more with the old wait under the lock.
+  Closing files still wait under the lock (`wait_each`, 5 s per ticket, pre-existing).
+  Tests: host-w14-r +4 (75).
+- Review 4 (8 findings fixed): display-server has 4 workers (`src/task/supervisor.rs`
+  `display_server_args`: `workers=4`; main.rs default 4, `WORKERS`), at most workers-1
+  wait outside the KMS lock (`WAITING`, held by the call's `CxEnv` until it ends; none
+  left: EAGAIN at once, the worker yields). The runs again wait for the first run's
+  ticket sets (`Env::kept_waits`/`keep_waits`, `I915::kept_sets`/`handed_over`; a
+  restart since: none). The loop is `kms::call_with_waits` (host-tested): 20 ms slices,
+  `LX_CALL_INTERRUPTED` read from the worker's page between them (EINTR), ESTALE runs
+  the call again, other errors are the answer; the driver's run is taken under the lock
+  (`kms::Defer::run`, `gpu::wait_ticket(t, ms, run)`). A guilty context's batch began at
+  a reset, so the context before it counts as saved (`note_done(guilty)`; `start` no
+  longer clears `last_done`, `forget` does). Statistics: a deferred wait counts once in
+  `waits`, a run again not in `ioctls` (`Env::again`). Tests: host-w14-r +5 (80):
+  vm_free_now Again, the context before a hung one, a syncobj destroyed or fenced again
+  during the wait, a restart during it, the call loop with fakes; the syncobj check in
+  the round-3 test asserts one outcome.
+
+### w31-g follow-ups before intelrender can be the default (lead, review 5)
+- Up to 3 deferred waiters each send back-to-back 20 ms MSG_GPU_I915_WAIT calls; intel-gpu serves one at a time, so the compositor's EXEC/cursor calls can queue ~60 ms. Poll the status page (hw.done) with short sleeps instead, calling the driver only now and then.
+- intel-gpu dying during a deferred GEM_WAIT/SET_DOMAIN answers EIO/ENODEV; run it once more under the lock instead.
+- The WAITING cap and its release have no host test; display-server's BACKING_OFF comment still says "the other one".
+- From 31-M's review: with a full backlog a reusing SYN still ends TIME-WAIT; tcp_recv can send a window ACK from a Closed connection.

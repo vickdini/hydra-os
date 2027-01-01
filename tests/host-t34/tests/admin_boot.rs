@@ -155,3 +155,30 @@ fn a_shell_that_cannot_start_brings_the_emergency_prompt() {
     assert!(out.contains("[!] EMERGENCY PROMPT: hydra-shell cannot start: out of memory"), "{}", out);
     assert!(out.contains("emergency:/# "));
 }
+
+// w31-g begin
+/// The default gate (GPU rendering on by `intelrender=on` or the default): KWin on the GPU
+/// only when the engine is up and its start check passed, and `kwingl=off` is not given.
+#[test]
+fn the_default_gate_lets_kwin_on_the_gpu_only_after_a_passed_check() {
+    use k::admin::gltest::{decide, gate_line};
+    use k::ipc::protocol::{GPU_I915_CHECKED as C, GPU_I915_PASSED as P, GPU_I915_UP as U};
+    assert!(decide(U | C | P, false));
+    assert!(!decide(U | C | P, true), "kwingl=off");
+    assert!(!decide(U | C, false), "the check failed");
+    assert!(!decide(C, false), "no engine");
+    assert!(!decide(U, false), "no check yet");
+    assert!(!decide(0, false), "no answer");
+    assert_eq!(
+        gate_line(U | C | P, 0, false, true),
+        "[gltest] default gate: render engine up, start check passed, kwingl=off not given: KWin GPU compositing ON"
+    );
+    assert_eq!(
+        gate_line(U | C, 3, false, false),
+        "[gltest] default gate: render engine up, start check failed (3 tests), kwingl=off not given: KWin GPU compositing off"
+    );
+    assert_eq!(gate_line(0, 0, true, false), "[gltest] default gate: render engine not up, start check not run, kwingl=off given: KWin GPU compositing off");
+    // the host has no Intel display: the gate does nothing (no call to the driver)
+    k::admin::gltest::default_gate("/ubuntu");
+}
+// w31-g end

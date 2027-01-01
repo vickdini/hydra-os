@@ -94,7 +94,7 @@ use hydra_rt::protocol::{
     MSG_GPU_RES_DESTROY, MSG_SUPERVISOR_PING, MSG_SUPERVISOR_PONG,
 };
 // wave14 GR
-use hydra_rt::protocol::{GPU_F_I915, GPU_RES_X_TILED, MSG_GPU_I915_CTX, MSG_GPU_I915_EXEC, MSG_GPU_I915_HWS, MSG_GPU_I915_MAP, MSG_GPU_I915_TIMESTAMP, MSG_GPU_I915_VM, MSG_GPU_I915_WAIT, MSG_GPU_STAGING};
+use hydra_rt::protocol::{GPU_F_I915, GPU_I915_CHECKED, GPU_I915_PASSED, GPU_I915_UP, GPU_RES_X_TILED, MSG_GPU_I915_CTX, MSG_GPU_I915_STATE, MSG_GPU_I915_EXEC, MSG_GPU_I915_HWS, MSG_GPU_I915_MAP, MSG_GPU_I915_TIMESTAMP, MSG_GPU_I915_VM, MSG_GPU_I915_WAIT, MSG_GPU_STAGING};
 use hydra_rt::{println, sys, Message};
 
 use edid::Mode;
@@ -283,6 +283,9 @@ struct Drv {
     last_report: u64,
     /// wave14 GR: the render engine (boot word `intelrender`).
     engine: Option<engine::Engine>,
+    /// w31-g: `GPU_I915_*` bits, and the failed tests of the start's check.
+    render_state: u64,
+    render_failed: u32,
     /// wave14 GR: the staging memory shared with display-server (batches come through it).
     staging: Option<(MemObj, *mut u8)>,
     /// wave14 GR: checked batch shadows in flight (memory, global-GTT address, sequence
@@ -1011,6 +1014,15 @@ impl Drv {
             s.presents, s.flips_done, s.flip_timeouts, s.flip_us_sum / n, s.flip_us_max, s.cursor_moves, s.modesets, s.hotplugs, s.retrains, s.irqs, self.res.len()
         );
         self.stats = Stats { modesets: self.stats.modesets, hotplugs: self.stats.hotplugs, retrains: self.stats.retrains, ..Stats::default() };
+        // w31-g: the render engine's scheduler (totals since start)
+        if let Some(e) = self.engine.as_ref() {
+            let r = &e.stats;
+            let (ring, waiting) = e.load();
+            println!(
+                "[intel-gpu] render totals: batches {}, switches {}, resets {} (watchdog {}), run again {}, dropped {}, overtakes {}, longest wait for the ring {} us (compositor {} us), now in the ring {}, waiting {}",
+                r.batches, r.switches, r.resets, r.watchdog, r.replayed, r.dropped, r.overtakes, r.wait_max_us, r.wait_hi_max_us, ring, waiting
+            );
+        }
     }
 
     /// The start's self test (`test`): a full mode set to the same mode, then to another
@@ -1184,6 +1196,8 @@ fn main(args: &[&str]) {
         stats: Stats::default(),
         last_report: 0,
         engine: None,
+        render_state: 0,
+        render_failed: 0,
         staging: None,
         shadows: Vec::new(),
         pci_id: 0,
@@ -1249,7 +1263,10 @@ fn main(args: &[&str]) {
     }
     // wave14 GR begin: the render engine (words intelrender, intelrender=test)
     if args.iter().any(|a| *a == "render") {
-        d.engine = render_up(&mut d, args.iter().any(|a| *a == "rendertest"));
+        d.engine = render_up(&mut d, args.iter().any(|a| *a == "rendertest"), args.iter().any(|a| *a == "renderquick"));
+        if d.engine.is_none() {
+            d.render_state = GPU_I915_CHECKED; // w31-g: decided: no engine (the gate waits no longer)
+        }
     }
     // wave14 GR end
     let endpoint = ENDPOINT_GPU_DEV;
@@ -1261,7 +1278,9 @@ fn main(args: &[&str]) {
     }
     let mut asleep = false; // w26-p
     loop {
-        let (id, req) = match sys::svc_recv_notify(endpoint, 50) {
+        // w31-g: batches waiting for the ring: looked at again every tick (10 ms), else every 0.5 s
+        let look = if d.engine.as_ref().is_some_and(|e| e.has_waiting()) { 1 } else { 50 };
+        let (id, req) = match sys::svc_recv_notify(endpoint, look) {
             Ok(r) => r,
             Err(_) => continue,
         };
@@ -1280,11 +1299,13 @@ fn main(args: &[&str]) {
             d.check_link();
             d.report();
             // wave14 GR: hangs are found while nothing waits too
+            // (w31-g: and the ring is filled again from the waiting batches)
             if let Some(e) = d.engine.as_mut() {
-                if e.check_hang(&mut d.hw) {
-                    println!("[intel-gpu] render: hang found and the engine reset: {}", e.last_hang.as_deref().unwrap_or(""));
-                }
+                e.check_hang(&mut d.hw);
+                e.pump(&mut d.hw);
+                log_hang(e);
             }
+            reap_shadows(&mut d);
             continue;
         }
         let rep = if req.label == MSG_SUPERVISOR_PING as u64 {
@@ -1298,6 +1319,15 @@ fn main(args: &[&str]) {
             r
         };
         let _ = sys::svc_reply(endpoint, id, &rep);
+        // w31-g review 1: after every request too (frequent ones, the cursor's, kept the
+        // receive timeout from ever passing: waiting batches and hangs were not looked at)
+        if !asleep {
+            if let Some(e) = d.engine.as_mut() {
+                e.check_hang(&mut d.hw);
+                e.pump(&mut d.hw);
+                log_hang(e);
+            }
+        }
     }
 }
 
@@ -1319,7 +1349,18 @@ fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
                 println!("[intel-gpu] suspend refused (test switch)");
                 return Some(preply(-16));
             }
-            if d.engine.take().is_some() {
+            if let Some(mut e) = d.engine.take() {
+                // (w31-g review 1: every ticket finished, so no sync file waits for ever, and
+                // forcewake released; review 2: the engine stops first, then its memory and
+                // the batches' shadows go, kept if it did not stop)
+                if e.shut_down(&mut d.hw) {
+                    for (dev, g, _, bytes) in d.shadows.drain(..) {
+                        e.shadow_free(&mut d.hw, dev, g, bytes);
+                    }
+                } else {
+                    println!("[intel-gpu] suspend: the render engine did not stop: its memory is kept");
+                    d.shadows.clear();
+                }
                 println!("[intel-gpu] suspend: the render engine is given up (not restored after S3)");
             }
             d.rmw(DEIER, DE_MASTER, 0);
@@ -1665,10 +1706,16 @@ fn staging(d: &mut Drv) -> Result<[u64; 2], i64> {
 /// the engine starts afresh (also when the kernel stopped it).
 fn render_new_client(d: &mut Drv) {
     let Some(e) = d.engine.as_mut() else { return };
-    for (dev, g, _, bytes) in d.shadows.drain(..) {
-        e.shadow_free(&mut d.hw, dev, g, bytes);
+    // (w31-g review 2: the engine stops first, then the shadows go; kept if it did not stop)
+    let r = e.forget_all(&mut d.hw);
+    if !matches!(r, Err(engine::Err::Hardware("render reset did not finish"))) {
+        for (dev, g, _, bytes) in d.shadows.drain(..) {
+            e.shadow_free(&mut d.hw, dev, g, bytes);
+        }
+    } else {
+        d.shadows.clear();
     }
-    if let Err(x) = e.forget_all(&mut d.hw) {
+    if let Err(x) = r {
         println!("[intel-gpu] render: restarting the engine for a new display-server failed: {:?}", x);
     }
 }
@@ -1682,6 +1729,7 @@ fn eng_err(e: engine::Err) -> i64 {
         engine::Err::Refused(_) => EACCES,
         engine::Err::Timeout => ETIME,
         engine::Err::Invalid => EINVAL,
+        engine::Err::Again => -11, // EAGAIN: Mesa's intel_ioctl repeats it
         engine::Err::Hardware(_) => EIO,
     }
 }
@@ -1711,6 +1759,13 @@ fn refused_log(dw: &[u32], r: render::Refused) {
         let hi = (at + 8).min(dw.len());
         let words: Vec<alloc::string::String> = dw[lo..hi].iter().map(|w| alloc::format!("{:08x}", w)).collect();
         println!("[intel-gpu] render: dwords {}..{}: {}", lo, hi, words.join(" "));
+    }
+}
+
+/// w31-g: one line per hang: which rule found it, the guilty context, what ran again.
+fn log_hang(e: &mut engine::Engine) {
+    if let Some(h) = e.last_hang.take() {
+        println!("[intel-gpu] render: GPU hang: engine reset: {}", h);
     }
 }
 
@@ -1754,6 +1809,8 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
     match label {
         MSG_GPU_I915_VM => match a[0] {
             0 => e.vm_new(hw).map(|v| [v as u64, 0]).map_err(eng_err),
+            // w31-g review 3: without waiting (EAGAIN while a batch of it runs)
+            2 => e.vm_free_now(hw, a[1] as u32).map(|()| [0, 0]).map_err(eng_err),
             _ => {
                 let vm = a[1] as u32;
                 // (the space is idle when it goes)
@@ -1764,6 +1821,8 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
         MSG_GPU_I915_CTX => match a[0] {
             0 => e.ctx_new(hw, a[1] as u32).map(|c| [c as u64, 0]).map_err(eng_err),
             1 => e.ctx_free(hw, a[1] as u32).map(|()| [0, 0]).map_err(eng_err),
+            // w31-g: its scheduling class (a[3]: > 0 the compositor's, < 0 last)
+            3 => e.ctx_set_priority(a[1] as u32, a[3] as i64 as i32).map(|()| [0, 0]).map_err(eng_err),
             _ => e.ctx_resets(a[1] as u32).map(|(g, i)| [g as u64, i as u64]).ok_or(ENOENT),
         },
         MSG_GPU_I915_MAP => {
@@ -1793,6 +1852,15 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
             // SAFETY: inside our mapping of the staging memory; copied before it is checked
             unsafe { core::ptr::copy_nonoverlapping(*p as *const u32, dw.as_mut_ptr(), n) };
             e.ctx_vm(ctx).ok_or(ENOENT)?;
+            // w31-g: the tickets it must follow (after the dwords: other contexts' last
+            // batches on its buffers, the fences it waits for)
+            let nd = (a[3] as usize).min(1024);
+            if n + nd > STAGING as usize / 4 {
+                return Err(EINVAL);
+            }
+            let mut deps = alloc::vec![0u32; nd];
+            // SAFETY: inside our mapping of the staging memory (bounded above)
+            unsafe { core::ptr::copy_nonoverlapping((*p as *const u32).add(n), deps.as_mut_ptr(), nd) };
             let (dev, g, bytes) = match e.shadow_batch(hw, &dw) {
                 Ok(v) => v,
                 Err(x) => {
@@ -1802,7 +1870,7 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
                     return Err(eng_err(x));
                 }
             };
-            match e.submit_checked(hw, ctx, g) {
+            match e.submit_checked_after(hw, ctx, g, &deps) {
                 Ok(s) => {
                     d.shadows.push((dev, g, s, bytes));
                     Ok([s as u64, 0])
@@ -1815,15 +1883,14 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
         }
         MSG_GPU_I915_WAIT => {
             let r = e.wait(hw, a[0] as u32, a[1].min(60_000));
-            if let Some(h) = e.last_hang.take() {
-                println!("[intel-gpu] render: hang found and the engine reset: {}", h);
-            }
+            log_hang(e);
             r.map(|()| [0, 0]).map_err(eng_err)
         }
         MSG_GPU_I915_HWS => {
             let dev = e.hws_dev();
             let obj = hw.dma.get(&dev).map(|(o, _, _)| o).ok_or(EIO)?;
-            Ok([obj.share(ENDPOINT_DISPLAY_DEV)? as u64, render::HWS_SEQNO as u64])
+            // (w31-g: the byte offset of the ticket slots in bits 16..31)
+            Ok([obj.share(ENDPOINT_DISPLAY_DEV)? as u64, render::HWS_SEQNO as u64 | (render::HWS_TICKETS as u64) << 16])
         }
         _ => {
             let lo = engine::Plat::r32(hw, render::RCS_TIMESTAMP) as u64;
@@ -1836,7 +1903,7 @@ fn i915_call(d: &mut Drv, label: u32, a: [u64; 4]) -> Result<[u64; 2], i64> {
 /// Brings the render engine up in a global-GTT range of its own (128 MiB: rings, status
 /// page, context images and the page directories of up to ~60 address spaces); `test`:
 /// the self tests (NUC run A). `None` (logged) when it does not come up: the display works on.
-fn render_up(d: &mut Drv, test: bool) -> Option<engine::Engine> {
+fn render_up(d: &mut Drv, test: bool, quick: bool) -> Option<engine::Engine> {
     let len = 128u64 << 20;
     let Some(g) = d.space.alloc(len, 2 << 20) else {
         println!("[intel-gpu] render: no global-GTT space left for the render engine");
@@ -1856,11 +1923,33 @@ fn render_up(d: &mut Drv, test: bool) -> Option<engine::Engine> {
         let (tc, am, da) = e.swizzle_was;
         println!("[intel-gpu] render: swizzling was TILECTL {:#x} ARB_MODE {:#x} DISP_ARB_CTL {:#x}; now off", tc, am, da);
     }
+    d.render_state = GPU_I915_UP;
     if test {
         let o = selftest::run_all(&mut e, &mut d.hw);
         for l in &o.lines {
             println!("[intel-gpu] {}", l);
         }
+        d.render_state |= GPU_I915_CHECKED | if o.failed == 0 { GPU_I915_PASSED } else { 0 };
+        d.render_failed = o.failed;
+    } else if quick {
+        // w31-g: GPU rendering on (by default or `intelrender=on`): the quick check; a
+        // failure gives the engine up (Mesa renders in software, KWin composites in software)
+        let t = d.hw.now_us();
+        let o = selftest::run_quick(&mut e, &mut d.hw);
+        d.render_failed = o.failed;
+        if o.failed > 0 {
+            for l in &o.lines {
+                println!("[intel-gpu] {}", l);
+            }
+            println!("[intel-gpu] render: the start's check failed ({} tests): the render engine is given up, software rendering", o.failed);
+            d.render_state = GPU_I915_CHECKED;
+            if !e.shut_down(&mut d.hw) {
+                println!("[intel-gpu] render: the render engine did not stop: its memory is kept");
+            }
+            return None;
+        }
+        d.render_state |= GPU_I915_CHECKED | GPU_I915_PASSED;
+        println!("[intel-gpu] render: the start's check passed in {} us ({})", d.hw.now_us() - t, o.lines.iter().find(|l| l.contains("test rate")).map(|l| l.as_str()).unwrap_or(""));
     }
     Some(e)
 }
@@ -1909,6 +1998,8 @@ fn handle(d: &mut Drv, msg: &Message) -> Message {
         }
         // wave14 GR begin
         MSG_GPU_STAGING => staging(d),
+        // w31-g: the kernel's gate asks whether the engine is up and passed its check
+        MSG_GPU_I915_STATE => Ok([d.render_state, d.render_failed as u64]),
         MSG_GPU_I915_VM | MSG_GPU_I915_CTX | MSG_GPU_I915_MAP | MSG_GPU_I915_EXEC | MSG_GPU_I915_WAIT | MSG_GPU_I915_HWS | MSG_GPU_I915_TIMESTAMP => i915_call(d, msg.label as u32, a),
         // wave14 GR end
         _ => Err(EINVAL),

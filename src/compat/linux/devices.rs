@@ -902,13 +902,14 @@ MaximumUid=60000
     }
 
     // wave14 GR begin: KWin on the GPU (OpenGL through crocus) only in a boot whose GL test
-    // passed and that asked for it (src/admin/gltest.rs writes this boot's ID to the marker);
+    // passed and that asked for it (src/admin/gltest.rs writes this boot's ID to the marker;
+    // w31-g: also its default gate, after the driver's start check);
     // Plasma's startplasma sources this before it starts KWin. Without KWIN_COMPOSE KWin
     // tries OpenGL first and falls back to software on its own.
     t.file(
         s,
         "/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh",
-        "# Written by Hydra: GPU compositing only when this boot's GL test passed (boot words gltest kwingl)
+        "# Written by Hydra: GPU compositing only when this boot's GL test passed (boot words gltest kwingl), or the render engine's start check (intelrender=on or the default)
 if [ -r /run/hydra-kwin-gl ] && [ \"$(cat /run/hydra-kwin-gl)\" = \"$(cat /proc/sys/kernel/random/boot_id)\" ]; then
     # empty: KWin tries OpenGL first and falls back to software by itself (startplasma passes
     # changed variables on, not removed ones)
