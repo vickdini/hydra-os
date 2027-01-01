@@ -225,7 +225,7 @@ synchronization test), 32- and 64-bit each.
 - **`/dev/ntsync`** (misc 10:125, `src/compat/linux/ntsync.rs` + `ntsync_core.rs`), written
   from the uAPI header and the kernel's userspace-api document: semaphores, mutexes, events,
   wait-any, wait-all (atomic), mutex abandonment, alerts, timeouts. Host tests
-  `tests/host-w31-q` (26); VM test `ntsync_test` passes; Linux 6.18's own selftest passes 10
+  `tests/host-w31-q` (28); VM test `ntsync_test` passes; Linux 6.18's own selftest passes 10
   of 11 (the 11th checks `objs[3] == 0` where the test itself means `<=`, an upstream typo).
   Wine 11 uses it with no setting: `[ntsync] instance 1 opened by pid 79`, the wineserver
   holds 500-600 ntsync descriptors in a prefix start.
@@ -272,12 +272,66 @@ ValveSoftware/Proton have no files). Agents do not log in to Steam, so 31-Q buil
 proton-11.0-3 from Valve's public source with Valve's public Proton SDK image
 (`registry.gitlab.steamos.cloud/proton/steamrt4/sdk`, pulled anonymously). Proton's Wine
 has ntsync (`PROTON_NO_NTSYNC=1` turns it off, then fsync on `futex_waitv`).
-PROTON_STATUS_PLACEHOLDER
+Proton needs no Steam client for this: `hydra-proton` sets `STEAM_COMPAT_DATA_PATH`,
+`STEAM_COMPAT_CLIENT_INSTALL_PATH` (an empty directory is enough), `PROTON_USE_WOW64=1`
+and runs `SteamLinuxRuntime_4/run -- proton waitforexitandrun PROGRAM`. It must *not* set
+`SteamGameId`/`SteamAppId`: with them Proton's `steam.exe` sets up the Steam client and
+asserts `steamclient_init unable to load native steamclient library` (that library comes
+only with the Steam client, i.e. the user's login: S5). Two kernel fixes were needed:
+- every Proton child died by SIGSYS at its first system call (`Couldn't start
+  services.exe: error 731`): Proton's ntdll installs a seccomp filter that allows calls
+  only from above 0x7000_0000_0000, and Hydra loaded Proton's `wine-preloader` (a static
+  PIE: ET_DYN, no PT_INTERP) at PIE_BASE 0x5555_5555_4000. Linux puts such a file in the
+  mmap area; Hydra now does too (`src/task/exec.rs`);
+- every 32-bit (WoW64) program then looped on `c0000005 at ntdll.so+0x49a8c`
+  (`mov %edx,%fs` with 0xfffb): Hydra refused a 64-bit program's `int $0x80` with ENOSYS for
+  any task with a seccomp filter, so Wine's `set_thread_area(-1)` for the 32-bit `%fs`
+  selector failed (Wine made 0xfffb of the unchanged entry -1). The filters now judge it as
+  an i386 call, as Linux does (`ldt::int80`, `seccomp::check_ia32`).
+
+Results in the VM (`s4-test.sh --proton --xvfb` and `--proton --wined3d --xvfb`, Proton
+inside Steam Linux Runtime 4, frames per second over 10 s):
+
+| program | Proton default (DXVK) | `--wined3d` (WineD3D on llvmpipe) |
+|---|---|---|
+| synctest 64 / 32, ntsync | PASS / PASS | PASS / PASS |
+| synctest 64 / 32, fsync (`--no-ntsync`) | PulseEvent woke 0 (see below) | same |
+| d3d9demo 64 / 32 | 105 / 71-83 fps, readback OK (first start in a prefix: 9) | 230 / 231 |
+| d3d11demo 64 / 32 | fails: `*** stack smashing detected ***` | 225-226 / 210-236 |
+
+- **D3D11 through Proton's own DXVK on lavapipe** aborts in native code (`*** stack
+  smashing detected ***`) once DXVK starts its pipeline compiler. It is **not Hydra's**:
+  the same Proton build and the same Mesa 26.2.4 lavapipe fail the same way on WSL2's
+  Linux kernel; Hydra's Wine 11 with Proton's DXVK DLLs fails too, and Proton with DXVK
+  3.2.1 next to the program works (119 fps, readback OK). With
+  `DXVK_CONFIG="dxvk.enableGraphicsPipelineLibrary=False"` the first frame renders and
+  reads back correctly. Lavapipe is software only; with a real Vulkan driver (RADV) this
+  path is S5's test.
+- **fsync** (`PROTON_NO_NTSYNC=1`, `futex_waitv`): everything passes except `PulseEvent`,
+  which fsync makes a set and a reset that waiters miss (esync/fsync's documented limit;
+  synctest now prints a NOTE for it there). fsync is much *faster* than Hydra's ntsync in
+  these microbenchmarks (semaphore ring 680 000/s against 30 000/s, 16 threads 150 000/s
+  against 26 000/s): Hydra's ntsync ioctls take the locked system-call path while futexes
+  have a fast path. A game that is slow under ntsync may run faster with
+  `hydra-proton --no-ntsync`; a fast path for ntsync is S5 work.
+- Once (1 run of 6) synctest's 100 ms wait "timed out after 16 ms" by `GetTickCount`, which
+  comes from the shared user data page the wineserver updates (it lags when the server is
+  not scheduled); synctest now measures with the performance counter.
 
 **The NUC.** DXVK cannot run there (hasvk is Vulkan 1.2/1.3 without what DXVK 3 needs), so
 Proton games use `PROTON_USE_WINED3D=1` (`hydra-proton --wined3d`) on crocus GL. This waits
-for group 31-G's crocus rendering; the test is `s4-test.sh --wined3d` in the desktop
-session (not `--xvfb`, which is software GL).
+for group 31-G's crocus rendering; the test is `s4-test.sh --proton --wined3d` in the
+desktop session (not `--xvfb`, which is software GL). In the VM, Proton's WineD3D passed
+every D3D9/D3D11 program, 32- and 64-bit, with ntsync on and off.
+
+**Installing** (pool or NUC, as root): Proton is not in the repository (1.4 GB built);
+`tools/steam/proton-build/build-proton.sh WORK` builds it from the tag (hours) and packs
+`WORK/proton-hydra-s4.tar.gz`, or a built tarball is copied over. Then
+`install-proton.sh --proton DIR/dist --wintests DIR` (DIR/*.exe are the test programs;
+without them it installs mingw-w64 and builds them) installs Steam Linux Runtime 4 to
+`/opt/steam-s4`, Proton, the test programs and `/usr/local/bin/hydra-proton`; its last
+line is `PROTON-INSTALL-OK`. As the desktop user: `bash tools/steam/s4-test.sh --proton
+--wined3d` (last line `S4-TEST-DONE pass=P fail=F`).
 
 **Left for S5 and later:**
 - A game from the user's Steam library through the Steam client's own Proton (needs the
@@ -287,6 +341,9 @@ session (not `--xvfb`, which is software GL).
 - fsync's `futex_waitv` under load was only run through Proton's fallback path
   (`--no-ntsync`), not with a game.
 - DXVK's first-start timeout on lavapipe (software only; not a Hydra bug).
+- Proton's DXVK D3D11 on lavapipe (`stack smashing detected`, also on Linux): check with
+  RADV; report upstream if it stays on lavapipe.
+- A fast path for `/dev/ntsync` ioctls (today about 20x slower than fsync's futexes).
 
 ## 9. Sources (read 2026-12-09)
 
