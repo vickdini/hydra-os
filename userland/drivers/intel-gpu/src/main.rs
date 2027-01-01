@@ -1311,6 +1311,15 @@ fn main(args: &[&str]) {
             r
         };
         let _ = sys::svc_reply(endpoint, id, &rep);
+        // w31-g review 1: after every request too (frequent ones, the cursor's, kept the
+        // receive timeout from ever passing: waiting batches and hangs were not looked at)
+        if !asleep {
+            if let Some(e) = d.engine.as_mut() {
+                e.check_hang(&mut d.hw);
+                e.pump(&mut d.hw);
+                log_hang(e);
+            }
+        }
     }
 }
 
@@ -1332,7 +1341,10 @@ fn power_msg(d: &mut Drv, asleep: &mut bool, req: &Message) -> Option<Message> {
                 println!("[intel-gpu] suspend refused (test switch)");
                 return Some(preply(-16));
             }
-            if d.engine.take().is_some() {
+            if let Some(mut e) = d.engine.take() {
+                // (w31-g review 1: every ticket finished, so no sync file waits for ever, and
+                // forcewake released)
+                e.shut_down(&mut d.hw);
                 println!("[intel-gpu] suspend: the render engine is given up (not restored after S3)");
             }
             d.rmw(DEIER, DE_MASTER, 0);
@@ -1695,6 +1707,7 @@ fn eng_err(e: engine::Err) -> i64 {
         engine::Err::Refused(_) => EACCES,
         engine::Err::Timeout => ETIME,
         engine::Err::Invalid => EINVAL,
+        engine::Err::Again => -11, // EAGAIN: Mesa's intel_ioctl repeats it
         engine::Err::Hardware(_) => EIO,
     }
 }
@@ -1906,7 +1919,7 @@ fn render_up(d: &mut Drv, test: bool, quick: bool) -> Option<engine::Engine> {
             }
             println!("[intel-gpu] render: the start's check failed ({} tests): the render engine is given up, software rendering", o.failed);
             d.render_state = GPU_I915_CHECKED;
-            let _ = e.forget_all(&mut d.hw);
+            e.shut_down(&mut d.hw);
             return None;
         }
         d.render_state |= GPU_I915_CHECKED | GPU_I915_PASSED;

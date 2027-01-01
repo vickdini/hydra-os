@@ -55,6 +55,9 @@ pub enum Err {
     Refused(Refused),
     Timeout,
     Invalid,
+    /// w31-g review 1: the context has its most tickets out: try again (Mesa's intel_ioctl
+    /// repeats an EAGAIN at once; the KMS lock is free in between).
+    Again,
 }
 
 /// An address space (one per DRM file).
@@ -80,6 +83,9 @@ struct Ctx {
     fresh: bool,
     banned: bool,
     /// Hangs this context caused, and resets it saw while it had work queued.
+    /// (w31-g review 1: `innocent` stays 0: since w31-g an innocent context's batches run
+    /// again after a reset, so nothing of it was lost and Mesa need not make a new context:
+    /// GET_RESET_STATS reports no pending batch for it.)
     guilty: u32,
     innocent: u32,
     /// w31-g: its scheduling class (> 0: the compositor's, first; < 0: last).
@@ -98,11 +104,18 @@ pub const RING_DEPTH: usize = 2;
 /// The same when only one context has work (it keeps the GPU fed between the driver's looks;
 /// a second context waits behind at most this many).
 pub const RING_DEPTH_SOLO: usize = 8;
-/// Slots of finished tickets in the status page (render::HWS_TICKETS, 8 bytes each).
+/// Slots of finished tickets in the status page (render::HWS_TICKETS, 8 bytes each). A new
+/// ticket never takes a slot whose ticket is unfinished (numbers are skipped), so a slot
+/// always holds its last ticket or a later one of the same slot.
 pub const TICKET_SLOTS: u32 = 256;
-/// Tickets handed out and not finished at most (below [`TICKET_SLOTS`]: a slot is never
-/// reused while its ticket may still be waited for).
+/// Unfinished tickets of the contexts outside the compositor's class at most, together (the
+/// rest of the slots stays for the compositor).
 pub const MAX_OUTSTANDING: u32 = 192;
+/// w31-g review 1: unfinished tickets of one context at most: a program that queues more
+/// waits for its own (EAGAIN after [`ROOM_WAIT_US`]), no other one does.
+pub const PER_CTX_MAX: usize = 48;
+/// How long a submit waits for room before it answers [`Err::Again`].
+pub const ROOM_WAIT_US: u64 = 20_000;
 
 /// A batch waiting for the ring.
 #[derive(Debug, Clone)]
@@ -121,7 +134,19 @@ struct Job {
 struct InRing {
     hw: u32,
     ctx: u32,
+    /// The address space it runs in (w31-g review 1: vm_free waits for its own batches).
+    vm: u32,
     job: Option<Job>,
+}
+
+/// w31-g review 1: a freed context's image, kept until the hardware cannot save into it
+/// any more: the ring's next context switch after it finished (`after`: that entry's
+/// sequence number, `None` until one is emitted), or a reset.
+#[derive(Debug)]
+struct Grave {
+    dev: u64,
+    g: u32,
+    after: Option<u32>,
 }
 // w31-g end
 
@@ -170,11 +195,16 @@ pub struct Engine {
     /// w31-g: batches waiting for the ring, per context (in order), and their tickets.
     pending: BTreeMap<u32, VecDeque<Job>>,
     pending_set: BTreeSet<u32>,
-    /// w31-g: tickets handed out, oldest first (finished ones are dropped from the front).
-    issued: VecDeque<u32>,
+    /// w31-g: unfinished tickets by slot: (ticket, context).
+    live: BTreeMap<u32, (u32, u32)>,
     next_ticket: u32,
-    /// w31-g: the context the scheduler chose last (round robin from there).
-    rr: u32,
+    /// w31-g: the context the scheduler chose last, per class (round robin from there).
+    rr: BTreeMap<i32, u32>,
+    /// w31-g review 1: a context waited for room lately (its context, when): contention
+    /// for the watchdog.
+    room_wait: Option<(u32, u64)>,
+    /// Freed contexts' images not given back yet.
+    graves: Vec<Grave>,
     cur_ctx: u32,
     cur_vm: u32,
     /// wave14 GR (review): hang resets that did not finish, in a row.
@@ -220,9 +250,11 @@ impl Engine {
             queue: VecDeque::new(),
             pending: BTreeMap::new(),
             pending_set: BTreeSet::new(),
-            issued: VecDeque::new(),
+            live: BTreeMap::new(),
             next_ticket: 1,
-            rr: 0,
+            rr: BTreeMap::new(),
+            room_wait: None,
+            graves: Vec::new(),
             cur_ctx: 0,
             cur_vm: 0,
             reset_failures: 0,
@@ -380,8 +412,10 @@ impl Engine {
         if !self.vms.contains_key(&vm) {
             return Err(Err::NotFound);
         }
-        // wave14 GR (review): the page tables go only when nothing runs
-        self.quiesce(p)?;
+        // wave14 GR (review): the page tables go only when nothing of this space runs
+        // (w31-g review 1: its own batches only; a batch that does not end is the hang
+        // detector's, which blames the batch for its own run time)
+        self.quiesce_vm(p, vm)?;
         let v = self.vms.remove(&vm).ok_or(Err::NotFound)?;
         for i in 0..PD_ENTRIES {
             p.w32(GTT_REGS + (v.pd_first + i) * 4, 0);
@@ -495,25 +529,64 @@ impl Engine {
             return Err(Err::NotFound);
         }
         // The hardware saves the current context into its image at the next switch: the
-        // ring must have left it (and finished its work) before the image goes
-        // wave14 GR (review): never while a batch may still run
-        // (w31-g: a reset on the way drops this context's batches instead of running them
-        // again: they would switch to the image that goes now)
-        self.quiesce_dropping(p, Some(ctx))?;
-        if self.cur_ctx == ctx {
-            self.cur_ctx = 0;
-            // (the next switch inhibits nothing but saves into a freed image: switch away now)
-            self.park(p);
-        }
+        // image stays until the ring switched away after the context's last batch
+        // (w31-g review 1: nothing waits here; its waiting batches are dropped, the ones in
+        // the ring run on, a reset drops them: its context is gone)
+        self.drop_pending(p, ctx);
+        self.retire(p);
+        // The ring entry that switches away from it: the first after its last one still in
+        // the ring (or the first unfinished one, when its own finished); none yet: the next
+        // switch emitted
+        let last = self.queue.iter().rposition(|r| r.ctx == ctx && r.job.is_some());
+        let after = match last {
+            Some(i) => self.queue.get(i + 1).map(|r| r.hw),
+            None if self.cur_ctx != ctx => self.queue.front().map(|r| r.hw),
+            None => None,
+        };
         let c = self.ctxs.remove(&ctx).ok_or(Err::NotFound)?;
-        self.ggtt_unmap(p, c.image_g as u64, CTX_BYTES);
-        p.dma_free(c.image_dev);
+        if last.is_none() && self.cur_ctx != ctx && (after.is_none() || c.fresh) {
+            // (the ring is empty and left it: its image was saved at the switch away; or it
+            // never ran since the last reset: the hardware never held it)
+            self.ggtt_unmap(p, c.image_g as u64, CTX_BYTES);
+            p.dma_free(c.image_dev);
+        } else {
+            self.graves.push(Grave { dev: c.image_dev, g: c.image_g, after });
+        }
+        if self.cur_ctx == ctx {
+            // (the next batch switches with a save into the kept image)
+            self.cur_ctx = 0;
+        }
+        self.reap_graves(p);
         Ok(())
+    }
+
+    /// w31-g review 1: gives back the images the hardware is done with.
+    fn reap_graves<P: Plat>(&mut self, p: &mut P) {
+        if self.graves.is_empty() {
+            return;
+        }
+        let c = self.completed(p);
+        let (gone, keep): (Vec<Grave>, Vec<Grave>) = core::mem::take(&mut self.graves).into_iter().partition(|g| g.after.is_some_and(|a| seqno_passed(c, a)));
+        self.graves = keep;
+        for g in gone {
+            self.ggtt_unmap(p, g.g as u64, CTX_BYTES);
+            p.dma_free(g.dev);
+        }
+    }
+
+    /// Images kept for freed contexts (tests).
+    pub fn graves(&self) -> usize {
+        self.graves.len()
     }
 
     /// (hangs caused, resets seen) of context `ctx`.
     pub fn ctx_resets(&self, ctx: u32) -> Option<(u32, u32)> {
         self.ctxs.get(&ctx).map(|c| (c.guilty, c.innocent))
+    }
+
+    /// Context `ctx`'s image (its graphics address: what MI_SET_CONTEXT names; tests).
+    pub fn ctx_image(&self, ctx: u32) -> Option<u32> {
+        self.ctxs.get(&ctx).map(|c| c.image_g)
     }
 
     pub fn ctx_vm(&self, ctx: u32) -> Option<u32> {
@@ -527,29 +600,6 @@ impl Engine {
         let c = self.ctxs.get_mut(&ctx).ok_or(Err::NotFound)?;
         c.prio = prio.signum();
         Ok(())
-    }
-
-    /// Leaves the current context for the engine's own (a parking image): after a context
-    /// is freed, the next MI_SET_CONTEXT must not save into its memory.
-    fn park<P: Plat>(&mut self, p: &mut P) {
-        if self.park_ctx.is_none() {
-            if let Some(dev) = p.dma(CTX_BYTES) {
-                match self.ggtt_map(p, dev, CTX_BYTES) {
-                    Ok(g) => self.park_ctx = Some((dev, g as u64)),
-                    Err(_) => p.dma_free(dev),
-                }
-            }
-        }
-        if let Some((_, g)) = self.park_ctx {
-            let mut cmds: Vec<u32> = Vec::new();
-            cmds.extend_from_slice(&set_context(g as u32, true));
-            self.seqno = self.seqno.wrapping_add(1);
-            cmds.extend_from_slice(&finish(self.hws_g, self.seqno));
-            if self.emit(p, &cmds).is_ok() {
-                self.queue.push_back(InRing { hw: self.seqno, ctx: 0, job: None });
-                self.idle(p, 2000);
-            }
-        }
     }
 
     // ---------------------------------------------------------- submission
@@ -637,9 +687,12 @@ impl Engine {
         if !self.vms.contains_key(&c.vm) {
             return Err(Err::NotFound);
         }
-        self.make_room(p)?;
-        let t = self.next_ticket;
-        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        self.make_room(p, ctx)?;
+        // (w31-g review 1: a reset while it waited may have banned it)
+        if self.ctxs.get(&ctx).is_none_or(|c| c.banned) {
+            return Err(Err::Banned);
+        }
+        let t = self.new_ticket();
         // (only deps that can still be waiting matter; at most one per context is needed)
         let mut d: Vec<u32> = deps.iter().copied().filter(|&x| self.pending_set.contains(&x)).collect();
         d.sort_unstable();
@@ -647,30 +700,47 @@ impl Engine {
         let since_us = p.now_us();
         self.pending.entry(ctx).or_default().push_back(Job { ticket: t, ctx, start, deps: d, since_us });
         self.pending_set.insert(t);
-        self.issued.push_back(t);
+        self.live.insert(t % TICKET_SLOTS, (t, ctx));
         self.stats.batches += 1;
         self.pump(p);
         Ok(t)
     }
 
-    /// Keeps the outstanding tickets below [`MAX_OUTSTANDING`]: waits (at most 2 s) for the
-    /// oldest ones.
-    fn make_room<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
+    /// The next ticket whose slot is free (make_room left one free).
+    fn new_ticket(&mut self) -> u32 {
+        let mut t = self.next_ticket;
+        while t == 0 || self.live.contains_key(&(t % TICKET_SLOTS)) {
+            t = t.wrapping_add(1);
+        }
+        self.next_ticket = t.wrapping_add(1);
+        t
+    }
+
+    /// Forgets the finished tickets of [`Engine::live`].
+    fn prune<P: Plat>(&mut self, p: &mut P) {
+        let hws = self.hws_dev;
+        self.live.retain(|&slot, &mut (t, _)| !seqno_passed(p.mem_r32(hws + HWS_TICKETS as u64 + slot as u64 * 8), t));
+    }
+
+    /// Waits (at most [`ROOM_WAIT_US`]) until `ctx` may have one more ticket out: fewer than
+    /// [`PER_CTX_MAX`] of its own, and a free slot in its class's share (the compositor may
+    /// use every slot, the others [`MAX_OUTSTANDING`] together). w31-g review 1: the window
+    /// was global, so one program's long batch made every other one wait, the compositor too.
+    fn make_room<P: Plat>(&mut self, p: &mut P, ctx: u32) -> Result<(), Err> {
+        let hi = self.ctxs.get(&ctx).is_some_and(|c| c.prio > 0);
+        let share = if hi { TICKET_SLOTS as usize } else { MAX_OUTSTANDING as usize };
         let t0 = p.now_us();
         loop {
-            while let Some(&t) = self.issued.front() {
-                if self.ticket_done(p, t) {
-                    self.issued.pop_front();
-                } else {
-                    break;
-                }
-            }
-            let Some(&oldest) = self.issued.front() else { return Ok(()) };
-            if self.next_ticket.wrapping_sub(oldest) < MAX_OUTSTANDING {
+            self.prune(p);
+            let mine = self.live.values().filter(|x| x.1 == ctx).count();
+            let others = if hi { self.live.len() } else { self.live.values().filter(|x| !self.ctxs.get(&x.1).is_some_and(|c| c.prio > 0)).count() };
+            if mine < PER_CTX_MAX && others < share && self.live.len() < TICKET_SLOTS as usize {
                 return Ok(());
             }
-            if p.now_us() - t0 > 2_000_000 {
-                return Err(Err::Timeout);
+            let now = p.now_us();
+            self.room_wait = Some((ctx, now));
+            if now - t0 > ROOM_WAIT_US {
+                return Err(Err::Again);
             }
             self.pump(p);
             if !self.check_hang(p) {
@@ -702,8 +772,10 @@ impl Engine {
                     let hi = self.ctxs.get(&ctx).is_some_and(|c| c.prio > 0);
                     let m = if hi { &mut self.stats.wait_hi_max_us } else { &mut self.stats.wait_max_us };
                     *m = (*m).max(waited);
-                    self.rr = ctx;
-                    self.queue.push_back(InRing { hw, ctx, job: Some(job) });
+                    let class = self.ctxs.get(&ctx).map_or(0, |c| c.prio);
+                    self.rr.insert(class, ctx);
+                    let vm = self.ctxs.get(&ctx).map_or(0, |c| c.vm);
+                    self.queue.push_back(InRing { hw, ctx, vm, job: Some(job) });
                 }
                 Err(Err::NotFound) => {
                     // (its context or space went: nothing to run it in)
@@ -731,7 +803,9 @@ impl Engine {
         };
         let best = self.pending.iter().filter(|(c, q)| ready(c, q)).map(|(&c, _)| self.ctxs.get(&c).map_or(0, |x| x.prio)).max()?;
         let class: Vec<u32> = self.pending.iter().filter(|(c, q)| ready(c, q) && self.ctxs.get(c).map_or(0, |x| x.prio) == best).map(|(&c, _)| c).collect();
-        class.iter().copied().find(|&c| c > self.rr).or_else(|| class.first().copied())
+        // (w31-g review 1: one turn per class: the compositor's turns do not reset the others')
+        let rr = self.rr.get(&best).copied().unwrap_or(0);
+        class.iter().copied().find(|&c| c > rr).or_else(|| class.first().copied())
     }
 
     /// Writes one job into the ring: its page directory and context when they change, the
@@ -763,6 +837,11 @@ impl Engine {
         cmds.extend_from_slice(&finish_ticket(self.hws_g, seqno, Self::slot(job.ticket) as u32, job.ticket));
         self.emit(p, &cmds)?;
         if switch {
+            // (w31-g review 1: this switch saves the context before: a freed one's image may
+            // go once it finished)
+            for g in self.graves.iter_mut().filter(|g| g.after.is_none()) {
+                g.after = Some(seqno);
+            }
             self.stats.switches += 1;
         } else if dirty {
             self.stats.pd_reloads += 1;
@@ -793,6 +872,7 @@ impl Engine {
                 }
             }
         }
+        self.reap_graves(p);
     }
 
     /// Whether batches wait for the ring (the driver then looks again soon).
@@ -806,9 +886,11 @@ impl Engine {
     }
 
     /// Whether another context than the one running has work (the watchdog's condition).
-    fn contended(&self) -> bool {
+    /// w31-g review 1: a context that waited for room in the last 50 ms counts too.
+    fn contended_at(&self, now: u64) -> bool {
         let Some(head) = self.queue.iter().find(|r| r.job.is_some()) else { return false };
-        self.queue.iter().any(|r| r.job.is_some() && r.ctx != head.ctx) || self.pending.iter().any(|(&c, q)| c != head.ctx && !q.is_empty())
+        let room = self.room_wait.is_some_and(|(c, at)| c != head.ctx && now.saturating_sub(at) < 50_000);
+        room || self.queue.iter().any(|r| r.job.is_some() && r.ctx != head.ctx) || self.pending.iter().any(|(&c, q)| c != head.ctx && !q.is_empty())
     }
     // w31-g end
 
@@ -844,35 +926,31 @@ impl Engine {
         }
     }
 
-    /// wave14 GR (review): nothing runs any more, before memory the engine may reach is
-    /// freed: everything queued finished within 2 s, or the engine was reset (the hang
-    /// detector may need up to 6 s for a batch that keeps moving). An error (the reset did
-    /// not finish): the caller keeps the memory.
-    pub fn quiesce<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
-        self.quiesce_dropping(p, None)
-    }
-
-    /// As [`Engine::quiesce`]; a reset drops `drop`'s batches (a context that goes) instead
-    /// of running them again. w31-g: waiting batches count (they are run first).
-    fn quiesce_dropping<P: Plat>(&mut self, p: &mut P, drop: Option<u32>) -> Result<(), Err> {
+    /// wave14 GR (review): nothing of address space `vm` runs any more, before its page
+    /// tables go. w31-g review 1: only its own batches are waited for (the ring runs in
+    /// order, so what is before them too), and a batch that does not end is left to the
+    /// hang detector (the watchdog while others wait, 1.5 s stuck, 6 s without progress),
+    /// which blames a batch for its own run time; never a reset of whatever runs now. At
+    /// most 8 s; an error keeps the memory (the caller keeps its buffers).
+    fn quiesce_vm<P: Plat>(&mut self, p: &mut P, vm: u32) -> Result<(), Err> {
         let t0 = p.now_us();
         loop {
             self.pump(p);
-            if self.queue.is_empty() && self.pending_set.is_empty() {
+            self.retire(p);
+            if !self.queue.iter().any(|r| r.vm == vm && r.job.is_some()) {
                 return Ok(());
             }
-            if p.now_us() - t0 > 2_000_000 {
-                break;
+            if p.now_us() - t0 > 8_000_000 {
+                return Err(Err::Timeout);
+            }
+            if self.check_hang(p) {
+                if self.reset_failures >= 3 {
+                    return Err(Err::Hardware("render resets fail"));
+                }
+                continue;
             }
             p.wait_irq(1);
         }
-        self.hang.reason = HangReason::None;
-        self.reset_dropping(p, drop)?;
-        // (what the reset ran again belongs to other contexts; `drop` has nothing left)
-        if let Some(c) = drop {
-            self.drop_pending(p, c);
-        }
-        Ok(())
     }
 
     /// Waits until nothing is queued (at most `ms`).
@@ -901,8 +979,8 @@ impl Engine {
     pub fn check_hang<P: Plat>(&mut self, p: &mut P) -> bool {
         self.retire(p);
         let pending = !self.queue.is_empty();
-        let contended = self.contended();
         let now = p.now_us();
+        let contended = self.contended_at(now);
         let (c, acthd) = (self.completed(p), p.r32(reg(RING_ACTHD)));
         if !self.hang.tick_contended(now, pending, c, acthd, contended) {
             return false;
@@ -923,12 +1001,6 @@ impl Engine {
     /// w31-g: the other contexts' batches that were in the ring behind it run again, in
     /// their order (their saved images hold their state), and the waiting ones stay.
     pub fn reset<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
-        self.reset_dropping(p, None)
-    }
-
-    fn reset_dropping<P: Plat>(&mut self, p: &mut P, drop: Option<u32>) -> Result<(), Err> {
-        self.retire(p);
-        let done = self.completed(p);
         let what = alloc::format!(
             "ACTHD {:#x} IPEHR {:#x} INSTDONE {:#x} EIR {:#x} ERROR {:#x} FAULT {:#x} head {:#x} tail {:#x} seqno {} of {}",
             p.r32(reg(RING_ACTHD)),
@@ -939,12 +1011,9 @@ impl Engine {
             p.r32(RCS_FAULT),
             p.r32(reg(RING_HEAD)),
             self.tail,
-            done,
+            self.completed(p),
             self.seqno
         );
-        // the guilty one: the first unfinished user batch (the driver's own work is never
-        // guilty: its context is none)
-        let guilty = self.queue.iter().find(|r| !seqno_passed(done, r.hw)).filter(|r| r.job.is_some()).map(|r| r.ctx).unwrap_or(0);
         p.w32(reg(RING_MI_MODE), masked_on(MI_MODE_STOP_RING));
         p.w32(GDRST, GRDOM_RENDER);
         let t0 = p.now_us();
@@ -956,16 +1025,23 @@ impl Engine {
             }
             p.wait_irq(1);
         }
-        // The engine is stopped: the guilty context's batches and `drop`'s are over (their
-        // tickets finish now), the others' run again
+        // w31-g review 1: what finished is read only now the engine is stopped (before,
+        // the head could still end and the next batch run: the wrong context was blamed and
+        // a finished batch ran twice). A batch is over when its ticket is written.
+        let mut guilty = 0;
         let mut replay: Vec<Job> = Vec::new();
         let mut dropped = 0u64;
         for r in core::mem::take(&mut self.queue) {
             let Some(j) = r.job else { continue };
-            if seqno_passed(done, r.hw) {
+            if self.ticket_done(p, j.ticket) {
                 continue;
             }
-            if j.ctx == guilty || Some(j.ctx) == drop || !self.ctxs.contains_key(&j.ctx) {
+            if guilty == 0 {
+                // the guilty one: the first unfinished user batch (the driver's own work is
+                // never guilty: it has no job)
+                guilty = j.ctx;
+            }
+            if j.ctx == guilty || !self.ctxs.contains_key(&j.ctx) {
                 self.ticket_finish(p, j.ticket);
                 dropped += 1;
             } else {
@@ -984,6 +1060,11 @@ impl Engine {
         self.hang.clear();
         let _ = forcewake(p);
         let r = self.start(p);
+        // (the reset emptied the hardware's context: freed images are safe to give back)
+        for g in core::mem::take(&mut self.graves) {
+            self.ggtt_unmap(p, g.g as u64, CTX_BYTES);
+            p.dma_free(g.dev);
+        }
         // A context that never finished a batch has no saved image yet: restore inhibited
         for c in self.ctxs.values_mut() {
             if !c.ran {
@@ -996,13 +1077,10 @@ impl Engine {
         let mut left: Vec<Job> = Vec::new();
         for j in replay {
             if r.is_ok() && left.is_empty() {
-                match self.emit_job(p, &j) {
-                    Ok(hw) => {
-                        let ctx = j.ctx;
-                        self.queue.push_back(InRing { hw, ctx, job: Some(j) });
-                        continue;
-                    }
-                    Err(_) => {}
+                if let Ok(hw) = self.emit_job(p, &j) {
+                    let (ctx, vm) = (j.ctx, self.ctxs.get(&j.ctx).map_or(0, |c| c.vm));
+                    self.queue.push_back(InRing { hw, ctx, vm, job: Some(j) });
+                    continue;
                 }
             }
             left.push(j);
@@ -1044,15 +1122,28 @@ impl Engine {
     /// Forgets every address space and context (a new display-server: the buffers the old
     /// one's programs used are gone) and starts the engine afresh.
     pub fn forget_all<P: Plat>(&mut self, p: &mut P) -> Result<(), Err> {
-        self.queue.clear();
-        // w31-g: and every waiting batch (its tickets count as finished)
-        let waiting: Vec<u32> = self.pending_set.iter().copied().collect();
-        for t in waiting {
-            self.ticket_finish(p, t);
+        self.forget(p);
+        let _ = forcewake(p);
+        self.start(p)
+    }
+
+    /// w31-g review 1: the engine is given up (the start's check failed, S3): everything
+    /// forgotten, the ring off and forcewake released, so the GT may power down again.
+    pub fn shut_down<P: Plat>(&mut self, p: &mut P) {
+        self.forget(p);
+        p.w32(reg(RING_CTL), 0);
+        p.w32(reg(RING_IMR), !0);
+        p.w32(FORCEWAKE_MT, masked_off(1));
+    }
+
+    /// Forgets every context and space (their tickets finished) and resets the engine.
+    fn forget<P: Plat>(&mut self, p: &mut P) {
+        // w31-g: every batch in the ring and waiting is over (its ticket counts as finished)
+        self.finish_all(p);
+        for g in core::mem::take(&mut self.graves) {
+            self.ggtt_unmap(p, g.g as u64, CTX_BYTES);
+            p.dma_free(g.dev);
         }
-        self.pending.clear();
-        self.pending_set.clear();
-        self.issued.clear();
         let ctxs: Vec<u32> = self.ctxs.keys().copied().collect();
         for id in ctxs {
             if let Some(c) = self.ctxs.remove(&id) {
@@ -1079,8 +1170,19 @@ impl Engine {
             p.wait_irq(1);
         }
         self.hang.clear();
-        let _ = forcewake(p);
-        self.start(p)
+    }
+
+    /// w31-g review 1: every unfinished ticket counts as finished, the ring's and the waiting
+    /// ones (the engine goes: S3, a new display-server), so no sync file waits for ever.
+    pub fn finish_all<P: Plat>(&mut self, p: &mut P) {
+        let ts: Vec<u32> = self.live.values().map(|x| x.0).chain(self.queue.iter().filter_map(|r| r.job.as_ref().map(|j| j.ticket))).chain(self.pending_set.iter().copied()).collect();
+        for t in ts {
+            self.ticket_finish(p, t);
+        }
+        self.queue.clear();
+        self.pending.clear();
+        self.pending_set.clear();
+        self.live.clear();
     }
 
     // ---------------------------------------------------------- user batches

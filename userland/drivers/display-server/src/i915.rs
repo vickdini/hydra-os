@@ -399,7 +399,8 @@ impl I915 {
         self.hw.done(s)
     }
 
-    /// Whether the buffer is idle; a ticket still running on it if not.
+    /// Whether the buffer is idle; a ticket still running on it if not (w31-g review 1: any
+    /// of them: only for "busy or not"; waits take [`I915::bo_busy_all`]).
     fn bo_busy(&mut self, bo: &Arc<Bo>) -> Option<u32> {
         self.bo_busy_all(bo).last().copied()
     }
@@ -796,9 +797,10 @@ impl Kms {
                 // SET_DOMAIN: the CPU waits for the GPU's work on it
                 let bo = self.bo_i915(id, get32(b, 0))?;
                 let i = self.i915.as_mut().ok_or(ENODEV)?;
-                if let Some(s) = i.bo_busy(&bo) {
-                    i.wait_ms(s, 60_000)?;
-                }
+                // (w31-g review 1: every unfinished ticket: after IMPORT_SYNC_FILE a buffer
+                // holds several, finished in any order)
+                let ts = i.bo_busy_all(&bo);
+                i.wait_all(&ts, 60_000)?;
                 Ok(0)
             }
             0x57 => {
@@ -813,12 +815,15 @@ impl Kms {
                 let bo = self.bo_i915(id, get32(b, 0))?;
                 let t = get64(b, 8) as i64;
                 let i = self.i915.as_mut().ok_or(ENODEV)?;
-                let Some(s) = i.bo_busy(&bo) else { return Ok(0) };
+                let ts = i.bo_busy_all(&bo);
+                if ts.is_empty() {
+                    return Ok(0);
+                }
                 if t == 0 {
                     return Err(ETIME);
                 }
                 let ms = if t < 0 { 60_000 } else { (t as u64).div_ceil(1_000_000) };
-                i.wait_ms(s, ms)?;
+                i.wait_all(&ts, ms)?;
                 if t > 0 {
                     put64(b, 8, (t as u64 / 2) as u64);
                 }
@@ -1245,11 +1250,15 @@ impl Kms {
                     }
                     seqs.push(s.seqs);
                 }
-                let mut ms = if timeout <= now as i64 { 0 } else { ((timeout as u64 - now) / 1_000_000).min(60_000) };
+                // (w31-g review 1: an absolute deadline, at most 60 s away; the time left is
+                // recomputed at every pass: slices never end the wait early)
+                let deadline = if timeout <= now as i64 { now } else { (timeout as u64).min(now + 60_000_000_000) };
                 let all = flags & 1 != 0;
                 // w31-g: the scheduler finishes different contexts' tickets in any order: all
                 // of them for "all", any one object's for "any" (looked at in short slices)
                 loop {
+                    let t_now = env.now_ns();
+                    let ms = if t_now >= deadline { 0 } else { (deadline - t_now).div_ceil(1_000_000) };
                     let first = seqs.iter().position(|ts| i.all_done(ts));
                     let ok = if all { seqs.iter().all(|ts| i.all_done(ts)) } else { first.is_some() };
                     if ok {
@@ -1266,7 +1275,6 @@ impl Kms {
                         Err(e) if e == ETIME => {}
                         Err(e) => return Err(e),
                     }
-                    ms -= slice;
                 }
             }
             0xC1 => {

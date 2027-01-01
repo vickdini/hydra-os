@@ -334,7 +334,13 @@ fn sync_look(k: &mut Kms) {
             objs::set(slot, 0x1, 0);
         }
     }
-    SYNC_WAITING.store(waiting, Ordering::Release);
+    // (w31-g review 1: the screen thread may be asleep until a far deadline it computed
+    // before sync files waited: woken, it looks every millisecond from now on)
+    if waiting && !SYNC_WAITING.swap(true, Ordering::AcqRel) {
+        sys::screen(SCREEN_KICK, 0, 0);
+    } else if !waiting {
+        SYNC_WAITING.store(false, Ordering::Release);
+    }
 }
 
 // ----------------------------------------------------------------------

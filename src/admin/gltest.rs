@@ -227,14 +227,22 @@ pub fn default_gate(root: &str) {
 }
 
 /// The driver's answer to `MSG_GPU_I915_STATE` (`GPU_I915_*` bits, failed tests): asked
-/// until the start's check ran, for up to 20 s (the driver starts with the display, the
-/// check takes well under a second on Haswell; 0 when it never answers).
+/// until the start's check ran, for up to 20 s in all (w31-g review 1: a deadline, not a
+/// count: a driver that never answers cost 2 s per call; the driver starts with the
+/// display, the check takes well under a second on Haswell; 0 when it never answers).
 fn driver_state() -> (u64, u64) {
     use crate::ipc::message::Message;
     use crate::ipc::protocol::{ENDPOINT_GPU_DEV, GPU_I915_CHECKED, MSG_GPU_I915_STATE};
     let mut last = (0, 0);
-    for _ in 0..40 {
-        if let Ok(r) = crate::ipc::service::call_queued(ENDPOINT_GPU_DEV, Message::with_args(MSG_GPU_I915_STATE, [0; 4]), 200) {
+    // (ticks are 10 ms)
+    let t0 = crate::arch::pit::ticks();
+    loop {
+        let spent = crate::arch::pit::ticks().saturating_sub(t0);
+        if spent >= 2000 {
+            break;
+        }
+        let left = (2000 - spent).min(200);
+        if let Ok(r) = crate::ipc::service::call_queued(ENDPOINT_GPU_DEV, Message::with_args(MSG_GPU_I915_STATE, [0; 4]), left) {
             if r.args[0] == 0 {
                 last = (r.args[1], r.args[2]);
                 if last.0 & GPU_I915_CHECKED != 0 {

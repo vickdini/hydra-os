@@ -2177,3 +2177,24 @@ switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
   `tests/admin_boot.rs`).
 - To turn GPU rendering on by default: `INTELRENDER_DEFAULT = true` in `src/arch/igfx.rs`
   (and the assert in `tests/host-w14-i/src/igfx_tests.rs`).
+- Review 1 (8 findings fixed): per-context ticket cap `PER_CTX_MAX` 48 + the plain classes'
+  share `MAX_OUTSTANDING` 192, tickets skip busy slots, `Err::Again` = EAGAIN after 20 ms
+  (Mesa's intel_ioctl repeats it; a waiter counts as contention for 50 ms); ctx_free keeps
+  the image (`Grave`) until the switch away, no wait, no reset; vm_free waits for its own
+  batches only (`quiesce_vm`, hang detector, 8 s); `quiesce`/`park` gone; round robin per
+  class; reset reads finished tickets after GDRST, skips finished jobs; SET_DOMAIN and
+  GEM_WAIT wait for every ticket of a buffer; SYNCOBJ_WAIT with an absolute deadline;
+  display-server kicks the screen thread when sync files start to wait; intel-gpu looks at
+  the ring and hangs after every request; `shut_down` (S3, failed start check) finishes
+  every ticket and releases forcewake; banned check after make_room; gate asks for at most
+  20 s in all. Tests: host-w14-r +8 (67).
+- Open (cheap, not done): FENCE_OUT's descriptor is installed after the batch was queued
+  (EMFILE then fails an ioctl whose batch runs: reserving needs an Env "uninstall");
+  a dropped batch's fence reads as success (Linux signals -EIO on it: needs an error
+  per ticket); WAIT_FOR_SUBMIT on a shared syncobj nothing submitted yet answers ETIME at
+  once (a wait would hold the KMS lock the submitter needs).
+- Pre-existing, not changed: the KMS lock is held through GPU waits (up to 60 s in 20 ms
+  slices of the driver call); a DMA-BUF descriptor's poll is always ready; check_restart
+  drops the syncobjs' fences but keeps their objects and references (a leak until close);
+  `Ctx.innocent` stays 0 by design (innocent batches run again; comment in engine.rs).
+

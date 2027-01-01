@@ -385,8 +385,14 @@ Haswell's render engine has no resumable preemption, so the driver schedules at 
 boundaries. A submit returns a **ticket** (what display-server and Mesa see as the
 sequence number); the batch waits in its context's queue and reaches the ring when it is
 picked. Tickets are written to 256 status-page slots (HWS 0x800, the slot of ticket t is
-t mod 256; at most 192 are outstanding, so a slot is never reused while its ticket is
-awaited); the ring's own sequence numbers stay internal.
+t mod 256; a new ticket skips a slot whose ticket is unfinished, so a slot is never
+reused while its ticket is awaited); the ring's own sequence numbers stay internal.
+Limits (review round 1): one context has at most 48 unfinished tickets, and the contexts
+outside the compositor's class 192 together (the compositor keeps the rest). A submit
+over its limit waits up to 20 ms for its own batches and then answers EAGAIN, which
+Mesa's `intel_ioctl` repeats at once; the KMS lock is free in between, and no other
+program waits for it (before, one window for everybody let a long batch plus 191 small
+ones hold up the compositor's submits for 2 s and then fail them).
 
 - Picking: the highest class first (the DRM master's contexts, KWin, get class 1; a
   program may lower its own priority, raising it needs the master or CAP_SYS_NICE, else
@@ -394,10 +400,23 @@ awaited); the ring's own sequence numbers stay internal.
   explicit, other contexts' tickets) have not reached the ring waits, so the order the
   programs asked for holds across contexts.
 - Depth: with one busy context up to 8 batches sit in the ring (no cost), with several at
-  most 2, so a compositor batch waits for at most two client batches.
-- Watchdog: a batch that runs for 2 s while another context's batch waits is a hang
-  ("one batch held the GPU for 2 s while another program waited"). A long batch alone is
-  never cut.
+  most 2, so a compositor batch waits for at most two client batches. A compositor batch
+  that arrives while one program alone filled the ring waits behind up to 8 of its
+  batches once.
+- Round robin keeps one position per class, so the compositor's turns do not reset the
+  clients' order (review round 1: with ids A < B < compositor, B starved).
+- No priority inheritance: a compositor batch that depends on a client's batch waits
+  until that batch reached the ring in the client's turn (at most one round).
+- Watchdog: a batch that runs for 2 s while another context's batch waits (or another
+  context waited for room in the last 50 ms) is a hang ("one batch held the GPU for 2 s
+  while another program waited"). A long batch alone is never cut.
+- Freeing (review round 1): a context that goes drops its waiting batches at once; the
+  ones in the ring run on, and its image is kept until the ring switched away from it
+  (or a reset). An address space waits only for its own batches; a batch that does not
+  end is left to the hang detector, which blames a batch for its own run time. Before,
+  every free waited up to 2 s for the whole engine and then reset and banned whatever ran.
+- The driver looks at the ring and the hang detector after every request too (frequent
+  requests, the cursor's, kept the 10 ms timeout from passing).
 
 ### Hangs and resets
 
@@ -406,7 +425,9 @@ guilty context N (reason); K batches of other contexts run again, D dropped; res
 us`, and one from display-server naming the process: `[display] i915: GPU hang: a context
 of process PID (file F) hung the GPU and is banned: its batches fail with EIO (Mesa makes
 a new context)`. The engine reset (GDRST) comes first; if it fails nothing changes and
-the wait reports the failure. Then the guilty context's batches are dropped and it is
+the wait reports the failure. What finished is read only after the engine stopped (a
+batch is over when its ticket is written): the head may end just before the reset, and
+is then neither blamed nor run again. Then the guilty context's batches are dropped and it is
 banned (its later submits: `-EIO`, which makes crocus make a new context, and
 GET_RESET_STATS reports it guilty), and every other context's batches that were in the
 ring run again in their order (`run again`), so the desktop keeps what it drew. Totals go
@@ -428,8 +449,14 @@ into the driver's report: `[intel-gpu] render totals: batches ..., switches ...,
 - The kernel's default gate (`admin::gltest::default_gate`, before the desktop) asks the
   driver (`MSG_GPU_I915_STATE`) and lets KWin composite on the GPU when the engine is up
   and the check passed, unless `kwingl=off`: `[gltest] default gate: render engine up,
-  start check passed, kwingl=off not given: KWin GPU compositing ON`. A KWin death by a
-  signal sends new sessions back to software, as with `gltest`.
+  start check passed, kwingl=off not given: KWin GPU compositing ON`. It asks for at most
+  20 s in all (a driver that never answers: the desktop starts 20 s later, in software).
+  A KWin death by a signal sends new sessions back to software, as with `gltest`.
+- Giving the engine up (S3, a failed start check) finishes every ticket (no sync file
+  waits for ever), turns the ring off and releases forcewake.
+- A sync file that starts to wait wakes display-server's screen thread at once (before,
+  it could sleep up to a second until its next deadline): not host-testable (the screen
+  thread), to check on the NUC with an idle desktop (FENCE_OUT, then poll).
 
 ### Proven on the host model, and what only the NUC can show
 

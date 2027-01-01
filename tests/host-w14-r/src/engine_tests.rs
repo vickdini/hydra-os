@@ -298,8 +298,12 @@ fn a_failed_map_leaves_no_entry_behind() {
 #[test]
 fn memory_goes_only_when_nothing_runs() {
     // review of 14-R: vm_free and ctx_free freed after a 2 s wait whose timeout was
-    // ignored; a batch that keeps moving is only called hung after 6 s
+    // ignored; a batch that keeps moving is only called hung after 6 s.
+    // w31-g review 1: freeing waits only for the space's own batches, never resets what
+    // runs now (that could get the compositor banned), and a context's image stays until
+    // the ring switched away from it
     let (mut g, mut e) = up();
+    let live = g.dma_live;
     let vm = e.vm_new(&mut g).unwrap();
     let c = e.ctx_new(&mut g, vm).unwrap();
     let vm2 = e.vm_new(&mut g).unwrap();
@@ -308,20 +312,85 @@ fn memory_goes_only_when_nothing_runs() {
     let (_, sg, _) = e.shadow_batch(&mut g, &b).unwrap();
     g.busy_forever = true;
     let s = e.submit_checked(&mut g, c, sg).unwrap();
-    let resets = g.resets;
-    // the other context goes: the engine is reset first (the batch did not end in 2 s)
+    let (resets, t0) = (g.resets, g.now);
+    // the other context and space go at once: nothing of theirs runs
     e.ctx_free(&mut g, c2).unwrap();
-    assert_eq!(g.resets, resets + 1);
-    assert!(e.done(&mut g, s));
     e.vm_free(&mut g, vm2).unwrap();
+    assert_eq!(g.resets, resets, "no reset for what runs now");
+    assert!(g.now - t0 < 100_000, "no wait: {} us", g.now - t0);
+    assert!(!e.done(&mut g, s), "the batch runs on");
+    // its own context goes while its batch runs: the image is kept
+    e.ctx_free(&mut g, c).unwrap();
+    assert_eq!(e.graves(), 1);
+    // its space waits for its batch: the hang detector's 6 s rule ends it
+    e.vm_free(&mut g, vm).unwrap();
+    assert_eq!(g.resets, resets + 1);
+    assert_eq!(e.hang.reason, HangReason::NoProgress);
+    assert!(e.ticket_done(&mut g, s));
+    assert_eq!(e.graves(), 0, "the reset emptied the hardware's context");
     // a reset that never finishes: the memory stays
-    let c3 = e.ctx_new(&mut g, vm).unwrap();
+    let vm3 = e.vm_new(&mut g).unwrap();
+    let c3 = e.ctx_new(&mut g, vm3).unwrap();
     let (_, sg2, _) = e.shadow_batch(&mut g, &b).unwrap();
     g.busy_forever = true;
     let _ = e.submit_checked(&mut g, c3, sg2);
     g.stuck_reset = true;
-    assert!(e.ctx_free(&mut g, c3).is_err(), "kept");
-    assert!(e.ctx_resets(c3).is_some(), "still there");
+    e.ctx_free(&mut g, c3).unwrap();
+    assert!(e.vm_free(&mut g, vm3).is_err(), "kept");
+    g.stuck_reset = false;
+    let _ = live;
+}
+
+#[test]
+fn a_freed_context_s_image_goes_after_the_switch_away() {
+    let (mut g, mut e) = up();
+    let (a, _) = store_ctx(&mut g, &mut e, 1);
+    let (b, bb) = store_ctx(&mut g, &mut e, 2);
+    let t = e.submit(&mut g, a, 0x1000).unwrap();
+    assert!(e.wait(&mut g, t, 100).is_ok());
+    let live = g.dma_live;
+    // the hardware still holds a (the last context): its image waits for the next switch
+    e.ctx_free(&mut g, a).unwrap();
+    assert_eq!((e.graves(), g.dma_live), (1, live));
+    let t = e.submit(&mut g, b, 0x1000).unwrap();
+    assert!(e.wait(&mut g, t, 100).is_ok());
+    e.done(&mut g, t);
+    assert_eq!((e.graves(), g.dma_live), (0, live - 1));
+    assert_eq!(g.rd(bb + 0x800), 2);
+    // a context the ring left long ago goes at once
+    let (c, _) = store_ctx(&mut g, &mut e, 3);
+    let t = e.submit(&mut g, c, 0x1000).unwrap();
+    assert!(e.wait(&mut g, t, 100).is_ok());
+    let t = e.submit(&mut g, b, 0x1000).unwrap();
+    assert!(e.wait(&mut g, t, 100).is_ok());
+    let live = g.dma_live;
+    e.ctx_free(&mut g, c).unwrap();
+    assert_eq!((e.graves(), g.dma_live), (0, live - 1));
+}
+
+#[test]
+fn freeing_a_context_under_load_blames_no_one() {
+    // w31-g review 1: a client runs a long batch and then destroys a context; the
+    // compositor's batch is next in the ring. Before, the free waited 2 s for the whole
+    // engine and then reset and banned whatever was at the head
+    let (mut g, mut e) = up();
+    let (hog, _) = store_ctx(&mut g, &mut e, 1);
+    let (spare, _) = store_ctx(&mut g, &mut e, 9);
+    let (kwin, kb) = store_ctx(&mut g, &mut e, 2);
+    e.ctx_set_priority(kwin, 1).unwrap();
+    let h = e.submit(&mut g, hog, 0x1000).unwrap();
+    g.busy_forever = true;
+    let h2 = e.submit(&mut g, hog, 0x1000).unwrap();
+    let k = e.submit(&mut g, kwin, 0x1000).unwrap();
+    let resets = g.resets;
+    e.ctx_free(&mut g, spare).unwrap();
+    assert_eq!(g.resets, resets);
+    // the watchdog finds the hog (the compositor waited 2 s), not the compositor
+    assert!(e.wait(&mut g, k, 10_000).is_ok());
+    assert!(e.ticket_done(&mut g, h) && e.ticket_done(&mut g, h2));
+    assert_eq!(e.ctx_resets(kwin), Some((0, 0)));
+    assert_eq!(e.ctx_resets(hog).map(|x| x.0), Some(1));
+    assert_eq!(g.rd(kb + 0x800), 2);
 }
 
 #[test]
@@ -420,9 +489,17 @@ fn a_batch_never_goes_before_the_batches_it_depends_on() {
     go(&mut g);
     while !e.done(&mut g, k) {}
     // it came after the batch it depends on (and the compositor still went before the
-    // client's last one)
+    // client's last one): the order the tickets were written in
     assert!(e.ticket_done(&mut g, drew));
-    assert!(!e.ticket_done(&mut g, cs[11]) || g.set_contexts.len() == sw + 2, "order {:x?}", g.set_contexts);
+    let _ = sw;
+    for &t in &cs {
+        assert!(e.wait(&mut g, t, 100).is_ok());
+    }
+    let pos = |t: u32| g.pc_writes.iter().position(|w| w.0 & 0xFFF >= 0x800 && w.1 == t).unwrap_or_else(|| panic!("ticket {} not written", t));
+    assert!(pos(drew) < pos(k), "{:?}", g.pc_writes);
+    assert!(pos(k) < pos(cs[11]), "the compositor before the client's later batch");
+    let kimg = e.ctx_image(kwin).unwrap();
+    assert!(g.set_contexts.iter().any(|&c| c & !0xFFF == kimg & !0xFFF));
     for &t in &cs {
         assert!(e.wait(&mut g, t, 100).is_ok());
     }
@@ -467,27 +544,132 @@ fn a_long_batch_alone_is_not_cut_by_the_watchdog() {
 
 #[test]
 fn outstanding_tickets_stay_below_the_slots() {
+    // w31-g review 1: the window is per context and per class: a program that queued its
+    // most waits for its own batches (EAGAIN, which Mesa repeats), nobody else does
     let (mut g, mut e) = up();
     let (c, _) = store_ctx(&mut g, &mut e, 1);
+    let (kwin, _) = store_ctx(&mut g, &mut e, 2);
+    e.ctx_set_priority(kwin, 1).unwrap();
     // (a slow GPU: its command streamer moves, nothing finishes; not yet a hang)
     g.busy_forever = true;
     let mut ts = Vec::new();
-    for _ in 0..MAX_OUTSTANDING {
+    for _ in 0..PER_CTX_MAX {
         ts.push(e.submit(&mut g, c, 0x1000).unwrap());
     }
-    // the next one waits 2 s for room, then gives up
-    assert_eq!(e.submit(&mut g, c, 0x1000), Err(Err::Timeout));
+    let t0 = g.now;
+    assert_eq!(e.submit(&mut g, c, 0x1000), Err(Err::Again));
+    assert!(g.now - t0 >= ROOM_WAIT_US && g.now - t0 < 100_000, "{} us", g.now - t0);
+    // the compositor is not held up by it
+    let t0 = g.now;
+    ts.push(e.submit(&mut g, kwin, 0x1000).unwrap());
+    assert!(g.now - t0 < ROOM_WAIT_US, "{} us", g.now - t0);
+    // plain programs share MAX_OUTSTANDING; the compositor keeps the rest
+    let per = PER_CTX_MAX;
+    let mut others = Vec::new();
+    while (others.len() + 1) * per + per <= MAX_OUTSTANDING as usize {
+        let (o, _) = store_ctx(&mut g, &mut e, 3);
+        for _ in 0..per {
+            ts.push(e.submit(&mut g, o, 0x1000).unwrap());
+        }
+        others.push(o);
+    }
+    let (last, _) = store_ctx(&mut g, &mut e, 4);
+    let room = MAX_OUTSTANDING as usize - (others.len() + 1) * per;
+    for _ in 0..room {
+        ts.push(e.submit(&mut g, last, 0x1000).unwrap());
+    }
+    assert_eq!(e.submit(&mut g, last, 0x1000), Err(Err::Again), "the plain programs' share is used up");
+    ts.push(e.submit(&mut g, kwin, 0x1000).unwrap());
     assert_eq!(e.stats.resets, 0);
     g.busy_forever = false;
     for &t in &ts {
         assert!(e.wait(&mut g, t, 1000).is_ok());
     }
-    // and then well past the slot count and the window, each ticket answers right
+    // and then well past the slot count, each ticket answers right
     for _ in 0..3 * TICKET_SLOTS {
         let t = e.submit(&mut g, c, 0x1000).unwrap();
         assert!(e.wait(&mut g, t, 100).is_ok());
     }
     assert!(e.ticket_done(&mut g, 0));
+}
+
+#[test]
+fn a_slot_is_never_shared_by_two_unfinished_tickets() {
+    // one batch that does not finish, then hundreds that do: the new tickets skip its slot,
+    // so it never reads as finished while it runs
+    let (mut g, mut e) = up();
+    let (slow, _) = store_ctx(&mut g, &mut e, 1);
+    let (c, _) = store_ctx(&mut g, &mut e, 2);
+    stop(&mut g);
+    let s = e.submit(&mut g, slow, 0x1000).unwrap();
+    // (the slow one stays outside the ring: the others' batches go first here)
+    e.ctx_set_priority(slow, -1).unwrap();
+    let mut n = 0;
+    while n < 2 * TICKET_SLOTS {
+        let t = e.submit(&mut g, c, 0x1000).unwrap();
+        assert_ne!(t % TICKET_SLOTS, s % TICKET_SLOTS, "ticket {} took the slot of {}", t, s);
+        go(&mut g);
+        assert!(e.wait(&mut g, t, 100).is_ok());
+        stop(&mut g);
+        n += 1;
+        if e.ticket_done(&mut g, s) {
+            break;
+        }
+    }
+    go(&mut g);
+    assert!(e.wait(&mut g, s, 100).is_ok());
+}
+
+#[test]
+fn turns_within_a_class_are_kept_apart_from_the_compositor_s() {
+    // w31-g review 1: one round-robin position for all classes let the compositor's turns
+    // reset the clients': with A < B < compositor, A went after every compositor batch
+    let (mut g, mut e) = up();
+    let (a, _) = store_ctx(&mut g, &mut e, 1);
+    let (b, _) = store_ctx(&mut g, &mut e, 2);
+    let (kwin, _) = store_ctx(&mut g, &mut e, 3);
+    e.ctx_set_priority(kwin, 1).unwrap();
+    stop(&mut g);
+    let xs: Vec<u32> = (0..20).map(|_| e.submit(&mut g, a, 0x1000).unwrap()).collect();
+    let ys: Vec<u32> = (0..20).map(|_| e.submit(&mut g, b, 0x1000).unwrap()).collect();
+    for _ in 0..8 {
+        // a frame: the ring runs what it holds, the compositor hands in one batch
+        go(&mut g);
+        stop(&mut g);
+        let k = e.submit(&mut g, kwin, 0x1000).unwrap();
+        let _ = k;
+    }
+    go(&mut g);
+    let a_done = xs.iter().filter(|&&t| e.ticket_done(&mut g, t)).count();
+    let b_done = ys.iter().filter(|&&t| e.ticket_done(&mut g, t)).count();
+    assert!(b_done >= 3 && a_done >= 3, "A {} B {}", a_done, b_done);
+    for &t in xs.iter().chain(ys.iter()) {
+        assert!(e.wait(&mut g, t, 100).is_ok());
+    }
+}
+
+#[test]
+fn a_batch_that_ends_while_the_reset_is_asked_for_is_not_blamed_nor_run_twice() {
+    // w31-g review 1: what finished was read before the engine stopped: the head could end
+    // and the next batch run before GDRST
+    let (mut g, mut e) = up();
+    let (hog, _) = store_ctx(&mut g, &mut e, 1);
+    let (kwin, kb) = store_ctx(&mut g, &mut e, 2);
+    let h = e.submit(&mut g, hog, 0x1000).unwrap();
+    g.busy_forever = true;
+    let h2 = e.submit(&mut g, hog, 0x1000).unwrap();
+    let k = e.submit(&mut g, kwin, 0x1000).unwrap();
+    // the watchdog asks for the reset; the hog's batch ends just then, the compositor's runs
+    g.runs_on_at_reset = true;
+    assert!(e.wait(&mut g, k, 10_000).is_ok());
+    assert_eq!(e.stats.resets, 1);
+    assert!(e.ticket_done(&mut g, h) && e.ticket_done(&mut g, h2));
+    assert_eq!(e.ctx_resets(hog), Some((0, 0)), "it finished: not guilty");
+    assert_eq!(e.stats.replayed, 0, "nothing finished runs again");
+    let k_writes = g.pc_writes.iter().filter(|w| w.0 & 0xFFF >= 0x800 && w.1 == k).count();
+    assert_eq!(k_writes, 1, "the compositor's batch ran once");
+    assert_eq!(g.rd(kb + 0x800), 2);
+    assert!(e.submit(&mut g, hog, 0x1000).is_ok(), "not banned");
 }
 
 #[test]
@@ -519,4 +701,22 @@ fn a_reset_runs_the_innocent_batches_again_in_their_order() {
     // (three contexts with work: the ring held the hung batch and x; y waited outside it)
     assert_eq!(e.stats.replayed, 1);
     assert_eq!(e.stats.dropped, 1);
+}
+
+#[test]
+fn giving_the_engine_up_finishes_every_ticket_and_releases_forcewake() {
+    // w31-g review 1: S3 and a failed start check dropped the engine with tickets
+    // unfinished (sync files never signalled) and forcewake held
+    let (mut g, mut e) = up();
+    let (a, _) = store_ctx(&mut g, &mut e, 1);
+    let (b, _) = store_ctx(&mut g, &mut e, 2);
+    g.busy_forever = true;
+    let ts: Vec<u32> = (0..12).map(|i| e.submit(&mut g, if i % 2 == 0 { a } else { b }, 0x1000).unwrap()).collect();
+    assert!(e.load().1 > 0, "some wait outside the ring");
+    e.shut_down(&mut g);
+    for &t in &ts {
+        assert!(e.ticket_done(&mut g, t), "ticket {} finished", t);
+    }
+    assert_eq!(g.r32(FORCEWAKE_MT) & 1, 0, "forcewake released");
+    assert_eq!(e.load(), (0, 0));
 }

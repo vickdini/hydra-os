@@ -48,6 +48,11 @@ pub struct Gpu {
     pub busy_forever: bool,
     /// GDRST never finishes.
     pub stuck_reset: bool,
+    /// w31-g review 1: the engine still works a little when the reset is asked for (the
+    /// batch that held it ends, and what follows runs) before it stops.
+    pub runs_on_at_reset: bool,
+    /// Global-GTT quadword writes of PIPE_CONTROL in order (address, value): the tickets.
+    pub pc_writes: Vec<(u32, u32)>,
 }
 
 // SAFETY: the tests use the model from one thread at a time (behind a mutex)
@@ -80,6 +85,8 @@ impl Gpu {
             dma_left: None,
             busy_forever: false,
             stuck_reset: false,
+            runs_on_at_reset: false,
+            pc_writes: Vec::new(),
         }
     }
 
@@ -216,6 +223,9 @@ impl Gpu {
                 }
                 _ if h >> 16 == 0x7A00 => {
                     if c[1] & PC_QW_WRITE != 0 {
+                        if c[1] & PC_GLOBAL_GTT != 0 {
+                            self.pc_writes.push((c[2], c[3]));
+                        }
                         self.write(c[2], c[1] & PC_GLOBAL_GTT != 0, nonpriv, c[3]);
                     }
                 }
@@ -272,6 +282,13 @@ impl Plat for Gpu {
                 self.regs.insert(GDRST, v);
             }
             GDRST if v & GRDOM_RENDER != 0 => {
+                if self.runs_on_at_reset {
+                    self.runs_on_at_reset = false;
+                    self.busy_forever = false;
+                    let mode = self.reg(RCS_BASE + RING_MI_MODE);
+                    self.regs.insert(RCS_BASE + RING_MI_MODE, mode & !MI_MODE_STOP_RING);
+                    self.run(10_000);
+                }
                 for r in [RING_CTL, RING_HEAD, RING_TAIL, RING_START, RING_PP_DIR_BASE, RING_GFX_MODE, RING_MI_MODE] {
                     self.regs.insert(RCS_BASE + r, 0);
                 }

@@ -26,6 +26,10 @@ struct Shared {
     deps_seen: Vec<Vec<u32>>,
     prios: Vec<(u32, i32)>,
     frozen: bool,
+    /// w31-g review 1: the next waits answer ETIME at once (a slice that ended early).
+    early_etime: u32,
+    /// The first wait that is not answered early lets a busy GPU run again.
+    release_on_wait: bool,
 }
 
 struct ModelHw(Arc<Mutex<Shared>>);
@@ -105,6 +109,14 @@ impl I915Hw for ModelHw {
         let s = &mut *self.0.lock().unwrap();
         if s.slow_reset {
             return Err(-62);
+        }
+        if s.early_etime > 0 {
+            s.early_etime -= 1;
+            return Err(-62);
+        }
+        if s.release_on_wait {
+            s.release_on_wait = false;
+            s.g.busy_forever = false;
         }
         s.e.wait(&mut s.g, seqno, ms).map_err(err)
     }
@@ -188,7 +200,8 @@ impl Env for TEnv {
         false
     }
     fn now_ns(&self) -> u64 {
-        1_000_000_000
+        // (w31-g review 1: the model's clock, so deadlines pass as the model GPU waits)
+        1_000_000_000 + self.hw.lock().unwrap().g.now * 1000
     }
 }
 
@@ -199,7 +212,7 @@ fn ioc(size: usize, nr: u64) -> u64 {
 fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
     let mut g = Gpu::new();
     let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).unwrap();
-    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false, deps_seen: Vec::new(), prios: Vec::new(), frozen: false }));
+    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false, deps_seen: Vec::new(), prios: Vec::new(), frozen: false, early_etime: 0, release_on_wait: false }));
     let (screen, _view) = crate::fakes::FakeScreen::new(64, 32, false);
     let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
     k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
@@ -1011,10 +1024,14 @@ fn the_compositor_s_contexts_go_first_and_others_may_only_lower_theirs() {
 #[test]
 fn dma_buf_sync_files_out_and_in() {
     let (mut k, env, hw) = setup();
+    // (w31-g review 1: each context its own batch buffer: the dependency can only come from
+    // the imported sync file)
     let batch = create(&mut k, &env, 4096);
+    let batch2 = create(&mut k, &env, 4096);
     let data = create(&mut k, &env, 4096);
     let other = create(&mut k, &env, 4096);
     put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    put_dwords(ptr(&k, batch2), &[MI_BATCH_BUFFER_END, 0]);
     let a = ctx_create(&mut k, &env, 7);
     let b = ctx_create(&mut k, &env, 7);
     ring(&hw, false);
@@ -1024,16 +1041,116 @@ fn dma_buf_sync_files_out_and_in() {
     let slot = env.slot_of(fd as u32, 1).unwrap();
     assert!(!k.syncfd_ready(slot));
     assert_eq!(k.dmabuf_export_sync(&env, &bo, 0), Err(-22));
-    // taken into another buffer: its next user (of another context) follows it
+    // taken into another buffer nobody used: it is busy now, and its next user (of another
+    // context) follows the fence
     let ob = k.files.get(&7).unwrap().handles.get(&other).unwrap().clone();
+    let mut bz = [0u8; 8];
+    p32(&mut bz, 0, other);
+    assert_eq!(call(&mut k, &env, 0x57, &mut bz), 0);
+    assert_eq!(g32(&bz, 4), 0, "idle before");
     assert_eq!(k.dmabuf_import_sync(&env, &ob, 1, fd as u32), Ok(0));
-    assert_eq!(exec(&mut k, &env, b, &[(batch, vec![]), (other, vec![])], &[], 8).0, 0);
-    assert!(!hw.lock().unwrap().deps_seen.last().unwrap().is_empty());
+    assert_eq!(call(&mut k, &env, 0x57, &mut bz), 0);
+    assert_ne!(g32(&bz, 4), 0, "busy with the imported fence");
+    let t_a = hw.lock().unwrap().e.last_seqno();
+    let _ = t_a;
+    assert_eq!(exec(&mut k, &env, b, &[(batch2, vec![]), (other, vec![])], &[], 8).0, 0);
+    assert_eq!(hw.lock().unwrap().deps_seen.last().unwrap().len(), 1, "the imported fence");
+    // GEM_WAIT without time: still busy
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, other);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), -62);
     ring(&hw, true);
     assert!(k.syncfd_ready(slot));
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
     // an idle buffer's sync file is readable at once
     let fd = k.dmabuf_export_sync(&env, &bo, 1).unwrap();
     assert!(k.syncfd_ready(env.slot_of(fd as u32, 1).unwrap()));
+}
+
+#[test]
+fn a_buffer_with_several_fences_waits_for_all_of_them() {
+    // w31-g review 1: after IMPORT_SYNC_FILE a buffer holds tickets of several contexts,
+    // finished in any order; GEM_WAIT waited for the last one only
+    let (mut k, env, hw) = setup();
+    let fb = create(&mut k, &env, 4096);
+    let batch = create(&mut k, &env, 4096);
+    let batch2 = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    let other = create(&mut k, &env, 4096);
+    for h in [fb, batch, batch2] {
+        put_dwords(ptr(&k, h), &[MI_BATCH_BUFFER_END, 0]);
+    }
+    let f = ctx_create(&mut k, &env, 7);
+    let b = ctx_create(&mut k, &env, 7);
+    let a = ctx_create(&mut k, &env, 7);
+    // a's batches go last (a lower priority): they wait while others have work
+    let mut sp = [0u8; 24];
+    p32(&mut sp, 0, a);
+    p64(&mut sp, 8, 6);
+    p64(&mut sp, 16, (-300i64) as u64);
+    assert_eq!(call(&mut k, &env, 0x75, &mut sp), 0);
+    ring(&hw, false);
+    for _ in 0..40 {
+        assert_eq!(exec(&mut k, &env, f, &[(fb, vec![])], &[], 8).0, 0);
+    }
+    assert_eq!(exec(&mut k, &env, b, &[(batch2, vec![]), (other, vec![])], &[], 8).0, 0);
+    assert_eq!(exec(&mut k, &env, a, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    // data: a's ticket, then b's (imported)
+    let bo = k.files.get(&7).unwrap().handles.get(&data).unwrap().clone();
+    let ob = k.files.get(&7).unwrap().handles.get(&other).unwrap().clone();
+    let fd = k.dmabuf_export_sync(&env, &ob, 2).unwrap();
+    assert_eq!(k.dmabuf_import_sync(&env, &bo, 1, fd as u32), Ok(0));
+    // the ring runs what it holds (the flood's first batches); nothing more goes in until
+    // the wait's own looks
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.frozen = true;
+        s.g.w32(RCS_BASE + RING_MI_MODE, masked_off(MI_MODE_STOP_RING));
+    }
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, data);
+    p64(&mut wt, 8, u64::MAX);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0);
+    let mut bz = [0u8; 8];
+    p32(&mut bz, 0, data);
+    assert_eq!(call(&mut k, &env, 0x57, &mut bz), 0);
+    assert_eq!(g32(&bz, 4), 0, "idle after GEM_WAIT: every fence finished");
+    hw.lock().unwrap().frozen = false;
+}
+
+#[test]
+fn a_wait_for_all_of_several_syncobjs_goes_on_to_its_deadline() {
+    // w31-g review 1: WAIT_ALL took its whole time as one slice and then answered ETIME,
+    // even with time left (an infinite timeout too)
+    let (mut k, env, hw) = setup();
+    k.open_render(9);
+    let b7 = batch_on(&mut k, &env, 7);
+    let b9 = batch_on(&mut k, &env, 9);
+    let c7 = ctx_create(&mut k, &env, 7);
+    let c9 = ctx_create(&mut k, &env, 9);
+    let s7 = syncobj(&mut k, &env, 7, false);
+    let s7b = syncobj(&mut k, &env, 7, false);
+    let (_, _, fd) = sync_fd(&mut k, &env, 7, 0xC1, s7b, 0, -1);
+    let (_, h9, _) = sync_fd(&mut k, &env, 9, 0xC2, 0, 0, fd);
+    // a GPU that is slow for now: both batches wait
+    hw.lock().unwrap().g.busy_forever = true;
+    assert_eq!(exec_on(&mut k, &env, 7, c7, &[(b7, vec![])], &[(s7, 2)], 8).0, 0);
+    assert_eq!(exec_on(&mut k, &env, 9, c9, &[(b9, vec![])], &[(h9, 2)], 8).0, 0);
+    {
+        let s = &mut *hw.lock().unwrap();
+        s.frozen = true;
+        s.early_etime = 2;
+        s.release_on_wait = true;
+    }
+    let mut handles = [s7, s7b];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, handles.as_mut_ptr() as u64);
+    p64(&mut w, 8, i64::MAX as u64);
+    p32(&mut w, 16, 2);
+    p32(&mut w, 20, 1);
+    let r = k.ioctl(&env, 7, ioc(40, 0xC3), w.as_mut_ptr() as u64);
+    hw.lock().unwrap().frozen = false;
+    assert_eq!(r, 0, "two early answers did not end the wait");
 }
 
 #[test]
