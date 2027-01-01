@@ -1,0 +1,9 @@
+[Desktop Entry]
+# Hydra web remote desktop (tools/webrtc, wave 31 group 31-R): starts the server in the
+# session of the user it is on for (does nothing otherwise)
+Type=Application
+Name=Hydra web remote desktop
+Exec=/usr/local/libexec/hydra-webrtc-session
+NoDisplay=true
+OnlyShowIn=KDE;
+X-KDE-autostart-phase=2

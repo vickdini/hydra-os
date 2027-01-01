@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<!-- Hydra web remote desktop (wave 31, group 31-R; docs/webrtc-stream.md) -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hydra desktop</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<form id="login" autocomplete="off">
+  <h1>Hydra desktop</h1>
+  <p>Log in with the desktop user's password. Check first that the address bar's certificate
+  fingerprint (SHA-256) is the one <code>hydra-webrtc status</code> shows on the Hydra computer.</p>
+  <label>Password <input id="pw" type="password" autocomplete="current-password" required autofocus></label>
+  <button id="go" type="submit">Connect</button>
+  <p id="msg" role="status"></p>
+</form>
+<div id="bar" hidden>
+  <span id="state">connecting</span>
+  <button id="full" type="button">Full screen</button>
+  <button id="clipsend" type="button" title="Send the text below to the Hydra clipboard">Send clipboard</button>
+  <input id="clip" type="text" placeholder="clipboard text">
+  <button id="quit" type="button">Disconnect</button>
+</div>
+<div id="stage" hidden><video id="v" autoplay muted playsinline tabindex="0"></video></div>
+</body>
+</html>

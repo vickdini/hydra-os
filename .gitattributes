@@ -23,3 +23,4 @@ tests/hydra-nm/** text eol=lf
 tools/network-applet/** text eol=lf
 tools/updater/** text eol=lf
 tools/vpn/* text eol=lf
+tools/webrtc/** text eol=lf

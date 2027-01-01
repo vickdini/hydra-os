@@ -2393,3 +2393,51 @@ switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
 - intel-gpu dying during a deferred GEM_WAIT/SET_DOMAIN answers EIO/ENODEV; run it once more under the lock instead.
 - The WAITING cap and its release have no host test; display-server's BACKING_OFF comment still says "the other one".
 - From 31-M's review: with a full backlog a reusing SYN still ends TIME-WAIT; tcp_recv can send a window ACK from a Closed connection.
+## w31-r
+
+Wave 31 group 31-R: web remote desktop (WebRTC screen stream), `docs/webrtc-stream.md`.
+- New: `tools/webrtc/` (hydra-webrtc, hydra-webrtc-session, hydra-webrtc-server, the page,
+  install-webrtc.sh, make-payload.sh, nuc-install.sh, test/test_server.py, test/vm_test.py,
+  test/vm-guest.sh). Nothing in the kernel, the RDP path or the shared hot files.
+- Shared file touched: `.gitattributes` (`tools/webrtc/** text eol=lf`).
+- PyGObject 3.56 / GStreamer 1.28.2 traps (Ubuntu 26.04), both seen as crashes in the VM:
+  webrtcbin's `ice-agent` is a floating GstObject, so reading the property from Python frees
+  it under webrtcbin (`keep_ref` adds the missing reference); a promise reply read through a
+  temporary (`p.get_reply().get_value("offer")`) crashes in gst_sdp_message_copy (keep the
+  reply in a variable).
+- A viewer's new tee branch sent a RECONFIGURE upstream, and pipewiresrc disconnected from
+  KWin's stream and connected again: dropped at the pad that feeds pipewiresrc (videoconvert's
+  sink) once negotiated; a source pad flags itself for renegotiation before its own probes.
+- GStreamer lessons for streaming a damage-driven screen: no leaky queue after the encoder
+  (gaps the RTX resender never saw), key frames by time (frame counts are minutes apart), no
+  videorate (it holds each frame until the next), rtcp-fb nack/pli in the RTP caps plus
+  `do-nack` on the transceiver, libnice `upnp` off for LAN-only use.
+- KDE's portal (xdg-desktop-portal-kde 6.6) takes NotifyPointerAxisDiscrete's steps as a
+  scroll distance (1 step = 1/8 Konsole line) and ignores NotifyPointerAxis.
+- webrtcbin sometimes (about 1 in 8 in the VM, never with its debug log) connects but never
+  sends; the server re-starts such a viewer after 6 s through the data channel.
+- Security review round 1: PAM flags 0x8001 (PAM_SILENT|PAM_DISALLOW_NULL_AUTHTOK); no
+  service for an account without a password (`passwd -S`, checked at start, each login and
+  every 60 s; an /etc/shadow change ends all sessions); per-address login limit plus a slow
+  global throttle that lets known addresses through, a bounded PAM queue (429); 32
+  connections at most and 30 s per request; log lines rate-limited and the log capped at
+  1 MiB (one old copy); the portal permission is granted only around Start (KDE keeps the
+  session working after it is deleted, checked in the VM).
+- Security review round 2: the global login throttle takes turns per address key (a line;
+  only the front gets the next try; a busy refusal gives the try back); tries being checked
+  count against the limit; known addresses count by their full address; 4 of the 32
+  connections kept for known addresses; the answer's SDP: control characters refused, lines
+  stripped, candidates matched by a strict RFC 8839 regex, the same kept lines fed to
+  add-ice-candidate; the portal start keeps its half-built session local and defers stops
+  asked for meanwhile (Portal requests pump the main loop); the token is checked again under
+  the viewers' lock; the idle time counts from the last viewer leaving; viewers of a login
+  past 12 h dropped; the server and the session script take hydra-webrtc.log.lock to rotate.
+- Security review round 3: "a= candidate:" lines (GstSdp skips the space) filtered too,
+  the candidate regex ASCII only; a password that is not UTF-8 text or holds NUL is a 400
+  before the limits, and only a busy refusal gives a try back (errors count as failures);
+  all link-local addresses share one place in the login line, a place silent for 15 s holds
+  no one up, 1024 places per class; the 429 says when to try again.
+
+### w31-r follow-ups (lead, review 4)
+- The 429 says "try again in about N s" with N >= 20, but the place is only kept while the user retries within 15 s: under a constant fe80 flood a user retrying every 20-30 s never gets a turn. Tell the user to retry every 10 s, or let the page retry by itself.
+- 1024 private addresses of one class that ask only while no try is free hold that class's places without spending tries; new users of the class are refused meanwhile.
