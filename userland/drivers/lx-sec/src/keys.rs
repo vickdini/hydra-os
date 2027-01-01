@@ -787,7 +787,8 @@ pub fn on_exec(tid: u64, tgid: u64) {
 /// (Linux drops a thread keyring when its thread exits; cryptsetup leaves a LUKS2 volume key
 /// in the thread keyring of the thread that activated the volume, and a daemon's worker
 /// thread may end long before its process). Called from the main loop (at least every
-/// 100 ms when idle), at most once a second; one kernel question (`lx_thread_alive`) per
+/// second when idle: `recv(100)` waits 100 timer ticks at 100 Hz), acting at most once a
+/// second, so a thread keyring lives up to about 2 s after its thread; one kernel question (`lx_thread_alive`) per
 /// thread keyring, of which there are few. Review 2: no kernel-side list of key threads (it
 /// could fill or leak a slot when a killed thread's key call came after its end), and a
 /// keyring a dying thread's late call made is dropped here too.

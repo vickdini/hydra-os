@@ -2164,8 +2164,8 @@ Encrypted disks: kernel keyring keys in dm-crypt (LUKS2, udisks2), AES-NI, disca
 - LUKS probe: `fsprobe.rs` `luks` (TYPE=crypto_LUKS, USAGE=crypto, version, UUID, LUKS2
   label); without it udisks2 called a LUKS partition "not an encrypted device". NVMe
   partition records now take `usage()` too (was always `filesystem`).
-- Key lifetime: a thread keyring goes within about a second of its thread's end: lx-sec's
-  main loop (`keys::prune_threads`, at most once a second) asks the kernel whether each
+- Key lifetime: a thread keyring goes within about 2 s of its thread's end: lx-sec's
+  main loop (`keys::prune_threads`, at most once a second; the loop wakes at least once a second) asks the kernel whether each
   thread-keyring owner lives (`SYS_LX_PROC_INFO` with a tid, `hydra_rt::sys::lx_thread_alive`).
   When a mapped device is removed (DM_DEV_REMOVE, or a deferred one done by the last closer,
   with the closer's uid; not one done by `retry_deferred`) the

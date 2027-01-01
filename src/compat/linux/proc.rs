@@ -502,8 +502,9 @@ pub fn to_clock_ticks(ticks: u64) -> u64 {
     ticks * 100 / crate::arch::pit::frequency_hz().max(1)
 }
 
-/// w31-s review 1: whether thread `tid` of process `tgid` is alive (lx-sec's kept thread
-/// keyrings after a restart).
+/// w31-s review 1: whether thread `tid` of process `tgid` is alive: lx-sec asks it (through
+/// `SYS_LX_PROC_INFO` with a tid) for its kept thread keyrings after a restart and in its
+/// periodic prune of the keyrings of ended threads (about once a second).
 pub fn thread_alive(tgid: u64, tid: u64) -> bool {
     PROCS.lock().get(&tgid).is_some_and(|p| p.threads.contains_key(&tid))
 }

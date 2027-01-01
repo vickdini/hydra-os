@@ -25,6 +25,7 @@
 #include <linux/netlink.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -508,7 +509,7 @@ static void thread_keyring(const char *when) {
     if (k.kid <= 0) return;
     char rd[128];
     int gone = 0, err = 0;
-    for (int i = 0; i < 100 && !gone; i++) { // (lx-sec looks for ended threads once a second)
+    for (int i = 0; i < 100 && !gone; i++) { // (lx-sec looks for ended threads about once a second)
         gone = syscall(SYS_keyctl, 6 /* KEYCTL_DESCRIBE */, k.kid, rd, sizeof rd) < 0;
         err = errno;
         if (!gone) usleep(50000);
@@ -525,13 +526,25 @@ static void thread_keyring(const char *when) {
 }
 
 // w31-s review 2: many threads in key calls when their process ends (exit_group while they
-// run): nothing of theirs stays, and a later thread's keyring still goes when it ends
+// run): nothing of theirs stays (review 3: the count of thread keyrings in /proc/keys comes
+// back to its value before the storm), and a later thread's keyring still goes when it ends
+static int tid_keyrings(void) {
+    FILE *f = fopen("/proc/keys", "r");
+    if (!f) return -1;
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) if (strstr(line, " _tid")) n++;
+    fclose(f);
+    return n;
+}
 static void *key_spin(void *arg) {
     (void)arg;
     for (;;) syscall(SYS_keyctl, 0 /* KEYCTL_GET_KEYRING_ID */, -1 /* thread */, 1 /* create */);
     return NULL;
 }
 static void key_storm(void) {
+    int before = tid_keyrings();
+    CHECK(before >= 0, "/proc/keys before the storm: %s", strerror(errno));
     for (int round = 0; round < 3; round++) {
         pid_t p = fork();
         if (p == 0) {
@@ -540,9 +553,22 @@ static void key_storm(void) {
             usleep(300000);
             syscall(SYS_exit_group, 0);
         }
-        int st = 0;
-        CHECK(p > 0 && waitpid(p, &st, 0) == p, "key storm child");
+        // (review 3: no blocking wait: a child that does not end is killed and fails the test)
+        int st = 0, done = 0;
+        for (int i = 0; p > 0 && i < 200 && !done; i++) { // 10 s
+            done = waitpid(p, &st, WNOHANG) == p;
+            if (!done) usleep(50000);
+        }
+        if (p > 0 && !done) { kill(p, SIGKILL); waitpid(p, &st, 0); }
+        CHECK(p > 0 && done, "key storm child (round %d) did not end", round);
     }
+    int after = -1;
+    for (int i = 0; i < 100; i++) { // 5 s (lx-sec prunes about once a second)
+        after = tid_keyrings();
+        if (after >= 0 && after <= before) break;
+        usleep(50000);
+    }
+    CHECK(after >= 0 && after <= before, "thread keyrings of the storm stayed: %d before, %d after", before, after);
     thread_keyring("after 300 threads in key calls ended by exit_group");
 }
 
