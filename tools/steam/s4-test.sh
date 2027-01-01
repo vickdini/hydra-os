@@ -99,13 +99,23 @@ for nt in $NTS; do
         # console; Z: is the host's / in the prefix)
         OUT=$HOME/.cache/s4-$p.txt
         mkdir -p $HOME/.cache; rm -f $OUT
+        export DXVK_LOG_PATH=$HOME/.cache/s4-dxvk
+        mkdir -p $DXVK_LOG_PATH; rm -f $DXVK_LOG_PATH/${p}_*.log
         S4_OUT="Z:$OUT" run $nt $W/$p.exe $a >/tmp/s4-$p.log 2>&1
         rc=$?
         [ -f $OUT ] && cat $OUT >>/tmp/s4-$p.log
         last=$(grep -a -E "^(SYNCTEST (PASS|FAIL) |D3D9DEMO|D3D11DEMO)" /tmp/s4-$p.log | tail -1)
         echo "S4: $MODE ntsync=$nt$([ $WD3D = 1 ] && echo ' wined3d') $p rc=$rc: $last"
-        case $p in synctest*) grep -a "^SYNCTEST: .*/s" /tmp/s4-$p.log | sed "s/^/S4:   /" ;; esac
-        if [ $rc = 0 ] && echo "$last" | grep -q "$want"; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); grep -a -i "err\|fail" /tmp/s4-$p.log | grep -v fixme | tail -4 | sed "s/^/S4:   /"; fi
+        case $p in synctest*) grep -a "^SYNCTEST: .*/s\|^SYNCTEST NOTE" /tmp/s4-$p.log | sed "s/^/S4:   /" ;; esac
+        if [ $rc = 0 ] && echo "$last" | grep -q "$want"; then PASS=$((PASS + 1)); else
+            FAIL=$((FAIL + 1))
+            grep -a -i "err\|fail" /tmp/s4-$p.log | grep -v fixme | tail -4 | sed "s/^/S4:   /"
+            [ -f $OUT ] && tail -3 $OUT | sed "s/^/S4:   out: /"
+            # DXVK's own log
+            for l in $DXVK_LOG_PATH/${p}_d3d11.log $DXVK_LOG_PATH/${p}_dxgi.log $DXVK_LOG_PATH/${p}_d3d9.log; do
+                [ -f $l ] && grep -a "err:\|warn:" $l | tail -4 | sed "s/^/S4:   dxvk: /"
+            done
+        fi
     done
 done
 kill_server

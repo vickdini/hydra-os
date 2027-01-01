@@ -2183,11 +2183,12 @@ Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.
   - readlinkat(fd, "") reads the link an `O_PATH | O_NOFOLLOW` descriptor is (ENOENT for
     another file): vfs-server `calls/stat.rs` `readlink`, kernel `vfs::readlink_at`.
     pressure-vessel said `"/lib64" is not a directory (type 0o120000)`.
-  - rename/renameat/renameat2/link/linkat with a path through the caller's *own*
+  - rename, link, symlink, mkdir, rmdir, unlink, mknod (and their `*at` forms) with a path
+    through the caller's *own*
     `/proc/{self,thread-self,<pid>}/fd/N/rest` are made again as the `*at` call relative to
     descriptor N (`src/compat/linux/magic2.rs`, hooked in `mod.rs`
     `dispatch_linux_syscall` before `lx::forward`; `lx::fast_entry` (`src/lx/mod.rs`) sends
-    these five numbers to the locked path; rule host-tested in `tests/host-w31-q`).
+    these numbers (`magic2::NUMBERS`, 14) to the locked path; rule host-tested in `tests/host-w31-q`).
     vfs-server saw `/proc` for one side and said EXDEV: pressure-vessel's `Unable to rename
     "/proc/self/fd/22/from-host/bin/pressure-vessel-unruntime.T4F903" ...: Invalid
     cross-device link`.
@@ -2198,6 +2199,14 @@ Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.
   PT_INTERP), which Linux loads in the mmap area (high) but Hydra loaded at PIE_BASE
   (0x5555_5555_4000). `src/task/exec.rs`: a PIE without an interpreter is mapped like an
   interpreter (top-down mmap area); PIEs with PT_INTERP stay at PIE_BASE.
+- Proton's 32-bit programs (WoW64) then looped forever on `c0000005 at ntdll.so+0x49a8c`
+  (`mov %edx,%fs`, edx 0xfffb): a 64-bit program's `int $0x80` (Wine's
+  `set_thread_area(-1)` for the 32-bit %fs selector) was refused with ENOSYS for any task
+  with a seccomp filter, and Proton's children inherit its filter. `ldt::int80` now lets
+  the filters judge it as Linux does (AUDIT_ARCH_I386, the whole 64-bit IP:
+  `seccomp::check_ia32`/`ia32_data` take a u64 IP); the first failures are logged
+  (`[linux] int $0x80 call N ... of a 64-bit program at ...`). Host test
+  `int80_under_seccomp_filter` (host-t29). Touches `src/arch/idt.rs` (one call line).
 - Tools: `tools/steam/install-proton.sh` (SLR4 from repo.steampowered.com, SHA-256 checked;
   Proton from a directory; `/usr/local/bin/hydra-proton`), `tools/steam/s4-test.sh`,
   `tools/steam/wintests/` (our own GPL-3.0 D3D9/D3D11 demos and synctest, mingw-w64).
