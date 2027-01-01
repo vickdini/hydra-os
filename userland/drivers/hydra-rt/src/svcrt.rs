@@ -299,6 +299,19 @@ impl Cx {
         Some(unsafe { core::slice::from_raw_parts(self.page.add(off), len) })
     }
 
+    /// Zeroes the page's copy of input argument `ptr`, if the kernel put it there (w31-s: a
+    /// key's payload must not stay in the page for later calls to find).
+    pub fn wipe_in(&self, ptr: u64) {
+        if let Some(b) = self.copied(ptr) {
+            let (p, n) = (b.as_ptr() as *mut u8, b.len());
+            for i in 0..n {
+                // SAFETY: within the worker's page (see `copied`), ours until the answer
+                unsafe { core::ptr::write_volatile(p.add(i), 0) };
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Writes `data` to pointer `ptr` of the caller without the page (`SYS_LX_WRITE`): for
     /// output written after the answer, as by a call answered later.
     pub fn copy_out_direct(&self, ptr: u64, data: &[u8]) -> Result<(), i64> {

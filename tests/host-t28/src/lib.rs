@@ -429,6 +429,10 @@ pub mod compat {
             use alloc::{string::String, sync::Arc, vec::Vec};
             pub const DM_MAJOR: u64 = 253;
             pub const CONTROL_MINOR: u64 = 236;
+            /// w31-s: *stub* (no mapped devices here)
+            pub fn discard_max_bytes(_minor: u32) -> u64 {
+                0
+            }
             pub fn live() -> Vec<(u32, String, String)> {
                 Vec::new()
             }

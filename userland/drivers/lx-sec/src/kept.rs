@@ -148,6 +148,21 @@ impl Kept {
         self.w64(m + 16, checksum(data));
         fence(Ordering::SeqCst);
         self.w32(h, half as u32);
+        // w31-s: the previous version is not needed once the new one is committed: wiped, so
+        // a key unlinked (a LUKS volume key after its table load) leaves no copy here. (The
+        // half just written was wiped the same way when it went out of use, so nothing older
+        // is left past its end either.)
+        if active <= 1 {
+            let m = h + 8 + 24 * active as usize;
+            let old_len = (self.r64(m) as usize).min(b.cap);
+            let p = b.off + active as usize * b.cap;
+            for i in 0..old_len {
+                // SAFETY: within the object; the old half is no longer in use
+                unsafe { core::ptr::write_volatile(self.base.add(p + i), 0) };
+            }
+            self.w64(m, 0);
+            self.w64(m + 16, 0);
+        }
         true
     }
 

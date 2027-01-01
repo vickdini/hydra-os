@@ -397,7 +397,7 @@ fn proc_partitions_text() {
 
 // w23-u: a USB stick does not discard (Linux: queue/discard_max_bytes 0, EOPNOTSUPP), so
 // mkfs.exfat goes on at once instead of zeros written over the whole stick; BLKZEROOUT still
-// writes zeros, and other disks still take BLKDISCARD as zeros
+// writes zeros (w31-s: other disks discard for real when they can, else refuse too)
 #[test]
 fn removable_disks_refuse_discard() {
     let d = disk();
@@ -412,9 +412,21 @@ fn removable_disks_refuse_discard() {
     assert_eq!(fake::with_disk(d, |fd| fd.data[0]), 0xAA);
     assert_eq!(f.ioctl(0x127F, p(&mut range)), 0);
     assert_eq!(fake::with_disk(d, |fd| fd.data[0]), 0);
+    // w31-s: other disks without discards refuse it too (Linux), a disk with them discards
     let e = disk();
     let g = open(e, 0, 2);
-    assert_eq!(g.ioctl(0x1277, p(&mut range)), 0);
+    fake::with_disk(e, |fd| fd.data[..512].fill(0xAA));
+    assert_eq!(g.ioctl(0x1277, p(&mut range)), -95);
+    assert_eq!(fake::with_disk(e, |fd| fd.data[0]), 0xAA);
+    fake::blockdev::DISCARDING.with_borrow_mut(|v| v.push(e));
+    let mut r2 = [4096u64, 8192];
+    assert_eq!(g.ioctl(0x1277, p(&mut r2)), 0);
+    assert!(fake::DISK_OPS.with_borrow(|v| v.contains(&format!("discard {e} 4096 8192"))));
+    assert_eq!(fake::with_disk(e, |fd| fd.data[4096]), 0xDD);
+    assert_eq!(fake::with_disk(e, |fd| fd.data[0]), 0xAA);
+    // BLKSECDISCARD: no disk has it
+    assert_eq!(g.ioctl(0x127D, p(&mut r2)), -95);
+    fake::blockdev::DISCARDING.with_borrow_mut(|v| v.clear());
 }
 
 // w23-u: `eject` (udisks2's Eject) sends START STOP UNIT with LoEj through SG_IO: a USB disk

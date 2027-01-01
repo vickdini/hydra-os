@@ -85,11 +85,13 @@ pub fn wipe(buf: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// AES with a 128, 192 or 256-bit key.
+/// AES with a 128, 192 or 256-bit key: the CPU's AES instructions where it has them
+/// (w31-s, [`super::aesni`]), else the `aes` crate's software AES.
 enum Aes {
     A128(aes::Aes128),
     A192(aes::Aes192),
     A256(aes::Aes256),
+    Ni(super::aesni::NiKey),
 }
 
 /// `buf` (a multiple of 16 bytes) as AES blocks.
@@ -102,6 +104,9 @@ fn blocks(buf: &mut [u8]) -> &mut [Block] {
 
 impl Aes {
     fn new(key: &[u8]) -> Option<Aes> {
+        if let Some(k) = super::aesni::NiKey::new(key) {
+            return Some(Aes::Ni(k));
+        }
         Some(match key.len() {
             16 => Aes::A128(aes::Aes128::new_from_slice(key).ok()?),
             24 => Aes::A192(aes::Aes192::new_from_slice(key).ok()?),
@@ -112,21 +117,29 @@ impl Aes {
 
     /// Encrypts whole blocks in place (several at once where the CPU allows).
     fn encrypt(&self, buf: &mut [u8]) {
+        if let Aes::Ni(k) = self {
+            return k.encrypt(buf);
+        }
         let b = blocks(buf);
         match self {
             Aes::A128(c) => c.encrypt_blocks(b),
             Aes::A192(c) => c.encrypt_blocks(b),
             Aes::A256(c) => c.encrypt_blocks(b),
+            Aes::Ni(_) => {}
         }
     }
 
     /// Decrypts whole blocks in place.
     fn decrypt(&self, buf: &mut [u8]) {
+        if let Aes::Ni(k) = self {
+            return k.decrypt(buf);
+        }
         let b = blocks(buf);
         match self {
             Aes::A128(c) => c.decrypt_blocks(b),
             Aes::A192(c) => c.decrypt_blocks(b),
             Aes::A256(c) => c.decrypt_blocks(b),
+            Aes::Ni(_) => {}
         }
     }
 }
@@ -258,10 +271,15 @@ impl Crypter {
             }
             _ => (Aes::new(key).ok_or(bad)?, None),
         };
-        if spec.mode == Mode::Xts && matches!(data, Aes::A192(_)) {
+        if spec.mode == Mode::Xts && key.len() == 48 {
             return Err(bad); // (XTS-AES is 128 or 256)
         }
         Ok(Crypter { spec: spec.clone(), data, second, sector_size, iv_large })
+    }
+
+    /// w31-s: whether the data key runs on the CPU's AES instructions.
+    pub fn uses_aesni(&self) -> bool {
+        matches!(self.data, Aes::Ni(_))
     }
 
     /// The IV sector of the crypt sector starting at 512-byte sector `sector512` (already
@@ -302,6 +320,16 @@ impl Crypter {
         match self.spec.mode {
             Mode::Ecb => self.data.decrypt(buf),
             Mode::Xts => self.xts(s, buf, false),
+            Mode::Cbc if matches!(self.data, Aes::Ni(_)) => {
+                let mut iv = self.iv(s);
+                if let Aes::Ni(k) = &self.data {
+                    k.cbc_decrypt(&iv, buf);
+                }
+                wipe(&mut iv);
+                if self.spec.iv == IvGen::Elephant {
+                    self.elephant(s, buf, false);
+                }
+            }
             Mode::Cbc => {
                 let mut iv = self.iv(s);
                 let mut prev = [0u8; MAX_SECTOR];
@@ -330,6 +358,12 @@ impl Crypter {
                 if self.spec.iv == IvGen::Elephant {
                     self.elephant(s, buf, true);
                 }
+                if let Aes::Ni(k) = &self.data {
+                    let mut iv = self.iv(s);
+                    k.cbc_encrypt(&iv, buf);
+                    wipe(&mut iv);
+                    return;
+                }
                 let mut prev = self.iv(s);
                 for chunk in buf.chunks_exact_mut(16) {
                     for (b, p) in chunk.iter_mut().zip(prev.iter()) {
@@ -348,6 +382,11 @@ impl Crypter {
         let mut t = self.iv(s);
         if let Some(k) = &self.second {
             k.encrypt(&mut t);
+        }
+        if let Aes::Ni(k) = &self.data {
+            k.xts(&t, buf, enc);
+            wipe(&mut t);
+            return;
         }
         let mut tweaks = [0u8; MAX_SECTOR];
         let n = buf.len();
@@ -425,10 +464,25 @@ const ROT_B: [u32; 4] = [0, 10, 0, 25];
 /// (A) or `d[i] += d[i + 2] ^ rot(d[i + 5])` (B), `i` going up.
 fn diffuse_dec(d: &mut [u32], cycles: usize, back: bool, rot: &[u32; 4]) {
     let n = d.len();
+    if n < 8 {
+        return diffuse_slow(d, cycles, back, rot, true);
+    }
+    // (w31-s: the wrapping indexes only at the ends, the middle without them)
     for _ in 0..cycles {
-        for i in 0..n {
-            let (j, k) = if back { ((i + n - 2) % n, (i + n - 5) % n) } else { ((i + 2) % n, (i + 5) % n) };
-            d[i] = d[i].wrapping_add(d[j] ^ d[k].rotate_left(rot[i % 4]));
+        if back {
+            for i in 0..5 {
+                d[i] = d[i].wrapping_add(d[(i + n - 2) % n] ^ d[(i + n - 5) % n].rotate_left(rot[i & 3]));
+            }
+            for i in 5..n {
+                d[i] = d[i].wrapping_add(d[i - 2] ^ d[i - 5].rotate_left(rot[i & 3]));
+            }
+        } else {
+            for i in 0..n - 5 {
+                d[i] = d[i].wrapping_add(d[i + 2] ^ d[i + 5].rotate_left(rot[i & 3]));
+            }
+            for i in n - 5..n {
+                d[i] = d[i].wrapping_add(d[(i + 2) % n] ^ d[(i + 5) % n].rotate_left(rot[i & 3]));
+            }
         }
     }
 }
@@ -436,10 +490,37 @@ fn diffuse_dec(d: &mut [u32], cycles: usize, back: bool, rot: &[u32; 4]) {
 /// The inverse of [`diffuse_dec`]: `i` going down, subtracting.
 fn diffuse_enc(d: &mut [u32], cycles: usize, back: bool, rot: &[u32; 4]) {
     let n = d.len();
+    if n < 8 {
+        return diffuse_slow(d, cycles, back, rot, false);
+    }
     for _ in 0..cycles {
-        for i in (0..n).rev() {
+        if back {
+            for i in (5..n).rev() {
+                d[i] = d[i].wrapping_sub(d[i - 2] ^ d[i - 5].rotate_left(rot[i & 3]));
+            }
+            for i in (0..5).rev() {
+                d[i] = d[i].wrapping_sub(d[(i + n - 2) % n] ^ d[(i + n - 5) % n].rotate_left(rot[i & 3]));
+            }
+        } else {
+            for i in (n - 5..n).rev() {
+                d[i] = d[i].wrapping_sub(d[(i + 2) % n] ^ d[(i + 5) % n].rotate_left(rot[i & 3]));
+            }
+            for i in (0..n - 5).rev() {
+                d[i] = d[i].wrapping_sub(d[i + 2] ^ d[i + 5].rotate_left(rot[i & 3]));
+            }
+        }
+    }
+}
+
+/// Both diffuser directions with every index taken modulo the word count (tiny inputs).
+fn diffuse_slow(d: &mut [u32], cycles: usize, back: bool, rot: &[u32; 4], dec: bool) {
+    let n = d.len();
+    for _ in 0..cycles {
+        for step in 0..n {
+            let i = if dec { step } else { n - 1 - step };
             let (j, k) = if back { ((i + n - 2) % n, (i + n - 5) % n) } else { ((i + 2) % n, (i + 5) % n) };
-            d[i] = d[i].wrapping_sub(d[j] ^ d[k].rotate_left(rot[i % 4]));
+            let x = d[j] ^ d[k].rotate_left(rot[i % 4]);
+            d[i] = if dec { d[i].wrapping_add(x) } else { d[i].wrapping_sub(x) };
         }
     }
 }

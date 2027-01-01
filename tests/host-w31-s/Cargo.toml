@@ -1,0 +1,20 @@
+[package]
+name = "hydra_hosttests_w31_s"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 31-S's host unit tests (wave 31): AES-NI for dm-crypt (compat/linux/dm/aesni.rs) against FIPS-197 and IEEE 1619 and the software AES, keyring keys in crypt tables (compat/linux/dm/table.rs)"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+aes = { version = "0.8.4", features = ["zeroize"] }
+sha2 = { version = "0.10", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(aes_force_soft)"] }

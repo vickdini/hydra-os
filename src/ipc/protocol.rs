@@ -81,6 +81,15 @@ pub const MSG_BLOCK_READV: u32 = 0x2005;
 /// without it (the caller writes the runs one by one).
 pub const MSG_BLOCK_WRITEV: u32 = 0x200A;
 
+/// w31-s: discard (TRIM) `args[1]` 4 KiB blocks at block `args[0]` of unit `args[3]`: the
+/// disk may forget them (ATA DATA SET MANAGEMENT with TRIM, SCSI UNMAP), reads of them then
+/// give whatever the disk says (zeros on most SSDs). Writes' rules apply (the pool view's
+/// blocks refused, `-EBUSY`, unless the unit is the pool view). A count of 0 asks only
+/// whether the disk takes discards: reply `args[1]` the most blocks one request takes, or
+/// `-EOPNOTSUPP` (-95). A driver without it answers `-ENOSYS` (-38). Reply
+/// [`MSG_BLOCK_REPLY`] `[status, blocks discarded]`.
+pub const MSG_BLOCK_DISCARD: u32 = 0x200B;
+
 /// Most runs in one [`MSG_BLOCK_READV`] request (the AHCI command slots).
 pub const BLOCK_READV_MAX: usize = 32;
 
@@ -1829,6 +1838,19 @@ pub const LX_PROC_KEYS_GROUPS_OFF: usize = 0x30000;
 pub const LX_PROC_KEYS_TEXT_OFF: usize = 0x31000;
 /// Most bytes of `/proc/keys` text.
 pub const LX_PROC_KEYS_TEXT_MAX: usize = 0xF000;
+/// w31-s: kernel to the key service's main thread: the payload of a `logon` or `user` key
+/// the caller finds through its keyrings (dm-crypt's `:<size>:logon:<desc>` table keys,
+/// Linux's in-kernel `request_key(type, desc, NULL)`). `args` and the groups in the window
+/// as [`MSG_LX_PROC_KEYS`]; at [`LX_PROC_KEYS_TEXT_OFF`] `u32` type length, `u32` description
+/// length, the type, the description. The payload comes back at [`LX_PROC_KEYS_TEXT_OFF`];
+/// reply [`MSG_LX_REPLY`] with `args[0]` its length or a negative errno. Both sides wipe the
+/// window's copy after use.
+pub const MSG_LX_KEY_PAYLOAD: u32 = 0xA00A;
+/// w31-s: kernel to the key service's main thread: a crypt device whose key was the
+/// `logon` key `desc` (`cryptsetup:...` only) went and no other table names it; the keys of
+/// that name owned by the caller's user (uid, no administrator override) are invalidated (cryptsetup leaves the volume key in the activating thread's keyring).
+/// Request as [`MSG_LX_KEY_PAYLOAD`]; reply `args[0]` how many went or a negative errno.
+pub const MSG_LX_KEY_DROP: u32 = 0xA00B;
 
 // Server-object descriptors (Group 9, wave 4, step 2)
 // ----------------------------------------------------------------------------------------

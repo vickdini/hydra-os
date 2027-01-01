@@ -241,6 +241,12 @@ pub fn lx_proc_info(tgid: u64) -> Result<[u64; 7], i64> {
     Ok(out)
 }
 
+/// w31-s review 1: whether thread `tid` of process `tgid` lives (`SYS_LX_PROC_INFO` with a
+/// thread ID).
+pub fn lx_thread_alive(tgid: u64, tid: u64) -> bool {
+    tid != 0 && check(unsafe { syscall3(SYS_LX_PROC_INFO, tgid, 0, tid) }).is_ok()
+}
+
 /// Invokes a raw Hydra syscall with 5 arguments (`rdi`, `rsi`, `rdx`, `r10`, `r8`).
 unsafe fn syscall5(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     let ret: i64;

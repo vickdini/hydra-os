@@ -223,7 +223,9 @@ fn bad_lines_are_refused() {
         ("crypt", String::from("aes-xts-plain64")),
         ("crypt", format!("aes-xts-plain64 {} 0 8:17", key)),
         ("crypt", format!("aes-xts-plain64 zz{} 0 8:17 0", &key[2..])),
-        ("crypt", format!("aes-xts-plain64 :32:logon:cryptsetup:x 0 8:17 0")),
+        // (w31-s: keyring keys are taken now; badly formed ones are not)
+        ("crypt", format!("aes-xts-plain64 :32:logon:nocolon 0 8:17 0")),
+        ("crypt", format!("aes-xts-plain64 :32:trusted:cryptsetup:x 0 8:17 0")),
         ("crypt", format!("aes-xts-plain64 {} 0 8:17 0 2 iv_large_sectors", key)),
         ("crypt", format!("aes-xts-plain64 {} 0 8:17 0 1 integrity:28:aead", key)),
         ("crypt", format!("aes-xts-plain64 {} 0 8:17 0 1 sector_size:1000", key)),

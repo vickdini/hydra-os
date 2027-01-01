@@ -7,6 +7,9 @@ extern crate alloc;
 
 /// `compat::linux::dm`'s pure modules, under the names they use for each other.
 pub mod dm {
+    // w31-s: AES-NI (crypt.rs uses it where the CPU has it)
+    #[path = "../../../../src/compat/linux/dm/aesni.rs"]
+    pub mod aesni;
     // w21-u: the re-check of a table's devices before it is stored (20-K review LOW 1)
     #[path = "../../../../src/compat/linux/dm/claim.rs"]
     pub mod claim;
