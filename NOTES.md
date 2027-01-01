@@ -2146,3 +2146,67 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   id before the definition; a store file that is no 16-hex id is made again.
   The reaper counts a start only until it sees a program after it (`seen`), so a connection
   goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).
+
+## w31-m
+
+Wave 31 group 31-M (maintenance: docs pass, flaky tests, small TCP items, the power button,
+the notes ring).
+- Docs pass (e964d2ef): net-routing, updater section 3, wifi-plan, printing, bluetooth-plan,
+  personality-design, steam-plan (facts only), microkernel-plan, systemd-*-units,
+  tools/build-wine.sh header; headers of intel-gpu and ahci-driver main.rs,
+  src/compat/linux/ns.rs and fs.rs, power.rs `reboot()`; sleep-power, remote-access,
+  restart-screen, feature-gaps, nuc-fixes-w29, STATUS.md, book ch. 5 and 15 (wave-30 areas).
+  Comment lines only in code files.
+- net-server TCP (`tcpseq.rs` `seg_action`, `Phase`, `SegAct`, `ChallengeLimit`;
+  `stack.rs` `input(seg, challenge)`, `Stack::challenge`): RFC 1337 (an RST in TIME-WAIT is
+  dropped), RFC 5961 4.2 (a SYN in a synchronized state or TIME-WAIT gets a challenge ACK),
+  RFC 5961 7 (challenge ACKs per stack: a random 500..1499 a second, Linux's scheme). Host
+  tests in `tests/host-w30-p` (+3).
+- Notes ring (`src/lx/mod.rs` `note_fschange_to`, `LAST_FSC`; `src/lx/fileh.rs`
+  `kernel_changed`, `NOTES_MERGED`, "notes N (merged M)" in the summary): a change note for
+  an object whose last note is still unread (above the tail) is not posted again. vfs-server
+  logs `[vfs-server] notes ring: N entries lost; in it: fschange ...` on a loss
+  (`svcrt::notes::census`, hydra-rt). Cause (VM): dpkg's status file in 4 KiB writes, one
+  note per write: the 4096 entries were all FSCHANGE of one inode. Host test
+  `repeated_changes_of_one_object_share_an_unread_note` (host-t30).
+- Flaky host tests: host-t28 (dm stub state per thread), host-w28-s (URB memory budget lock
+  in the tests), host-t30 (test lock in 5 lx_fileh tests), host-w22-c (the racing tests wait
+  for their threads). tests/linux/pseudofs.c: number-led lines compared by form (rebuild
+  esp/bin/pseudofs.elf: `gcc -O1 -w -pthread`, as the file says).
+- Suite: `tools/hydra_run.py --prompt-strict`; scratch/run_suite.py (`--prompt-strict
+  --prompt-timeout 900`), scratch/lead_check.sh, suite_kvm.sh, suite_kvm_x.sh count
+  `== NAME rc=N` anywhere in a line (grep -o). Same arguments as before.
+- Power button: new `tools/power-button/install-power-button.sh` (opt-in, not run on the
+  pool); `tools/services/install-services.sh powerdevil` removes its files.
+- Shared files: src/lx/mod.rs (one function and a static, `// w31-m` marked), src/lx/fileh.rs,
+  hydra-rt svcrt.rs (`census`), vfs-server main.rs (`take_notes` log line). No protocol
+  numbers taken; src/compat/linux/{mod,devices,chardev}.rs not touched.
+- Review 1:
+  - net-server TIME-WAIT now follows Linux's default (`tcp_rfc1337=0`), not RFC 1337:
+    - an RST at exactly RCV.NXT ends TIME-WAIT, with no error for the app; any other RST is dropped;
+    - a SYN without ACK above RCV.NXT ends it and goes to the listeners (`SegAct::Reuse`, like Linux's `TCP_TW_SYN`);
+    - other SYNs get a challenge ACK.
+  - Challenge ACKs are limited in two ways:
+    - per connection: one per 500 ms (`conn_challenge_ok`, `TcpConn::last_challenge`, like Linux's `tcp_invalid_ratelimit`);
+    - per stack: the random 500..1499 a second, now salted with a random value for each stack (`ChallengeLimit::salt`, `stack_salt`: RDRAND or a count and the TSC, hashed under the ISS secret). A program in another namespace can no longer work out this stack's allowance.
+    - Linux 6.x has only the per-socket limit; its global limit is per namespace and off by default. Hydra keeps both.
+  - Host tests: +2 in host-w30-p (12).
+  - install-services.sh removes the power-button shortcut only once powerdevil is installed.
+  - The power-button helper:
+    - asks again only when the call was not delivered (UnknownObject, UnknownMethod, ServiceUnknown), never after NoReply;
+    - takes `flock -n` on `$XDG_RUNTIME_DIR/hydra-power-button.lock`.
+  - pseudofs: the number-form check applies only to uptime and loadavg (loadavg less than 1.0 apart); all other files are compared exactly again.
+  - The host-t28 guard stub asserts that the guard is not taken while held.
+  - scratch/run_suite.py writes `suite_<tag>_expected_<smp>.txt`. The new scratch/suite_count.sh counts a test without a result as a failure (used by lead_check, suite_kvm, suite_kvm_x).
+- Review 2:
+  - The TIME-WAIT reuse happens only where a listener covers the port (`tw_syn_action`); otherwise the SYN gets a challenge ACK and TIME-WAIT stays.
+  - The reusing connection's ISS is the clock's if it is above the old SND.NXT, else SND.NXT + 65537 (`reuse_iss`, as Linux's `tcp_tw_isn`).
+  - `tcp_close` of a connection that is already Closed sends nothing.
+  - The allowance hash is `tcpseq::allowance_rand(key, sec, salt)`, used by stack.rs and tested directly.
+  - Host tests: +3 in host-w30-p (15).
+  - The power-button helper needs a usable XDG_RUNTIME_DIR (otherwise it logs and exits), and dbus-send runs with `9>&-`.
+  - pseudofs: a loadavg value may also lose a digit.
+  - Suite scripts:
+    - suite_kvm.sh and suite_kvm_x.sh clear the old results before the chroot;
+    - lead_check.sh deletes the old log and expected list before wsl and exits 1 on failed or missing tests, failed host tests, or no count;
+    - suite_count.sh keeps a failure when a name is reported twice.

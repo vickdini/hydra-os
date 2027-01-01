@@ -24,6 +24,7 @@
 #   powerdevil powerdevil, upower: KDE's power management (idle dimming and screen off, Sleep
 #              after an idle time, the battery applet's settings; w26-p, docs/sleep-power.md 7);
 #              powerdevil runs in the desktop session from the next login
+#              (w31-m: removes tools/power-button's shortcut: powerdevil handles the key)
 #   none       nothing: only writes the baseline (before packages are installed by hand)
 #
 # What it does:
@@ -101,7 +102,9 @@ for w in "$@"; do
     chrony) want="$want chrony" ;;
     timesyncd) want="$want systemd-timesyncd" ;;
     docker) want="$want docker.io" ;;
-    powerdevil) want="$want powerdevil upower" ;; # w26-p
+    powerdevil)
+        want="$want powerdevil upower" # w26-p (the power-button shortcut: after apt, below)
+        ;;
     none) ;;
     *) fail "unknown: $w (avahi, cups, chrony, timesyncd, docker, powerdevil, none)" ;;
     esac
@@ -165,6 +168,14 @@ if [ -n "$need" ]; then
     for p in $need; do installed "$p" || fail "$p not installed"; done
 elif [ -n "$want" ]; then
     say "installed already:$(printf ' %s' $want)"
+fi
+
+# 3a. w31-m: powerdevil handles the power button itself: the plain shortcut of
+# tools/power-button goes (two handlers of one key would fight over it). Only once powerdevil
+# is installed (review 1: not before the arguments were checked and apt ran: a typo or a
+# failed install would have left no handler)
+if installed powerdevil; then
+    rm -f /usr/share/kglobalaccel/org.hydra.powerbutton.desktop /usr/local/libexec/hydra-power-button
 fi
 
 # 3b. w26-k: Docker on Hydra (docs/containers-step1.md): containerd and dockerd share one

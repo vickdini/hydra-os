@@ -1,22 +1,26 @@
 //! # Hydra AHCI disk driver
 //!
-//! Drives one SATA disk behind an AHCI host bus adapter (PCI class 01:06) from Ring 3, in
-//! an address space of its own. The adapter's registers (`ABAR`, PCI `BAR5`) are device
+//! Drives the SATA disks behind an AHCI host bus adapter (PCI class 01:06) from Ring 3, in
+//! an address space of its own: every port with a disk (`find_disk_ports`), each a unit
+//! (`hydra_rt::blockunits`, the unit in `args[3]` of each request). The adapter's registers (`ABAR`, PCI `BAR5`) are device
 //! memory the supervisor granted; the command list, the received-FIS area, the command
 //! tables and a bounce buffer are DMA memory this driver allocates. Requests are served
-//! one at a time; a vectored read (`MSG_BLOCK_READV`) puts all its runs in flight at once
-//! with native command queueing (NCQ, one command slot each) when the adapter and the
-//! disk have it, so the disk (or the emulator behind it) works on them together.
+//! one at a time; a vectored read or write (`MSG_BLOCK_READV`, `MSG_BLOCK_WRITEV`, w27-f)
+//! puts all its runs in flight at once with native command queueing (NCQ, one command
+//! slot each) when the adapter and the disk have it, so the disk (or the emulator behind
+//! it) works on them together (queued writes off with the boot word `noncqwrite`).
 //! Everything else uses slot 0.
 //!
 //! The supervisor starts it with `abar=<phys>` and, when the kernel routed the adapter's
 //! message-signalled interrupt (MSI) to this driver, `irq=<line>`; without it completion
-//! is polled. `port=<n>` picks a port instead of the first one with a disk.
+//! is polled. `port=<n>` drives only that port instead of every port with a disk.
+//! `failq=N`, `failqrep` and `lateq=N` are test hooks (queued write batches).
 //!
 //! Requests on [`ENDPOINT_BLOCK_DEV`] are those of `ata-driver` (blocks are 4 KiB; data is
 //! in the service window at byte offset `args[2]`):
 //! - `MSG_BLOCK_READ [block, count, offset]`, `MSG_BLOCK_WRITE [block, count, offset]`;
-//! - `MSG_BLOCK_READV [runs]`: up to 32 runs `[block, count, offset]` from the table at
+//!   with `offset` = `OFFSET_LENT` the data is in pages the caller lent with the request;
+//! - `MSG_BLOCK_READV [runs]`, `MSG_BLOCK_WRITEV [runs]`: up to 32 runs `[block, count, offset]` from the table at
 //!   `BLOCK_READV_TABLE` in the window (see the kernel's `ipc/protocol.rs`);
 //! - `MSG_BLOCK_FLUSH`: flush the disk's write cache (FLUSH CACHE EXT);
 //! - `MSG_BLOCK_GET_SIZE`: reply `[0, blocks, lba48, dma]`, the model (40 bytes) in the window;
@@ -25,6 +29,8 @@
 //!   result registers at 16, the data read (if any) at 4096; reply `[status, bytes]`.
 //!
 //! Replies are `MSG_BLOCK_REPLY [status (0 or -errno), blocks transferred]`.
+//! `MSG_POWER_SUSPEND` / `MSG_POWER_RESUME` (w26-p, S3): write caches flushed and ports
+//! stopped, then the adapter and ports taken again (`power_msg`).
 //!
 //! Real hardware notes: firmware may still own the adapter (BIOS/OS handoff below), may
 //! have left ports running (they are stopped before being reprogrammed), and a port can

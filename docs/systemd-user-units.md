@@ -136,17 +136,13 @@ tested in `tests/hydra-systemd-user/inner.sh` under `--root`). Hydra leaves the 
 choice as it is on Ubuntu. A user who wants it signs in once
 (`onedrive` in a terminal, then paste the redirect URL), and the unit then syncs.
 
-## System-wide services (not done)
+## System-wide services
 
-System units (`/lib/systemd/system`, `systemctl start` without `--user`) are out of
-scope. Doing them would need: a system manager (the same stand-in run as root, without the
-login rules, with ordering against Hydra's own boot), unit search paths for the system,
-`User=`/`Group=` and the other credential keys (which need privileges), socket activation
-(Hydra already has `hydra-socket-activate` for D-Bus), and a decision about which of
-Ubuntu's enabled system units Hydra already replaces (logind, udev, networkd, journald,
-timesyncd, and others). Until then a package's postinst that runs `systemctl enable` keeps
-working (systemctl makes the links offline), and `systemctl start` for a system unit says
-that the system was not booted with systemd.
+Since wave 25 (group 25-S) the same program runs the system units too:
+`hydra-systemd-user --system`, started by hydra-session at boot, with the system-only code
+in `sdsystem.h` (system search paths, `User=`/`Group=` and the other credential keys,
+socket activation, the units Hydra provides or does not run, the boot's baseline, polkit).
+See docs/systemd-system-units.md. This document is about the user manager only.
 
 ## Tests
 

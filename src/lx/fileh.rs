@@ -45,7 +45,7 @@ use crate::fs::{FdTable, FileDescriptor};
 use crate::ipc::protocol::{
     LxCall, LxFhDesc, LxFhInfo, SvcId, LXS_VFS, LX_AT_CWD, LX_AT_DIR, LX_AT_FILE, LX_AT_OTHER, LX_FHC_ALL_ATTRS, LX_FHC_ATTR, LX_FHC_GONE, LX_FHC_NAMES, LX_FHC_TRUNC, LX_FHP_ABS, LX_FHP_AT,
     LX_FHP_CWD, LX_FH_CHANGED, LX_FH_CHDIR, LX_FH_CHROOT, LX_FH_CLAIM, LX_FH_REROOT, LX_FH_INFO, LX_FH_INSTALL, LX_FH_PATH_MAX, LX_FH_SEEK, LX_FS_ABAC, LX_FS_FANOTIFY, LX_FS_FOREIGN, LX_FS_INOTIFY, LX_FS_LANDLOCK,
-    LX_FS_MOUNTS, LX_NOTE_FSCHANGE,
+    LX_FS_MOUNTS,
 };
 use crate::task::TaskId;
 
@@ -1592,6 +1592,8 @@ fn tmpfsid(out: u64) -> i64 {
 
 /// Notes posted to vfs-server since boot.
 pub static NOTES: AtomicU64 = AtomicU64::new(0);
+/// w31-m: changes a note still unread already covered (no note posted).
+pub static NOTES_MERGED: AtomicU64 = AtomicU64::new(0);
 
 /// The kernel changed pool object `ino` (0: names, or everything): vfs-server forgets what
 /// it cached of it before its next call. Not for changes vfs-server made itself (they come
@@ -1607,8 +1609,15 @@ pub fn kernel_changed(ino: u64) {
     if svc::worker_host(tid) == Some(x.id) || super::server_caller().is_ok_and(|(_, _, h)| h == x.id) {
         return;
     }
-    if super::note_quiet_to(x, LX_NOTE_FSCHANGE, ino, 0, 0) {
-        NOTES.fetch_add(1, Ordering::Relaxed);
+    // w31-m: a note for the same object not read yet covers this change (merged)
+    match super::note_fschange_to(x, ino) {
+        super::FscPost::Posted => {
+            NOTES.fetch_add(1, Ordering::Relaxed);
+        }
+        super::FscPost::Merged => {
+            NOTES_MERGED.fetch_add(1, Ordering::Relaxed);
+        }
+        super::FscPost::Not => {}
     }
 }
 
@@ -2179,7 +2188,7 @@ fn kstat(req: u64, fd: u64, buf: u64) -> i64 {
 /// `[prof] vfs:` line of `linux prof show`.
 pub fn summary() -> String {
     alloc::format!(
-        "vfs: served {} to kernel {} kept {} (landlock {} fanotify {} foreign {} mounts {} abac {} inotify {}) notes {} mount-waits {}/{} notify: posted {} dropped {} perm {}/{}; offline waits {}",
+        "vfs: served {} to kernel {} kept {} (landlock {} fanotify {} foreign {} mounts {} abac {} inotify {}) notes {} (merged {}) mount-waits {}/{} notify: posted {} dropped {} perm {}/{}; offline waits {}",
         SERVED.load(Ordering::Relaxed),
         TO_KERNEL_CALLS.load(Ordering::Relaxed),
         KEPT.load(Ordering::Relaxed),
@@ -2190,6 +2199,7 @@ pub fn summary() -> String {
         KEPT_BY[4].load(Ordering::Relaxed),
         KEPT_BY[5].load(Ordering::Relaxed),
         NOTES.load(Ordering::Relaxed),
+        NOTES_MERGED.load(Ordering::Relaxed), // w31-m
         MOUNT_WAITS.load(Ordering::Relaxed), // wave8 GF
         MOUNT_WAIT_FAILED.load(Ordering::Relaxed),
         // wave9 G6b-1: events handed to vfs-server, permission questions (asked/denied)

@@ -9,14 +9,20 @@
 //!
 //! It is a second implementation of 14-V's `MSG_GPU_*` interface (`src/ipc/protocol.rs`,
 //! endpoint `ENDPOINT_GPU_DEV`): display-server's `gpu.rs` drives it unchanged. Only one
-//! of the two GPU drivers runs (each needs its device); this one only with the boot word
-//! `intelgpu` (see `src/arch/igfx.rs`). Arguments: `mmio=` (BAR 0, granted), `irq=` (MSI
-//! line), `fb=phys:bytes:w:h:stride` (the firmware framebuffer), `test` (the mode-set self
-//! test at start).
+//! of the two GPU drivers runs (each needs its device); this one runs by default on a
+//! Haswell display, not with the boot words `nointelgpu` or `safe` (`igfx::driver_on` in
+//! `src/arch/igfx.rs`). Arguments (`igfx::args`): `mmio=` (BAR 0, granted), `irq=` (MSI
+//! line), `fb=phys:bytes:w:h:stride` (the firmware framebuffer), `gmadr=` (BAR 2),
+//! `noscreen` (the kernel started without a screen), `pciid=`, `ggtt=`, `fwplane=` and
+//! `restart` (a restarted driver), `test` (the mode-set self test at start, boot word
+//! `intelgpu=test`), `render` and `rendertest` (boot words `intelrender`,
+//! `intelrender=test`).
 //!
 //! **Taking over:** the pipeline the firmware's GOP driver left running is read back
 //! ([`modeset::read_state`]) and kept: the first mode offered is the firmware's, so the
-//! desktop starts without a mode set. **Falling back:** any failure before the driver
+//! desktop starts without a mode set. When no pipeline runs (the firmware lit no monitor),
+//! the driver starts dark and lights the first monitor that answers (`dark_start`,
+//! `dark.rs`, wave 30). **Falling back:** any failure before the driver
 //! registers leaves the firmware's picture untouched and display-server copies to the
 //! framebuffer as before; the console (Ctrl+Alt+F1, a crash of display-server, a panic)
 //! gets the firmware's planes back from the kernel (`igfx::to_console`).
@@ -34,15 +40,17 @@
 //! untranslated (`src/arch/iommu.rs`, like Linux's `intel_iommu=igfx_off`; on Intel client
 //! chips the integrated GPU has such a unit of its own). The GPU's reads therefore go to
 //! physical memory unchecked: a wrong GTT entry could make the display engine read any
-//! memory (it only reads; the driver never starts the render engine, so nothing is
-//! written by the device). GTT entries hold physical addresses, which are also what
+//! memory. Without `render` the driver never starts the render engine, so the device only
+//! reads; with it, user batches run in their own PPGTT address spaces behind the batch
+//! checker (`engine.rs`). GTT entries hold physical addresses, which are also what
 //! `MemObj::dma` returns under a translating IOMMU (identity I/O addresses), so turning
 //! the unit on later needs no change here; what it needs is in the kernel (see
 //! `src/arch/igfx.rs`).
 //!
 //! The register logic is in the pure modules (`regs`, `edid`, `wrpll`, `gtt`, `dp`,
 //! `modeset`, and the probe's GMBUS/AUX code shared with the kernel), tested on the host in
-//! `tests/host-w14-i`.
+//! `tests/host-w14-i`; the render engine's in `render`/`engine` (`tests/host-w14-r`), the
+//! dark start's in `dark` (`tests/host-w30-d`).
 
 #![no_std]
 #![no_main]

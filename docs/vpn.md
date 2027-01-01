@@ -502,7 +502,17 @@ looks at most 256 inodes (the others count as changed). VM after the fix: 8 of 8
 shows the ring losses with every instance spared (`[vfs-server] notify: kernel records lost;
 0 inotify instances get an overflow event (0 unchecked), 3 lost none (...)`). Besides that,
 a daemon that ends anyway is started again in the same namespace by the next `run --via` /
-`tunnel up` (above).
+`tunnel up` (above).
+
+Wave 31 (31-M): what filled the ring. vfs-server now logs the ring's contents on a loss
+(`[vfs-server] notes ring: N entries lost; in it: fschange ...`). In the VM an `apt-get
+install tor` lost 684 entries: all 4096 were change notes (`LX_NOTE_FSCHANGE`) of one inode,
+one per 4 KiB write of dpkg's status file. The kernel now posts no change note for an object
+whose last note is still unread (`src/lx/mod.rs` `note_fschange_to`); two apt runs after it:
+no loss, 14,088 notes merged against 1,022 posted. A Tor start alone (fresh data directory,
+bootstrapped to 100 %) lost nothing in that VM; Tor appends to `cached-microdescs.new` in
+many writes, the same pattern, which is the likely source of the wave 29/30 losses (not
+seen directly).
 
 **The first connection through a WireGuard tunnel brought back up timed out** ("run --via tb
 while tb is down", 2-5 of 10 runs). Not WireGuard: the captures on peer B's WireGuard device

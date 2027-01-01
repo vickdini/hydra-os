@@ -247,14 +247,14 @@ fn rereading_the_partition_table() {
     // the disk not asked), asked under the partition guard
     {
         use hydra_hosttests_t28::compat::linux::{blockdev::rdev, dm};
-        dm::HELD.lock().push(rdev(d, 3));
+        dm::HELD.with_borrow_mut(|v| v.push(rdev(d, 3)));
         fake::DISK_OPS.with_borrow_mut(|v| v.clear());
-        let taken = dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed);
+        let taken = dm::GUARD_TAKEN.get();
         assert_eq!(f.ioctl(0x125F, 0), -16);
         assert!(fake::DISK_OPS.with_borrow(|v| v.is_empty()));
-        assert!(dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed) > taken);
-        assert_eq!(dm::ASKED_UNGUARDED.load(core::sync::atomic::Ordering::Relaxed), 0);
-        dm::HELD.lock().retain(|&r| r != rdev(d, 3));
+        assert!(dm::GUARD_TAKEN.get() > taken);
+        assert_eq!(dm::ASKED_UNGUARDED.get(), 0);
+        dm::HELD.with_borrow_mut(|v| v.retain(|&r| r != rdev(d, 3)));
         assert_eq!(f.ioctl(0x125F, 0), 0);
     }
     // wave15 GD: CAP_SYS_ADMIN held only inside a user namespace is not enough
@@ -325,7 +325,7 @@ fn blkpg_adds_and_removes_partitions() {
     // w20-k (review 1): a partition a mapped device reads is not deleted or resized (EBUSY,
     // before the disk is asked); adding is not refused
     use hydra_hosttests_t28::compat::linux::{blockdev::rdev, dm};
-    dm::HELD.lock().push(rdev(d, 2));
+    dm::HELD.with_borrow_mut(|v| v.push(rdev(d, 2)));
     fake::DISK_OPS.with_borrow_mut(|v| v.clear());
     for op in [2u32, 3] {
         let mut a = arg;
@@ -333,16 +333,16 @@ fn blkpg_adds_and_removes_partitions() {
         assert_eq!(f.ioctl(0x1269, p(&mut a)), -16);
     }
     assert!(fake::DISK_OPS.with_borrow(|v| v.is_empty()));
-    dm::HELD.lock().retain(|&r| r != rdev(d, 2));
+    dm::HELD.with_borrow_mut(|v| v.retain(|&r| r != rdev(d, 2)));
     let mut a = arg;
     a[0..4].copy_from_slice(&2u32.to_le_bytes());
-    let taken = dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed);
+    let taken = dm::GUARD_TAKEN.get();
     assert_eq!(f.ioctl(0x1269, p(&mut a)), 0);
     // w21-u (20-K review LOW 1): the check and the change happen under the partition guard
     // (a table load re-checks its devices under it), and the guard is let go afterwards
-    assert_eq!(dm::GUARD_TAKEN.load(core::sync::atomic::Ordering::Relaxed), taken + 1);
-    assert_eq!(dm::ASKED_UNGUARDED.load(core::sync::atomic::Ordering::Relaxed), 0);
-    assert!(dm::GUARD.try_lock().is_some());
+    assert_eq!(dm::GUARD_TAKEN.get(), taken + 1);
+    assert_eq!(dm::ASKED_UNGUARDED.get(), 0);
+    assert_eq!(dm::GUARD_HELD.get(), 0);
     fake::CAPS.set(Some(0));
 }
 

@@ -3211,6 +3211,71 @@ pub(crate) fn note_quiet_to(x: &Host, kind: u64, a: u64, b: u64, c: u64) -> bool
     true
 }
 
+// w31-m begin: repeated change notes of one object merged
+/// The last `LX_NOTE_FSCHANGE` [`note_fschange_to`] posted: its object and ring position.
+static LAST_FSC: spin::Mutex<(u64, u64)> = spin::Mutex::new((u64::MAX, 0));
+
+/// What [`note_fschange_to`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FscPost {
+    /// Posted as a new entry.
+    Posted,
+    /// The note posted last is for the same object and not read yet: it covers this change.
+    Merged,
+    /// The host is not online (or its ring is full: counted in its drops).
+    Not,
+}
+
+/// Posts `LX_NOTE_FSCHANGE` for object `ino` to host `x` (vfs-server), unless the note posted
+/// last is for the same object and still unread. That note is read after this change (the
+/// ring is read in order, and the service has not reached it: position above the tail, so
+/// not even being read), and a change note only makes the service forget what it cached of
+/// the object, so one note covers both. Why (w31-m, VM): a program writing one file in small
+/// pieces (dpkg's status file during `apt-get install`, in 4 KiB writes) posted a note per
+/// write; the 4096-entry ring filled with notes for that one object and lost 684 entries,
+/// which cost every inotify instance an overflow check and 16 of them an `IN_Q_OVERFLOW`.
+pub(crate) fn note_fschange_to(x: &Host, ino: u64) -> FscPost {
+    let base = x.notes.load(Ordering::Acquire);
+    if base == 0 {
+        return FscPost::Not;
+    }
+    let kind = crate::ipc::protocol::LX_NOTE_FSCHANGE;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _g = x.notes_lock.lock();
+        let w = base as *mut u64;
+        let mut last = LAST_FSC.lock();
+        // SAFETY: the ring (header and entries) lies in the host's 256 KiB window
+        unsafe {
+            let head = core::ptr::read_volatile(w);
+            let tail = core::ptr::read_volatile(w.add(1));
+            let (lino, lpos) = *last;
+            if lino == ino && lpos > tail && lpos < head && head - lpos < LX_NOTES {
+                // (the entry itself checked: a restarted service has a new ring)
+                let e = (base + (LX_NOTES_ENTRY_OFF - LX_NOTES_OFF) as u64 + (lpos % LX_NOTES) * 32) as *const u64;
+                if core::ptr::read_volatile(e) == kind && core::ptr::read_volatile(e.add(1)) == ino {
+                    return FscPost::Merged;
+                }
+            }
+            if head.wrapping_sub(tail) >= LX_NOTES {
+                let d = core::ptr::read_volatile(w.add(2));
+                core::ptr::write_volatile(w.add(2), d + 1);
+                return FscPost::Not;
+            }
+            let e = (base + (LX_NOTES_ENTRY_OFF - LX_NOTES_OFF) as u64 + (head % LX_NOTES) * 32) as *mut u64;
+            core::ptr::write_volatile(e, kind);
+            core::ptr::write_volatile(e.add(1), ino);
+            core::ptr::write_volatile(e.add(2), 0);
+            core::ptr::write_volatile(e.add(3), 0);
+            core::sync::atomic::fence(Ordering::Release);
+            core::ptr::write_volatile(w, head + 1);
+            x.notes_head.store(head + 1, Ordering::Release);
+            *last = (ino, head);
+            FscPost::Posted
+        }
+    })
+}
+// w31-m end
+
 // ----------------------------------------------------------------------
 // The crash policy
 // ----------------------------------------------------------------------
