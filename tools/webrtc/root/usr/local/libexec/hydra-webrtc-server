@@ -205,68 +205,103 @@ class Window:
 LIMIT = LogLimit()
 
 
+class Verdict:
+    """may_try's answer: true to go on; false with `wait` (s, a guess) when it is the shared
+    pace's turn of someone else, `wait` None when the address's own limit is reached."""
+
+    def __init__(self, ok, wait=None):
+        self.ok, self.wait = ok, wait
+
+    def __bool__(self):
+        return self.ok
+
+
+def lane(k):
+    """An address key's place in the line of Logins (and its class). Every link-local
+    address shares one place: anyone on the link can make up any number of them."""
+    ip = ip_of(k)
+    if ip is not None and ip.version == 6 and ip.is_link_local:
+        return "fe80::/10"
+    return k
+
+
 class Logins:
     """Password guessing. Each address key (see key(); an address that logged in before counts
     by its full address, so its /64 neighbours cannot use up its tries) has at most `per_addr`
     tries in `window` s, the ones still being checked included.
 
     After `total` failures from everyone in `total_window` s, addresses that never logged in
-    share one try every `throttle` s, in turns: a key that asks joins the back of the line,
-    only the front of the line gets the next try, and after its try it goes to the back again
-    if it asks again. A key that stops asking for `stale` s leaves the line. So many attacking
-    addresses slow the real user down by one turn each, not for as long as the attack lasts.
+    share one try every `throttle` s, in turns. Each asking place (see lane(): one for every
+    key, one for all link-local addresses together) joins the back of a line; the next try
+    goes to the first place that asked in the last `skip` s (a place that stopped asking
+    keeps its position but does not hold the others up), and that place goes to the back of
+    the line. A place that has not asked for `stale` s leaves the line. The line has room
+    for `room` places of each class (IPv4, IPv6, other): a class that is full turns new
+    places away, the others still join. So attacking addresses slow the real user down by
+    one turn per place ahead, and link-local ones by one turn in all.
     Addresses that logged in before (since the server started) keep only their own limit.
-    A try refused afterwards (too many logins at once) is given back: cancel()."""
+    A try refused afterwards as busy (too many logins at once) is given back: cancel()."""
 
     def __init__(self, per_addr=5, window=300.0, total=30, total_window=600.0, throttle=10.0,
-                 stale=120.0, clock=time.monotonic):
+                 stale=120.0, skip=15.0, room=1024, clock=time.monotonic):
         self.per_addr = per_addr
         self.addr = Window(per_addr, window, clock)
         self.all = Window(total, total_window, clock)
-        self.throttle, self.stale, self.clock = throttle, stale, clock
+        self.throttle, self.stale, self.skip, self.room, self.clock = throttle, stale, skip, room, clock
         self.known = set()  # full addresses that logged in
         self.inflight = {}  # full address -> tries being checked (counted against its key)
-        self.turns = {}  # key -> when it last asked (in line order: dicts keep it)
-        self.last_grant = None  # when the front of the line last got a try
-        self.granted = {}  # key -> (last_grant before its try, its try's time): see cancel()
+        self.turns = {}  # place -> when it last asked (in line order: dicts keep it)
+        self.last_grant = None  # when the last shared try was given
+        self.granted = {}  # full address -> (last_grant before its try, its try's time): see cancel()
         self.lock = threading.Lock()
 
     def _key(self, addr):
         full = plain(addr)
         return full if full in self.known else key(full)
 
+    @staticmethod
+    def _class(place):
+        ip = ip_of(place.split("/", 1)[0])
+        return ip.version if ip is not None else 0
+
     def is_known(self, addr):
         with self.lock:
             return plain(addr) in self.known
 
     def may_try(self, addr):
-        """Whether addr may try a password now. A yes counts as a try in progress until
-        failed(), passed() or cancel()."""
+        """Whether addr may try a password now (a Verdict). A yes counts as a try in progress
+        until failed(), passed() or cancel()."""
         with self.lock:
+            full = plain(addr)
             k = self._key(addr)
             n = sum(c for x, c in self.inflight.items() if self._key(x) == k)
             if self.addr.full(k) or len(self.addr._times(k)) + n >= self.per_addr:
-                return False
-            if plain(addr) not in self.known and self.all.full("*"):
+                return Verdict(False)
+            if full not in self.known and self.all.full("*"):
                 now = self.clock()
                 for x in [x for x, t in self.turns.items() if now - t > self.stale]:
                     del self.turns[x]
-                if k in self.turns:
-                    self.turns[k] = now
-                elif len(self.turns) < 4096:
-                    self.turns[k] = now
-                else:
-                    return False
-                if next(iter(self.turns)) != k:
-                    return False
-                if self.last_grant is not None and now - self.last_grant < self.throttle:
-                    return False
-                del self.turns[k]
-                self.granted[k] = (self.last_grant, now)
+                me = lane(k)
+                if me not in self.turns:
+                    c = self._class(me)
+                    if sum(1 for x in self.turns if self._class(x) == c) >= self.room:
+                        return Verdict(False, self.stale)
+                self.turns[me] = now
+                ahead = 0
+                for x, t in self.turns.items():  # (the places that asked lately, in order)
+                    if x == me:
+                        break
+                    if now - t <= self.skip:
+                        ahead += 1
+                ready = self.last_grant is None or now - self.last_grant >= self.throttle
+                if ahead or not ready:
+                    left = 0 if ready else self.throttle - (now - self.last_grant)
+                    return Verdict(False, left + ahead * self.throttle)
+                del self.turns[me]
+                self.granted[full] = (self.last_grant, now)
                 self.last_grant = now
-            full = plain(addr)
             self.inflight[full] = self.inflight.get(full, 0) + 1
-            return True
+            return Verdict(True)
 
     def _done(self, addr):
         full = plain(addr)
@@ -275,24 +310,24 @@ class Logins:
             self.inflight[full] = n
         else:
             self.inflight.pop(full, None)
+        return self.granted.pop(full, None)
 
     def cancel(self, addr):
-        """A try that was not made after all: its place and the shared turn come back."""
+        """A try refused as busy before any password check: its place and the shared turn
+        come back. (Anything else that ends a try counts as failed().)"""
         with self.lock:
-            k = self._key(addr)
-            self._done(addr)
-            g = self.granted.pop(k, None)
+            g = self._done(addr)
             if g is not None:
                 if self.last_grant == g[1]:
                     self.last_grant = g[0]
-                self.turns[k] = self.clock()
-                self.turns = {k: self.turns.pop(k), **self.turns}  # (to the front again)
+                me = lane(self._key(addr))
+                self.turns.pop(me, None)
+                self.turns = {me: self.clock(), **self.turns}  # (to the front again)
 
     def failed(self, addr):
         with self.lock:
             k = self._key(addr)
             self._done(addr)
-            self.granted.pop(k, None)
             self.addr.add(k)
             self.all.add("*")
 
@@ -300,7 +335,6 @@ class Logins:
         with self.lock:
             k = self._key(addr)
             self._done(addr)
-            self.granted.pop(k, None)
             self.addr.clear(k)
             full = plain(addr)
             if len(self.known) < 256:
@@ -361,7 +395,7 @@ def sdp_candidates(sdp):
 
 # a=candidate:FOUNDATION COMPONENT TRANSPORT PRIORITY ADDRESS PORT typ TYPE [more], one space
 # between fields (RFC 8839); anything else is not passed on
-CANDIDATE = re.compile(r"a=candidate:[A-Za-z0-9+/]{1,32} \d{1,3} [A-Za-z]{3} \d{1,10} ([A-Za-z0-9.:-]{1,253}) \d{1,5} typ [a-z]{1,8}( [ -~]*)?")
+CANDIDATE = re.compile(r"a=candidate:[A-Za-z0-9+/]{1,32} \d{1,3} [A-Za-z]{3} \d{1,10} ([A-Za-z0-9.:-]{1,253}) \d{1,5} typ [a-z]{1,8}( [ -~]*)?", re.ASCII)
 
 
 def sdp_lines(sdp):
@@ -384,7 +418,9 @@ def lan_candidates(sdp, public=False):
     out, cands, dropped = [], [], 0
     for l in lines:
         l = l.strip(" ")
-        if l.startswith("a=candidate"):
+        # (GstSdp skips spaces after "a=": "a= candidate:..." is a candidate to it too; the
+        # strict form below has none, so such a line is left out)
+        if l.startswith("a=") and l[2:].lstrip(" ").startswith("candidate"):
             m = CANDIDATE.fullmatch(l)
             a = m.group(1) if m else ""
             if not m:
@@ -990,14 +1026,19 @@ class Desktop:
         if self.starting:
             raise RuntimeError("the screen is still being started")
         self.starting, self.stop_wanted = True, False
-        p = Portal(self.Gio, self.GLib)
+        p = None
         try:
+            p = Portal(self.Gio, self.GLib)
             p.register()
             p.on_clip = self._clip_to_viewers
             p.start()
             self._build_pipe(p)
         except Exception:
-            p.stop()
+            if p is not None:
+                try:
+                    p.stop()
+                except Exception as e:
+                    log(f"portal: could not close a failed start: {e.__class__.__name__}")
             raise
         finally:
             self.starting = False
@@ -1700,11 +1741,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def login(self, app, addr, body):
         pw = body.get("password")
-        if not isinstance(pw, str) or not pw or len(pw) > 1024:
+        if not isinstance(pw, str) or not pw or len(pw) > 1024 or "\x00" in pw:
             return self.reply(400, {"error": "bad request"})
-        if not app.logins.may_try(addr):
-            log_some("login-limit", f"login from {addr} refused: too many failed attempts")
-            return self.reply(429, {"error": "too many failed attempts: wait a few minutes"})
+        try:
+            pw.encode("utf-8")  # (a lone surrogate: PAM would never see it)
+        except UnicodeEncodeError:
+            return self.reply(400, {"error": "bad request"})
+        v = app.logins.may_try(addr)
+        if not v:
+            if v.wait is None:
+                log_some("login-limit", f"login from {addr} refused: too many failed attempts")
+                return self.reply(429, {"error": "too many failed attempts from this address: wait 5 minutes"})
+            log_some("login-turns", f"login from {addr} refused: not its turn (many failed logins)")
+            return self.reply(429, {"error": f"many failed logins from elsewhere: tries are taken in turns, one every "
+                                             f"{app.logins.throttle:.0f} s. Try again in about {max(1, round(v.wait))} s "
+                                             f"(your place is kept while you try at least every {app.logins.skip:.0f} s)"})
+        busy = False  # (refused as busy: the try is given back; any other end counts as a failure)
         done = False
         try:
             # at most PAM_SLOTS checks at once, PAM_QUEUE more waiting: beyond that "try later"
@@ -1713,13 +1765,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if app.waiting >= PAM_QUEUE:
                     busy = True
                 else:
-                    busy = False
                     app.waiting += 1
             if busy:
                 log_some("login-busy", f"login from {addr} refused: too many logins at once")
                 return self.reply(429, {"error": "too many logins at once: try again"})
             try:
                 if not app.slots.acquire(timeout=20):
+                    busy = True
                     return self.reply(429, {"error": "too many logins at once: try again"})
             finally:
                 with app.qlock:
@@ -1741,7 +1793,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 app.logins.failed(addr)
         finally:
             if not done:
-                app.logins.cancel(addr)
+                if busy:
+                    app.logins.cancel(addr)
+                else:
+                    app.logins.failed(addr)
         if not ok:
             time.sleep(app.fail_delay)  # (this connection only)
             log_some("login-wrong", f"login from {addr}: wrong password")

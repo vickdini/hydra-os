@@ -2186,3 +2186,8 @@ Wave 31 group 31-R: web remote desktop (WebRTC screen stream), `docs/webrtc-stre
   asked for meanwhile (Portal requests pump the main loop); the token is checked again under
   the viewers' lock; the idle time counts from the last viewer leaving; viewers of a login
   past 12 h dropped; the server and the session script take hydra-webrtc.log.lock to rotate.
+- Security review round 3: "a= candidate:" lines (GstSdp skips the space) filtered too,
+  the candidate regex ASCII only; a password that is not UTF-8 text or holds NUL is a 400
+  before the limits, and only a busy refusal gives a try back (errors count as failures);
+  all link-local addresses share one place in the login line, a place silent for 15 s holds
+  no one up, 1024 places per class; the 429 says when to try again.

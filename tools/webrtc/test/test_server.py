@@ -141,6 +141,54 @@ class Limits(unittest.TestCase):
         self.assertIsNotNone(user_at)
         self.assertLess(user_at, 5 + 7 * 10 + 7)  # (within about one round of 7 turns)
 
+    def test_login_link_local_share_a_place(self):
+        # any number of made-up fe80 addresses hold one place in the line, not one each
+        c = Clock()
+        l = hws.Logins(per_addr=1000, total=30, throttle=10, clock=c)
+        for i in range(30):
+            l.failed(f"h{i}")
+        got = None
+        for sec in range(100):
+            for i in range(500):
+                b = f"fe80::{sec * 500 + i + 1:x}"
+                if l.may_try(b):
+                    l.failed(b)
+            if l.may_try("192.168.1.50"):
+                got = sec
+                break
+            c.t += 1
+        self.assertIsNotNone(got)
+        self.assertLessEqual(got, 21)  # (two turns at most)
+
+    def test_login_silent_front_skipped(self):
+        c = Clock()
+        l = hws.Logins(total=30, throttle=10, skip=15, clock=c)
+        for i in range(30):
+            l.failed(f"h{i}")
+        self.assertTrue(l.may_try("10.0.0.1"))
+        l.failed("10.0.0.1")
+        self.assertFalse(l.may_try("10.0.0.2"))  # (front of the line, not ready: then silent)
+        c.t += 5
+        v = l.may_try("10.0.0.3")
+        self.assertFalse(v)
+        self.assertGreater(v.wait, 10)  # (one place ahead of it)
+        c.t += 11  # 10.0.0.2 silent for 16 s: no longer holds 10.0.0.3 up
+        self.assertTrue(l.may_try("10.0.0.3"))
+
+    def test_login_line_room_per_class(self):
+        c = Clock()
+        l = hws.Logins(total=30, throttle=10, room=2, clock=c)
+        for i in range(30):
+            l.failed(f"h{i}")
+        l.last_grant = c.t  # (no try free now)
+        self.assertFalse(l.may_try("10.0.0.1"))
+        self.assertFalse(l.may_try("10.0.0.2"))
+        v = l.may_try("10.0.0.3")
+        self.assertFalse(v)
+        self.assertNotIn("10.0.0.3", l.turns)  # IPv4's room is full
+        self.assertFalse(l.may_try("fd00::1"))
+        self.assertIn("fd00::/64", l.turns)  # IPv6 still joins
+
     def test_login_busy_gives_back(self):
         c = Clock()
         l = hws.Logins(total=30, throttle=10, clock=c)
@@ -319,6 +367,13 @@ class Sdp(unittest.TestCase):
         out, cands, n = hws.lan_candidates(head + "a=candidate:2 1 udp 1686052607  192.168.1.2 203.0.113.9 50001 typ host\r\n")
         self.assertEqual((cands, n), ([], 1))
         self.assertNotIn("203.0.113.9", out)
+        # a space after "a=" (GstSdp skips it and would add the candidate)
+        out, cands, n = hws.lan_candidates(head + bad.replace("a=", "a= ") + "\r\n")
+        self.assertEqual((cands, n), ([], 1))
+        self.assertNotIn("203.0.113.9", out)
+        # non-ASCII digits are no digits to the strict form
+        out, cands, n = hws.lan_candidates(head + bad.replace(" 1 udp", " \u0661 udp").replace("203.0.113.9", "192.168.1.2") + "\r\n")
+        self.assertEqual((cands, n), ([], 1))
         # leading white space on the line: stripped, then filtered like any other
         out, cands, n = hws.lan_candidates(head + "  " + bad + "\r\n")
         self.assertEqual((cands, n), ([], 1))
@@ -527,6 +582,32 @@ class Https(unittest.TestCase):
         self.app.tokens[t6][1] = time.monotonic() - 1
         self.assertFalse(self.app.alive(t6))
         self.assertFalse(self.app.alive("nope"))
+
+    def test_bad_password_text(self):
+        # a password that does not encode (a lone surrogate) or holds NUL: 400, before the
+        # guessing limits (it must not hold a place in the line nor give one back)
+        self.app.logins = hws.Logins()
+        for pw in ("\ud800", "a\x00b"):
+            self.assertEqual(self.req("POST", "/login", {"password": pw})[0], 400)
+        self.assertEqual(self.app.logins.inflight, {})
+        self.assertEqual(self.app.logins.addr.seen, {})
+
+    def test_check_error_counts_as_failure(self):
+        self.app.logins = hws.Logins()
+        old = self.app.check
+
+        def boom(pw):
+            raise RuntimeError("PAM broke")
+        self.app.check = boom
+        try:
+            try:
+                self.req("POST", "/login", {"password": "x"})
+            except (OSError, http.client.HTTPException):
+                pass
+        finally:
+            self.app.check = old
+        self.assertEqual(len(self.app.logins.addr._times("loopback")), 1)
+        self.assertEqual(self.app.logins.inflight, {})
 
     def test_logout_during_offer(self):
         self.app.logins = hws.Logins()
