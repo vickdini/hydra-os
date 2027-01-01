@@ -25,9 +25,9 @@ USB="-qmp unix:/tmp/$TAG/qmp.sock,server,nowait -device qemu-xhci,id=xhci -devic
 RUN="cd $TREE && HYDRA_ISO=/tmp/$TAG/kernel.iso HYDRA_QEMU_EXTRA='$USB' timeout 2400 python3 tools/hydra_run.py --accel kvm --smp 2 --shared-host --disk /root/pool/$TAG.qcow2 --extra-disk /tmp/$TAG/idisk.img --log /tmp/$TAG/vm.log --no-cancel --wait 40 --until 'Powering off|CPU EXCEPTION|KERNEL PANIC'"
 C="linux chroot /ubuntu /usr/bin/bash -c 'echo hydra|sudo -S bash /tmp/lukskde.sh"
 SHOT() { echo "!screendump /tmp/$TAG/$1.ppm"; }
-STEPS=('~150' '%shift' '~2' '@hydra' '%ret' '~90'
+STEPS=('~240' '%shift' '~2' '@hydra' '%ret' '~150'
   '%ctrl-alt-f1' '~4' '@hydra' '~2' '@hydra' '~4' '@cp /bin/lukskde.chk /ubuntu/tmp/lukskde.sh' '~3' "@$C prep 2>&1|grep KDECHK'" '~40'
-  '%ctrl-alt-f2' '~20' '%alt-f2' '~8' '@dolphin' '~25' "$(SHOT e1)"
+  '%ctrl-alt-f2' '~20' '%alt-f2' '~8' '@dolphin' '~60' "$(SHOT e1)"
   '>click 88 584' '~8' '@wrongpass' '~12' "$(SHOT e2)" '%esc' '~2'
   '>click 88 584' '~8' '@anaconda' '~15' '>click 88 527' '~8' '@anaconda' '~10' '@hydra' '~15' "$(SHOT e3)"
   '%ctrl-alt-f1' '~4' "@$C mounted 2>&1|grep KDECHK'" '~30' '%ctrl-alt-f2' '~5'

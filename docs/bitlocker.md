@@ -163,7 +163,10 @@ LUKS2 with PBKDF2, LUKS1 XTS and LUKS1 CBC-ESSIV; each volume was formatted, ope
 file system, written, closed, opened read-only and compared; a wrong passphrase was refused;
 udisksctl unlock/mount/unmount/lock of the LUKS2 volume passed, and no key was left in the
 keyring afterwards. The desktop test is `tools/luks/luks-kde-test.sh` (Dolphin, as
-`kde-test.sh`). cryptsetup picks 4096-byte encryption sectors for LUKS2 here. FAT
+`kde-test.sh`). It has not passed yet: its prep step worked (LUKS2 stick, LUKS1
+partition), but during wave 31, with other VMs sharing the host, the desktop had not drawn
+by the time the test clicked (black or bare wallpaper screens), so Dolphin was never
+reached. The unlock from Dolphin is a step for a person on the NUC. cryptsetup picks 4096-byte encryption sectors for LUKS2 here. FAT
 (fusefatfs, ChaN's FatFs built for 512-byte sectors) does not mount on those ("Fuse init
 error"); NTFS and exFAT do. LUKS2 volumes made with `--sector-size 512`, and all LUKS1
 volumes, take FAT.
