@@ -593,6 +593,16 @@ pub mod compat {
             }
         }
 
+        /// *stub* w31-q: /dev/ntsync (10:125), NT synchronization objects.
+        pub mod ntsync {
+            pub const MINOR: u64 = 125;
+            pub const RDEV: u64 = super::chardev::makedev(10, 125);
+            /// *stub* Recognisable errno: -1016.
+            pub fn open(_flags: u32) -> Result<alloc::sync::Arc<dyn super::chardev::CharDevice>, i64> {
+                Err(-1016)
+            }
+        }
+
         /// *stub* Netlink sockets.
         pub mod netlink {
             /// *stub* Recognisable result: 4141.

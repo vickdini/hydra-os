@@ -149,6 +149,10 @@ pub mod rfkill;
 pub mod uhid;
 #[cfg(target_os = "uefi")]
 pub mod uhid_xlate;
+// w31-q: /dev/ntsync, NT synchronization objects for Wine and Proton (device 10:125)
+#[cfg(target_os = "uefi")]
+pub mod ntsync;
+pub mod ntsync_core;
 // w26-d: USB printers: usbfs on their /dev/bus/usb nodes, /dev/usb/lpN (usblp.rs; usbfs.rs is
 // its URB machine)
 pub mod usbfs;
