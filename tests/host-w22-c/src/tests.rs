@@ -3,7 +3,7 @@
 use crate::calls::enc;
 use crate::fs::fsproto::Attr;
 use crate::pcache_core::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const ROOT: u64 = 2;
@@ -384,9 +384,13 @@ fn concurrent_readers_see_whole_entries() {
     let c = Arc::new(Cache::new());
     F::new().attr(at(ROOT, DIR)).attr(PAttr { size: 111, ..at(20, REG) }).attr(PAttr { size: 222, ..at(21, REG) }).into(&c);
     let stop = Arc::new(AtomicBool::new(false));
+    // w31-m: what the readers saw so far (ino 20, ino 21, ENOENT), for the writer: under
+    // parallel load the 60,000 changes could be over before a reader ran at all (the last
+    // assertion failed then); the writer goes on until each was seen (at most 60 s more)
+    let got: Arc<[AtomicU64; 3]> = Arc::new([AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)]);
     let mut readers = Vec::new();
     for _ in 0..3 {
-        let (c, stop) = (c.clone(), stop.clone());
+        let (c, stop, got) = (c.clone(), stop.clone(), got.clone());
         readers.push(std::thread::spawn(move || {
             let mut seen = [0u64; 5];
             while !stop.load(Ordering::Relaxed) {
@@ -394,10 +398,12 @@ fn concurrent_readers_see_whole_entries() {
                     Ok(Ok(a)) => {
                         assert!(a.ino == 20 && a.size == 111 || a.ino == 21 && a.size == 222, "{:?}", a);
                         seen[(a.ino - 20) as usize] += 1;
+                        got[(a.ino - 20) as usize].fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(Err(e)) => {
                         assert_eq!(e, -2);
-                        seen[2] += 1
+                        seen[2] += 1;
+                        got[2].fetch_add(1, Ordering::Relaxed);
                     }
                     Err(Why::Miss) => seen[3] += 1,
                     Err(Why::Bail(BAIL_BUSY)) => seen[4] += 1,
@@ -407,7 +413,11 @@ fn concurrent_readers_see_whole_entries() {
             seen
         }));
     }
-    for i in 0..60_000u64 {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for i in 0u64.. {
+        if i >= 60_000 && (got.iter().all(|n| n.load(Ordering::Relaxed) > 0) || std::time::Instant::now() > until) {
+            break;
+        }
         let g = c.gen.load(Ordering::Acquire);
         let mut b = Vec::new();
         put_header(&mut b, 0, ROOT);
