@@ -259,21 +259,70 @@ fn challenge_acks_limited_per_connection_and_salted() {
     assert_eq!(made, 1);
     let mut l2 = ChallengeLimit::new();
     assert_eq!(l2.salt(|| 0xdead_beef), 0xdead_beef);
-    // different salts give different allowances for the same second (two stacks)
+    // different salts give different allowances for the same second (two stacks), through
+    // allowance_rand, the function stack.rs calls
     let k = [3u64, 4u64];
     let allowance = |salt: u64| {
         let mut l = ChallengeLimit::new();
         let mut n = 0;
-        while l.take(500, CHALLENGE_ACK_LIMIT, |sec| {
-            let mut m = [0u8; 16];
-            m[..8].copy_from_slice(&sec.to_le_bytes());
-            m[8..].copy_from_slice(&salt.to_le_bytes());
-            siphash24(k, &m)
-        }) {
+        while l.take(500, CHALLENGE_ACK_LIMIT, |sec| allowance_rand(k, sec, salt)) {
             n += 1;
         }
         n
     };
     let counts: std::collections::BTreeSet<u32> = (1..40u64).map(allowance).collect();
     assert!(counts.len() > 30, "{} distinct allowances over 39 salts", counts.len());
+}
+
+/// Review 2 of w31-m: allowance_rand depends on the salt, the second and the key (and is
+/// SipHash-2-4 of the second and the salt, little-endian).
+#[test]
+fn allowance_rand_mixes_salt_second_and_key() {
+    let k = [0x0706_0504_0302_0100u64, 0x0f0e_0d0c_0b0a_0908];
+    let a = allowance_rand(k, 77, 1);
+    assert_ne!(a, allowance_rand(k, 77, 2), "salt ignored");
+    assert_ne!(a, allowance_rand(k, 78, 1), "second ignored");
+    assert_ne!(a, allowance_rand([1, 2], 77, 1), "key ignored");
+    assert_eq!(a, allowance_rand(k, 77, 1));
+    let mut m = [0u8; 16];
+    m[..8].copy_from_slice(&77u64.to_le_bytes());
+    m[8..].copy_from_slice(&1u64.to_le_bytes());
+    assert_eq!(a, siphash24(k, &m));
+    // many salts: the second's allowance (limit/2 + rand % limit) spreads out
+    let n: std::collections::BTreeSet<u64> = (1..200u64).map(|s| allowance_rand(k, 5, s) % CHALLENGE_ACK_LIMIT as u64).collect();
+    assert!(n.len() > 150, "{} distinct", n.len());
+}
+
+/// Review 2 of w31-m: a newer SYN ends TIME-WAIT only where a listener takes it; else a
+/// challenge ACK and TIME-WAIT stays. Other actions pass through unchanged.
+#[test]
+fn time_wait_reuse_needs_a_listener() {
+    let (iss, nxt, rcv) = (1000u32, 1200u32, 5000u32);
+    let act = seg_action(Phase::TimeWait, false, true, false, rcv + 10, 0, iss, nxt, rcv, 0);
+    assert_eq!(act, SegAct::Reuse);
+    assert_eq!(tw_syn_action(act, true), SegAct::Reuse);
+    assert_eq!(tw_syn_action(act, false), SegAct::ChallengeAck);
+    for a in [SegAct::Pass, SegAct::Reset, SegAct::ChallengeAck, SegAct::Drop] {
+        assert_eq!(tw_syn_action(a, false), a);
+        assert_eq!(tw_syn_action(a, true), a);
+    }
+}
+
+/// Review 2 of w31-m: the reusing connection's ISS is above the old SND.NXT: the clock's if
+/// it is, else SND.NXT + 65537 (also across the wrap).
+#[test]
+fn reuse_iss_is_above_the_old_connection() {
+    assert_eq!(reuse_iss(10_000, 9_000), 10_000);
+    assert_eq!(reuse_iss(9_000, 9_000), 9_000 + 65537);
+    assert_eq!(reuse_iss(8_000, 9_000), 9_000 + 65537);
+    assert_eq!(reuse_iss(5, u32::MAX - 5), 5, "above across the wrap");
+    assert_eq!(reuse_iss(u32::MAX - 5, 5), 5 + 65537);
+    assert_eq!(reuse_iss(0, u32::MAX - 100), 0);
+    assert_eq!(reuse_iss(u32::MAX - 200, u32::MAX - 100), (u32::MAX - 100).wrapping_add(65537));
+    for old in [0u32, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+        for clock in [0u32, 7, old, old.wrapping_sub(1), old.wrapping_add(1), old.wrapping_add(0x4000_0000)] {
+            let i = reuse_iss(clock, old);
+            assert!((i.wrapping_sub(old) as i32) > 0, "clock {clock} old {old}: {i}");
+        }
+    }
 }

@@ -2198,3 +2198,15 @@ the notes ring).
   - pseudofs: the number-form check applies only to uptime and loadavg (loadavg less than 1.0 apart); all other files are compared exactly again.
   - The host-t28 guard stub asserts that the guard is not taken while held.
   - scratch/run_suite.py writes `suite_<tag>_expected_<smp>.txt`. The new scratch/suite_count.sh counts a test without a result as a failure (used by lead_check, suite_kvm, suite_kvm_x).
+- Review 2:
+  - The TIME-WAIT reuse happens only where a listener covers the port (`tw_syn_action`); otherwise the SYN gets a challenge ACK and TIME-WAIT stays.
+  - The reusing connection's ISS is the clock's if it is above the old SND.NXT, else SND.NXT + 65537 (`reuse_iss`, as Linux's `tcp_tw_isn`).
+  - `tcp_close` of a connection that is already Closed sends nothing.
+  - The allowance hash is `tcpseq::allowance_rand(key, sec, salt)`, used by stack.rs and tested directly.
+  - Host tests: +3 in host-w30-p (15).
+  - The power-button helper needs a usable XDG_RUNTIME_DIR (otherwise it logs and exits), and dbus-send runs with `9>&-`.
+  - pseudofs: a loadavg value may also lose a digit.
+  - Suite scripts:
+    - suite_kvm.sh and suite_kvm_x.sh clear the old results before the chroot;
+    - lead_check.sh deletes the old log and expected list before wsl and exits 1 on failed or missing tests, failed host tests, or no count;
+    - suite_count.sh keeps a failure when a name is reported twice.

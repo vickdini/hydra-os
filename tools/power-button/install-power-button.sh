@@ -59,18 +59,25 @@ cat > $H.tmp <<'EOH'
 # Ctrl+Alt+Del opens it; run by the "Power Off" key (the power button). One line per press
 # in $XDG_RUNTIME_DIR/hydra-power-button.log (and the system log).
 log() {
-    echo "$(date '+%F %T') $*" >> "${XDG_RUNTIME_DIR:-/tmp}/hydra-power-button.log" 2>/dev/null
-    logger -t hydra-power-button "$*" 2>/dev/null
+    [ -n "${XDG_RUNTIME_DIR:-}" ] && echo "$(date '+%F %T') $*" >> "$XDG_RUNTIME_DIR/hydra-power-button.log" 2>/dev/null
+    logger -t hydra-power-button "$*" 9>&- 2>/dev/null
 }
-exec 9>"${XDG_RUNTIME_DIR:-/tmp}/hydra-power-button.lock" || exit 1
+# (review 2: the session's own directory only, never a shared /tmp; a redirection that fails
+# on exec ends the shell, so it is checked first)
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ] || [ ! -w "$XDG_RUNTIME_DIR" ]; then
+    log "no usable XDG_RUNTIME_DIR: nothing asked"
+    exit 1
+fi
+exec 9>"$XDG_RUNTIME_DIR/hydra-power-button.lock"
 if ! flock -n 9; then
     log "press dropped: the last press's call is still running"
     exit 0
 fi
 i=1
 while [ $i -le 5 ]; do
+    # (9>&-: a bus daemon dbus-send might autolaunch must not inherit and hold the lock)
     if err=$(dbus-send --session --print-reply --reply-timeout=30000 --type=method_call --dest=org.kde.LogoutPrompt \
-        /LogoutPrompt org.kde.LogoutPrompt.promptAll 2>&1 >/dev/null); then
+        /LogoutPrompt org.kde.LogoutPrompt.promptAll 2>&1 >/dev/null 9>&-); then
         log "logout screen asked (call $i)"
         exit 0
     fi

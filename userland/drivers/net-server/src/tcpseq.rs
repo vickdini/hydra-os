@@ -208,6 +208,21 @@ pub fn seg_action(phase: Phase, rst: bool, syn: bool, ack_flag: bool, seq: u32, 
     SegAct::Pass
 }
 
+/// Review 2 of w31-m: a [`SegAct::Reuse`] only where a listener covers the port
+/// (`listening`); otherwise TIME-WAIT stays and the SYN gets a challenge ACK (before, it
+/// ended TIME-WAIT and then got an RST from "no such connection").
+pub fn tw_syn_action(act: SegAct, listening: bool) -> SegAct {
+    if act == SegAct::Reuse && !listening { SegAct::ChallengeAck } else { act }
+}
+
+/// Review 2 of w31-m: the ISS of a connection that reuses a TIME-WAIT 4-tuple: the clock's
+/// ISS (`clock_iss`, [`iss`]) if it is above the old connection's SND.NXT, else
+/// SND.NXT + 65537 (Linux's `tcp_tw_isn`: above anything the old connection sent, so the
+/// peer cannot take the new one's segments for old duplicates).
+pub fn reuse_iss(clock_iss: u32, old_snd_nxt: u32) -> u32 {
+    if (clock_iss.wrapping_sub(old_snd_nxt) as i32) > 0 { clock_iss } else { old_snd_nxt.wrapping_add(65537) }
+}
+
 /// Challenge ACKs a second by default (Linux's `net.ipv4.tcp_challenge_ack_limit`).
 pub const CHALLENGE_ACK_LIMIT: u32 = 1000;
 
@@ -274,6 +289,16 @@ impl ChallengeLimit {
         self.left -= 1;
         true
     }
+}
+
+/// The random value for second `sec`'s allowance of a stack with salt `salt` (review 2 of
+/// w31-m: here, so the host tests check the hash stack.rs uses): SipHash-2-4 under `key`
+/// (the per-boot ISS secret) of the second and the salt.
+pub fn allowance_rand(key: [u64; 2], sec: u64, salt: u64) -> u64 {
+    let mut m = [0u8; 16];
+    m[..8].copy_from_slice(&sec.to_le_bytes());
+    m[8..].copy_from_slice(&salt.to_le_bytes());
+    siphash24(key, &m)
 }
 
 impl Default for ChallengeLimit {

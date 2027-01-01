@@ -124,7 +124,9 @@ static void shape(const char *dir, const char *name) {
         int ticky = !strcmp(name, "uptime") || !strcmp(name, "loadavg");
         if (ticky && numform(p, ka, &ba, &aa) && numform(q, kb, &bb, &ab)) {
             // two numbers: the same decimals; the integer part may grow by a digit at most
-            CHECK(aa == ab && (bb == ba || bb == ba + 1), "%s/%s: line starts '%.*s' vs '%.*s' (number form)", dir, name, (int)ka, p, (int)kb, q);
+            // (uptime only grows; review 2: a load may also fall a digit, 10.02 then 9.98)
+            int fewer = !strcmp(name, "loadavg") && bb == ba - 1;
+            CHECK(aa == ab && (bb == ba || bb == ba + 1 || fewer), "%s/%s: line starts '%.*s' vs '%.*s' (number form)", dir, name, (int)ka, p, (int)kb, q);
             if (p == a && !strcmp(name, "uptime")) {
                 double x = strtod(p, 0), y = strtod(q, 0);
                 CHECK(y >= x && y - x < 10.0, "%s/%s: uptime %.2f then %.2f", dir, name, x, y);
