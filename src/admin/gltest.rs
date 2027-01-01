@@ -197,3 +197,81 @@ fn gate(root: &str, out: &str) {
         if wrote { "" } else { " (the marker could not be written: off)" }
     );
 }
+
+// w31-g begin
+/// The default gate (a boot without `gltest`): when GPU rendering is on by
+/// `intelrender=on` or by default ([`crate::arch::igfx::INTELRENDER_DEFAULT`]), the driver
+/// ran its quick check at the start (`selftest::run_quick`: contexts, isolation,
+/// switches, a burst of batches; no hang); KWin composites on the GPU in this boot when
+/// the engine is up and the check passed, unless `kwingl=off`. The marker and the watch are
+/// [`gate`]'s: a KWin death by a signal sends new sessions back to software.
+pub fn default_gate(root: &str) {
+    if crate::arch::bootopts::say(&[b"gltest"]) {
+        return; // the GL test's own gate decides
+    }
+    let words = crate::arch::bootopts::words();
+    let rw = crate::arch::igfx::render_words(|w| words.has(w));
+    if !rw.quick || !crate::arch::igfx::render_offered() {
+        return;
+    }
+    let root = root.trim_end_matches('/');
+    let (bits, failed) = driver_state();
+    let refused = crate::arch::bootopts::say(&[b"kwingl=off"]);
+    let on = decide(bits, refused);
+    if on {
+        crate::task::spawn("gltest-kwin", kwin_watch, crate::task::TaskPriority::Low);
+    }
+    let id = if on { crate::compat::linux::fs::uuid_text(true) } else { String::from("off\n") };
+    let wrote = crate::fs::ZfsClient::write_file_by_path(&format!("{}{}", root, MARKER), id.as_bytes()).is_ok();
+    crate::println!("{}{}", gate_line(bits, failed, refused, on), if wrote { "" } else { " (the marker could not be written: off)" });
+}
+
+/// The driver's answer to `MSG_GPU_I915_STATE` (`GPU_I915_*` bits, failed tests): asked
+/// until the start's check ran, for up to 20 s (the driver starts with the display, the
+/// check takes well under a second on Haswell; 0 when it never answers).
+fn driver_state() -> (u64, u64) {
+    use crate::ipc::message::Message;
+    use crate::ipc::protocol::{ENDPOINT_GPU_DEV, GPU_I915_CHECKED, MSG_GPU_I915_STATE};
+    let mut last = (0, 0);
+    for _ in 0..40 {
+        if let Ok(r) = crate::ipc::service::call_queued(ENDPOINT_GPU_DEV, Message::with_args(MSG_GPU_I915_STATE, [0; 4]), 200) {
+            if r.args[0] == 0 {
+                last = (r.args[1], r.args[2]);
+                if last.0 & GPU_I915_CHECKED != 0 {
+                    break;
+                }
+            }
+        }
+        crate::task::sleep_ms(500);
+    }
+    last
+}
+
+/// Whether KWin may composite on the GPU: the engine up and its start check passed, and no
+/// `kwingl=off`.
+pub fn decide(bits: u64, refused: bool) -> bool {
+    use crate::ipc::protocol::{GPU_I915_CHECKED, GPU_I915_PASSED, GPU_I915_UP};
+    let all = GPU_I915_UP | GPU_I915_CHECKED | GPU_I915_PASSED;
+    bits & all == all && !refused
+}
+
+/// The default gate's one log line.
+pub fn gate_line(bits: u64, failed: u64, refused: bool, on: bool) -> String {
+    use crate::ipc::protocol::{GPU_I915_CHECKED, GPU_I915_PASSED, GPU_I915_UP};
+    let engine = if bits & GPU_I915_UP != 0 { "up" } else { "not up" };
+    let check = if bits & GPU_I915_CHECKED == 0 {
+        String::from("not run")
+    } else if bits & GPU_I915_PASSED != 0 {
+        String::from("passed")
+    } else {
+        format!("failed ({} tests)", failed)
+    };
+    format!(
+        "[gltest] default gate: render engine {}, start check {}, kwingl=off {}: KWin GPU compositing {}",
+        engine,
+        check,
+        if refused { "given" } else { "not given" },
+        if on { "ON" } else { "off" }
+    )
+}
+// w31-g end

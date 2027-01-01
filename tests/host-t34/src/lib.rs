@@ -317,6 +317,11 @@ pub mod arch {
         }
     }
 
+    // w31-g begin
+    /// The Intel display's kernel part: its boot words (the default gate asks them).
+    #[path = "../../../../src/arch/igfx.rs"]
+    pub mod igfx;
+    // w31-g end
     // wave14 GI begin
     /// *stub* The Intel display probe (boot word `igfxprobe`): never on the host.
     pub mod igfx_probe {

@@ -3438,6 +3438,12 @@ pub const LX_OBJ_KIND_DRM: u32 = 64;
 /// exported with `PRIME_HANDLE_TO_FD`).
 pub const LX_OBJ_KIND_DMABUF: u32 = 68;
 // wave8 GD end
+// w31-g begin: explicit sync between processes (docs/intel-render-design.md §7)
+/// Server object kind: a sync file (a GPU fence: readable once it signalled; `SYNC_IOC_*`)
+/// or a syncobj descriptor of the display service (the i915 render node's
+/// `SYNCOBJ_HANDLE_TO_FD`, `EXECBUFFER2` `FENCE_OUT`, DMA-BUF `EXPORT_SYNC_FILE`).
+pub const LX_OBJ_KIND_SYNCFILE: u32 = 88;
+// w31-g end
 
 // wave8 GT begin: the terminal service (tty-server, `docs/display-input-design.md` 3.2, 5)
 // ----------------------------------------------------------------------------------------
@@ -4749,21 +4755,37 @@ pub const GPU_RES_X_TILED: u32 = 1 << 8;
 /// contexts first).
 pub const MSG_GPU_I915_VM: u32 = 0xB080;
 /// `[0, vm]`: a new hardware context in `vm`, answer `[ctx]`; `[1, ctx]`: it goes;
-/// `[2, ctx]`: its resets, answer `[hangs it caused, resets it saw]`.
+/// `[2, ctx]`: its resets, answer `[hangs it caused, resets it saw]`; w31-g: `[3, ctx, run,
+/// class]`: its scheduling class (> 0 the compositor's, first; < 0 last).
 pub const MSG_GPU_I915_CTX: u32 = 0xB081;
 /// `[vm | flags << 32, va, dev, len]`: maps `len` bytes of DMA memory display-server holds
 /// at device address `dev` at `va` (flags bit 0: cached in the LLC); flags bit 1: unmaps
 /// the mapping at `va` instead (its batches must have finished).
 pub const MSG_GPU_I915_MAP: u32 = 0xB082;
-/// `[ctx, dwords]`: checks and runs the batch of `dwords` commands at the start of the
-/// staging memory ([`MSG_GPU_STAGING`]) in `ctx`, without privileges; answer `[seqno]`
-/// (`-EACCES`: refused by the checker, `-EIO`: the context is banned after a hang).
+/// `[ctx, dwords, run, deps]`: checks and queues the batch of `dwords` commands at the start
+/// of the staging memory ([`MSG_GPU_STAGING`]) in `ctx`; answer `[ticket]` (`-EACCES`:
+/// refused by the checker, `-EIO`: the context is banned after a hang). w31-g: `deps`
+/// tickets follow the dwords: batches of other contexts that must reach the ring first (the
+/// driver's scheduler picks contexts by class and in turn).
 pub const MSG_GPU_I915_EXEC: u32 = 0xB083;
-/// `[seqno, ms]`: waits up to `ms` for `seqno` (`-ETIME` when it is not done).
+/// `[ticket, ms]`: waits up to `ms` for `ticket` (`-ETIME` when it is not done).
 pub const MSG_GPU_I915_WAIT: u32 = 0xB084;
 /// `[]`: the render engine's status page, shared read-only: answer `[handle, byte offset of
-/// the finished sequence number]`.
+/// the finished sequence number | byte offset of the ticket slots << 16]` (w31-g: 256
+/// quadwords; ticket `t` is finished when slot `t % 256` holds `t` or a later one).
 pub const MSG_GPU_I915_HWS: u32 = 0xB085;
 /// `[]`: the render engine's timestamp register (64 bits), answer `[value]`.
 pub const MSG_GPU_I915_TIMESTAMP: u32 = 0xB086;
+// w31-g begin
+/// `[]` (the kernel, at boot): the render engine's state, answer `[bits, failed]`: bit 0 the
+/// engine is up, bit 1 the start is decided (the check ran, `renderquick`:
+/// `selftest::run_quick`, or the engine did not come up), bit 2 the check passed; `failed`: its failed tests. The kernel's GPU-compositing gate asks it.
+pub const MSG_GPU_I915_STATE: u32 = 0xB087;
+/// [`MSG_GPU_I915_STATE`]: the render engine is up.
+pub const GPU_I915_UP: u64 = 1;
+/// [`MSG_GPU_I915_STATE`]: the start is decided (checked, or no engine).
+pub const GPU_I915_CHECKED: u64 = 2;
+/// [`MSG_GPU_I915_STATE`]: the start's check passed.
+pub const GPU_I915_PASSED: u64 = 4;
+// w31-g end
 // wave14 GR end

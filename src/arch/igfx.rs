@@ -186,12 +186,45 @@ pub static RENDER_GIVEN: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// Times [`render_stop`] stopped a running render engine (diagnostics).
 pub static RENDER_STOPS: AtomicU32 = AtomicU32::new(0);
 
-/// The render engine's words: `intelrender` offers it (the i915 render node),
-/// `intelrender=test` also runs its self tests at the driver's first start.
-pub fn render_words(has: impl Fn(&[u8]) -> bool) -> (bool, bool) {
-    let test = has(b"intelrender=test");
-    (test || has(b"intelrender"), test)
+// w31-g begin
+/// GPU rendering by default: **the one switch to flip** once the NUC test passed. `true`:
+/// every boot with the Intel driver runs the render engine with its quick check at the
+/// driver's start, and KWin composites on the GPU when the check passed (the gate,
+/// `admin::gltest::default_gate`); `intelrender=off` (and safe mode) keep software
+/// rendering. `false` (as committed): the same only with the word `intelrender=on`.
+pub const INTELRENDER_DEFAULT: bool = false;
+
+/// The render engine's words, decided: whether it runs, with its full self tests, with
+/// the quick check at the start (and the desktop's default gate after it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderWords {
+    /// The engine runs (the i915 render node is offered).
+    pub on: bool,
+    /// `intelrender=test`: the full self tests at the driver's first start (with a hang).
+    pub test: bool,
+    /// `intelrender=on` or the default: the quick check at the start, and KWin on the GPU
+    /// when it passed (no `kwingl=off`).
+    pub quick: bool,
 }
+
+/// The render engine's words with a given default: `intelrender` offers it (the i915
+/// render node; KWin on the GPU only through `gltest kwingl`, as before),
+/// `intelrender=test` also runs its self tests at the driver's first start,
+/// `intelrender=on` (or the default) runs it with the quick check, and `intelrender=off`
+/// or safe mode keeps it off (`intelrender=test` still wins: it is asked for by name).
+pub fn render_words_with(default: bool, has: impl Fn(&[u8]) -> bool) -> RenderWords {
+    let test = has(b"intelrender=test");
+    let off = has(b"intelrender=off") || has(b"safe");
+    let legacy = has(b"intelrender");
+    let quick = !test && !off && (has(b"intelrender=on") || (default && !legacy));
+    RenderWords { on: test || quick || (legacy && !off), test, quick }
+}
+
+/// [`render_words_with`] with [`INTELRENDER_DEFAULT`].
+pub fn render_words(has: impl Fn(&[u8]) -> bool) -> RenderWords {
+    render_words_with(INTELRENDER_DEFAULT, has)
+}
+// w31-g end
 // wave14 GR end
 
 #[cfg(target_os = "uefi")]
@@ -296,12 +329,16 @@ mod machine {
         }
         // wave14 GR: the render engine (self tests at the first start only)
         let words = crate::arch::bootopts::words();
-        let (render, rtest) = render_words(|w| words.has(w));
-        if render {
+        let rw = render_words(|w| words.has(w));
+        if rw.on {
             super::RENDER_GIVEN.store(true, Ordering::Release);
             a.push(String::from("render"));
-            if rtest && !restart {
+            if rw.test && !restart {
                 a.push(String::from("rendertest"));
+            }
+            // w31-g: the quick check at every start (a restart too: a new engine)
+            if rw.quick {
+                a.push(String::from("renderquick"));
             }
         }
         match crate::ipc::service::msi_line(&dev) {
@@ -315,7 +352,7 @@ mod machine {
     /// word `intelrender` asks for the render engine): `/sys` and `/dev` records.
     pub fn render_offered() -> bool {
         let words = crate::arch::bootopts::words();
-        render_words(|w| words.has(w)).0 && wanted().is_some()
+        render_words(|w| words.has(w)).on && wanted().is_some()
     }
 
     // w30-d begin
@@ -360,3 +397,9 @@ mod machine {
 
 #[cfg(target_os = "uefi")]
 pub use machine::{args, gmadr, grants, render_offered, resave_planes, wanted};
+
+/// w31-g: host builds have no Intel display: the render node is never offered.
+#[cfg(not(target_os = "uefi"))]
+pub fn render_offered() -> bool {
+    false
+}

@@ -60,6 +60,21 @@ fn self_tests_pass_on_the_model() {
 }
 
 #[test]
+fn the_start_s_quick_check_passes_without_a_hang_and_leaves_nothing_behind() {
+    let (mut g, mut e) = up();
+    let live = g.dma_live;
+    let o = selftest::run_quick(&mut e, &mut g);
+    assert_eq!(o.failed, 0, "{:#?}", o.lines);
+    assert_eq!(g.resets, 1, "the quick check makes no hang");
+    assert!(!o.lines.iter().any(|l| l.starts_with("hang")), "{:#?}", o.lines);
+    assert!(o.lines.iter().any(|l| l.contains("test rate")), "{:#?}", o.lines);
+    assert!(g.dma_live <= live + 1, "{} -> {}", live, g.dma_live);
+    // the engine still works after it
+    let o2 = selftest::run_all(&mut e, &mut g);
+    assert_eq!(o2.failed, 0, "{:#?}", o2.lines);
+}
+
+#[test]
 fn self_tests_report_a_hardware_that_honours_the_ggtt_bit() {
     let (mut g, mut e) = up();
     g.drop_ggtt = false;
@@ -164,7 +179,10 @@ fn a_hang_bans_only_the_guilty_context() {
     let lp = g.dma(4096).unwrap();
     e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
     e.map(&mut g, vm, 0x3000, lp, 4096, true).unwrap();
-    g.wr(b, MI_BATCH_BUFFER_END);
+    // (w31-g: the good batch stores a value: it must really run, after the reset)
+    for (i, d) in [MI_STORE_DWORD_IMM, 0, 0x1800, 0x600D, MI_BATCH_BUFFER_END, MI_NOOP].iter().enumerate() {
+        g.wr(b + i as u64 * 4, *d);
+    }
     g.wr(lp, MI_BB_START | BB_PPGTT_HSW | BB_NON_SECURE_HSW);
     g.wr(lp + 4, 0x3000);
     let bad = e.ctx_new(&mut g, vm).unwrap();
@@ -175,7 +193,11 @@ fn a_hang_bans_only_the_guilty_context() {
     assert!(e.done(&mut g, s1));
     assert_eq!(e.stats.resets, 1);
     assert_eq!(e.ctx_resets(bad), Some((1, 0)));
-    assert_eq!(e.ctx_resets(good), Some((0, 1)));
+    // w31-g: the innocent batch behind the hung one ran again after the reset (it had never
+    // run: its context starts fresh), so nothing of its work was lost
+    assert_eq!(e.ctx_resets(good), Some((0, 0)));
+    assert_eq!(e.stats.replayed, 1);
+    assert_eq!(g.rd(b + 0x800), 0x600D);
     assert_eq!(e.submit(&mut g, bad, 0x1000), Err(Err::Banned));
     let s3 = e.submit(&mut g, good, 0x1000).unwrap();
     assert!(e.wait(&mut g, s3, 100).is_ok());
@@ -313,4 +335,188 @@ fn a_reset_that_keeps_failing_ends_the_wait() {
     let s = e.submit_checked(&mut g, c, sg).unwrap();
     g.stuck_reset = true;
     assert!(matches!(e.wait(&mut g, s, 60_000), Err(Err::Hardware(_))));
+}
+
+// ---------------------------------------------------------------- w31-g: the scheduler
+
+/// A space with a batch page at 0x1000 that stores `v` at 0x1800 and ends; a context in it.
+fn store_ctx(g: &mut Gpu, e: &mut Engine, v: u32) -> (u32, u64) {
+    let vm = e.vm_new(g).unwrap();
+    let b = g.dma(4096).unwrap();
+    e.map(g, vm, 0x1000, b, 4096, true).unwrap();
+    for (i, d) in [MI_STORE_DWORD_IMM, 0, 0x1800, v, MI_BATCH_BUFFER_END, MI_NOOP].iter().enumerate() {
+        g.wr(b + i as u64 * 4, *d);
+    }
+    (e.ctx_new(g, vm).unwrap(), b)
+}
+
+fn stop(g: &mut Gpu) {
+    g.w32(RCS_BASE + RING_MI_MODE, masked_on(MI_MODE_STOP_RING));
+}
+
+fn go(g: &mut Gpu) {
+    g.w32(RCS_BASE + RING_MI_MODE, masked_off(MI_MODE_STOP_RING));
+}
+
+#[test]
+fn the_compositor_overtakes_a_client_that_queued_many_batches() {
+    let (mut g, mut e) = up();
+    let (client, _) = store_ctx(&mut g, &mut e, 1);
+    let (kwin, kb) = store_ctx(&mut g, &mut e, 2);
+    e.ctx_set_priority(kwin, 1).unwrap();
+    stop(&mut g);
+    let cs: Vec<u32> = (0..20).map(|_| e.submit(&mut g, client, 0x1000).unwrap()).collect();
+    // alone, the client fills the ring up to RING_DEPTH_SOLO; the rest waits
+    assert_eq!(e.load(), (RING_DEPTH_SOLO, 20 - RING_DEPTH_SOLO));
+    let k = e.submit(&mut g, kwin, 0x1000).unwrap();
+    go(&mut g);
+    // the ring ran what it held; the compositor's batch goes next, before the client's rest
+    let mut n = 0;
+    while !e.done(&mut g, k) {
+        n += 1;
+        assert!(n < 100);
+    }
+    let client_done = cs.iter().filter(|&&t| e.ticket_done(&mut g, t)).count();
+    assert!(client_done <= RING_DEPTH_SOLO + RING_DEPTH, "the compositor waited behind {} client batches", client_done);
+    assert_eq!(g.rd(kb + 0x800), 2);
+    assert!(e.stats.overtakes >= 1);
+    // everything finishes; switches: client, compositor, client
+    for &t in &cs {
+        assert!(e.wait(&mut g, t, 100).is_ok());
+    }
+    assert_eq!(g.set_contexts.len(), 3);
+}
+
+#[test]
+fn two_plain_clients_take_turns() {
+    let (mut g, mut e) = up();
+    let (a, _) = store_ctx(&mut g, &mut e, 1);
+    let (b, bb) = store_ctx(&mut g, &mut e, 2);
+    stop(&mut g);
+    let xs: Vec<u32> = (0..30).map(|_| e.submit(&mut g, a, 0x1000).unwrap()).collect();
+    let y = e.submit(&mut g, b, 0x1000).unwrap();
+    go(&mut g);
+    while !e.done(&mut g, y) {}
+    let a_done = xs.iter().filter(|&&t| e.ticket_done(&mut g, t)).count();
+    assert!(a_done <= RING_DEPTH_SOLO + RING_DEPTH, "B waited behind {} of A's batches", a_done);
+    assert_eq!(g.rd(bb + 0x800), 2);
+    assert!(e.wait(&mut g, *xs.last().unwrap(), 100).is_ok());
+}
+
+#[test]
+fn a_batch_never_goes_before_the_batches_it_depends_on() {
+    // implicit sync: the compositor samples a client's buffer; the client's batch that drew
+    // it must reach the ring first, whatever the priorities
+    let (mut g, mut e) = up();
+    let (client, _) = store_ctx(&mut g, &mut e, 1);
+    let (kwin, _) = store_ctx(&mut g, &mut e, 2);
+    e.ctx_set_priority(kwin, 1).unwrap();
+    stop(&mut g);
+    let cs: Vec<u32> = (0..12).map(|_| e.submit(&mut g, client, 0x1000).unwrap()).collect();
+    let drew = cs[10];
+    let sw = g.set_contexts.len();
+    let (_, sg, _) = e.shadow_batch(&mut g, &[MI_BATCH_BUFFER_END, MI_NOOP]).unwrap();
+    let k = e.submit_checked_after(&mut g, kwin, sg, &[drew]).unwrap();
+    go(&mut g);
+    while !e.done(&mut g, k) {}
+    // it came after the batch it depends on (and the compositor still went before the
+    // client's last one)
+    assert!(e.ticket_done(&mut g, drew));
+    assert!(!e.ticket_done(&mut g, cs[11]) || g.set_contexts.len() == sw + 2, "order {:x?}", g.set_contexts);
+    for &t in &cs {
+        assert!(e.wait(&mut g, t, 100).is_ok());
+    }
+}
+
+#[test]
+fn the_watchdog_resets_a_batch_that_holds_the_gpu_while_another_program_waits() {
+    let (mut g, mut e) = up();
+    let (hog, _) = store_ctx(&mut g, &mut e, 1);
+    let (kwin, kb) = store_ctx(&mut g, &mut e, 2);
+    // a batch that keeps the engine busy (the command streamer moves: not "stuck")
+    let t0 = g.now;
+    let h = e.submit(&mut g, hog, 0x1000).unwrap();
+    g.busy_forever = true;
+    let h2 = e.submit(&mut g, hog, 0x1000).unwrap();
+    let k = e.submit(&mut g, kwin, 0x1000).unwrap();
+    assert!(e.wait(&mut g, k, 10_000).is_ok());
+    let took = g.now - t0;
+    assert!(took >= Hang::CONTENDED_US && took < Hang::SEQNO_US, "reset after {} us", took);
+    assert_eq!(e.stats.watchdog, 1);
+    assert_eq!(e.hang.reason, HangReason::Watchdog);
+    assert!(e.last_hang.as_deref().unwrap_or("").contains("while another program waited"), "{:?}", e.last_hang);
+    assert!(e.ticket_done(&mut g, h) && e.ticket_done(&mut g, h2));
+    assert_eq!(e.submit(&mut g, hog, 0x1000), Err(Err::Banned));
+    assert_eq!(g.rd(kb + 0x800), 2, "the compositor's batch ran after the reset");
+    assert_eq!(e.ctx_resets(kwin), Some((0, 0)));
+}
+
+#[test]
+fn a_long_batch_alone_is_not_cut_by_the_watchdog() {
+    let (mut g, mut e) = up();
+    let (c, _) = store_ctx(&mut g, &mut e, 1);
+    g.busy_forever = true;
+    let s = e.submit(&mut g, c, 0x1000).unwrap();
+    assert_eq!(e.wait(&mut g, s, 4000), Err(Err::Timeout));
+    assert_eq!(e.stats.resets, 0);
+    // (only the 6 s rule applies: no batch finished)
+    assert!(e.wait(&mut g, s, 4000).is_ok());
+    assert_eq!(e.stats.resets, 1);
+    assert_eq!(e.hang.reason, HangReason::NoProgress);
+}
+
+#[test]
+fn outstanding_tickets_stay_below_the_slots() {
+    let (mut g, mut e) = up();
+    let (c, _) = store_ctx(&mut g, &mut e, 1);
+    // (a slow GPU: its command streamer moves, nothing finishes; not yet a hang)
+    g.busy_forever = true;
+    let mut ts = Vec::new();
+    for _ in 0..MAX_OUTSTANDING {
+        ts.push(e.submit(&mut g, c, 0x1000).unwrap());
+    }
+    // the next one waits 2 s for room, then gives up
+    assert_eq!(e.submit(&mut g, c, 0x1000), Err(Err::Timeout));
+    assert_eq!(e.stats.resets, 0);
+    g.busy_forever = false;
+    for &t in &ts {
+        assert!(e.wait(&mut g, t, 1000).is_ok());
+    }
+    // and then well past the slot count and the window, each ticket answers right
+    for _ in 0..3 * TICKET_SLOTS {
+        let t = e.submit(&mut g, c, 0x1000).unwrap();
+        assert!(e.wait(&mut g, t, 100).is_ok());
+    }
+    assert!(e.ticket_done(&mut g, 0));
+}
+
+#[test]
+fn a_reset_runs_the_innocent_batches_again_in_their_order() {
+    let (mut g, mut e) = up();
+    let vm = e.vm_new(&mut g).unwrap();
+    let b = g.dma(4096).unwrap();
+    let lp = g.dma(4096).unwrap();
+    e.map(&mut g, vm, 0x1000, b, 4096, true).unwrap();
+    e.map(&mut g, vm, 0x3000, lp, 4096, true).unwrap();
+    // two batches of two contexts store to one word: the later one wins
+    for (i, d) in [MI_STORE_DWORD_IMM, 0, 0x1800, 0xA, MI_BATCH_BUFFER_END, MI_NOOP].iter().enumerate() {
+        g.wr(b + i as u64 * 4, *d);
+    }
+    for (i, d) in [MI_STORE_DWORD_IMM, 0, 0x1800, 0xB, MI_BATCH_BUFFER_END, MI_NOOP].iter().enumerate() {
+        g.wr(b + 0x100 + i as u64 * 4, *d);
+    }
+    g.wr(lp, MI_BB_START | BB_PPGTT_HSW | BB_NON_SECURE_HSW);
+    g.wr(lp + 4, 0x3000);
+    let bad = e.ctx_new(&mut g, vm).unwrap();
+    let x = e.ctx_new(&mut g, vm).unwrap();
+    let y = e.ctx_new(&mut g, vm).unwrap();
+    let s0 = e.submit(&mut g, bad, 0x3000).unwrap();
+    let sx = e.submit(&mut g, x, 0x1000).unwrap();
+    let sy = e.submit(&mut g, y, 0x1100).unwrap();
+    assert!(e.wait(&mut g, sy, 20_000).is_ok());
+    assert!(e.ticket_done(&mut g, sx) && e.ticket_done(&mut g, s0));
+    assert_eq!(g.rd(b + 0x800), 0xB, "x then y, as they came");
+    // (three contexts with work: the ring held the hung batch and x; y waited outside it)
+    assert_eq!(e.stats.replayed, 1);
+    assert_eq!(e.stats.dropped, 1);
 }

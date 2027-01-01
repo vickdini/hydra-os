@@ -211,8 +211,13 @@ impl I915Dev {
         let [h, off] = call(MSG_GPU_I915_HWS, [0; 4])?;
         let obj = MemObj::from_raw(h as u32);
         let p = obj.map(0, 4096, hydra_rt::mem::PROT_READ)?;
-        // SAFETY: inside the page
-        self.hws = Some((obj, unsafe { p.add(off as usize & 0xFFC) } as *const u32));
+        // (w31-g: the ticket slots' byte offset in bits 16..31: 256 quadwords)
+        let slots = (off >> 16) as usize & 0xFF8;
+        if slots == 0 {
+            return Err(EINVAL);
+        }
+        // SAFETY: inside the page (256 slots of 8 bytes from 0x800 at most)
+        self.hws = Some((obj, unsafe { p.add(slots.min(0x800)) } as *const u32));
         Ok(())
     }
 }
@@ -239,8 +244,10 @@ impl kms::i915::I915Hw for I915Dev {
     fn unmap(&mut self, vm: u32, va: u64) -> Result<(), i64> {
         call(MSG_GPU_I915_MAP, [vm as u64 | 2 << 32 | run() << 40, va, 0, 0]).map(|_| ())
     }
-    fn exec(&mut self, ctx: u32, batch: &[u32]) -> Result<u32, i64> {
-        if batch.len() * 4 > STAGING {
+    fn exec(&mut self, ctx: u32, batch: &[u32], deps: &[u32]) -> Result<u32, i64> {
+        // (w31-g: the tickets to follow after the dwords)
+        let deps = &deps[..deps.len().min(1024)];
+        if (batch.len() + deps.len()) * 4 > STAGING {
             return Err(EINVAL);
         }
         if self.staging.is_none() {
@@ -248,15 +255,28 @@ impl kms::i915::I915Hw for I915Dev {
         }
         let (_, p) = self.staging.as_ref().unwrap();
         // SAFETY: inside our mapping of the staging memory
-        unsafe { core::ptr::copy_nonoverlapping(batch.as_ptr(), *p as *mut u32, batch.len()) };
-        call(MSG_GPU_I915_EXEC, [ctx as u64, batch.len() as u64, run(), 0]).map(|[s, _]| s as u32)
-    }
-    fn completed(&self) -> u32 {
-        match self.hws {
-            // SAFETY: inside the shared status page
-            Some((_, p)) => unsafe { core::ptr::read_volatile(p) },
-            None => 0,
+        unsafe {
+            core::ptr::copy_nonoverlapping(batch.as_ptr(), *p as *mut u32, batch.len());
+            core::ptr::copy_nonoverlapping(deps.as_ptr(), (*p as *mut u32).add(batch.len()), deps.len());
         }
+        call(MSG_GPU_I915_EXEC, [ctx as u64, batch.len() as u64, run(), deps.len() as u64]).map(|[s, _]| s as u32)
+    }
+    fn done(&self, t: u32) -> bool {
+        if t == 0 {
+            return true;
+        }
+        match self.hws {
+            // SAFETY: inside the shared status page (slot t % 256 of 8 bytes)
+            Some((_, p)) => {
+                let v = unsafe { core::ptr::read_volatile(p.add((t % 256) as usize * 2)) };
+                v.wrapping_sub(t) as i32 >= 0
+            }
+            // (no status page: the driver went; its work went with it)
+            None => true,
+        }
+    }
+    fn ctx_priority(&mut self, ctx: u32, prio: i32) -> Result<(), i64> {
+        call(MSG_GPU_I915_CTX, [3, ctx as u64, run(), prio as i64 as u64]).map(|_| ())
     }
     fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
         // wave14 GR: in slices: the driver serves one call at a time, and a long wait held

@@ -267,6 +267,74 @@ impl Env for CxEnv<'_> {
         }
         Ok(r as u32)
     }
+
+    // w31-g begin: sync files and syncobj descriptors
+    fn install_syncfile(&self, flags: u32) -> Result<(i64, u32), i64> {
+        install_sync(self.cx, flags, b"/sync_file")
+    }
+
+    fn install_syncobj(&self, flags: u32) -> Result<(i64, u32), i64> {
+        install_sync(self.cx, flags, b"/syncobj")
+    }
+
+    fn syncfile_slot(&self, fd: u32) -> Result<u32, i64> {
+        let r = sys::lx_obj(LX_OBJ_FD, self.cx.id, fd as u64, 0).map_err(|e| if e == EINVAL { EINVAL } else { EBADF })?;
+        if (r >> 32) as u32 & 0x3FFF_FFFF != LX_OBJ_KIND_SYNCFILE {
+            return Err(EINVAL);
+        }
+        Ok(r as u32)
+    }
+
+    fn pid(&self) -> u64 {
+        self.cx.c.tgid
+    }
+
+    fn nice(&self) -> bool {
+        self.cx.has_cap(23) // CAP_SYS_NICE
+    }
+    // w31-g end
+}
+
+/// w31-g: a new sync or syncobj descriptor (readable: the i915 layer sets it when its fence
+/// finished; a fresh one is marked by the next look, at the end of the call).
+fn install_sync(cx: &Cx, flags: u32, path: &[u8]) -> Result<(i64, u32), i64> {
+    let slot = objs::alloc()?;
+    KINDS.lock().insert(slot, LX_OBJ_KIND_SYNCFILE);
+    objs::set(slot, 0, 0);
+    match objs::install_keyed(cx, slot, LX_OBJ_KIND_SYNCFILE, flags & FD_FLAGS, 0o100600, path, 0, 0) {
+        Ok(fd) => {
+            SYNC_NEW.store(true, Ordering::Release);
+            Ok((fd, slot))
+        }
+        Err(e) => {
+            KINDS.lock().remove(&slot);
+            objs::free(slot);
+            Err(e)
+        }
+    }
+}
+
+/// w31-g: sync files wait for their fences (the screen thread looks every millisecond), or
+/// one was just made (its readiness is set at the end of the call).
+static SYNC_WAITING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SYNC_NEW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// w31-g: makes the sync files whose fences finished readable (with the KMS lock held).
+fn sync_look(k: &mut Kms) {
+    if !SYNC_WAITING.load(Ordering::Acquire) && !SYNC_NEW.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let (ready, waiting) = k.syncfiles_due();
+    for slot in ready {
+        objs::set(slot, 0x1, 0); // POLLIN
+    }
+    // (new ones already signalled at their birth: readable now too)
+    for (&slot, kind) in KINDS.lock().iter() {
+        if *kind == LX_OBJ_KIND_SYNCFILE && objs::ready(slot) == 0 && k.syncfd_ready(slot) {
+            objs::set(slot, 0x1, 0);
+        }
+    }
+    SYNC_WAITING.store(waiting, Ordering::Release);
 }
 
 // ----------------------------------------------------------------------
@@ -454,7 +522,13 @@ extern "C" fn screen_thread(_arg: u64) -> ! {
             Some(k) => (k.next_due(now_ns()), k.copy_pending(), k.copy_deadline(now_ns())),
             None => (None, false, 1),
         };
-        let r = sys::screen(SCREEN_WAIT, gen, if copying { soon } else { due.unwrap_or(0) });
+        // w31-g: sync files wait for the render engine: looked at every millisecond
+        let mut deadline = if copying { soon } else { due.unwrap_or(0) };
+        if SYNC_WAITING.load(Ordering::Acquire) {
+            let t = now_ns() + 1_000_000;
+            deadline = if deadline == 0 { t } else { deadline.min(t) };
+        }
+        let r = sys::screen(SCREEN_WAIT, gen, deadline);
         if r < 0 {
             sys::sleep_ms(10);
             continue;
@@ -476,6 +550,7 @@ extern "C" fn screen_thread(_arg: u64) -> ! {
         k.check_gone(now);
         // wave11 GD: the next band of a flip's picture
         k.copy_band();
+        sync_look(k); // w31-g
         let woke = core::mem::take(&mut k.woke);
         drop(guard);
         deliver(&woke);
@@ -532,7 +607,7 @@ fn deliver(woke: &[u32]) {
 /// A notification from the kernel.
 fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
     match kind {
-        LX_NOTE_CLOSE if b == LX_OBJ_KIND_DRM as u64 || b == LX_OBJ_KIND_DMABUF as u64 => {
+        LX_NOTE_CLOSE if b == LX_OBJ_KIND_DRM as u64 || b == LX_OBJ_KIND_DMABUF as u64 || b == LX_OBJ_KIND_SYNCFILE as u64 => {
             let slot = a as u32;
             if KINDS.lock().remove(&slot).is_none() {
                 return;
@@ -541,6 +616,8 @@ fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
             if let Some(k) = KMS.lock().as_mut() {
                 if b == LX_OBJ_KIND_DRM as u64 {
                     k.close(slot);
+                } else if b == LX_OBJ_KIND_SYNCFILE as u64 {
+                    k.syncfd_closed(slot); // w31-g
                 } else {
                     k.dmabuf_closed(slot);
                 }
@@ -577,10 +654,15 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
             match kind {
                 Some(LX_OBJ_KIND_DRM) => drm_call(&cx, slot, n),
                 Some(LX_OBJ_KIND_DMABUF) => (dmabuf_call(&cx, slot, n), 0),
+                Some(LX_OBJ_KIND_SYNCFILE) => (syncfd_call(&cx, slot, n), 0), // w31-g
                 _ => (EBADF, 0),
             }
         }
     };
+    // w31-g: sync files whose fences finished become readable
+    if let Some(k) = KMS.lock().as_mut() {
+        sync_look(k);
+    }
     objs::flush();
     r
 }
@@ -691,13 +773,31 @@ fn drm_call(cx: &Cx, slot: u32, nr: u64) -> Answer {
     }
 }
 
+/// w31-g: a call on sync or syncobj descriptor `slot` (ioctl; read and write are refused,
+/// as Linux's).
+fn syncfd_call(cx: &Cx, slot: u32, nr: u64) -> i64 {
+    match nr {
+        16 => {
+            let env = CxEnv { cx };
+            match KMS.lock().as_mut() {
+                Some(k) => k.syncfd_ioctl(&env, slot, cx.args[1], cx.args[2]).unwrap_or_else(|e| e),
+                None => ENODEV,
+            }
+        }
+        0 | 1 => EINVAL,
+        _ => ENOSYS,
+    }
+}
+
 /// A call on DMA-BUF `slot`.
 fn dmabuf_call(cx: &Cx, slot: u32, nr: u64) -> i64 {
     match nr {
         16 => match cx.args[1] {
             0x4008_6200 => 0,                // DMA_BUF_IOCTL_SYNC: memory is always coherent
             0x4008_6201 | 0x4004_6201 => 0, // DMA_BUF_SET_NAME
-            _ => ENOTTY,                     // no sync files
+            // w31-g: the render engine's fences on the buffer, out and in
+            kms::i915::DMA_BUF_IOCTL_EXPORT_SYNC_FILE | kms::i915::DMA_BUF_IOCTL_IMPORT_SYNC_FILE => dmabuf_sync(cx, slot),
+            _ => ENOTTY,
         },
         9 => {
             let (len, offset) = (cx.args[1], cx.args[5]);
@@ -713,6 +813,36 @@ fn dmabuf_call(cx: &Cx, slot: u32, nr: u64) -> i64 {
         }
         0 | 1 => EINVAL,
         _ => ENOSYS,
+    }
+}
+
+/// w31-g: `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / `IMPORT_SYNC_FILE` ({flags, fd}) on DMA-BUF `slot`.
+fn dmabuf_sync(cx: &Cx, slot: u32) -> i64 {
+    let (cmd, arg) = (cx.args[1], cx.args[2]);
+    let mut a = match cx.copy_in(arg, 8) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    let env = CxEnv { cx };
+    let r = {
+        let mut g = KMS.lock();
+        let Some(k) = g.as_mut() else { return ENODEV };
+        let Some(bo) = k.dmabufs.get(&slot).cloned() else { return EBADF };
+        let flags = u32::from_le_bytes(a[0..4].try_into().unwrap());
+        if cmd == kms::i915::DMA_BUF_IOCTL_EXPORT_SYNC_FILE {
+            k.dmabuf_export_sync(&env, &bo, flags)
+        } else {
+            let fd = u32::from_le_bytes(a[4..8].try_into().unwrap());
+            k.dmabuf_import_sync(&env, &bo, flags, fd).map(|_| -1)
+        }
+    };
+    match r {
+        Ok(fd) if fd >= 0 => {
+            a[4..8].copy_from_slice(&(fd as u32).to_le_bytes());
+            cx.copy_out(arg, &a).map(|()| 0).unwrap_or_else(|e| e)
+        }
+        Ok(_) => 0,
+        Err(e) => e,
     }
 }
 

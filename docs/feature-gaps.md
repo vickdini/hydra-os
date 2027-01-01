@@ -38,7 +38,7 @@ tunnels (waves 28–29); the Hydra updater with trial boots (wave 28); USB drive
    absent. On most other PCs Hydra boots to a firmware framebuffer and may have no network at
    all.
 2. **GPU acceleration by default.** KDE composites in software, and OpenGL on the GPU is opt-in
-   (boot word `intelrender`). There is no hardware Vulkan and no hardware video decoding, so
+   (boot word `intelrender=on`; wave 31 made it ready to become the default after a NUC test). There is no hardware Vulkan and no hardware video decoding, so
    browsers and video run on the CPU.
 3. **ACPI beyond sleep.** Suspend to RAM works (`docs/sleep-power.md`), and wave 30 adds an AML
    interpreter (`docs/aml.md`): the power button sends KEY_POWER (KDE acts on it only with
@@ -70,8 +70,8 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 
 | Feature | Hydra's state | Size | Impact |
 |---|---|---|---|
-| OpenGL on the GPU (desktop, browsers, apps) | **Partial.** The Haswell render engine and an i915-style render node for Mesa's crocus exist, but only with the boot word `intelrender`. KWin GPU compositing needs `gltest kwingl` as well. By default KDE composites in software (`docs/intel-render-design.md`, "merged state"). Missing: on by default, sync files across processes, time slicing between contexts, blitter ring, graphics DMAR (same doc, §3–§4) | — | high |
-| Vulkan on the GPU | **Missing.** Only software Vulkan: lavapipe, Steam stage S0 (`docs/steam-plan.md` §3; merge `1b556922`). Hardware Vulkan on Haswell (hasvk) needs a full i915 uAPI (`docs/driver-compat-plan.md` §5.4), and even then reaches only Vulkan 1.2/1.3, too old for DXVK (`docs/steam-plan.md` §4) | — | medium |
+| OpenGL on the GPU (desktop, browsers, apps) | **Partial.** The Haswell render engine and an i915-style render node for Mesa's crocus exist. Wave 31 (31-G) added sync files and syncobjs across processes, a scheduler between contexts (the compositor first, turns, a 2 s watchdog), hang recovery that keeps the other programs' work, and a default switch (`INTELRENDER_DEFAULT` in `src/arch/igfx.rs`; boot words `intelrender=on`/`=off`; KWin on the GPU when the driver's start check passed). The default is still software until the NUC test passes (`docs/intel-render-design.md` §7). Not needed by crocus: blitter ring, graphics DMAR (defence in depth only) | — | high |
+| Vulkan on the GPU | **Missing.** Only software Vulkan: lavapipe, Steam stage S0 (`docs/steam-plan.md` §3; merge `1b556922`). Plan: `docs/vulkan-plan.md` (wave 31): hasvk on Haswell (timeline syncobjs, parser version, exec flags; Vulkan 1.2/1.3, too old for DXVK 3.x) 12–20 agent-days, Venus over virtio-gpu for VMs (needs a Linux GPU host) 15–25 | hasvk 12–20, Venus 15–25 | medium |
 | Hardware video decode/encode (VA-API) | **Missing.** Needs the i965 VA driver and a fuller i915 uAPI on Haswell (`docs/steam-plan.md` §4) | — | medium |
 | GPUs other than Intel Haswell | **Missing.** Mode-setting drivers: `intel-gpu`, Haswell (Gen 7.5) only, and `virtio-gpu` for VMs. Every other GPU gets the firmware framebuffer through `display-server` (`userland/drivers/display-server/src/kms.rs` header). AMD is planned as Steam stage S5. The user decided on 2026-12-10 to have native drivers only, with no GPL-2 lxdrv; the lxdrv-based estimate of 140–210 agent-days in `docs/driver-compat-plan.md` §8 will grow and has not been redone. NVIDIA is out of scope (`docs/steam-plan.md` §5) | S5: 140–210 (old lxdrv estimate) | high (any machine but the NUC) |
 | Several monitors | **Missing.** intel-gpu always uses pipe A (`userland/drivers/intel-gpu/src/modeset.rs`). display-server's KMS has one CRTC and one connector (`kms.rs` header) | — | medium |

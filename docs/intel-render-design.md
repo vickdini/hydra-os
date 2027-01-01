@@ -170,8 +170,12 @@ left for a later step (it needs no change to (b)).
 - **No DMAR** (above). A bug in the driver's page-table code can still point the GPU at any
   physical page.
 - **Denial of service:** a program can keep the GPU busy with long, legal batches; only
-  hangs (no progress) are cut. There is no time slicing between contexts.
-- **The blitter ring** is not brought up (crocus does not use it).
+  hangs (no progress) are cut. w31-g: the driver schedules between contexts at batch
+  boundaries (§7): the compositor goes first, the others take turns, and a batch that holds
+  the GPU for 2 s while another program waits is reset. Haswell cannot preempt inside a
+  batch, so one batch of up to 2 s can still delay the desktop.
+- **The blitter ring** is not brought up (crocus does not use it: w31-g checked Mesa
+  26.0.8's source, crocus and hasvk submit to the render ring only).
 
 ## 4. Limits of this version
 
@@ -179,9 +183,9 @@ left for a later step (it needs no change to (b)).
   display-server's two workers while it holds the KMS lock.
 - 16 MiB per buffer (DMA objects); 128 MiB of global GTT carved for page directories and
   shadows: about 60 address spaces (open render-node files) at once.
-- Sync objects stay inside their file: HANDLE_TO_FD/FD_TO_HANDLE and sync files are
-  refused (EOPNOTSUPP); crocus needs them only to share fences with other processes
-  (needed for KWin in step 4).
+- w31-g: sync objects and sync files cross processes (§7). Timeline syncobjs
+  (TIMELINE_WAIT, QUERY, TRANSFER, the execbuffer's timeline-fence extension) are still
+  refused: crocus does not use them; hasvk (Vulkan) needs them (`docs/vulkan-plan.md`).
 - Swizzling is reported as none, and since run A3 it is turned off in the hardware too
   (TILECTL, ARB_MODE, DISP_ARB_CTL; the firmware's values are logged). There are no fence
   registers: every mmap kind, MMAP_GTT included, gives the buffer as it is in memory.
@@ -346,3 +350,100 @@ left for a later step (it needs no change to (b)).
   the i915 render node only with the boot word `intelrender`; KWin's GPU compositing only
   with `gltest kwingl` and now only when the whole GL test passed in both runs. Without
   `intelrender`, crocus clients (Firefox, apps) never reach the render engine.
+
+## 7. Wave 31 (31-G): sharing, fairness, hangs, the default switch
+
+What crocus really uses (Mesa 26.0.8's source, the version the pool's Ubuntu ships, read
+in w31-g): **sync files across processes** (KWin's `EGL_ANDROID_native_fence_sync` and
+Firefox's DMA-BUF surfaces: `crocus_fence_get_fd` = SYNCOBJ_HANDLE_TO_FD with
+EXPORT_SYNC_FILE, SYNC_IOC_MERGE, FD_TO_HANDLE with IMPORT_SYNC_FILE; the execbuffer's
+FENCE_IN/FENCE_OUT and fence array), **context priorities** (LOW/MEDIUM/HIGH through
+CONTEXT_SETPARAM PRIORITY; `EGL_IMG_context_priority`, KWin asks for HIGH), and **reset
+reports** (GET_RESET_STATS: a guilty context, or `-EIO` from the execbuffer, makes crocus
+replace its hardware context and report a reset to the program; any other error aborts).
+It uses neither the blitter ring nor timeline syncobjs. The DMA_BUF sync-file ioctls
+(EXPORT/IMPORT_SYNC_FILE) are used by Vulkan's window system code, zink, llvmpipe and
+Venus, not by crocus; they are served too (hasvk refuses to start without them).
+
+### Sync files and shared syncobjs
+
+- A syncobj holds a fence (the batch tickets it waits for, one per context). Its
+  descriptor (HANDLE_TO_FD without flags, `"/syncobj"`) can be imported by any process:
+  both files then name one object (reference counted, freed at the last close).
+- A sync file (HANDLE_TO_FD with EXPORT_SYNC_FILE, EXECBUFFER2's FENCE_OUT, DMA_BUF
+  EXPORT_SYNC_FILE, `"/sync_file"`) holds a copy of the fence. Both descriptors are
+  display-server objects of the new kind `LX_OBJ_KIND_SYNCFILE` (88); `poll` says POLLIN when every ticket is
+  done (display-server looks every 1 ms while one waits), SYNC_IOC_MERGE joins two,
+  SYNC_IOC_FILE_INFO reports the status. FENCE_IN, IMPORT_SYNC_FILE and DMA_BUF
+  IMPORT_SYNC_FILE make a later batch wait for it.
+- Implicit sync as Linux does it: a batch that uses a buffer another context wrote last
+  waits for that batch (EXEC_OBJECT_WRITE is not trusted: every use counts).
+
+### Fairness: the scheduler in `intel_gpu`
+
+Haswell's render engine has no resumable preemption, so the driver schedules at batch
+boundaries. A submit returns a **ticket** (what display-server and Mesa see as the
+sequence number); the batch waits in its context's queue and reaches the ring when it is
+picked. Tickets are written to 256 status-page slots (HWS 0x800, the slot of ticket t is
+t mod 256; at most 192 are outstanding, so a slot is never reused while its ticket is
+awaited); the ring's own sequence numbers stay internal.
+
+- Picking: the highest class first (the DRM master's contexts, KWin, get class 1; a
+  program may lower its own priority, raising it needs the master or CAP_SYS_NICE, else
+  EPERM), the others in turn (round robin). A batch whose dependencies (implicit or
+  explicit, other contexts' tickets) have not reached the ring waits, so the order the
+  programs asked for holds across contexts.
+- Depth: with one busy context up to 8 batches sit in the ring (no cost), with several at
+  most 2, so a compositor batch waits for at most two client batches.
+- Watchdog: a batch that runs for 2 s while another context's batch waits is a hang
+  ("one batch held the GPU for 2 s while another program waited"). A long batch alone is
+  never cut.
+
+### Hangs and resets
+
+One line per hang, from the driver: `[intel-gpu] render: GPU hang: engine reset: ...;
+guilty context N (reason); K batches of other contexts run again, D dropped; reset in X
+us`, and one from display-server naming the process: `[display] i915: GPU hang: a context
+of process PID (file F) hung the GPU and is banned: its batches fail with EIO (Mesa makes
+a new context)`. The engine reset (GDRST) comes first; if it fails nothing changes and
+the wait reports the failure. Then the guilty context's batches are dropped and it is
+banned (its later submits: `-EIO`, which makes crocus make a new context, and
+GET_RESET_STATS reports it guilty), and every other context's batches that were in the
+ring run again in their order (`run again`), so the desktop keeps what it drew. Totals go
+into the driver's report: `[intel-gpu] render totals: batches ..., switches ..., resets
+... (watchdog ...), run again ..., dropped ..., overtakes ..., longest wait for the ring
+... us (compositor ... us), now in the ring ..., waiting ...`.
+
+### The default switch
+
+- `src/arch/igfx.rs`: **`INTELRENDER_DEFAULT`** (committed `false`): the one constant to
+  flip once the NUC test passed.
+- Boot words: `intelrender=on` (or the default) runs the engine with a quick check at the
+  driver's start (`selftest::run_quick`: bring-up, isolation, switches, 50 batches; no
+  hang, well under a second on the model); a failure gives the engine up (`[intel-gpu]
+  render: the start's check failed (N tests): the render engine is given up, software
+  rendering`). `intelrender=off` and safe mode keep software rendering. `intelrender`
+  alone keeps its old meaning (engine, no check, KWin only with `gltest kwingl`),
+  `intelrender=test` runs the full self tests (with a hang).
+- The kernel's default gate (`admin::gltest::default_gate`, before the desktop) asks the
+  driver (`MSG_GPU_I915_STATE`) and lets KWin composite on the GPU when the engine is up
+  and the check passed, unless `kwingl=off`: `[gltest] default gate: render engine up,
+  start check passed, kwingl=off not given: KWin GPU compositing ON`. A KWin death by a
+  signal sends new sessions back to software, as with `gltest`.
+
+### Proven on the host model, and what only the NUC can show
+
+- Host model (`tests/host-w14-r`): sync files and shared syncobjs between two files,
+  FENCE_IN/OUT, DMA_BUF sync files, the order of two contexts sharing a buffer, priority
+  rules, the compositor overtaking a client with many queued batches, turns between two
+  clients, dependencies across contexts, the watchdog (and a long batch alone not cut),
+  the ticket slots' limit, a hang's reset with the innocent batches run again in order,
+  the ban and its log line, the quick check (no hang, nothing left behind). The boot
+  words and the gate's decision: `tests/host-w14-i`, `tests/host-t34`.
+- Only the NUC: that KWin and Firefox actually run with these sync paths on crocus, the
+  real reset of a real hang (GDRST on HD 5000 while other contexts have work), the
+  timing (how long a reset takes, how much a compositor batch waits behind Firefox),
+  and whether 2 s is the right watchdog for real programs. The model's times are not
+  the hardware's.
+- No graphics DMAR: not needed for the NUC (the IOMMU suite runs with the graphics unit
+  off, as before); it stays defence in depth for later (§3).

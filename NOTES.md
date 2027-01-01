@@ -2146,3 +2146,34 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   id before the definition; a store file that is no 16-hex id is made again.
   The reaper counts a start only until it sees a program after it (`seen`), so a connection
   goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).
+
+## w31-g
+
+Wave 31 group 31-G (GPU rendering on Haswell: sync files, fairness, hangs, the default
+switch; the Vulkan plan; docs/intel-render-design.md §7, docs/vulkan-plan.md).
+- intel-gpu (own files): `engine.rs` scheduler (tickets in 256 status-page slots at HWS
+  0x800, per-context queues, classes + round robin, dependencies, ring depth 2 contended /
+  8 alone, 2 s watchdog while another context waits, reset replays the innocent in-ring
+  batches, drops and bans the guilty), `render.rs` (`finish_ticket`, `HangReason`),
+  `selftest.rs` (`run_quick`: no hang, 50 batches), `main.rs` (EXEC deps, CTX op 3
+  priority, HWS answer with the ticket table, `renderquick`, `MSG_GPU_I915_STATE`, hang and
+  totals lines).
+- display-server (own files): `i915.rs` sync files/syncobj descriptors, FENCE_IN/OUT,
+  fence arrays, implicit sync across contexts, priorities, DMA-BUF sync-file ioctls, ban log;
+  `gpu.rs` ticket slots, deps, priority; `main.rs` sync descriptors (kind 88), poll looks
+  every 1 ms while one waits; `kms.rs` `Env` trait: new default methods `install_syncfile`,
+  `install_syncobj`, `syncfile_slot`, `pid`, `nice` (other servers' Env impls unaffected).
+- Shared file `src/ipc/protocol.rs` (w31-g-marked): `LX_OBJ_KIND_SYNCFILE = 88`,
+  `MSG_GPU_I915_STATE = 0xB087` with `GPU_I915_UP/CHECKED/PASSED`; doc comments of
+  `MSG_GPU_I915_EXEC`/`HWS`/`CTX`/`WAIT` (tickets, deps, priority op).
+- Shared file `src/compat/linux/devices.rs`: only the comment line of
+  `/etc/xdg/plasma-workspace/env/hydra-kwin-gl.sh` (the default gate writes the marker too).
+- Kernel: `src/arch/igfx.rs` **`INTELRENDER_DEFAULT` (false)**, `RenderWords`,
+  `render_words_with`, words `intelrender=on`/`=off` (safe mode = off), arg `renderquick`,
+  host `render_offered` stub; `src/admin/gltest.rs` `default_gate`/`decide`/`gate_line`;
+  `src/admin/boot.rs` calls `default_gate` after `run_if_asked`.
+- Tests: `tests/host-w14-r` (+15: sync, fairness, watchdog, replay, quick check),
+  `tests/host-w14-i` (+1 and one extended, words), `tests/host-t34` (igfx.rs compiled in; +1 gate test in
+  `tests/admin_boot.rs`).
+- To turn GPU rendering on by default: `INTELRENDER_DEFAULT = true` in `src/arch/igfx.rs`
+  (and the assert in `tests/host-w14-i/src/igfx_tests.rs`).

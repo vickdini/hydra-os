@@ -418,6 +418,28 @@ pub trait Env {
     fn now_ns(&self) -> u64 {
         0
     }
+    // w31-g begin: sync files and syncobj descriptors (i915.rs)
+    /// A new sync-file descriptor in the caller's table: `(fd, slot)`.
+    fn install_syncfile(&self, _flags: u32) -> Result<(i64, u32), i64> {
+        Err(EOPNOTSUPP)
+    }
+    /// A new syncobj descriptor in the caller's table: `(fd, slot)`.
+    fn install_syncobj(&self, _flags: u32) -> Result<(i64, u32), i64> {
+        Err(EOPNOTSUPP)
+    }
+    /// The slot of this service's sync or syncobj descriptor `fd` of the caller.
+    fn syncfile_slot(&self, _fd: u32) -> Result<u32, i64> {
+        Err(EINVAL)
+    }
+    /// The caller's process (the hang line names it).
+    fn pid(&self) -> u64 {
+        0
+    }
+    /// Whether the caller holds `CAP_SYS_NICE` (Linux's test for a context priority above 0).
+    fn nice(&self) -> bool {
+        false
+    }
+    // w31-g end
 }
 
 /// One dumb buffer.

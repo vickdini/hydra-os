@@ -129,6 +129,9 @@ pub const HWS_SEQNO: u32 = 0xC0;
 pub const HWS_SCRATCH: u32 = 0x100;
 /// The status page: PP_DIR_BASE read back after a page-directory load (a stall).
 pub const HWS_PD_READBACK: u32 = 0x180;
+/// w31-g: the status page: finished tickets, one quadword slot per ticket modulo 256
+/// (bytes 0x800..0x1000; display-server reads them: `MSG_GPU_I915_HWS`).
+pub const HWS_TICKETS: u32 = 0x800;
 
 /// A PIPE_CONTROL with `flags`, writing the quadword `data` to global-GTT address `addr`.
 pub fn pipe_control(flags: u32, addr: u32, data: u32) -> [u32; 5] {
@@ -146,6 +149,15 @@ pub fn invalidate(hws: u32) -> [u32; 5] {
 pub fn finish(hws: u32, seqno: u32) -> [u32; 6] {
     let p = pipe_control(PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH, hws + HWS_SEQNO, seqno);
     [p[0], p[1], p[2], p[3], p[4], MI_USER_INTERRUPT]
+}
+
+/// w31-g: what the ring runs after a user batch: its writes flushed and its ticket into its
+/// slot (`slot`: byte offset in the status page), then the ring's sequence number (in that
+/// order: a CS stall each), then the user interrupt.
+pub fn finish_ticket(hws: u32, seqno: u32, slot: u32, ticket: u32) -> [u32; 11] {
+    let a = pipe_control(PC_RT_FLUSH | PC_DEPTH_FLUSH | PC_DC_FLUSH, hws + slot, ticket);
+    let b = pipe_control(0, hws + HWS_SEQNO, seqno);
+    [a[0], a[1], a[2], a[3], a[4], b[0], b[1], b[2], b[3], b[4], MI_USER_INTERRUPT]
 }
 
 /// Loads a page directory (`pd_base`: PP_DIR_BASE's value) for the following batches, and
@@ -226,16 +238,55 @@ pub struct Hang {
     seqno_since: u64,
     acthd_since: u64,
     watching: bool,
+    /// w31-g: since when another context has waited behind the running batch.
+    contended_since: Option<u64>,
+    /// w31-g: which rule found the last hang.
+    pub reason: HangReason,
+}
+
+/// w31-g: why the hang detector reset the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HangReason {
+    #[default]
+    None,
+    /// The command streamer's address did not move for [`Hang::STUCK_US`].
+    Stuck,
+    /// No batch finished for [`Hang::SEQNO_US`].
+    NoProgress,
+    /// One batch held the engine for [`Hang::CONTENDED_US`] while another context waited.
+    Watchdog,
+}
+
+impl HangReason {
+    pub fn text(self) -> &'static str {
+        match self {
+            HangReason::None => "work did not end within 2 s before memory went back",
+            HangReason::Stuck => "the command streamer stopped for 1.5 s",
+            HangReason::NoProgress => "no batch finished for 6 s",
+            HangReason::Watchdog => "one batch held the GPU for 2 s while another program waited",
+        }
+    }
 }
 
 impl Hang {
     pub const STUCK_US: u64 = 1_500_000;
     pub const SEQNO_US: u64 = 6_000_000;
+    /// w31-g: the watchdog: a batch may hold the engine this long while another context's
+    /// work waits behind it (Windows' TDR default is 2 s too). Haswell cannot preempt a
+    /// batch, so this is the bound on how long one program can keep the desktop's frame.
+    pub const CONTENDED_US: u64 = 2_000_000;
 
     /// One look at time `now`: `pending` whether batches are unfinished. Whether it is hung.
     pub fn tick(&mut self, now: u64, pending: bool, seqno: u32, acthd: u32) -> bool {
+        self.tick_contended(now, pending, seqno, acthd, false)
+    }
+
+    /// w31-g: as [`Hang::tick`]; `contended`: another context waits behind the running
+    /// batch (the watchdog's rule counts from when that began, or the last batch finished).
+    pub fn tick_contended(&mut self, now: u64, pending: bool, seqno: u32, acthd: u32, contended: bool) -> bool {
         if !pending {
             self.watching = false;
+            self.contended_since = None;
             return false;
         }
         if !self.watching || seqno != self.seqno {
@@ -244,18 +295,35 @@ impl Hang {
             self.acthd = acthd;
             self.acthd_since = now;
             self.watching = true;
+            self.contended_since = contended.then_some(now);
             return false;
         }
         if acthd != self.acthd {
             self.acthd = acthd;
             self.acthd_since = now;
         }
-        now - self.acthd_since > Self::STUCK_US || now - self.seqno_since > Self::SEQNO_US
+        if !contended {
+            self.contended_since = None;
+        } else if self.contended_since.is_none() {
+            self.contended_since = Some(now);
+        }
+        let reason = if now - self.acthd_since > Self::STUCK_US {
+            HangReason::Stuck
+        } else if now - self.seqno_since > Self::SEQNO_US {
+            HangReason::NoProgress
+        } else if self.contended_since.is_some_and(|t| now - t > Self::CONTENDED_US) {
+            HangReason::Watchdog
+        } else {
+            return false;
+        };
+        self.reason = reason;
+        true
     }
 
     /// After a reset: start watching afresh.
     pub fn clear(&mut self) {
         self.watching = false;
+        self.contended_since = None;
     }
 }
 

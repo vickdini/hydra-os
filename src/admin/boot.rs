@@ -110,6 +110,7 @@ fn start_desktop(emergency: bool) {
     // wave14 GR begin: NUC run A's GL test (boot word `gltest`), before the desktop
     if !emergency {
         super::gltest::run_if_asked("/ubuntu");
+        super::gltest::default_gate("/ubuntu"); // w31-g: `intelrender=on` or the default
     }
     // wave14 GR end
     let key = crate::console::read_key().is_some();

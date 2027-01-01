@@ -22,6 +22,10 @@ struct Shared {
     down: bool,
     /// Waits give up at once (a hang the driver has not reset within the caller's wait).
     slow_reset: bool,
+    /// w31-g: the dependencies each batch came with; the priorities set; no pumping on looks.
+    deps_seen: Vec<Vec<u32>>,
+    prios: Vec<(u32, i32)>,
+    frozen: bool,
 }
 
 struct ModelHw(Arc<Mutex<Shared>>);
@@ -73,19 +77,29 @@ impl I915Hw for ModelHw {
         let s = &mut *self.0.lock().unwrap();
         s.e.unmap(&mut s.g, vm, va).map_err(err)
     }
-    fn exec(&mut self, ctx: u32, batch: &[u32]) -> Result<u32, i64> {
+    fn exec(&mut self, ctx: u32, batch: &[u32], deps: &[u32]) -> Result<u32, i64> {
         // as the driver: a checked shadow in the global GTT, started with privileges
         let s = &mut *self.0.lock().unwrap();
         if s.down {
             return Err(-19);
         }
         s.e.ctx_vm(ctx).ok_or(-2)?;
+        s.deps_seen.push(deps.to_vec());
         let (_, g, _) = s.e.shadow_batch(&mut s.g, batch).map_err(err)?;
-        s.e.submit_checked(&mut s.g, ctx, g).map_err(err)
+        s.e.submit_checked_after(&mut s.g, ctx, g, deps).map_err(err)
     }
-    fn completed(&self) -> u32 {
+    fn done(&self, t: u32) -> bool {
+        // (the driver's loop fills the ring every 10 ms: here at every look)
         let s = &mut *self.0.lock().unwrap();
-        s.e.completed(&mut s.g)
+        if !s.frozen {
+            s.e.pump(&mut s.g);
+        }
+        s.e.ticket_done(&mut s.g, t)
+    }
+    fn ctx_priority(&mut self, ctx: u32, prio: i32) -> Result<(), i64> {
+        let s = &mut *self.0.lock().unwrap();
+        s.prios.push((ctx, prio));
+        s.e.ctx_set_priority(ctx, prio).map_err(err)
     }
     fn wait(&mut self, seqno: u32, ms: u64) -> Result<(), i64> {
         let s = &mut *self.0.lock().unwrap();
@@ -121,6 +135,20 @@ impl BoMem for Mem {
 struct TEnv {
     hw: Arc<Mutex<Shared>>,
     n: Cell<u64>,
+    /// w31-g: the descriptors made: (fd, slot, kind: 0 DMA-BUF, 1 sync/syncobj).
+    fds: std::cell::RefCell<Vec<(i64, u32, u8)>>,
+}
+
+impl TEnv {
+    fn install(&self, kind: u8) -> (i64, u32) {
+        let mut f = self.fds.borrow_mut();
+        let n = f.len() as i64;
+        f.push((100 + n, 1000 + n as u32, kind));
+        (100 + n, 1000 + n as u32)
+    }
+    fn slot_of(&self, fd: u32, kind: u8) -> Result<u32, i64> {
+        self.fds.borrow().iter().find(|x| x.0 == fd as i64).map(|x| if x.2 == kind { Ok(x.1) } else { Err(-22) }).unwrap_or(Err(-9))
+    }
 }
 
 impl Env for TEnv {
@@ -139,10 +167,22 @@ impl Env for TEnv {
         Ok(Box::new(m))
     }
     fn install_dmabuf(&self, _flags: u32, _size: u64) -> Result<(i64, u32), i64> {
-        Err(-95)
+        Ok(self.install(0))
     }
-    fn dmabuf_slot(&self, _fd: u32) -> Result<u32, i64> {
-        Err(-9)
+    fn dmabuf_slot(&self, fd: u32) -> Result<u32, i64> {
+        self.slot_of(fd, 0)
+    }
+    fn install_syncfile(&self, _flags: u32) -> Result<(i64, u32), i64> {
+        Ok(self.install(1))
+    }
+    fn install_syncobj(&self, _flags: u32) -> Result<(i64, u32), i64> {
+        Ok(self.install(1))
+    }
+    fn syncfile_slot(&self, fd: u32) -> Result<u32, i64> {
+        self.slot_of(fd, 1)
+    }
+    fn pid(&self) -> u64 {
+        4242
     }
     fn privileged(&self) -> bool {
         false
@@ -159,12 +199,12 @@ fn ioc(size: usize, nr: u64) -> u64 {
 fn setup() -> (Kms, TEnv, Arc<Mutex<Shared>>) {
     let mut g = Gpu::new();
     let e = Engine::new(&mut g, Space::new(512 << 20, 640 << 20)).unwrap();
-    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false }));
+    let hw = Arc::new(Mutex::new(Shared { e, g, inst: 1, down: false, slow_reset: false, deps_seen: Vec::new(), prios: Vec::new(), frozen: false }));
     let (screen, _view) = crate::fakes::FakeScreen::new(64, 32, false);
     let mut k = Kms::new(screen, String::from("0000:00:02.0"), 60_000);
     k.set_i915(Box::new(ModelHw(hw.clone())), 0x0A26, 9);
     k.open_render(7);
-    (k, TEnv { hw: hw.clone(), n: Cell::new(0) }, hw)
+    (k, TEnv { hw: hw.clone(), n: Cell::new(0), fds: Default::default() }, hw)
 }
 
 fn call(k: &mut Kms, env: &TEnv, nr: u64, b: &mut [u8]) -> i64 {
@@ -732,4 +772,286 @@ fn hostile_sizes_alignments_and_offsets_are_refused_not_fatal() {
     // the space is untouched
     assert_eq!(s.alloc(4096, 4096), Some(VA_BASE));
     assert!(s.take(VA_BASE + 4096, 4096));
+}
+
+// ---------------------------------------------------------------- w31-g
+
+fn ring(hw: &Arc<Mutex<Shared>>, on: bool) {
+    let s = &mut *hw.lock().unwrap();
+    s.g.w32(RCS_BASE + RING_MI_MODE, if on { masked_off(MI_MODE_STOP_RING) } else { masked_on(MI_MODE_STOP_RING) });
+    s.g.run(10_000);
+    s.e.pump(&mut s.g);
+}
+
+fn ctx_create(k: &mut Kms, env: &TEnv, file: u32) -> u32 {
+    let mut c = [0u8; 8];
+    assert_eq!(k.ioctl(env, file, ioc(8, 0x6d), c.as_mut_ptr() as u64), 0);
+    g32(&c, 0)
+}
+
+fn syncobj(k: &mut Kms, env: &TEnv, file: u32, signalled: bool) -> u32 {
+    let mut sy = [0u8; 8];
+    p32(&mut sy, 4, signalled as u32);
+    assert_eq!(k.ioctl(env, file, ioc(8, 0xBF), sy.as_mut_ptr() as u64), 0);
+    g32(&sy, 0)
+}
+
+/// SYNCOBJ_HANDLE_TO_FD / FD_TO_HANDLE: (result, handle, fd).
+fn sync_fd(k: &mut Kms, env: &TEnv, file: u32, nr: u64, handle: u32, flags: u32, fd: i32) -> (i64, u32, i32) {
+    let mut b = [0u8; 16];
+    p32(&mut b, 0, handle);
+    p32(&mut b, 4, flags);
+    p32(&mut b, 8, fd as u32);
+    let r = k.ioctl(env, file, ioc(16, nr), b.as_mut_ptr() as u64);
+    (r, g32(&b, 0), g32(&b, 8) as i32)
+}
+
+fn sync_wait(k: &mut Kms, env: &TEnv, file: u32, h: u32, timeout: u64) -> i64 {
+    let mut handles = [h];
+    let mut w = [0u8; 40];
+    p64(&mut w, 0, handles.as_mut_ptr() as u64);
+    p64(&mut w, 8, timeout);
+    p32(&mut w, 16, 1);
+    p32(&mut w, 20, 1);
+    k.ioctl(env, file, ioc(40, 0xC3), w.as_mut_ptr() as u64)
+}
+
+fn batch_on(k: &mut Kms, env: &TEnv, file: u32) -> u32 {
+    let mut c = [0u8; 16];
+    p64(&mut c, 0, 4096);
+    assert_eq!(k.ioctl(env, file, ioc(16, 0x5b), c.as_mut_ptr() as u64), 0);
+    let h = g32(&c, 8);
+    put_dwords(k.files.get(&file).unwrap().handles.get(&h).unwrap().mem.ptr(), &[MI_BATCH_BUFFER_END, 0]);
+    h
+}
+
+#[test]
+fn a_sync_file_carries_a_fence_from_one_process_to_another() {
+    // Firefox's GPU process renders and hands a sync file to another process, which makes
+    // its batch wait for it (EGL_ANDROID_native_fence_sync: crocus's fence_get_fd and
+    // create_fence_fd)
+    let (mut k, env, hw) = setup();
+    k.open_render(9);
+    let b7 = batch_on(&mut k, &env, 7);
+    let b9 = batch_on(&mut k, &env, 9);
+    let c7 = ctx_create(&mut k, &env, 7);
+    let c9 = ctx_create(&mut k, &env, 9);
+    let s7 = syncobj(&mut k, &env, 7, false);
+    // a syncobj nothing signalled yet has no fence to export
+    assert_eq!(sync_fd(&mut k, &env, 7, 0xC1, s7, 1, -1).0, -22);
+    ring(&hw, false);
+    let (r, _) = exec_on(&mut k, &env, 7, c7, &[(b7, vec![])], &[(s7, 2)], 8);
+    assert_eq!(r, 0);
+    let (r, _, fd) = sync_fd(&mut k, &env, 7, 0xC1, s7, 1, -1);
+    assert_eq!(r, 0);
+    let slot = env.slot_of(fd as u32, 1).unwrap();
+    assert!(!k.syncfd_ready(slot), "the batch has not run");
+    // SYNC_IOC_FILE_INFO: active, one fence
+    let mut info = [0u8; 56];
+    assert_eq!(k.syncfd_ioctl(&env, slot, crate::kms::i915::SYNC_IOC_FILE_INFO, info.as_mut_ptr() as u64), Ok(0));
+    assert_eq!((g32(&info, 32), g32(&info, 40)), (0, 1));
+    // the other process takes it into a syncobj of its own and its batch waits for it
+    let s9 = syncobj(&mut k, &env, 9, true);
+    assert_eq!(sync_fd(&mut k, &env, 9, 0xC2, s9, 1, fd).0, 0);
+    assert_eq!(sync_wait(&mut k, &env, 9, s9, 0), -62, "not signalled yet");
+    let (r, _) = exec_on(&mut k, &env, 9, c9, &[(b9, vec![])], &[(s9, 1)], 8);
+    assert_eq!(r, 0);
+    let t7 = hw.lock().unwrap().deps_seen.last().unwrap().clone();
+    assert_eq!(t7.len(), 1, "the batch follows the other process's one");
+    // merged with a signalled one: still the same fence
+    let done = syncobj(&mut k, &env, 7, true);
+    let (_, _, fd2) = sync_fd(&mut k, &env, 7, 0xC1, done, 1, -1);
+    let slot2 = env.slot_of(fd2 as u32, 1).unwrap();
+    assert!(k.syncfd_ready(slot2), "a signalled syncobj's sync file is readable at once");
+    let mut m = [0u8; 48];
+    p32(&mut m, 32, fd2 as u32);
+    assert_eq!(k.syncfd_ioctl(&env, slot, crate::kms::i915::SYNC_IOC_MERGE, m.as_mut_ptr() as u64), Ok(0));
+    let merged = env.slot_of(g32(&m, 36), 1).unwrap();
+    assert!(!k.syncfd_ready(merged));
+    // the GPU runs: the sync files become readable (the screen thread's look)
+    ring(&hw, true);
+    let (ready, waiting) = k.syncfiles_due();
+    assert!(ready.contains(&slot) && ready.contains(&merged) && !waiting, "{ready:?}");
+    assert!(k.syncfd_ready(slot));
+    assert_eq!(sync_wait(&mut k, &env, 9, s9, 0), 0);
+    let mut info = [0u8; 56];
+    assert_eq!(k.syncfd_ioctl(&env, slot, crate::kms::i915::SYNC_IOC_FILE_INFO, info.as_mut_ptr() as u64), Ok(0));
+    assert_eq!(g32(&info, 32), 1, "signalled");
+    assert!(k.i915_stats().syncfiles_out >= 2 && k.i915_stats().syncfiles_in == 1);
+    k.syncfd_closed(slot);
+    assert!(k.syncfd_ready(slot), "a closed slot is gone");
+}
+
+#[test]
+fn a_syncobj_descriptor_shares_one_object_between_files() {
+    let (mut k, env, hw) = setup();
+    k.open_render(9);
+    let b7 = batch_on(&mut k, &env, 7);
+    let c7 = ctx_create(&mut k, &env, 7);
+    let s7 = syncobj(&mut k, &env, 7, false);
+    let (r, _, fd) = sync_fd(&mut k, &env, 7, 0xC1, s7, 0, -1);
+    assert_eq!(r, 0);
+    let (r, h9, _) = sync_fd(&mut k, &env, 9, 0xC2, 0, 0, fd);
+    assert_eq!(r, 0);
+    // a sync-file import of a syncobj descriptor is refused, and the other way round
+    assert_eq!(sync_fd(&mut k, &env, 9, 0xC2, h9, 1, fd).0, -22);
+    ring(&hw, false);
+    let (r, _) = exec_on(&mut k, &env, 7, c7, &[(b7, vec![])], &[(s7, 2)], 8);
+    assert_eq!(r, 0);
+    assert_eq!(sync_wait(&mut k, &env, 9, h9, 0), -62, "the other file sees the fence");
+    ring(&hw, true);
+    assert_eq!(sync_wait(&mut k, &env, 9, h9, 0), 0);
+    // the first file goes: the object stays for the second
+    k.close(7);
+    assert_eq!(sync_wait(&mut k, &env, 9, h9, 0), 0);
+}
+
+#[test]
+fn execbuffer_fence_out_and_in() {
+    let (mut k, env, hw) = setup();
+    k.open_render(9);
+    let b7 = batch_on(&mut k, &env, 7);
+    let b9 = batch_on(&mut k, &env, 9);
+    let c7 = ctx_create(&mut k, &env, 7);
+    let c9 = ctx_create(&mut k, &env, 9);
+    // GETPARAM HAS_EXEC_FENCE
+    let mut out = 0i32;
+    let mut g = [0u8; 16];
+    p32(&mut g, 0, 44);
+    p64(&mut g, 8, &mut out as *mut i32 as u64);
+    assert_eq!(k.ioctl(&env, 7, ioc(16, 0x46), g.as_mut_ptr() as u64), 0);
+    assert_eq!(out, 1);
+    ring(&hw, false);
+    let mut o = vec![0u8; 56];
+    p32(&mut o, 0, b7);
+    let mut b = [0u8; 64];
+    p64(&mut b, 0, o.as_ptr() as u64);
+    p32(&mut b, 8, 1);
+    p32(&mut b, 16, 8);
+    p64(&mut b, 40, 1 | 1 << 12 | 1 << 18 | 1 << 17);
+    p64(&mut b, 48, c7 as u64);
+    assert_eq!(k.ioctl(&env, 7, ioc(64, 0x69), b.as_mut_ptr() as u64), 0);
+    let fd = g32(&b, 60);
+    let slot = env.slot_of(fd, 1).unwrap();
+    assert!(!k.syncfd_ready(slot));
+    let mut o = vec![0u8; 56];
+    p32(&mut o, 0, b9);
+    let mut b = [0u8; 64];
+    p64(&mut b, 0, o.as_ptr() as u64);
+    p32(&mut b, 8, 1);
+    p32(&mut b, 16, 8);
+    p64(&mut b, 40, 1 | 1 << 12 | 1 << 18 | 1 << 16);
+    p64(&mut b, 48, c9 as u64);
+    p32(&mut b, 56, fd);
+    assert_eq!(k.ioctl(&env, 9, ioc(64, 0x69), b.as_mut_ptr() as u64), 0);
+    assert_eq!(hw.lock().unwrap().deps_seen.last().unwrap().len(), 1, "FENCE_IN: after the other batch");
+    // a descriptor that is no sync file
+    p32(&mut b, 56, 7777);
+    assert_eq!(k.ioctl(&env, 9, ioc(64, 0x69), b.as_mut_ptr() as u64), -9);
+    ring(&hw, true);
+    let (ready, _) = k.syncfiles_due();
+    assert!(ready.contains(&slot));
+}
+
+#[test]
+fn a_buffer_shared_by_two_contexts_orders_their_batches() {
+    // implicit sync: the scheduler may run contexts in any order, so a batch on a buffer
+    // another context's unfinished batch used follows that batch; the same context's do not
+    // need it (one context runs in order)
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let a = ctx_create(&mut k, &env, 7);
+    let b = ctx_create(&mut k, &env, 7);
+    ring(&hw, false);
+    assert_eq!(exec(&mut k, &env, a, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    assert_eq!(exec(&mut k, &env, a, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    assert!(hw.lock().unwrap().deps_seen.last().unwrap().is_empty(), "same context: no dependency");
+    assert_eq!(exec(&mut k, &env, b, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    assert_eq!(hw.lock().unwrap().deps_seen.last().unwrap().len(), 1, "the other context's last batch");
+    ring(&hw, true);
+    // all idle: no dependency any more
+    assert_eq!(exec(&mut k, &env, a, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    assert!(hw.lock().unwrap().deps_seen.last().unwrap().is_empty());
+    assert!(k.i915_stats().deps >= 1);
+}
+
+#[test]
+fn the_compositor_s_contexts_go_first_and_others_may_only_lower_theirs() {
+    let (mut k, env, hw) = setup();
+    // KWin: the card node, master
+    k.open(8);
+    let kc = ctx_create(&mut k, &env, 8);
+    let mut gp = [0u8; 24];
+    p32(&mut gp, 0, kc);
+    p64(&mut gp, 8, 6);
+    assert_eq!(k.ioctl(&env, 8, ioc(24, 0x74), gp.as_mut_ptr() as u64), 0);
+    assert_eq!(g64(&gp, 16), 1, "the master's contexts are high");
+    assert!(hw.lock().unwrap().prios.iter().any(|&(_, p)| p == 1));
+    // a client: higher is refused (no CAP_SYS_NICE), lower is taken
+    let c = ctx_create(&mut k, &env, 7);
+    let mut sp = [0u8; 24];
+    p32(&mut sp, 0, c);
+    p64(&mut sp, 8, 6);
+    p64(&mut sp, 16, 512);
+    assert_eq!(call(&mut k, &env, 0x75, &mut sp), -1);
+    p64(&mut sp, 16, (-300i64) as u64);
+    assert_eq!(call(&mut k, &env, 0x75, &mut sp), 0);
+    assert_eq!(hw.lock().unwrap().prios.last().copied().map(|x| x.1), Some(-1));
+    p64(&mut sp, 16, 5000);
+    assert_eq!(call(&mut k, &env, 0x75, &mut sp), -22);
+    let mut gp = [0u8; 24];
+    p32(&mut gp, 0, c);
+    p64(&mut gp, 8, 6);
+    assert_eq!(call(&mut k, &env, 0x74, &mut gp), 0);
+    assert_eq!(g64(&gp, 16) as i64, -300);
+}
+
+#[test]
+fn dma_buf_sync_files_out_and_in() {
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let data = create(&mut k, &env, 4096);
+    let other = create(&mut k, &env, 4096);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    let a = ctx_create(&mut k, &env, 7);
+    let b = ctx_create(&mut k, &env, 7);
+    ring(&hw, false);
+    assert_eq!(exec(&mut k, &env, a, &[(batch, vec![]), (data, vec![])], &[], 8).0, 0);
+    let bo = k.files.get(&7).unwrap().handles.get(&data).unwrap().clone();
+    let fd = k.dmabuf_export_sync(&env, &bo, 2).unwrap();
+    let slot = env.slot_of(fd as u32, 1).unwrap();
+    assert!(!k.syncfd_ready(slot));
+    assert_eq!(k.dmabuf_export_sync(&env, &bo, 0), Err(-22));
+    // taken into another buffer: its next user (of another context) follows it
+    let ob = k.files.get(&7).unwrap().handles.get(&other).unwrap().clone();
+    assert_eq!(k.dmabuf_import_sync(&env, &ob, 1, fd as u32), Ok(0));
+    assert_eq!(exec(&mut k, &env, b, &[(batch, vec![]), (other, vec![])], &[], 8).0, 0);
+    assert!(!hw.lock().unwrap().deps_seen.last().unwrap().is_empty());
+    ring(&hw, true);
+    assert!(k.syncfd_ready(slot));
+    // an idle buffer's sync file is readable at once
+    let fd = k.dmabuf_export_sync(&env, &bo, 1).unwrap();
+    assert!(k.syncfd_ready(env.slot_of(fd as u32, 1).unwrap()));
+}
+
+#[test]
+fn the_hang_line_names_the_process() {
+    let (mut k, env, hw) = setup();
+    let batch = create(&mut k, &env, 4096);
+    let ctx = ctx_create(&mut k, &env, 7);
+    put_dwords(ptr(&k, batch), &[MI_BATCH_BUFFER_END, 0]);
+    ring(&hw, false);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8).0, 0);
+    let mut wt = [0u8; 16];
+    p32(&mut wt, 0, batch);
+    p64(&mut wt, 8, u64::MAX);
+    assert_eq!(call(&mut k, &env, 0x6c, &mut wt), 0, "the reset ends the wait");
+    let _ = k.i915_notes();
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8).0, -5);
+    assert_eq!(exec(&mut k, &env, ctx, &[(batch, vec![])], &[], 8).0, -5);
+    let notes = k.i915_notes();
+    assert_eq!(notes.iter().filter(|l| l.contains("GPU hang") && l.contains("process 4242")).count(), 1, "{notes:?}");
+    assert_eq!(k.i915_stats().banned, 1);
 }
