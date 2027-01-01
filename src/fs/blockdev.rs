@@ -1104,6 +1104,84 @@ pub fn zero_range(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
     Ok(())
 }
 
+// w31-s begin: discards (TRIM)
+/// Whether disk `idx` takes discards, by disk id: the most bytes one request names, 0 for
+/// none (asked of the driver once per disk, [`crate::ipc::protocol::MSG_BLOCK_DISCARD`]
+/// with a count of 0).
+static DISCARD_MAX: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// The most bytes disk `idx` discards in one request, 0 when it takes no discards (no TRIM,
+/// no UNMAP, or a driver without discards). Asked of the driver the first time (without
+/// waiting for a USB driver that is away: 0 then, asked again later).
+pub fn discard_max(idx: usize) -> u64 {
+    use crate::ipc::protocol::MSG_BLOCK_DISCARD;
+    let Some(id) = DISKS.lock().get(idx).filter(|d| !d.gone).map(|d| d.id) else { return 0 };
+    if let Some(&(_, m)) = DISCARD_MAX.lock().iter().find(|(i, _)| *i == id) {
+        return m;
+    }
+    let r = with_target_in(idx, false, |ep, unit| call(ep, MSG_BLOCK_DISCARD, [0, 0, 0, unit], |_| {}, |r, _| r.args[1]));
+    let m = match r {
+        Ok(blocks) => blocks.saturating_mul(BLOCK),
+        // (the driver away: not remembered)
+        Err(EAGAIN) | Err(ENODEV) => return 0,
+        Err(_) => 0,
+    };
+    let mut c = DISCARD_MAX.lock();
+    if c.len() > 64 {
+        c.remove(0);
+    }
+    c.push((id, m));
+    m
+}
+
+/// [`discard_max`] as far as it is known, without asking the driver (0 when not known yet):
+/// for the sysfs records, made while the file server's window may be held.
+pub fn discard_max_known(idx: usize) -> u64 {
+    let Some(id) = DISKS.lock().get(idx).filter(|d| !d.gone).map(|d| d.id) else { return 0 };
+    DISCARD_MAX.lock().iter().find(|(i, _)| *i == id).map_or(0, |&(_, m)| m)
+}
+
+/// [`discard_max_known`] of the disk with id `id`.
+pub fn discard_max_of_id(id: u64) -> u64 {
+    DISCARD_MAX.lock().iter().find(|(i, _)| *i == id).map_or(0, |&(_, m)| m)
+}
+
+/// Discards `len` bytes at `offset` of disk `idx` (`BLKDISCARD`, a mapped device's
+/// discard): the whole 4 KiB blocks inside the range (a discard is a hint: the parts of
+/// blocks at the ends stay, as a disk with a larger discard granularity does on Linux).
+/// `EOPNOTSUPP` when the disk takes no discards; `EBUSY` for a range touching the pool.
+/// Gathered writes are written first (a later write-back must not bring back what was
+/// discarded).
+pub fn discard(idx: usize, offset: u64, len: u64) -> Result<(), i64> {
+    use crate::ipc::protocol::MSG_BLOCK_DISCARD;
+    const EOPNOTSUPP: i64 = -95;
+    let max = discard_max(idx);
+    if max == 0 {
+        return Err(EOPNOTSUPP);
+    }
+    let (_, _, bytes) = target(idx)?;
+    let end = offset.checked_add(len).ok_or(EINVAL)?;
+    if end > bytes {
+        return Err(EINVAL);
+    }
+    if disk(idx).map_or(false, |d| d.touches_pool(offset, end)) {
+        return Err(EBUSY);
+    }
+    if let Some(g) = wb_hold(idx, false) {
+        wb_with(&g, |e| e.ahead.clear());
+        wb_drain(&g)?;
+    }
+    let (mut first, last) = (offset.div_ceil(BLOCK), end / BLOCK);
+    let per = (max / BLOCK).max(1);
+    while first < last {
+        let n = (last - first).min(per);
+        with_target(idx, |ep, unit| call(ep, MSG_BLOCK_DISCARD, [first, n, 0, unit], |_| {}, |_, _| ()))?;
+        first += n;
+    }
+    Ok(())
+}
+// w31-s end
+
 /// Empties the write cache of disk `idx` (w23-u: its gathered writes written first).
 pub fn flush(idx: usize) -> Result<(), i64> {
     if let Some(g) = wb_hold(idx, false) {
@@ -1307,11 +1385,12 @@ pub fn scan() {
     *DISKS.lock() = found.clone();
     for (i, d) in found.iter().enumerate() {
         let t = read_table(i, d.bytes);
+        let trim = discard_max(i) > 0; // w31-s: asked once, here
         let mut all = DISKS.lock();
         all[i].table = t.as_ref().map(|t| (t.kind, t.disk_guid));
         all[i].parts = partitions(&t);
         crate::kprintln!(
-            "[disks] {}: '{}' {} MiB on endpoint {:#x} unit {}, {} partitions{}",
+            "[disks] {}: '{}' {} MiB on endpoint {:#x} unit {}, {} partitions{}{}",
             d.name,
             d.model,
             d.bytes >> 20,
@@ -1321,7 +1400,8 @@ pub fn scan() {
             match d.pool {
                 Some((a, b)) => alloc::format!(", the pool at {}..{} MiB", a >> 20, b >> 20),
                 None => String::new(),
-            }
+            },
+            if trim { ", discards" } else { "" }
         );
     }
 }
@@ -1536,7 +1616,8 @@ pub fn usb_rescan() -> Option<(Vec<usize>, Vec<usize>)> {
     }
     for &i in &added {
         if let Some(d) = disk(i) {
-            crate::kprintln!("[disks] {}: '{}' {} MiB plugged in (USB disk {}), {} partitions", d.name, d.model, d.bytes >> 20, d.unit - 1, d.parts.len());
+            let trim = discard_max(i) > 0; // w31-s
+            crate::kprintln!("[disks] {}: '{}' {} MiB plugged in (USB disk {}), {} partitions{}", d.name, d.model, d.bytes >> 20, d.unit - 1, d.parts.len(), if trim { ", discards" } else { "" });
         }
     }
     Some((added, removed))

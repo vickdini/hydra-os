@@ -133,19 +133,98 @@ kernel's mountinfo and `stat` show it (`Ns0Mount::blk_dev`), else the number the
 gives (`fuse.rs`'s `fuseblk_dev`: `/dev/sdXN`, `/dev/dm-N`, `/dev/mapper/NAME`). Mounts in other
 namespaces (the kernel's tables; vfs-server's tables take no FUSE mount) go by the name only.
 
+## LUKS, AES-NI and discards (wave 31, group 31-S)
+
+**LUKS.** cryptsetup opens LUKS1 as BitLocker: the volume key in hex in the crypt table.
+For LUKS2 it adds the volume key to its thread keyring as a `logon` key
+(`cryptsetup:<uuid>-d0`) and names it in the table (`:64:logon:cryptsetup:<uuid>-d0`), since
+the kernel reports crypt target 1.27 and the keyring calls are lx-sec's. The kernel now takes
+such keys: `table.rs` parses `:<size>:logon|user:<desc>` (Linux's rules: `logon` needs a
+`prefix:`, `encrypted` and `trusted` are refused), `build_table` asks lx-sec for the payload
+with the loading task's credentials and keyrings (`lx::sec::kernel_key`, `MSG_LX_KEY_PAYLOAD`),
+so a key the caller cannot find or has revoked is `ENOKEY` and a size that differs is `EINVAL`.
+The status line shows the keyring name, as on Linux. Before this, udisks2's LUKS2 unlock
+failed. The kernel's block probe also knows LUKS now (`fsprobe.rs`: `TYPE=crypto_LUKS`,
+`USAGE=crypto`, version, UUID, LUKS2 label). Without it udisks2 said "not an encrypted device"
+and Dolphin offered nothing.
+
+Key hygiene: lx-sec wipes payloads when a key goes (`Payload`), the copied-in `add_key`/update
+argument page, the window's request/payload copies, and the old half of its kept-state. A
+thread keyring goes when its thread ends (`LX_NOTE_THREAD_EXIT`, sent only for threads that
+made key calls). Before, it went only with the process. cryptsetup 2.8.4 leaves the LUKS2
+volume key in the activating thread's keyring, and udisksd's worker threads live on after a
+lock, so on Linux the key stays there until that thread ends. Hydra goes further: when a crypt
+device is removed, the `cryptsetup:...` logon keys of its name that the remover owns are
+invalidated (`MSG_LX_KEY_DROP`). Nothing is logged.
+
+Tested in a VM (`tools/luks/luks-test.sh`, cryptsetup 2.8.4): LUKS2 with Argon2id (the
+default; cryptsetup benchmarks it to ~100-200 MiB of memory in the VM, 1 s iteration time),
+LUKS2 with PBKDF2, LUKS1 XTS and LUKS1 CBC-ESSIV; each volume was formatted, opened, given a
+file system, written, closed, opened read-only and compared; a wrong passphrase was refused;
+udisksctl unlock/mount/unmount/lock of the LUKS2 volume passed, and no key was left in the
+keyring afterwards. The desktop test is `tools/luks/luks-kde-test.sh` (Dolphin, as
+`kde-test.sh`). cryptsetup picks 4096-byte encryption sectors for LUKS2 here. FAT
+(fusefatfs, ChaN's FatFs built for 512-byte sectors) does not mount on those ("Fuse init
+error"); NTFS and exFAT do. LUKS2 volumes made with `--sector-size 512`, and all LUKS1
+volumes, take FAT.
+
+**AES-NI.** `dm/aesni.rs`: AESENC/AESDEC/AESKEYGENASSIST/AESIMC in inline assembly when
+CPUID.1:ECX bit 25 says so (boot word `aesni=off` forces the software AES). It provides XTS
+(4 blocks at a time, the tweak doubled in SSE2), CBC decrypt (4 at a time) and encrypt, and
+single blocks for ESSIV and Elephant. The kernel is built soft-float, so the assembly names
+xmm registers only in its template and clears xmm0-15 at the end. That is safe because every
+trap and interrupt saves the whole FPU state, the syscall entry saves the user's, the
+scheduler swaps it per task, and no assembly block waits or makes IPC. The kernel log says
+`[dm] crypt: AES-NI` (or `software AES (no AES-NI)`) at the first crypt table. Checked
+against FIPS-197 appendices B/C and IEEE 1619 vectors, and against the software AES for
+every dm-crypt cipher (`tests/host-w31-s`).
+
+Speed in the VM (KVM `-cpu host`, 2 CPUs, 120 MiB dd with O_DIRECT; "cipher only" is a crypt
+table over a zero target, so no disk is involved):
+
+| cipher | software AES (`-cpu host,-aes`) read / write | AES-NI read / write |
+|---|---|---|
+| aes-xts-plain64, 512-bit key, 4096-byte sectors | 21 / 20 MB/s | 317-1100 / 695-1200 MB/s |
+| aes-xts-plain64, 512-byte sectors | 16 / 20 MB/s | 874-1200 / 796-1100 MB/s |
+| aes-cbc-essiv:sha256, 256-bit key | 12 / 4.1 MB/s | 786-1200 / 366-440 MB/s |
+| aes-cbc-elephant (BitLocker, old) | 9.5 / 6.9 MB/s | 36-186 / 26-126 MB/s |
+
+(The ranges come from two runs while other groups' VMs shared the host. CBC encryption is
+serial by design, one block after another. Elephant's diffusers are plain Rust and stay the
+limit; they were rewritten without a modulo in the inner loops, ~3.5x on the host. The host
+benchmark `cargo test --release -- --ignored speed` in `tests/host-w31-s`, kernel's software
+AES vs AES-NI: XTS 66 vs 2113 MB/s, CBC-ESSIV decrypt 71 vs 2358 MB/s.)
+
+Through the virtual AHCI disk (~140-150 MB/s raw), XTS reaches the disk's speed with AES-NI.
+
+**Discards (TRIM).** New block request `MSG_BLOCK_DISCARD` (count 0 asks for the limit). The
+AHCI driver sends ATA DATA SET MANAGEMENT/TRIM (IDENTIFY word 169 bit 0, LBA48) and the USB
+driver sends SCSI UNMAP (SPC-3+, READ CAPACITY 16 LBPME, VPD B2 LBPU, B0 limits). The kernel
+(`fs/blockdev.rs`) probes each disk at scan (`[disks] ... discards`, `[ahci-driver] ... TRIM`,
+`[usb-driver] ... UNMAP`), refuses the pool's blocks, and discards only whole 4 KiB blocks.
+`BLKDISCARD` works on disks and partitions; it is `EOPNOTSUPP` without TRIM (non-removable
+disks used to get zeros written). `queue/discard_*` in sysfs and `lsblk -D` show the
+limits. The device mapper passes discards as Linux does: only when every target takes them,
+and crypt only with `allow_discards` (`cryptsetup open --allow-discards`, or
+`--persistent` in the LUKS2 header). The default stays off, as on Linux (discards show which
+blocks are free). Tested with blkdiscard on a QEMU disk with `discard=unmap`: the range
+becomes a hole in the image and reads zeros, through dm-crypt only with allow_discards, and on
+a USB stick (UNMAP). **No fstrim:** every block-device file system here is FUSE
+(fusefatfs, ntfs-3g, exfat-fuse), and vfs-server sends no FUSE_IOCTL, so FITRIM does not
+arrive. NVMe (Dataset Management) and the IDE driver have no discards yet.
+
 ## Limits
 
-- Volume keys in the kernel keyring (`:32:logon:...` in a crypt table, what cryptsetup does
-  for LUKS2) are refused with a message, so LUKS2 needs `cryptsetup --disable-keyring`; udisks2's
-  LUKS2 unlock is expected to fail for now (not tested). BitLocker and plain mode are tested;
-  LUKS1 uses the same targets but was not tested.
+- (w31-s) LUKS1 and LUKS2 work, with keyring keys (see above). `luksSuspend`/`luksResume`
+  (`DM_TARGET_MSG` `key wipe`/`key set`) are still `EINVAL`. LUKS2 with 4096-byte sectors
+  cannot hold FAT (fusefatfs); LUKS2's second header is not probed when the first is damaged.
 - The partially encrypted ("encrypt on write") BitLocker state is refused by cryptsetup, as on
   Linux; Windows must finish encrypting first. Startup-key (.BEK) and smart-card protectors
   work only with cryptsetup on the command line (as on Linux).
-- AES is software (bitsliced): ~20 MB/s per CPU for XTS/CBC, ~10 MB/s for Elephant in the
-  VM (`check.sh` reads 100 MB in 5 s, Elephant in 9-10 s). AES-NI through inline assembly would
-  be several times faster (the kernel saves the FPU state at traps).
-- Discards (TRIM) are not passed through.
+- (w31-s) AES-NI when the CPU has it; without it AES is software (bitsliced): ~20 MB/s per
+  CPU for XTS/CBC, ~10 MB/s for Elephant in the VM.
+- (w31-s) Discards pass through dm-crypt only with `allow_discards`; there is no fstrim (no
+  FUSE_IOCTL/FITRIM to the FUSE file systems), no NVMe or IDE discards.
 - A device's UUID may not hold `/` (Linux takes one and udev escapes it in
   `/dev/disk/by-id/dm-uuid-*`; cryptsetup and LVM never use one). A command naming a device
   by more than one of UUID, name and number is `ENXIO`, as Linux.
@@ -153,8 +232,8 @@ namespaces (the kernel's tables; vfs-server's tables take no FUSE mount) go by t
   killable wait. A deferred remove that a holding table blocked happens when that table goes.
   `BLKPG` does not delete or resize a partition a mapping reads (`EBUSY`); `BLKRRPART` is not
   checked.
-- The kernel's AES is always the software one: `--cfg aes_force_soft` comes from
-  `.cargo/config.toml`, and a build with `RUSTFLAGS` or `build.rustflags` (which replace it)
+- The `aes` crate (the kernel's AES without AES-NI, w31-s) is always its soft backend:
+  `--cfg aes_force_soft` comes from `.cargo/config.toml`, and a build with `RUSTFLAGS` or `build.rustflags` (which replace it)
   stops with a `compile_error!` unless they add it.
 
 ## NUC (needs a person)
@@ -175,5 +254,10 @@ images are cryptsetup's (Windows 7/10/11 made), not the user's. With a stick, ov
    `CRYPT-BITLK-`.
 5. Write a file, `sync`, *person*: Safely Remove in Dolphin; `ls /dev/mapper` has no mapping;
    the file opens in Windows afterwards (*person*, on a Windows PC).
-6. Speed: `dd if=/dev/dm-0 of=/dev/null bs=1M count=200` (a real NUC with USB 3: expect it to
-   be limited by the software AES, ~20-40 MB/s).
+6. Speed: `dd if=/dev/dm-0 of=/dev/null bs=1M count=200 iflag=direct` (w31-s: the NUC's
+   i5-4250U has AES-NI, the kernel log says `[dm] crypt: AES-NI`; expect the stick's speed
+   for XTS, Elephant still ~40-100 MB/s; before wave 31 ~20 MB/s).
+7. (w31-s) LUKS: a LUKS2 stick made on the lab side (`cryptsetup luksFormat --type luks2
+   --sector-size 512 /dev/sdX1`, FAT or exFAT inside); *person*: click it in Dolphin, type the
+   password; `dmsetup table` shows `:64:logon:cryptsetup:...`; Safely Remove; `grep -c
+   cryptsetup: /proc/keys` is 0.

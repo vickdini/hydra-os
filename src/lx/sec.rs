@@ -115,3 +115,105 @@ pub fn bpf_desc(mut desc: Desc, nr: u64, args: &[u64; 6]) -> Desc {
 #[cfg(test)]
 #[path = "../../tests/host-t30/unit/lx_sec.rs"]
 pub(crate) mod tests;
+
+// w31-s begin: keys for the kernel (dm-crypt's keyring keys)
+
+/// The payload of the `logon` or `user` key `desc` that the calling Linux thread finds
+/// through its keyrings (Linux's in-kernel `request_key(type, desc, NULL)`), from the key
+/// service (`MSG_LX_KEY_PAYLOAD`): dm-crypt's `:<size>:logon:<desc>` table keys, which
+/// cryptsetup puts in its thread keyring for a LUKS2 volume. The window's copies (the request
+/// and the payload) are wiped before this returns; the caller keeps the payload in a
+/// `Secret` at once. `ENOKEY` when the key calls are not the key service's or it is not there.
+pub fn kernel_key(ktype: &str, desc: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+    key_request(crate::ipc::protocol::MSG_LX_KEY_PAYLOAD, ktype, desc)
+}
+
+/// A crypt device whose key was the `logon` key `desc` went: lx-sec invalidates the keys of
+/// that name (cryptsetup's `cryptsetup:...` only) the current task owns
+/// (`MSG_LX_KEY_DROP`): cryptsetup leaves a LUKS2 volume key in the thread keyring of the
+/// thread that activated it, and udisksd's worker threads live on after the lock.
+pub fn drop_volume_key(desc: &str) {
+    if desc.starts_with("cryptsetup:") {
+        let _ = key_request(crate::ipc::protocol::MSG_LX_KEY_DROP, "logon", desc);
+    }
+}
+
+/// [`kernel_key`] and [`drop_volume_key`]: request `msg` about key `ktype`/`desc` with the
+/// current task's credentials (a drop's reply is a count: no payload).
+fn key_request(msg: u32, ktype: &str, desc: &str) -> Result<alloc::vec::Vec<u8>, i64> {
+    use crate::ipc::protocol::{LXS_SEC, LX_PROC_KEYS_GROUPS_OFF, LX_PROC_KEYS_TEXT_MAX, LX_PROC_KEYS_TEXT_OFF, MSG_LX_KEY_PAYLOAD};
+    const ENOKEY: i64 = -126;
+    const EINVAL: i64 = -22;
+    if !super::keys_forwarded() || !super::svc::online(LXS_SEC) {
+        return Err(ENOKEY);
+    }
+    if ktype.len() > 64 || desc.len() > 4096 {
+        return Err(EINVAL);
+    }
+    let tid = crate::task::with_current_task_mut(|t| t.id.0).ok_or(ENOKEY)?;
+    let (tid, tgid, euid, egid, caps) = crate::task::SCHEDULER
+        .lock()
+        .with_task_mut(crate::task::TaskId(tid), |t| (t.id.0, t.tgid, t.euid, t.egid, if t.caps.in_userns { 0 } else { t.caps.effective }))
+        .ok_or(ENOKEY)?;
+    let groups: alloc::vec::Vec<u32> = crate::compat::linux::proc::PROCS.lock().get(&tgid).map(|p| p.groups.clone()).unwrap_or_default();
+    let ep = super::svc::endpoint_of(LXS_SEC);
+    let _window = crate::ipc::service::hold_window(ep);
+    let win = crate::ipc::service::window(ep).ok_or(ENOKEY)?;
+    let n = groups.len().min(1000);
+    win[LX_PROC_KEYS_GROUPS_OFF..LX_PROC_KEYS_GROUPS_OFF + 4].copy_from_slice(&(n as u32).to_le_bytes());
+    for (i, g) in groups[..n].iter().enumerate() {
+        let o = LX_PROC_KEYS_GROUPS_OFF + 4 + i * 4;
+        win[o..o + 4].copy_from_slice(&g.to_le_bytes());
+    }
+    let o = LX_PROC_KEYS_TEXT_OFF;
+    let (t, d) = (ktype.as_bytes(), desc.as_bytes());
+    win[o..o + 4].copy_from_slice(&(t.len() as u32).to_le_bytes());
+    win[o + 4..o + 8].copy_from_slice(&(d.len() as u32).to_le_bytes());
+    win[o + 8..o + 8 + t.len()].copy_from_slice(t);
+    win[o + 8 + t.len()..o + 8 + t.len() + d.len()].copy_from_slice(d);
+    let m = crate::ipc::Message::with_args(msg, [tid, tgid, euid as u64 | (egid as u64) << 32, caps]);
+    let r = crate::ipc::service::call(ep, m, crate::ipc::service::CALL_TIMEOUT_TICKS);
+    let out = match r {
+        Ok(r) if msg != MSG_LX_KEY_PAYLOAD && (r.args[0] as i64) >= 0 => Ok(alloc::vec::Vec::new()),
+        Ok(r) if (r.args[0] as i64) >= 0 && (r.args[0] as usize) <= LX_PROC_KEYS_TEXT_MAX => {
+            let len = r.args[0] as usize;
+            Ok(win[o..o + len].to_vec())
+        }
+        Ok(r) if (r.args[0] as i64) < 0 => Err(r.args[0] as i64),
+        _ => Err(ENOKEY),
+    };
+    // (whatever the service left there: the payload, or the request if it never answered)
+    let used = match &out {
+        Ok(s) => s.len().max(8 + t.len() + d.len()),
+        Err(_) => 8 + t.len() + d.len(),
+    };
+    for b in win[o..o + used].iter_mut() {
+        // SAFETY: a byte of the window
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    out
+}
+
+/// Threads that made a key call (`add_key`, `request_key`, `keyctl`): only they can have a
+/// thread keyring in lx-sec.
+static KEY_THREADS: spin::Mutex<alloc::collections::BTreeSet<u64>> = spin::Mutex::new(alloc::collections::BTreeSet::new());
+
+/// A key call of the current thread goes to lx-sec: its end will be told
+/// ([`thread_gone`]).
+pub fn key_call() {
+    if let Some(tid) = crate::task::with_current_task_mut(|t| t.id.0) {
+        KEY_THREADS.lock().insert(tid);
+    }
+}
+
+/// Thread `tid` of process `tgid` ended: if it made key calls, lx-sec drops its thread
+/// keyring (`LX_NOTE_THREAD_EXIT`), as Linux does when a thread exits; until now it went only
+/// with the process, so a daemon's worker thread (udisksd unlocking a LUKS2 volume through
+/// cryptsetup) kept cryptsetup's volume key in its thread keyring while the daemon ran.
+pub fn thread_gone(tid: u64, tgid: u64) {
+    if KEY_THREADS.lock().remove(&tid) {
+        super::note(crate::ipc::protocol::LX_NOTE_THREAD_EXIT, tid, tgid, 0);
+    }
+}
+// w31-s end

@@ -115,8 +115,8 @@ Runners-up: network shares (SMB/NFS), swap, KVM, game controllers, WPA-Enterpris
 |---|---|---|---|
 | Plug-in behaviour (unlock prompt or Dolphin opening on insert) | **Done (wave 21).** Automount and Dolphin open on plug-in; encrypted sticks get the unlock dialog; an unlocked stick is one Places entry and its eject locks it (`docs/usb-plug-in.md`). Automount means hostile file systems reach the FAT/exFAT/NTFS parsers without a click (same doc, "Limits") | — | — |
 | ext4, Btrfs, XFS on external drives from Dolphin | **Partial.** FAT, exFAT and NTFS work through FUSE (`docs/usb-drives.md` §4). ext2/3/4 work through fuse2fs only in the diagnostics tools (`docs/diagnostics-d3.md` §"Foreign disks"). Btrfs and XFS are missing | — | medium |
-| LUKS-encrypted drives | **Partial.** dm-crypt exists, but volume keys in the kernel keyring are refused, so udisks2's LUKS2 unlock is expected to fail. LUKS1 is untested (`docs/bitlocker.md`, "Limits") | — | medium |
-| Fast disk encryption | **Partial.** AES is software only, about 20 MB/s (10 MB/s with BitLocker's Elephant diffuser). There is no AES-NI and no TRIM through dm-crypt (`docs/bitlocker.md`, "Limits") | — | medium |
+| LUKS-encrypted drives | **Done (wave 31).** LUKS1 and LUKS2 (Argon2id, PBKDF2) through cryptsetup and udisks2: volume keys from the kernel keyring, LUKS in the block probe, keys dropped at lock. Left: luksSuspend/Resume, FAT in LUKS2 with 4096-byte sectors (`docs/bitlocker.md`, "LUKS, AES-NI and discards") | — | low |
+| Fast disk encryption | **Done (wave 31).** AES-NI for XTS/CBC/ESSIV/Elephant (~0.8-1.2 GB/s XTS in the VM, was ~20 MB/s); TRIM/UNMAP with BLKDISCARD, through dm-crypt with `allow_discards`. Left: fstrim (no FITRIM to the FUSE file systems), NVMe/IDE discards (`docs/bitlocker.md`) | — | low |
 | NVMe speed | **Partial.** The native driver uses one I/O queue with one command in flight (`userland/drivers/nvme-driver/src/main.rs` header) | — | low (the NUC uses AHCI) |
 | Software RAID (mdraid), LVM | **Untested.** LVM sits on the device mapper, which exists (`docs/bitlocker.md`). There is no md driver | — | low |
 

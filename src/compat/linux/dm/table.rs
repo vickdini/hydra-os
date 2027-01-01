@@ -54,8 +54,12 @@ pub struct CryptParams {
     pub cipher: String,
     /// The parsed cipher.
     pub spec: CipherSpec,
-    /// The key (empty for a null cipher).
+    /// The key (empty for a null cipher; for a keyring key, empty until the table load fetches
+    /// it, [`CryptParams::keyring`]).
     pub key: Secret,
+    /// w31-s: the key is a key of the kernel keyring (`:<size>:<type>:<description>`, what
+    /// cryptsetup gives for LUKS2): fetched from the loading caller's keyrings.
+    pub keyring: Option<KeyringKey>,
     /// The IV sector of the target's first sector.
     pub iv_offset: u64,
     /// The device it reads and writes.
@@ -68,6 +72,53 @@ pub struct CryptParams {
     pub iv_large: bool,
     /// The performance switches as given (shown again).
     pub flags: Vec<&'static str>,
+}
+
+/// w31-s: a crypt key named by the kernel keyring (`:<size>:<type>:<description>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyringKey {
+    /// The key's size in bytes (the key's payload must be exactly this long).
+    pub size: u32,
+    /// `logon` or `user`.
+    pub ktype: String,
+    /// The key's description (it may hold colons: `cryptsetup:<uuid>-d0`).
+    pub desc: String,
+}
+
+impl KeyringKey {
+    /// The key text as the table gives it, and as the status shows it again.
+    pub fn text(&self) -> String {
+        alloc::format!(":{}:{}:{}", self.size, self.ktype, self.desc)
+    }
+}
+
+/// w31-s: parses a keyring key (`:<size>:<type>:<description>`), as Linux's dm-crypt: the
+/// size a decimal number of bytes, the type `logon` or `user` (Linux also has `encrypted` and
+/// `trusted`, which Hydra does not), a description that is not empty; a `logon` key's
+/// description has a `prefix:` (the rule of the `logon` type).
+pub fn parse_keyring_key(s: &str) -> Result<KeyringKey, &'static str> {
+    let rest = s.strip_prefix(':').ok_or("crypt: bad keyring key")?;
+    let (size, rest) = rest.split_once(':').ok_or("crypt: bad keyring key")?;
+    let (ktype, desc) = rest.split_once(':').ok_or("crypt: bad keyring key")?;
+    if size.is_empty() || !size.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("crypt: bad keyring key size");
+    }
+    let size: u32 = size.parse().map_err(|_| "crypt: bad keyring key size")?;
+    if size == 0 || size > 1024 {
+        return Err("crypt: bad keyring key size");
+    }
+    match ktype {
+        "logon" | "user" => {}
+        "encrypted" | "trusted" => return Err("crypt: encrypted and trusted keys are not supported"),
+        _ => return Err("crypt: unknown key type"),
+    }
+    if desc.is_empty() || desc.len() > 4095 || desc.bytes().any(|b| b.is_ascii_whitespace() || b == 0) {
+        return Err("crypt: bad key description");
+    }
+    if ktype == "logon" && desc.find(':').map_or(true, |i| i == 0) {
+        return Err("crypt: bad key description");
+    }
+    Ok(KeyringKey { size, ktype: String::from(ktype), desc: String::from(desc) })
 }
 
 /// What a target does.
@@ -125,10 +176,13 @@ fn parse_crypt(w: &[&str]) -> Result<CryptParams, &'static str> {
         return Err("crypt: <cipher> <key> <iv_offset> <dev> <offset> [opts]");
     }
     let spec = crypt::parse_cipher(w[0])?;
+    let mut keyring = None;
     let key = if w[1] == "-" {
         Vec::new()
     } else if w[1].starts_with(':') {
-        return Err("crypt: keys in the kernel keyring are not supported");
+        // w31-s: a key of the kernel keyring, fetched at the table load
+        keyring = Some(parse_keyring_key(w[1])?);
+        Vec::new()
     } else {
         crypt::unhex(w[1]).ok_or("crypt: bad key")?
     };
@@ -161,7 +215,7 @@ fn parse_crypt(w: &[&str]) -> Result<CryptParams, &'static str> {
     if !(512..=crypt::MAX_SECTOR as u32).contains(&sector_size) || !sector_size.is_power_of_two() {
         return Err("crypt: bad sector_size");
     }
-    Ok(CryptParams { cipher: String::from(w[0]), spec, key, iv_offset, dev, offset, sector_size, iv_large, flags })
+    Ok(CryptParams { cipher: String::from(w[0]), spec, key, keyring, iv_offset, dev, offset, sector_size, iv_large, flags })
 }
 
 /// Checks a whole table: the targets follow each other from sector 0 without gaps or
@@ -204,7 +258,12 @@ pub fn crypt_status(c: &CryptParams, dev: &str) -> String {
     if c.iv_large {
         opts.push(String::from("iv_large_sectors"));
     }
-    let mut key = if c.key.bytes().is_empty() { String::from("-") } else { crypt::hex(c.key.bytes()) };
+    // (w31-s: a keyring key is shown by its name, as Linux does: never the key)
+    let mut key = match &c.keyring {
+        Some(k) => k.text(),
+        None if c.key.bytes().is_empty() => String::from("-"),
+        None => crypt::hex(c.key.bytes()),
+    };
     // (two u64 numbers of 20 digits, the option count, the spaces)
     let room = c.cipher.len() + key.len() + dev.len() + 2 * 20 + 24 + opts.iter().map(|o| o.len() + 1).sum::<usize>();
     let mut s = String::with_capacity(room);

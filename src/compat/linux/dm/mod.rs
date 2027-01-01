@@ -22,11 +22,26 @@
 //! device are serialized for that). No lock is held across a disk request but the device's
 //! write lock (a sleeping lock).
 //!
-//! Keys: given in the table line (hex), kept only in the target ([`crypt::Secret`], zeroed
-//! when the table goes), shown only to `CAP_SYS_ADMIN` through `DM_TABLE_STATUS` with
+//! Keys: given in the table line (hex) or (w31-s) named there as a kernel keyring key,
+//! `:<size>:logon:<desc>` or `:<size>:user:<desc>` (cryptsetup's LUKS2 way): the key is
+//! fetched from lx-sec with the loading task's keyrings ([`crate::lx::sec::kernel_key`],
+//! `MSG_LX_KEY_PAYLOAD`), so a key the caller cannot find or has revoked is refused; the table
+//! then shows the keyring name, as Linux. When the device is removed, the `cryptsetup:...`
+//! logon keys of that name the remover owns are invalidated (Hydra-only: cryptsetup leaves
+//! them in the activating thread's keyring, a udisksd worker's until it ends). Keys are kept only in the target ([`crypt::Secret`],
+//! zeroed when the table goes), shown only to `CAP_SYS_ADMIN` through `DM_TABLE_STATUS` with
 //! `DM_STATUS_TABLE_FLAG` (as Linux, cryptsetup's `status --dump-volume-key` needs it); the
 //! ioctl buffers are wiped after use; nothing is logged.
+//!
+//! AES (w31-s): AES-NI when the CPU has it ([`aesni`]; boot word `aesni=off` forces the
+//! software AES), logged once as `[dm] crypt: AES-NI` or `[dm] crypt: software AES`.
+//!
+//! Discards (w31-s): `BLKDISCARD` on a mapped device, and `queue/discard_max_bytes`, as
+//! Linux: only when every target takes them (`crypt` only with `allow_discards`), down to
+//! the disk's TRIM/UNMAP ([`blockdev::discard`]); `BLKSECDISCARD`/`BLKZEROOUT` are
+//! `EOPNOTSUPP`.
 
+pub mod aesni; // w31-s
 pub mod claim; // w21-u
 pub mod crypt;
 pub mod ioctl;
@@ -69,6 +84,7 @@ const EINVAL: i64 = -22;
 const ENOTTY: i64 = -25;
 const ENOSPC: i64 = -28;
 const EROFS: i64 = -30;
+const EOPNOTSUPP: i64 = -95; // w31-s
 
 // ---------------------------------------------------------------------------------------
 // Tables
@@ -149,6 +165,34 @@ impl Backing {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// w31-s: whether discards reach the disk below (it takes them; a mapped device: its
+    /// table passes them). `ask`: the driver may be asked (else what is known).
+    fn discards(&self, depth: u32, ask: bool) -> bool {
+        match self {
+            Backing::Disk { disk, id, .. } => {
+                blockdev::alive(*disk, *id) && if ask { blockdev::discard_max(*disk) > 0 } else { blockdev::discard_max_known(*disk) > 0 }
+            }
+            // (the table as it is: no waiting for a suspended device)
+            Backing::Dm { minor, id, .. } => depth < MAX_DEPTH && live_table(*minor, *id).is_some_and(|t| t.discards(depth + 1, ask)),
+        }
+    }
+
+    /// w31-s: discards `len` bytes at `off`.
+    fn discard(&self, off: u64, len: u64, depth: u32) -> Result<(), i64> {
+        if off.checked_add(len).map_or(true, |e| e > self.len()) {
+            return Err(EIO);
+        }
+        match self {
+            Backing::Disk { disk, id, start, .. } => {
+                if !blockdev::alive(*disk, *id) {
+                    return Err(EIO);
+                }
+                blockdev::queued_io(|| blockdev::discard(*disk, start + off, len))
+            }
+            Backing::Dm { minor, id, .. } => dev_discard(*minor, *id, off, len, depth + 1),
         }
     }
 
@@ -298,6 +342,52 @@ impl Table {
             done += m;
         }
         Ok(n)
+    }
+
+    /// w31-s: whether the table passes discards, as Linux's device-mapper decides a device's
+    /// discard limits: every target must take them — `zero` (drops them), `linear` over a
+    /// device that takes them, `crypt` only with `allow_discards` (Linux's default: no
+    /// discards through dm-crypt, they tell which blocks are free) over such a device;
+    /// `error` never.
+    fn discards(&self, depth: u32, ask: bool) -> bool {
+        !self.ro
+            && !self.targets.is_empty()
+            && self.targets.iter().all(|t| match &t.kind {
+                Kind::Zero => true,
+                Kind::Error => false,
+                Kind::Linear { dev, .. } => dev.discards(depth, ask),
+                Kind::Crypt { dev, params, .. } => params.flags.contains(&"allow_discards") && dev.discards(depth, ask),
+            })
+    }
+
+    /// w31-s: discards `len` bytes at byte `off` (512-byte aligned, inside; the table passes
+    /// discards: [`Table::discards`]). A crypt target's range is its backing device's at the
+    /// same place (crypt sectors partly inside are discarded as whole ones below only where
+    /// the disk's 4 KiB blocks are wholly inside, [`blockdev::discard`]).
+    fn discard(&self, off: u64, len: u64, depth: u32) -> Result<(), i64> {
+        let size = self.sectors * 512;
+        if off.checked_add(len).map_or(true, |e| e > size) {
+            return Err(EINVAL);
+        }
+        if !self.discards(depth, true) {
+            return Err(EOPNOTSUPP);
+        }
+        let _w = self.wlock.lock();
+        let mut done = 0u64;
+        while done < len {
+            let pos = off + done;
+            let t = self.target_at(pos).ok_or(EIO)?;
+            let rel = pos - t.start * 512;
+            let m = ((t.start + t.len) * 512 - pos).min(len - done);
+            match &t.kind {
+                Kind::Zero => {}
+                Kind::Error => return Err(EIO),
+                Kind::Linear { dev, offset } => dev.discard(offset * 512 + rel, m, depth)?,
+                Kind::Crypt { dev, params, .. } => dev.discard(params.offset * 512 + rel, m, depth)?,
+            }
+            done += m;
+        }
+        Ok(())
     }
 
     fn flush(&self, depth: u32) -> Result<(), i64> {
@@ -507,6 +597,34 @@ fn dev_write(minor: u32, id: u64, off: u64, data: &[u8], depth: u32) -> Result<u
     r
 }
 
+/// w31-s: discards `len` bytes at `off` of mapped device `minor`.
+fn dev_discard(minor: u32, id: u64, off: u64, len: u64, depth: u32) -> Result<(), i64> {
+    if depth > MAX_DEPTH {
+        return Err(EIO);
+    }
+    let (t, n) = begin_io(minor, id)?;
+    let r = t.discard(off, len, depth);
+    n.fetch_sub(1, Ordering::AcqRel);
+    r
+}
+
+/// w31-s: the most bytes one discard of mapped device `minor` names (`queue/discard_max_bytes`):
+/// 0 when its table passes none, else 4 GiB (what Linux's dm-crypt shows, its bios' limit;
+/// a `BLKDISCARD` may be larger, it is split below). From what is known of the disks below
+/// (no driver asked: for the sysfs records).
+pub fn discard_max_bytes(minor: u32) -> u64 {
+    let Some(id) = DEVS.lock().iter().find(|d| d.minor == minor).map(|d| d.id) else { return 0 };
+    match live_table(minor, id) {
+        Some(t) if t.discards(0, false) => 1 << 32,
+        _ => 0,
+    }
+}
+
+/// w31-s: mapped device `minor`'s live table, suspended or not (for looking at it only).
+fn live_table(minor: u32, id: u64) -> Option<Arc<Table>> {
+    DEVS.lock().iter().find(|d| d.minor == minor && d.id == id).and_then(|m| m.live.clone())
+}
+
 fn dev_flush(minor: u32, id: u64, depth: u32) -> Result<(), i64> {
     if depth > MAX_DEPTH {
         return Err(EIO);
@@ -593,7 +711,21 @@ fn build_table(raw: Vec<io::RawTarget>, ro: bool) -> Result<Table, i64> {
                 }
                 Kind::Linear { dev: b, offset }
             }
-            table::Kind::Crypt(p) => {
+            table::Kind::Crypt(mut p) => {
+                // w31-s: a key of the kernel keyring, from the loading caller's keyrings (as
+                // Linux's dm-crypt: its errno, e.g. ENOKEY, fails the load; the payload must
+                // be the size the table says)
+                if let Some(k) = &p.keyring {
+                    let key = crypt::Secret::new(crate::lx::sec::kernel_key(&k.ktype, &k.desc).map_err(|e| {
+                        say_refused("crypt", "the keyring key was not found");
+                        e
+                    })?);
+                    if key.bytes().len() != k.size as usize {
+                        say_refused("crypt", "the keyring key's size does not match");
+                        return Err(EINVAL);
+                    }
+                    p.key = key;
+                }
                 let b = resolve_dev(&p.dev)?;
                 if p.offset.checked_add(s.len).and_then(|e| e.checked_mul(512)).map_or(true, |e| e > b.len()) {
                     say_refused("crypt", "device too small");
@@ -604,6 +736,11 @@ fn build_table(raw: Vec<io::RawTarget>, ro: bool) -> Result<Table, i64> {
                     EINVAL
                 })?;
                 block = block.max(p.sector_size);
+                // w31-s: which AES the crypt targets use, said once
+                static SAID_AES: AtomicBool = AtomicBool::new(false);
+                if !SAID_AES.swap(true, Ordering::Relaxed) {
+                    crate::kprintln!("[dm] crypt: {}", if c.uses_aesni() { "AES-NI" } else { "software AES (no AES-NI)" });
+                }
                 Kind::Crypt { dev: b, params: p, c }
             }
         };
@@ -1073,7 +1210,14 @@ fn create(h: &mut io::Header) -> i64 {
 /// Removes device `minor` (`EBUSY` while open or mapped by another device; `deferred`:
 /// then when the last opener closes).
 fn remove(minor: u32, deferred: bool) -> Result<(), i64> {
-    remove_in(minor, deferred)?;
+    let keys = remove_in(minor, deferred)?;
+    // w31-s: the volume keys cryptsetup left in the keyring for this device go too
+    // (`lx::sec::drop_volume_key`, in the remover's context, no lock held: Linux keeps them in
+    // the activating thread's keyring until that thread ends; udisksd's workers live on after
+    // the lock). (A deferred remove done later by the last closer leaves them, as Linux.)
+    for desc in keys {
+        crate::lx::sec::drop_volume_key(&desc);
+    }
     // (review 1: a table that went may have held a device whose deferred remove waits)
     retry_deferred();
     Ok(())
@@ -1091,8 +1235,9 @@ fn retry_deferred() {
     }
 }
 
-/// [`remove`] without the retry of deferred removes.
-fn remove_in(minor: u32, deferred: bool) -> Result<(), i64> {
+/// [`remove`] without the retry of deferred removes. w31-s: returns the descriptions of the
+/// logon keys its crypt targets' keys came from (none when the remove is only marked).
+fn remove_in(minor: u32, deferred: bool) -> Result<Vec<String>, i64> {
     let _t = TREE.lock();
     let gone = {
         let mut d = DEVS.lock();
@@ -1101,14 +1246,25 @@ fn remove_in(minor: u32, deferred: bool) -> Result<(), i64> {
         if d[i].opens > 0 || held || d[i].inflight.load(Ordering::Acquire) > 0 {
             if deferred && !held {
                 d[i].deferred = true;
-                return Ok(());
+                return Ok(Vec::new());
             }
             return Err(EBUSY);
         }
         d.remove(i)
     };
     unpublish(&gone);
-    Ok(())
+    let mut keys = Vec::new();
+    for t in gone.live.iter().chain(gone.inactive.iter()) {
+        for k in t.targets.iter().filter_map(|t| match &t.kind {
+            Kind::Crypt { params, .. } => params.keyring.as_ref(),
+            _ => None,
+        }) {
+            if k.ktype == "logon" && !keys.contains(&k.desc) {
+                keys.push(k.desc.clone());
+            }
+        }
+    }
+    Ok(keys)
 }
 
 fn rename(h: &mut io::Header, buf: &[u8]) -> i64 {
@@ -1460,7 +1616,24 @@ impl CharDevice for DmFile {
             0x1263 | 0x1265 => Self::put(arg, &256u64.to_le_bytes()), // BLKRAGET, BLKFRAGET
             0x1261 => dev_flush(self.minor, self.id, 0).map_or_else(|e| e, |_| 0), // BLKFLSBUF
             0x125F | 0x1269 => EINVAL,                                // BLKRRPART, BLKPG: no partitions
-            0x1277 | 0x127D | 0x127F => -95,                          // discard/zeroout: EOPNOTSUPP
+            // w31-s: BLKDISCARD through the table (EOPNOTSUPP when it passes none: a crypt
+            // target without allow_discards, as Linux); BLKSECDISCARD, BLKZEROOUT: EOPNOTSUPP
+            0x1277 => {
+                if !self.write {
+                    return EBADF;
+                }
+                let Ok(raw) = copy_in(arg, 16) else { return -14 };
+                let off = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                let n = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                if off % 512 != 0 || n % 512 != 0 || off.checked_add(n).map_or(true, |e| e > len) {
+                    return EINVAL;
+                }
+                match dev_discard(self.minor, self.id, off, n, 0) {
+                    Ok(()) => 0,
+                    Err(e) => e,
+                }
+            }
+            0x127D | 0x127F => -95,
             0x0301 => {
                 // HDIO_GETGEO
                 let mut g = [0u8; 16];

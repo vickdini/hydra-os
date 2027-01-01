@@ -758,6 +758,10 @@ pub mod personality {
 /// *stub* The forwarding to the ring-3 Linux server (wave 3, `src/lx`): the process
 /// events it is told about go nowhere on the host.
 pub mod lx {
+    /// w31-s: *stub* of the key service's thread-keyring notice (`src/lx/sec.rs`)
+    pub mod sec {
+        pub fn thread_gone(_tid: u64, _tgid: u64) {}
+    }
     pub mod pcache {
         include!("../../pcache_stub.rs"); // wave22 22-C
     }

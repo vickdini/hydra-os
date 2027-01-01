@@ -16,6 +16,8 @@
 //!   boot sector's GUID is not checked, as blkid); `TYPE=BitLocker`, `USAGE=crypto`;
 //!   the version, UUID (volume identifier) and label (the description entry, e.g.
 //!   `DESKTOP-1 E: 19/12/2026`) from the FVE metadata block the boot sector points to.
+//! - LUKS (w31-s): `LUKS\xba\xbe`, version 1 or 2; `TYPE=crypto_LUKS`, `USAGE=crypto`, the
+//!   UUID and (LUKS2) the label from the header.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -53,6 +55,10 @@ pub fn probe(read: &mut dyn FnMut(u64, &mut [u8]) -> bool) -> Option<FsInfo> {
     let mut s = [0u8; 512];
     if !read(0, &mut s) {
         return None;
+    }
+    // w31-s: LUKS (its magic at byte 0 is nothing else's)
+    if let Some(l) = luks(&s) {
+        return Some(l);
     }
     // w20-k: BitLocker first (a BitLocker To Go volume starts like FAT32)
     if let Some(b) = bitlocker(&s, read) {
@@ -249,6 +255,34 @@ pub fn exfat_dir_label(d: &[u8]) -> Option<String> {
     }
     None
 }
+
+// w31-s begin: LUKS
+/// A LUKS header at the start of a partition (the LUKS1 and LUKS2 on-disk format
+/// specifications): magic `LUKS\xba\xbe`, big-endian version 1 or 2 at byte 6, the UUID as
+/// text at byte 168 (40 bytes, both versions), LUKS2's label at byte 24 (48 bytes); blkid's
+/// `TYPE=crypto_LUKS`, `VERSION` 1 or 2, `USAGE=crypto`. (blkid also looks for LUKS2's second
+/// header when the first is damaged; not done.)
+pub fn luks(s: &[u8]) -> Option<FsInfo> {
+    if s.len() < 256 || &s[0..6] != b"LUKS\xba\xbe" {
+        return None;
+    }
+    let version = match u16::from_be_bytes([s[6], s[7]]) {
+        1 => "1",
+        2 => "2",
+        _ => return None,
+    };
+    let text = |b: &[u8]| -> String {
+        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        core::str::from_utf8(&b[..n]).map(String::from).unwrap_or_default()
+    };
+    let uuid = text(&s[168..208]);
+    if uuid.chars().any(|c| !(c.is_ascii_hexdigit() || c == '-')) {
+        return None;
+    }
+    let label = if version == "2" { text(&s[24..72]) } else { String::new() };
+    Some(FsInfo { ty: "crypto_LUKS", version, uuid, label })
+}
+// w31-s end
 
 // w20-k begin: BitLocker
 /// blkid's `USAGE` of a type: `crypto` for encrypted containers, else `filesystem`.

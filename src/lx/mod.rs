@@ -785,6 +785,9 @@ pub fn forward(frame: &SyscallFrame) -> Option<i64> {
         }
     }
     // wave16 GS end
+    if matches!(nr, 248..=250) {
+        sec::key_call(); // w31-s: the thread's keyring goes when it ends
+    }
     let r = forward_svc(frame, nr, e)?;
     if r == fileh::LX_TO_KERNEL {
         return None;

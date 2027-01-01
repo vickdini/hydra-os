@@ -11,8 +11,9 @@
 //!
 //! The ioctls these programs use: sizes and sector sizes (`BLKGETSIZE64`, `BLKGETSIZE`,
 //! `BLKSSZGET`, `BLKPBSZGET`, `BLKBSZGET`, `BLKIOMIN`, `BLKIOOPT`, `BLKALIGNOFF`),
-//! `BLKROGET`, `HDIO_GETGEO`, `BLKFLSBUF`, `BLKDISCARD`/`BLKZEROOUT` (zeros written; w23-u:
-//! `BLKDISCARD` on a removable disk `EOPNOTSUPP`, as Linux's USB sticks),
+//! `BLKROGET`, `HDIO_GETGEO`, `BLKFLSBUF`, `BLKZEROOUT` (zeros written), `BLKDISCARD` (w31-s:
+//! a real discard, TRIM or UNMAP, on a disk that takes them; `EOPNOTSUPP` on the others, as
+//! Linux: `queue/discard_max_bytes` says which), `BLKSECDISCARD` (`EOPNOTSUPP`),
 //! `BLKRRPART` (read the partition table again) and `BLKPG` (add, delete or resize one
 //! partition). After either of the last two the device files, sysfs and udev records are
 //! rewritten ([`super::devices::refresh_block_tree`]).
@@ -195,18 +196,46 @@ impl BlockFile {
         super::devices::refresh_block_tree();
     }
 
-    /// The `[start, len]` pair of `BLKDISCARD`/`BLKZEROOUT`, as bytes of this device,
-    /// written as zeros.
-    fn zero(&self, arg: u64) -> i64 {
+    /// The `[start, len]` pair of `BLKDISCARD`/`BLKZEROOUT`, as bytes of this device
+    /// (checked: aligned, inside), or the errno.
+    fn range(&self, arg: u64) -> Result<(u64, u64), i64> {
         if !self.write {
-            return EBADF;
+            return Err(EBADF);
         }
-        let Ok(raw) = copy_in(arg, 16) else { return -14 };
+        let Ok(raw) = copy_in(arg, 16) else { return Err(-14) };
         let off = u64::from_le_bytes(raw[0..8].try_into().unwrap());
         let len = u64::from_le_bytes(raw[8..16].try_into().unwrap());
         if off % 512 != 0 || len % 512 != 0 || off.checked_add(len).map_or(true, |e| e > self.len) {
-            return EINVAL;
+            return Err(EINVAL);
         }
+        Ok((off, len))
+    }
+
+    /// w31-s: `BLKDISCARD`: the range discarded on a disk that takes discards, `EOPNOTSUPP`
+    /// on the others (as Linux; nothing written).
+    fn discard(&self, arg: u64) -> i64 {
+        let (off, len) = match self.range(arg) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        if blockdev::discard_max(self.disk) == 0 {
+            return -95; // EOPNOTSUPP
+        }
+        match blockdev::discard(self.disk, self.start + off, len) {
+            Ok(()) => {
+                self.dirty.store(true, core::sync::atomic::Ordering::Relaxed);
+                0
+            }
+            Err(e) => e,
+        }
+    }
+
+    /// `BLKZEROOUT`: the range written as zeros.
+    fn zero(&self, arg: u64) -> i64 {
+        let (off, len) = match self.range(arg) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
         match blockdev::zero_range(self.disk, self.start + off, len) {
             Ok(()) => {
                 self.dirty.store(true, core::sync::atomic::Ordering::Relaxed);
@@ -410,12 +439,17 @@ impl CharDevice for BlockFile {
             }
             // BLKPG
             0x1269 => self.blkpg(arg),
-            // w23-u: BLKDISCARD, BLKSECDISCARD on a USB stick: not supported, as on Linux (its
-            // queue/discard_max_bytes is 0). mkfs.exfat discards the whole device first and
-            // goes on without; written as zeros it took 5.5 minutes on a 3.8 GB stick.
-            0x1277 | 0x127D if self.write && blockdev::disk(self.disk).is_some_and(|d| d.removable) => -95, // EOPNOTSUPP
-            // BLKDISCARD, BLKSECDISCARD (other disks: zeros written), BLKZEROOUT
-            0x1277 | 0x127D | 0x127F => self.zero(arg),
+            // w31-s: BLKDISCARD: a real discard where the disk takes them (TRIM, UNMAP), else
+            // EOPNOTSUPP as Linux (w23-u: mkfs.exfat discards the whole device first and goes
+            // on without; written as zeros it took 5.5 minutes on a 3.8 GB stick). Before
+            // w31-s other disks got zeros written. BLKSECDISCARD: no disk here has it
+            0x1277 => self.discard(arg),
+            0x127D => match self.range(arg) {
+                Ok(_) => -95,
+                Err(e) => e,
+            },
+            // BLKZEROOUT
+            0x127F => self.zero(arg),
             // HDIO_GETGEO: struct hd_geometry { u8 heads, sectors; u16 cylinders; unsigned long start; }
             0x0301 => {
                 let sectors = self.len / 512;

@@ -51,7 +51,7 @@ fn main(args: &[&str]) {
         name: "lx-sec",
         endpoint: ENDPOINT_LX_SEC,
         workers: svcrt::workers_arg(args, 2),
-        subscribe: Some(1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT),
+        subscribe: Some(1 << LX_NOTE_FORK | 1 << LX_NOTE_EXEC | 1 << LX_NOTE_EXIT | 1 << LX_NOTE_THREAD_EXIT), // (w31-s: thread ends)
     };
     let mut svc = match svcrt::start(&cfg, serve) {
         Ok(s) => s,
@@ -80,6 +80,7 @@ fn main(args: &[&str]) {
             Event::Request(id, req) => {
                 let reply = match req.label as u32 {
                     MSG_LX_PROC_KEYS => proc_keys(svc.window(), &req),
+                    MSG_LX_KEY_PAYLOAD | MSG_LX_KEY_DROP => key_payload(svc.window(), &req), // w31-s
                     _ => Message::new(MSG_LX_REPLY as u64, [ENOSYS as u64, 0, 0, 0]),
                 };
                 svc.reply(id, &reply);
@@ -124,6 +125,7 @@ fn on_note(kind: u64, a: u64, b: u64, _c: u64) {
         LX_NOTE_FORK => keys::on_fork(a, b),
         LX_NOTE_EXEC => keys::on_exec(a, b),
         LX_NOTE_EXIT => keys::on_exit(a),
+        LX_NOTE_THREAD_EXIT => keys::on_thread_exit(a), // w31-s
         LX_NOTE_CLOSE => obj::closed(a as u32, b as u32),
         _ => {}
     }
@@ -140,6 +142,50 @@ fn serve(c: &LxCall, page: *mut u8) -> Answer {
     };
     svcrt::objs::flush();
     (r, 0)
+}
+
+/// The caller a kernel request describes: `args` as [`MSG_LX_PROC_KEYS`], its groups in the
+/// window.
+fn kernel_caller(win: &[u8], req: &Message) -> Caller {
+    let o = LX_PROC_KEYS_GROUPS_OFF;
+    let n = (u32::from_le_bytes([win[o], win[o + 1], win[o + 2], win[o + 3]]) as usize).min(LX_GROUPS);
+    let mut groups = [0u32; LX_GROUPS];
+    for (i, g) in groups[..n].iter_mut().enumerate() {
+        let p = o + 4 + i * 4;
+        *g = u32::from_le_bytes([win[p], win[p + 1], win[p + 2], win[p + 3]]);
+    }
+    let a = req.args;
+    Caller::new(a[0], a[1], a[2] as u32, (a[2] >> 32) as u32, a[3], &groups[..n])
+}
+
+/// w31-s: a key's payload for the kernel (`MSG_LX_KEY_PAYLOAD`: dm-crypt's keyring keys).
+/// The request's strings are read from the window and wiped there; the payload goes back
+/// into it (the kernel wipes it after copying).
+fn key_payload(win: &mut [u8], req: &Message) -> Message {
+    let caller = kernel_caller(win, req);
+    svcrt::notes::drain_all();
+    let o = LX_PROC_KEYS_TEXT_OFF;
+    let rd = |p: usize| u32::from_le_bytes([win[p], win[p + 1], win[p + 2], win[p + 3]]) as usize;
+    let (tl, dl) = (rd(o), rd(o + 4));
+    let r = if tl > 64 || dl > 4096 {
+        -22i64
+    } else {
+        let mut strs = [0u8; 64 + 4096];
+        strs[..tl + dl].copy_from_slice(&win[o + 8..o + 8 + tl + dl]);
+        keys::wipe(&mut win[o..o + 8 + tl + dl]);
+        let (ty, desc) = strs[..tl + dl].split_at(tl);
+        let r = if req.label as u32 == MSG_LX_KEY_DROP {
+            keys::drop_volume_key(&caller, desc).map(|n| n as i64).unwrap_or_else(|e| e)
+        } else {
+            match keys::kernel_key(&caller, ty, desc, &mut win[o..o + LX_PROC_KEYS_TEXT_MAX]) {
+                Ok(n) => n as i64,
+                Err(e) => e,
+            }
+        };
+        keys::wipe(&mut strs);
+        r
+    };
+    Message::new(MSG_LX_REPLY as u64, [r as u64, 0, 0, 0])
 }
 
 /// `/proc/keys` for the caller the kernel describes (`MSG_LX_PROC_KEYS`: its groups in the

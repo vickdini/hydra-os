@@ -24,6 +24,7 @@ files call outside themselves (other kernel modules, hardware) with fakes.
 | `tests/host-w7-71` | vfs-server's logic (wave 7, Group 7-1): the path walk, the name/attribute/link caches, permissions and ACLs, the boot mount table, on an in-memory file system |
 | `tests/host-w8-t` | tty-server's logic (wave 8, Group T): the line discipline, the pseudo-terminal table, the console terminal, waiting calls and hang-ups; the kernel's `lx/console.rs` encodings |
 | `tests/host-w30-u` | USB webcams (wave 30, group 30-U): video-server's UVC descriptors, probe/commit, payload headers and frame assembly (`uvc.rs`) and the V4L2 device (`v4l2.rs`) driven like `v4l2-ctl` and PipeWire against a fake camera and a fake USB device |
+| `tests/host-w31-s` | Encrypted disks (wave 31, group 31-S): dm-crypt's AES-NI (`dm/aesni.rs`) against FIPS-197 and IEEE 1619 vectors and against the software AES for every dm-crypt cipher, the fallback, keyring keys in crypt table lines, the LUKS probe (`fsprobe.rs`); `cargo test --release -- --ignored speed --nocapture` is the speed benchmark |
 | `tests/host-w23-r` | Network routing (wave 23, group 23-R): net-server's routing table (`rtable.rs`: longest prefix, metrics, DHCP and user routes, link down, bound devices), the route record (`rtrec.rs`), lx-net's rtnetlink route/neighbour encodings and `/proc/net/{dev,route,arp}` (`rtroute.rs`), the virtual-network journal |
 
 Each crate is self-contained: its own `Cargo.toml`, `.cargo/config.toml` (target = the host),

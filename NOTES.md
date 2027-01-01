@@ -2146,3 +2146,69 @@ Wave 30 group 30-P (per-app VPN: the start menu, new connections, three tunnel b
   id before the definition; a store file that is no 16-hex id is made again.
   The reaper counts a start only until it sees a program after it (`seen`), so a connection
   goes ~6 s after its last program (was up to 26 s: the w30 check waited 30 s).
+
+## w31-s
+
+Encrypted disks: kernel keyring keys in dm-crypt (LUKS2, udisks2), AES-NI, discards (TRIM/UNMAP).
+- Keyring keys: a crypt table's key may be `:<size>:logon:<desc>` or `:<size>:user:<desc>`
+  (`dm/table.rs` `parse_keyring_key`, `KeyringKey`); `dm/mod.rs` build_table asks lx-sec for
+  the payload with the loading task's credentials and keyrings (`lx/sec.rs` `kernel_key`,
+  new `MSG_LX_KEY_PAYLOAD` 0xA00A: args as MSG_LX_PROC_KEYS, type and description in the
+  window's text area, the payload back there; the window range is wiped after the copy). A
+  missing, revoked or other-user key is `ENOKEY`; a size that differs from the table's is
+  `EINVAL`. The status line shows the keyring name (Linux does the same).
+- lx-sec: key payloads in a `Payload` newtype wiped on drop; add_key/update wipe the copied-in
+  argument page (`hydra-rt` svcrt `Cx::wipe_in`); the kept-state write wipes the old half and
+  reserves its buffer up front (no copies left by reallocation); `kernel_key` searches the
+  caller's thread, process, session and user keyrings and returns only logon/user payloads.
+- LUKS probe: `fsprobe.rs` `luks` (TYPE=crypto_LUKS, USAGE=crypto, version, UUID, LUKS2
+  label); without it udisks2 called a LUKS partition "not an encrypted device". NVMe
+  partition records now take `usage()` too (was always `filesystem`).
+- Key lifetime: a thread keyring goes when its thread ends (new `LX_NOTE_THREAD_EXIT` 16,
+  posted by `proc::thread_exited` via `lx::sec::thread_gone` only for threads that made key
+  calls, marked in `lx::forward` for 248-250; lx-sec subscribes, `keys::on_thread_exit`).
+  When a mapped device is removed (DM_DEV_REMOVE, not a later deferred one) the
+  `cryptsetup:...` logon keys named by its crypt targets that the remover owns are
+  invalidated (new `MSG_LX_KEY_DROP` 0xA00B, `keys::drop_volume_key`): cryptsetup 2.8.4
+  leaves the LUKS2 volume key in the activating thread's keyring, and udisksd's workers live on.
+- AES-NI (`dm/aesni.rs`, new): AESENC/AESDEC/AESKEYGENASSIST/AESIMC through inline asm that
+  names xmm registers only in the template (the UEFI target is soft-float: no xmm clobbers
+  can be declared; every block clears xmm0-15 at its end and never blocks). XTS (4 blocks at
+  a time, tweak doubling in SSE2), CBC decrypt 4-wide, CBC encrypt, ECB for ESSIV/Elephant.
+  Safe because every trap/interrupt saves the full FPU state (idt.rs stubs), syscall entry
+  saves the user's, and the scheduler swaps it per task; no asm block spans an IPC or a wait.
+  CPUID.1 ECX bit 25 (+ SSE2); boot word `aesni=off` forces the software AES. Elephant's
+  diffusers rewritten without a modulo in the inner loops (~3.5x).
+- Discards: new `MSG_BLOCK_DISCARD` 0x200B (`[block, count, 0, unit]`, count 0 = ask: reply
+  args[1] = most blocks per request; `EOPNOTSUPP` without; drivers that do not know it answer
+  `ENOSYS`). ahci-driver: ATA DATA SET MANAGEMENT/TRIM (IDENTIFY 169 bit 0, LBA48), 64
+  ranges of at most 65535 sectors per command. usb-driver: SCSI UNMAP (INQUIRY version 5+,
+  RC16 LBPME, VPD B2 LBPU, VPD B0 limits; most sticks have none). Kernel `fs/blockdev.rs`
+  `discard_max`/`discard` (probed at scan, cached per disk id; the pool's blocks refused
+  `EBUSY`; queued write-back of the range dropped first), `compat/linux/blockdev.rs`
+  BLKDISCARD on disks and partitions (was zeroes written on non-removable disks; now
+  `EOPNOTSUPP` without TRIM, as Linux), BLKSECDISCARD `EOPNOTSUPP`; dm: BLKDISCARD and
+  discard limits as Linux (every target must take them; crypt only with `allow_discards`).
+  There is no fstrim: every block-device file system here is FUSE and vfs-server sends no
+  FUSE_IOCTL (FITRIM); ZFS pool TRIM not done either.
+- Shared files touched: `src/ipc/protocol.rs` (MSG_LX_KEY_PAYLOAD 0xA00A and MSG_LX_KEY_DROP
+  0xA00B after LX_PROC_KEYS_TEXT_MAX; LX_NOTE_THREAD_EXIT 16 after NOTIFY_LX_NOTES;
+  MSG_BLOCK_DISCARD 0x200B before BLOCK_READV_MAX);
+  `src/compat/linux/devices.rs` (sd `block_tree` and `dm_tree`: queue/discard_granularity,
+  discard_max_bytes, new discard_max_hw_bytes from the probed limits; the NVMe partition
+  record's ID_FS_USAGE; marked `// w31-s`); `src/lx/mod.rs` (`forward`: key_call for 248-250);
+  `src/compat/linux/proc.rs` (`thread_exited`: `lx::sec::thread_gone`);
+  `userland/drivers/hydra-rt/src/svcrt.rs` (`Cx::wipe_in`); `src/fs/blockdev.rs` and
+  `src/lx/sec.rs` (blocks between `w31-s begin/end`); host-t28 fakes (`discard_max*`,
+  `discard`, dm `discard_max_bytes`).
+- Results (VM, KVM): LUKSCHK PASSED with AES-NI and without (`-cpu host,-aes`); speeds and
+  details in `docs/bitlocker.md` "LUKS, AES-NI and discards".
+- Tests: host `tests/host-w31-s` (FIPS-197 appendix B/C, IEEE 1619 XTS vectors 1-4 and 10,
+  AES-NI = software for all 12 dm-crypt ciphers, the fallback, keyring key lines; `speed` is
+  an ignored benchmark: `cargo test --release -- --ignored speed --nocapture`), host-w20-k
+  (aesni included), host-t28 (discards), the LUKS probe in host-w31-s; suite `dm.elf` (keyring key from the thread keyring,
+  wrong size and revoked key refused, logon key unreadable, unlink from the thread keyring); VM `tools/luks/luks-test.sh
+  [aes|noaes] [luks|speed|trim|all]` (WSL root; guest side `tools/luks/luks-check.sh`, copied
+  to `esp/bin/lukschk.chk`).
+- Also: `tools/luks/luks-kde-test.sh` (+ `luks-kde-check.sh`, `esp/bin/lukskde.chk`): Dolphin
+  with a LUKS2 stick and a LUKS1 partition, as tools/bitlocker/kde-test.sh.
