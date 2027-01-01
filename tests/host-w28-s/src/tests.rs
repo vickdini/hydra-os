@@ -327,8 +327,38 @@ fn conf() -> Vec<u8> {
     ]
 }
 
-fn gen() -> UsbGen {
-    UsbGen::new(DevInfo { handle: 1, bus: 1, devnum: 16, speed: 3, internal: false, config_value: 1, conf: conf(), desc: Vec::new() })
+fn gen_info() -> DevInfo {
+    DevInfo { handle: 1, bus: 1, devnum: 16, speed: 3, internal: false, config_value: 1, conf: conf(), desc: Vec::new() }
+}
+
+/// w31-m: the URB memory of all files counts in one budget (usbgen's `MEM_USED`, a static):
+/// tests running at once hold some of it, so `urb_memory_has_a_budget` saw less room (or a
+/// different `before`) under parallel load. A file made by [`gen`] holds this lock shared;
+/// the budget test holds it alone.
+static URB_MEM: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// A file with the shared hold on [`URB_MEM`] (the file goes first, then the hold).
+struct Gen {
+    g: UsbGen,
+    _held: std::sync::RwLockReadGuard<'static, ()>,
+}
+
+impl core::ops::Deref for Gen {
+    type Target = UsbGen;
+    fn deref(&self) -> &UsbGen {
+        &self.g
+    }
+}
+
+impl core::ops::DerefMut for Gen {
+    fn deref_mut(&mut self) -> &mut UsbGen {
+        &mut self.g
+    }
+}
+
+fn gen() -> Gen {
+    let held = URB_MEM.read().unwrap_or_else(|e| e.into_inner());
+    Gen { g: UsbGen::new(gen_info()), _held: held }
 }
 
 /// A `struct usbdevfs_urb` at `at` in `mem`.
@@ -822,7 +852,8 @@ fn usbfs_class_requests_refused_while_a_native_driver_shares_the_device() {
 
 #[test]
 fn urb_memory_has_a_budget() {
-    let (mem, dev, mut g) = (FakeMem::default(), FakeDev::new(), gen());
+    let _alone = URB_MEM.write().unwrap_or_else(|e| e.into_inner());
+    let (mem, dev, mut g) = (FakeMem::default(), FakeDev::new(), UsbGen::new(gen_info()));
     let before = usbgen::mem_used();
     let mut ok = 0;
     let mut refused = false;
