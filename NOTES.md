@@ -2516,6 +2516,15 @@ Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.
   - tools/steam/proton-build: Proton commit and SDK manifest digest pinned, python3 -I,
     whiteouts kept inside the root, meant for a disposable WSL instance; install-proton.sh
     unpacks the runtime and copies Proton aside and moves them into place.
+- Review round 2: `t_killed_waiter` passed without the fix (SIGKILL of a single-threaded
+  process wakes the sleeper through its signal); `t_retired_thread_waiter` has the waiter a
+  second thread, ended by its process's exit_group and by an execve (de_thread), which only
+  the retire wakes. With `Sleeping` taken out of `retire_task`'s wake it fails (the event
+  lost, the mutex owned 7/1, the instance never closed); with it, it passes. The wake also
+  clears `event_wait`/`wake_ns`. pull-sdk.sh says plainly that GNU tar writes through
+  symbolic links already in the root (the whiteouts are confined, the extraction is not):
+  disposable instance only; its layer markers name the image digest; install-proton.sh
+  removes its temporary directory on failure.
 - Tools: `tools/steam/install-proton.sh` (SLR4 from repo.steampowered.com, SHA-256 checked;
   Proton from a directory; `/usr/local/bin/hydra-proton`), `tools/steam/s4-test.sh`,
   `tools/steam/wintests/` (our own GPL-3.0 D3D9/D3D11 demos and synctest, mingw-w64).

@@ -64,6 +64,7 @@ su -s /bin/bash nobody -c 'unshare -Ur true' 2>/dev/null || fail "unprivileged u
 if [ "$RUNTIME" = 1 ] && [ ! -f $S4/SteamLinuxRuntime_4/VERSION.hydra.txt ]; then
     U=https://repo.steampowered.com/steamrt4/images/latest-public-stable
     T=$(mktemp -d $S4/.install.XXXXXX)   # (on the same file system: the final mv is a rename)
+    trap 'rm -rf "$T"' EXIT   # (gone on a failure too)
     curl -fsSL -o $T/SHA256SUMS $U/SHA256SUMS || fail "cannot fetch $U/SHA256SUMS"
     curl -fsSL -o $T/VERSION.txt $U/VERSION.txt || fail "cannot fetch $U/VERSION.txt"
     curl -fsSL -o $T/SteamLinuxRuntime_4.tar.xz $U/SteamLinuxRuntime_4.tar.xz || fail "cannot fetch SteamLinuxRuntime_4.tar.xz"
@@ -77,7 +78,7 @@ if [ "$RUNTIME" = 1 ] && [ ! -f $S4/SteamLinuxRuntime_4/VERSION.hydra.txt ]; the
     cp $T/VERSION.txt $T/unpack/SteamLinuxRuntime_4/VERSION.hydra.txt
     rm -rf $S4/SteamLinuxRuntime_4
     mv $T/unpack/SteamLinuxRuntime_4 $S4/SteamLinuxRuntime_4 || fail "moving SteamLinuxRuntime_4 into $S4"
-    rm -rf $T
+    rm -rf $T; trap - EXIT
     echo "runtime: SteamLinuxRuntime_4 $(cat $S4/SteamLinuxRuntime_4/VERSION.hydra.txt)"
 fi
 

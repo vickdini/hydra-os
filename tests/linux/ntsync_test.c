@@ -471,6 +471,69 @@ static void t_killed_waiter(void) {
     close(d2);
 }
 
+/* The same with the waiter a second thread (w31-q review 2): SIGKILL of a single-threaded
+ * process wakes its sleeper through the signal; a thread that its process's exit_group (or
+ * an execve's de_thread) retires gets no signal, only the retire, which must wake it to unwind. */
+struct tw { int d, obj; unsigned owner; };
+static void *tw_wait(void *p) {
+    struct tw *w = p;
+    do_wait(w->d, 0, &w->obj, 1, w->owner, 0, 20000000000ull, NULL);
+    _exit(3); /* not reached: the exit/exec below ends the thread first */
+    return NULL;
+}
+static pid_t thread_waiter(int d, int obj, unsigned owner, int exec) {
+    pid_t c = fork();
+    if (c == 0) {
+        static struct tw w;
+        w.d = d; w.obj = obj; w.owner = owner;
+        pthread_t t;
+        pthread_create(&t, NULL, tw_wait, &w);
+        usleep(200000);
+        if (exec) {
+            char *av[] = { "ntsync_test", "exit0", NULL };
+            execv("/proc/self/exe", av);
+            _exit(4);
+        }
+        _exit(0);
+    }
+    return c;
+}
+static void t_retired_thread_waiter(void) {
+    int d2 = open("/dev/ntsync", O_RDWR | O_CLOEXEC);
+    CHECK(d2 >= 0, "third instance");
+    if (d2 < 0)
+        return;
+    int e = mk_event(d2, 0, 0), m = mk_mutex(d2, 1, 1);
+    int st = 0;
+    pid_t a = thread_waiter(d2, e, 7, 0);
+    waitpid(a, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "exit_group with a thread in an event wait (st %x)", st);
+    a = thread_waiter(d2, m, 7, 0);
+    waitpid(a, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "exit_group with a thread in a mutex wait (st %x)", st);
+    a = thread_waiter(d2, e, 9, 1);
+    waitpid(a, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "execve with a thread in an event wait (st %x)", st);
+    pid_t b = fork();
+    if (b == 0) {
+        int r = do_wait(d2, 0, &e, 1, 8, 0, 5000000000ull, NULL);
+        _exit(r == 0 ? 0 : 1);
+    }
+    usleep(100000);
+    unsigned v;
+    ioctl(e, NTSYNC_IOC_EVENT_SET, &v);
+    waitpid(b, &st, 0);
+    CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "a live waiter got the event after the retired threads (st %x)", st);
+    struct ntsync_mutex_args ma = { .owner = 1 };
+    CHECK(ioctl(m, NTSYNC_IOC_MUTEX_UNLOCK, &ma) == 0, "unlock");
+    struct ntsync_mutex_args rd = { .owner = 0 };
+    ioctl(m, NTSYNC_IOC_MUTEX_READ, &rd);
+    CHECK(rd.owner == 0 && rd.count == 0, "mutex free after the unlock, not owned by the retired thread (%u/%u)", rd.owner, rd.count);
+    close(e);
+    close(m);
+    close(d2);
+}
+
 /* ---- bench ---- */
 
 static volatile int bstop;
@@ -579,6 +642,8 @@ int main(int argc, char **argv) {
         printf("FAIL open /dev/ntsync: %s\nNTSYNC FAIL (1)\n", strerror(errno));
         return 1;
     }
+    if (argc > 1 && !strcmp(argv[1], "exit0"))
+        return 0;
     if (argc > 1 && !strcmp(argv[1], "bench"))
         return bench(argc > 2 ? atoi(argv[2]) : 3);
     t_device();
@@ -593,6 +658,7 @@ int main(int argc, char **argv) {
     t_signals();
     t_fork();
     t_killed_waiter();
+    t_retired_thread_waiter();
     if (fails) {
         printf("NTSYNC FAIL (%d)\n", fails);
         return 1;

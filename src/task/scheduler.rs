@@ -3287,6 +3287,9 @@ impl Scheduler {
             self.tasks[idx].lx_wait = false;
             self.tasks[idx].state = TaskState::Ready;
             self.tasks[idx].woken = true;
+            // no longer in an event wait or asleep: nothing may wake it again on a deadline
+            self.tasks[idx].event_wait = false;
+            self.tasks[idx].wake_ns = 0;
             crate::arch::smp::kick_for(self.tasks[idx].priority as u8, self.tasks[idx].recent);
             LX_WAIT_UNWOUND.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             elsewhere = true;
