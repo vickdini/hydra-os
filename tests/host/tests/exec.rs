@@ -176,18 +176,21 @@ fn exec(bytes: Vec<u8>, argv: &[&str], envp: &[&str]) -> LinuxExecImage {
 // ------------------------------------------------------------- segments
 
 #[test]
-fn pie_is_mapped_at_pie_base_with_segment_protections() {
+fn static_pie_is_mapped_in_the_mmap_area_with_segment_protections() {
     isolated(|| {
         let img = exec(static_pie().bytes, &["app"], &[]);
-        assert_eq!(img.entry, PIE_BASE + 0x100);
-        let text = img.mm.find_vma(PIE_BASE).unwrap();
-        assert_eq!((text.start, text.end, text.prot), (PIE_BASE, PIE_BASE + P, PROT_READ | PROT_EXEC));
+        // w31-q: a PIE without an interpreter (static PIE, or ld.so run directly: Proton's
+        // wine-preloader) goes where mmap puts it, not at PIE_BASE (Linux's binfmt_elf)
+        let base = img.entry - 0x100;
+        assert!(base > PIE_BASE && base % P == 0, "static PIE at {base:#x}");
+        let text = img.mm.find_vma(base).unwrap();
+        assert_eq!((text.start, text.end, text.prot), (base, base + P, PROT_READ | PROT_EXEC));
         assert_eq!(text.name.as_deref(), Some("/usr/bin/app"), "/proc/<pid>/maps shows the path");
-        assert!(img.mm.find_vma(PIE_BASE + P).is_none(), "gap between segments stays unmapped");
-        let data = img.mm.find_vma(PIE_BASE + 0x2000).unwrap();
+        assert!(img.mm.find_vma(base + P).map_or(true, |v| v.prot == 0), "gap between segments stays inaccessible (the span's reservation, as for ld.so)");
+        let data = img.mm.find_vma(base + 0x2000).unwrap();
         assert_eq!(data.prot, PROT_READ | PROT_WRITE);
-        assert_eq!(img.mm.find_vma(PIE_BASE + 0x4FFF).unwrap().prot, PROT_READ | PROT_WRITE, ".bss pages");
-        assert!(img.mm.find_vma(PIE_BASE + 0x5000).is_none());
+        assert_eq!(img.mm.find_vma(base + 0x4FFF).unwrap().prot, PROT_READ | PROT_WRITE, ".bss pages");
+        assert!(img.mm.find_vma(base + 0x5000).is_none());
     });
 }
 
@@ -195,9 +198,10 @@ fn pie_is_mapped_at_pie_base_with_segment_protections() {
 fn text_comes_from_the_file() {
     isolated(|| {
         let mut img = exec(static_pie().bytes, &["app"], &[]);
-        img.mm.handle_fault(PIE_BASE, false, true).unwrap();
-        assert_eq!(peek(&mut img.mm, PIE_BASE + 0x100, 4), b"TEXT");
-        assert_eq!(peek(&mut img.mm, PIE_BASE, 4), b"\x7fELF");
+        let base = img.entry - 0x100;
+        img.mm.handle_fault(base, false, true).unwrap();
+        assert_eq!(peek(&mut img.mm, base + 0x100, 4), b"TEXT");
+        assert_eq!(peek(&mut img.mm, base, 4), b"\x7fELF");
     });
 }
 
@@ -205,7 +209,7 @@ fn text_comes_from_the_file() {
 fn bss_is_zero_including_the_tail_of_the_last_file_page() {
     isolated(|| {
         let mut img = exec(static_pie().bytes, &["app"], &[]);
-        let data = PIE_BASE + 0x2000;
+        let data = img.entry - 0x100 + 0x2000;
         img.mm.prefault(data, 0x3000, false).unwrap();
         assert_eq!(peek(&mut img.mm, data, 0x80), vec![0xDD; 0x80], "initialised data");
         let tail = peek(&mut img.mm, data + 0x80, (P - 0x80) as usize);
@@ -215,10 +219,13 @@ fn bss_is_zero_including_the_tail_of_the_last_file_page() {
 }
 
 #[test]
-fn brk_starts_after_the_image() {
+fn brk_of_a_static_pie_is_at_pie_base() {
     isolated(|| {
         let img = exec(static_pie().bytes, &["app"], &[]);
-        assert_eq!((img.mm.brk_start, img.mm.brk), (PIE_BASE + 0x5000, PIE_BASE + 0x5000));
+        // w31-q review: a static PIE's heap is at PIE_BASE (Linux: ELF_ET_DYN_BASE), not
+        // after the image just below the stack
+        assert!(img.entry - 0x100 > PIE_BASE);
+        assert_eq!((img.mm.brk_start, img.mm.brk), (PIE_BASE, PIE_BASE));
     });
 }
 
@@ -327,13 +334,14 @@ fn initial_stack_layout() {
 fn auxiliary_vector() {
     isolated(|| {
         let mut img = exec(static_pie().bytes, &["app"], &[]);
+        let base = img.entry - 0x100;
         let s = stack(&mut img);
         assert_eq!(aux(&s, AT_PAGESZ), 4096);
         assert_eq!(aux(&s, AT_CLKTCK), 100);
         assert_eq!(aux(&s, AT_PHENT), 56);
         assert_eq!(aux(&s, AT_PHNUM), 3);
-        assert_eq!(aux(&s, AT_PHDR), PIE_BASE + 64);
-        assert_eq!(aux(&s, AT_ENTRY), PIE_BASE + 0x100);
+        assert_eq!(aux(&s, AT_PHDR), base + 64);
+        assert_eq!(aux(&s, AT_ENTRY), base + 0x100);
         assert_eq!(aux(&s, AT_BASE), 0, "static: no interpreter");
         assert_eq!((aux(&s, AT_UID), aux(&s, AT_EUID), aux(&s, AT_GID), aux(&s, AT_EGID)), (1000, 1000, 1000, 1000));
         assert_eq!(aux(&s, AT_SECURE), 0);

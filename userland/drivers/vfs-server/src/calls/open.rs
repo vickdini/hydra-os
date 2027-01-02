@@ -122,6 +122,9 @@ fn open_or_fifo(cx: &Cx, fifo: &mut u64, tail: &mut u32) -> Result<i64, i64> {
         85 => (-100i32, a[0], O_CREAT | rules::O_WRONLY | rules::O_TRUNC, a[1] as u32),
         _ => (a[0] as i32, a[1], a[2] as u32, a[3] as u32),
     };
+    // w31-q: beside O_PATH Linux's open and openat ignore all but O_CLOEXEC, O_DIRECTORY and
+    // O_NOFOLLOW (`O_PATH | O_RDWR` of a directory is a descriptor: pressure-vessel)
+    let flags = if flags & rules::O_PATH != 0 { flags & (rules::O_PATH | rules::O_CLOEXEC | rules::O_DIRECTORY | O_NOFOLLOW) } else { flags };
     if fan_kernel && flags & rules::O_PATH == 0 {
         return Err(KERNEL);
     }
@@ -342,8 +345,8 @@ fn plain(e: i64) -> i64 {
 }
 
 /// `open(path, O_PATH ...)` of `n` (the kernel's rules: no permission check, no Landlock,
-/// a symbolic link itself with `O_NOFOLLOW`, any file type; `O_DIRECTORY` and a directory
-/// opened for writing as for other opens).
+/// a symbolic link itself with `O_NOFOLLOW`, any file type; `O_DIRECTORY` as for other
+/// opens; w31-q: the access mode was dropped by [`open_or_fifo`], as Linux ignores it).
 #[allow(clippy::too_many_arguments)]
 fn opath(cx: &Cx, c: &crate::proto::LxCall, n: crate::ctx::Node, attr: &crate::fs::fsproto::Attr, flags: u32, path: &[u8], dirfd: i32, fh: &mut u64, tail: &mut u32) -> Result<i64, i64> {
     let kind = attr.mode & rules::S_IFMT;

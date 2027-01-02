@@ -35,6 +35,9 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const O_CREAT: u64 = 0o100;
 const O_NOFOLLOW: u64 = 0o400000;
 const O_TMPFILE: u64 = 0o20200000;
+const O_PATH: u64 = 0o10000000; // w31-q
+const O_CLOEXEC: u64 = 0o2000000; // w31-q
+const O_DIRECTORY: u64 = 0o200000; // w31-q
 
 const RESOLVE_NO_XDEV: u64 = 0x01;
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
@@ -115,6 +118,11 @@ fn openat2(frame: &SyscallFrame, dirfd: u64, path_ptr: u64, how: u64, size: u64)
         return EINVAL;
     }
     if resolve & RESOLVE_BENEATH != 0 && resolve & RESOLVE_IN_ROOT != 0 {
+        return EINVAL;
+    }
+    // w31-q: with O_PATH only O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW (openat2 refuses the rest;
+    // open and openat ignore them)
+    if flags & O_PATH != 0 && flags & !(O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW) != 0 {
         return EINVAL;
     }
     if resolve & RESOLVE_CACHED != 0 {

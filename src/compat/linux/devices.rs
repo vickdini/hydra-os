@@ -1709,6 +1709,7 @@ pub fn populate(root: &str) -> Result<(), &'static str> {
         dm_boot_tree(&mut tree, s)?; // w20-k
         rfkill_node(&mut tree, s)?; // w24-t
         uhid_node(&mut tree, s)?; // w25-t
+        ntsync_node(&mut tree, s)?; // w31-q
         tun_node(&mut tree, s)?; // w28-v
         bt_tree(&mut tree, s, super::rfkill::state().0, super::rfkill::state().1)?; // w24-t
         efivars_tree(&mut tree, s, efivars.as_deref())
@@ -2979,6 +2980,20 @@ fn uhid_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
     Ok(())
 }
 // w25-t end
+
+// w31-q begin
+/// `/dev/ntsync` (Wine's and Proton's NT synchronization objects): mode 0666, as Linux's
+/// misc device makes it (every Wine prefix opens it as its user).
+fn ntsync_node(t: &mut Tree, s: &mut ZfsServer) -> Result<(), i64> {
+    t.node_mode(s, "/dev/ntsync", super::ntsync::RDEV, 0, 0o666)?;
+    const MISC: &str = "/sys/devices/virtual/misc/ntsync";
+    t.file(s, &alloc::format!("{}/uevent", MISC), "MAJOR=10\nMINOR=125\nDEVNAME=ntsync\n")?;
+    t.file(s, &alloc::format!("{}/dev", MISC), "10:125\n")?;
+    t.link(s, "/sys/dev/char/10:125", "../../devices/virtual/misc/ntsync")?;
+    t.link(s, "/sys/class/misc/ntsync", "../../devices/virtual/misc/ntsync")?;
+    Ok(())
+}
+// w31-q end
 
 // w28-v begin
 /// `/dev/net/tun` (10:200, lx-net's): mode 0666 as on Ubuntu (making an interface needs

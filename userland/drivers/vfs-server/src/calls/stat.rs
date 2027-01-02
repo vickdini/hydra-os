@@ -121,9 +121,20 @@ pub fn readlink(cx: &Cx) -> Result<i64, i64> {
     if size == 0 {
         return Err(EINVAL);
     }
-    let path = ctxt::path(cx, path_ptr, false)?;
+    // w31-q: readlinkat(fd, "") reads the link `fd` is (an `O_PATH | O_NOFOLLOW` descriptor;
+    // Linux since 2.6.39: pressure-vessel resolves the runtime's /lib64 so); not a link: ENOENT
+    let path = ctxt::path(cx, path_ptr, cx.nr == 267)?;
     let k = ctxt::call(c)?; // wave9 GP2
-    let (n, attr) = k.find(c, &path, false)?;
+    let (n, attr) = if path.is_empty() && !ctxt::magic(c) {
+        let n = ctxt::handle(c)?;
+        let attr = ctxt::BE.getattr(n)?;
+        if attr.mode & 0o170000 != 0o120000 {
+            return Err(ctxt::ENOENT);
+        }
+        (n, attr)
+    } else {
+        k.find(c, &path, false)?
+    };
     if attr.mode & 0o170000 != 0o120000 {
         return Err(EINVAL);
     }

@@ -336,6 +336,10 @@ pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
     SIGSYS.with_borrow_mut(|v| v.push((nr, ip, errno)));
 }
 
+pub fn force_seccomp_sigsys_i386(nr: i32, ip: u64, errno: i32) {
+    SIGSYS.with_borrow_mut(|v| v.push((nr, ip, errno)));
+}
+
 pub fn seccomp_stop(frame: &mut crate::arch::syscall::SyscallFrame, data: u16) -> Option<Result<(), i64>> {
     TRACER.with_borrow_mut(|t| t.as_mut().map(|f| f(frame, data)))
 }
@@ -772,7 +776,7 @@ pub mod linux_stubs {
     /// *stub* The process table and signals.
     pub mod proc {
         use super::*;
-        pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, seccomp_kill_thread, Process, PROCS};
+        pub use crate::fake::{current_ids, die_by_signal, force_seccomp_sigsys, force_seccomp_sigsys_i386, seccomp_kill_thread, Process, PROCS};
 
         pub const ERESTARTSYS: i64 = -512;
         pub const SIGPIPE: u32 = 13;

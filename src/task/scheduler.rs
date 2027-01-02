@@ -3282,10 +3282,14 @@ impl Scheduler {
         // killed X client's connection, whose peer then never saw the hang-up)
         // (also when it is still on its CPU on the way to giving it up: it runs again at once)
         // (woken already, by a signal, and not run yet: the same)
-        if matches!(self.tasks[idx].state, TaskState::Blocked | TaskState::Ready) && self.tasks[idx].lx_wait {
+        // (w31-q: also asleep with a deadline: an ntsync wait, `wait::wait_ns_unwinding`)
+        if matches!(self.tasks[idx].state, TaskState::Blocked | TaskState::Ready | TaskState::Sleeping { .. }) && self.tasks[idx].lx_wait {
             self.tasks[idx].lx_wait = false;
             self.tasks[idx].state = TaskState::Ready;
             self.tasks[idx].woken = true;
+            // no longer in an event wait or asleep: nothing may wake it again on a deadline
+            self.tasks[idx].event_wait = false;
+            self.tasks[idx].wake_ns = 0;
             crate::arch::smp::kick_for(self.tasks[idx].priority as u8, self.tasks[idx].recent);
             LX_WAIT_UNWOUND.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             elsewhere = true;

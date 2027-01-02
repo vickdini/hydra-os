@@ -428,9 +428,20 @@ pub fn load_linux_exec(
     // PT_GNU_STACK with PF_X: the program needs an executable stack (as for GCC nested
     // functions' trampolines), which Linux gives it
     let exec_stack = ElfBinary::parse(&exe.head)?.program_headers().any(|ph| ph.p_type == 0x6474_e551 && ph.p_flags & 1 != 0);
-    let main = map_elf(&mut mm, &exe, Some(PIE_BASE), exec_path)?;
+    // w31-q: a position-independent program with no interpreter (a static PIE, or ld.so run
+    // as the program) goes where mmap puts things, as Linux's loaders do, not at PIE_BASE:
+    // Proton's wine-preloader (vaddr 0) must run above 0x7000_0000_0000, which its own
+    // seccomp filter lets through (at PIE_BASE its first syscall got SIGSYS)
+    let main_base = if interp_path.is_some() { Some(PIE_BASE) } else { None };
+    let main = map_elf(&mut mm, &exe, main_base, exec_path)?;
 
     mm.brk_start = page_up(main.end);
+    // w31-q review: such a program's heap would start just below the stack (room for about
+    // 1 GiB and no gap); Linux moves it to ELF_ET_DYN_BASE, Hydra to PIE_BASE (free, as no
+    // program was put there)
+    if interp_path.is_none() && pers == crate::task::TaskPersonality::Linux && ElfBinary::parse(&exe.head)?.is_pie() {
+        mm.brk_start = PIE_BASE;
+    }
     mm.brk = mm.brk_start;
 
     let (entry, interp_base) = match interp_path {

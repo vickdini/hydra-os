@@ -865,6 +865,10 @@ pub mod fs {
             self.fds[fd] = Some(d);
             Ok(fd)
         }
+        /// *stub* w31-q: the real one also caps the slot below the client's RLIMIT_NOFILE.
+        pub fn alloc_fd_limit(&mut self, d: FileDescriptor, _limit: usize) -> Result<usize, &'static str> {
+            self.alloc_fd(d)
+        }
         pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
             self.fds.get(fd)?.as_ref()
         }
@@ -903,6 +907,16 @@ pub mod compat {
     pub mod linux {
         use core::sync::atomic::Ordering;
 
+        /// *stub* w31-q: the name calls `magic2` makes again on the locked path.
+        pub mod magic2 {
+            pub const NUMBERS: [u64; 14] = [82, 86, 264, 265, 316, 88, 266, 83, 258, 84, 87, 263, 133, 259];
+        }
+        /// *stub* w31-q: a client's RLIMIT_NOFILE soft limit (descriptor installs by services).
+        pub mod limits {
+            pub fn nofile_of(_tid: u64) -> usize {
+                1024
+            }
+        }
         /// *stub* wave9 G6b-2: FUSE inodes of vfs-server's (`lx::fileh` accepts them for a handle).
         pub mod fuse_svc {
             pub fn is_remote(ino: u64) -> bool {

@@ -254,25 +254,43 @@ pub fn write_raw(start: Option<usize>, descs: &[u64], free: bool, pick: impl Fn(
 /// 32-bit system call table, with the number in `eax` and arguments in `ebx`... Hydra
 /// serves the two calls Wine makes this way, `set_thread_area` (243) and
 /// `get_thread_area` (244), which the 64-bit table lacks; everything else is `-ENOSYS`.
-/// A task with a seccomp filter gets `-ENOSYS` for all of them: its filter only judges
-/// 64-bit calls, and `int $0x80` must not be a way around it.
+/// w31-q: a task's seccomp filters judge these calls as Linux does: as i386 calls
+/// (`AUDIT_ARCH_I386`, the i386 number, the 32-bit arguments and the caller's whole
+/// instruction pointer). Before, a task with a filter got `-ENOSYS` for all of them, so
+/// Proton's Wine (whose filter allows every i386 call) got no 32-bit `%fs` selector for a
+/// WoW64 thread (it computed 0xfffb from the unchanged entry number -1) and its 32-bit
+/// programs faulted forever on `mov %edx,%fs` in `__wine_unix_call_dispatcher`.
 ///
 /// # Arguments
 /// * `eax` - 32-bit system call number.
-/// * `ebx` - First argument (32 bits).
+/// * `args` - `ebx`, `ecx`, `edx`, `esi`, `edi`, `ebp` (the low 32 bits count).
+/// * `rip` - The caller's instruction pointer (after `int $0x80`), for the filters.
 ///
 /// # Returns
 /// The result for `rax`.
-pub fn int80(eax: u64, ebx: u64) -> i64 {
-    if crate::task::with_current_task_mut(|t| t.seccomp.mode != 0).unwrap_or(true) {
+pub fn int80(eax: u64, args: [u64; 6], rip: u64) -> i64 {
+    if crate::task::with_current_task_mut(|_| ()).is_none() {
         return -ENOSYS;
     }
-    match eax as u32 {
-        243 => sys_set_thread_area(ebx as u32 as u64),
-        244 => sys_get_thread_area(ebx as u32 as u64),
-        _ => -ENOSYS,
+    let a = args.map(|r| r as u32);
+    let r = match crate::compat::linux::seccomp::check_ia32(eax as u32, a, rip) {
+        crate::compat::linux::seccomp::Verdict::Return(r) => r,
+        crate::compat::linux::seccomp::Verdict::Allow => match eax as u32 {
+            243 => sys_set_thread_area(a[0] as u64),
+            244 => sys_get_thread_area(a[0] as u64),
+            _ => -ENOSYS,
+        },
+    };
+    // The first few failures are logged: a 64-bit program that needs one of these calls
+    // (Wine's WoW64 %fs selector) breaks in ways far from the call
+    if r < 0 && INT80_FAILS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 8 {
+        crate::kprintln!("[linux] int $0x80 call {} (ebx {:#x}) of a 64-bit program at {:#x}: {}", eax as u32, a[0], rip, r);
     }
+    r
 }
+
+/// Failed `int $0x80` calls of 64-bit programs so far (only the first are logged).
+static INT80_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// `arch_prctl(2)`: the FS and GS bases.
 ///

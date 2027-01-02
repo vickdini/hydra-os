@@ -312,6 +312,10 @@ pub fn force_seccomp_sigsys(nr: i32, ip: u64, errno: i32) {
     SIGSYS.with_borrow_mut(|v| v.push((nr, ip, errno)));
 }
 
+pub fn force_seccomp_sigsys_i386(nr: i32, ip: u64, errno: i32) {
+    SIGSYS.with_borrow_mut(|v| v.push((nr, ip, errno)));
+}
+
 pub fn seccomp_stop(frame: &mut crate::arch::syscall::SyscallFrame, data: u16) -> Option<Result<(), i64>> {
     TRACER.with_borrow_mut(|t| t.as_mut().map(|f| f(frame, data)))
 }

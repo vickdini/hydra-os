@@ -1084,7 +1084,23 @@ impl FdTable {
     ///
     /// * `Err("Process file descriptor table is full (EMFILE)")` - No free slot exists in `min..MAX_FDS`.
     pub fn alloc_fd_from(&mut self, desc: FileDescriptor, min: usize) -> Result<usize, &'static str> {
-        let limit = crate::compat::linux::limits::nofile();
+        self.alloc_fd_below(desc, min, crate::compat::linux::limits::nofile())
+    }
+
+    // w31-q begin
+    /// As [`FdTable::alloc_fd`], below descriptor `limit` (the owner's soft
+    /// `RLIMIT_NOFILE`): for a service installing a descriptor in its client's table, where
+    /// the limit that counts is the client's, not the service's own
+    /// ([`crate::compat::linux::limits::nofile_of`]). Before, SCM_RIGHTS, server objects and
+    /// vfs-server's opens stopped at 1024 descriptors whatever the client's limit was:
+    /// wineserver with ntsync, which holds a descriptor per object, failed its `recvmsg`
+    /// with EMFILE and killed Windows programs.
+    pub fn alloc_fd_limit(&mut self, desc: FileDescriptor, limit: usize) -> Result<usize, &'static str> {
+        self.alloc_fd_below(desc, 0, limit)
+    }
+    // w31-q end
+
+    fn alloc_fd_below(&mut self, desc: FileDescriptor, min: usize, limit: usize) -> Result<usize, &'static str> {
         // wave16 GS: the lowest free slot from the table's hint and bitmaps
         match self.fds.alloc(min, limit, desc) {
             Ok(i) => {

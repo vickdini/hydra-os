@@ -780,8 +780,9 @@ pub mod glue {
         });
         let dev: Arc<dyn CharDevice> = snap;
         let r = {
+            let limit = crate::compat::linux::limits::nofile_of(client); // w31-q: the client's limit
             let mut t = fds.lock();
-            match t.alloc_fd(FileDescriptor::Device(dev)) {
+            match t.alloc_fd_limit(FileDescriptor::Device(dev), limit) {
                 Ok(fd) => {
                     t.set_cloexec(fd, d.flags & O_CLOEXEC != 0);
                     Ok(fd)

@@ -2441,3 +2441,90 @@ Wave 31 group 31-R: web remote desktop (WebRTC screen stream), `docs/webrtc-stre
 ### w31-r follow-ups (lead, review 4)
 - The 429 says "try again in about N s" with N >= 20, but the place is only kept while the user retries within 15 s: under a constant fe80 flood a user retrying every 20-30 s never gets a turn. Tell the user to retry every 10 s, or let the page retry by itself.
 - 1024 private addresses of one class that ask only while no try is free hold that class's places without spending tries; new users of the class are refused meanwhile.
+
+## w31-q
+
+Wave 31 group 31-Q: Steam stage S4 (Proton, Windows games), `/dev/ntsync`.
+
+- `/dev/ntsync` (misc 10:125, mode 0666): `src/compat/linux/ntsync_core.rs` (the object and
+  wait state machine, no kernel types; host tests `tests/host-w31-q`, 26) and
+  `src/compat/linux/ntsync.rs` (the device: ioctls of `linux/ntsync.h`, written from the uAPI
+  header and Documentation/userspace-api/ntsync.rst, no Linux driver code). Signalling is
+  done on the waker's side like Linux: a release/set/unlock/kill hands objects to waiters in
+  FIFO order, wait-all waiters first, all under the instance lock, so a wait-all takes its
+  objects atomically; each waiter sleeps on its own WaitQueue. Abandoned mutexes (MUTEX_KILL)
+  give EOWNERDEAD; alert = index count; REALTIME timeouts converted through the RTC offset.
+  Log: `[ntsync] instance N opened by pid P` and on close `... closed: W waits, S slept`.
+- Shared files touched: `chardev.rs` (trait default `ntsync_obj()`; `open()` arm for minor
+  125), `mod.rs` (`pub mod ntsync; pub mod ntsync_core;`), `devices.rs` (`ntsync_node`:
+  /dev node, /sys/devices/virtual/misc/ntsync, /sys/dev/char/10:125, /sys/class/misc link),
+  `tests/host-t28` (ntsync stub), `tests/host-t30` (alloc_fd_limit, limits::nofile_of stubs).
+- RLIMIT_NOFILE bug (found with Wine: wineserver "recvmsg: Too many open files", Windows
+  programs killed): descriptors a service installs for its client (SCM_RIGHTS through
+  lx-ipc `LX_OBJ_GIVE`, `LX_OBJ_INSTALL`, lx-proc snapshots, vfs-server `LX_FH_INSTALL`) were
+  capped by the service's own soft limit (1024), not the client's. Now
+  `FdTable::alloc_fd_limit` (`src/fs/fd.rs`) with `limits::nofile_of(client)`
+  (`src/compat/linux/limits.rs`) in `src/lx/{obj,procsnap,fileh}.rs`; the limit is read
+  before the fd table lock. VM test `tests/linux/nofile_test.c` (fds above 2000 by open,
+  socketpair, SCM_RIGHTS and ntsync; EMFILE at the soft limit). The hard limit 524288 is
+  the wave-16 default (`NOFILE_HARD`).
+- Steam Linux Runtime 4 (pressure-vessel) needed two path fixes, both found by strace in the
+  VM and checked against Linux 5.15 with `tests/linux/opath_test.c`:
+  - O_PATH: Linux's open/openat keep only O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW beside
+    O_PATH (capsule-capture-libs opens directories `O_RDWR | O_PATH | O_DIRECTORY`; Hydra
+    said EISDIR). Masked in vfs-server `calls/open.rs`, lx-proc `procfs/path.rs`
+    (`open_flags`), kernel `vfs::open_path` (`opath_flags`); openat2 refuses the extra flags
+    (EINVAL, `recent.rs`).
+  - readlinkat(fd, "") reads the link an `O_PATH | O_NOFOLLOW` descriptor is (ENOENT for
+    another file): vfs-server `calls/stat.rs` `readlink`, kernel `vfs::readlink_at`.
+    pressure-vessel said `"/lib64" is not a directory (type 0o120000)`.
+  - rename, link, symlink, mkdir, rmdir, unlink, mknod (and their `*at` forms) with a path
+    through the caller's *own*
+    `/proc/{self,thread-self,<pid>}/fd/N/rest` are made again as the `*at` call relative to
+    descriptor N (`src/compat/linux/magic2.rs`, hooked in `mod.rs`
+    `dispatch_linux_syscall` before `lx::forward`; `lx::fast_entry` (`src/lx/mod.rs`) sends
+    these numbers (`magic2::NUMBERS`, 14) to the locked path; rule host-tested in `tests/host-w31-q`).
+    vfs-server saw `/proc` for one side and said EXDEV: pressure-vessel's `Unable to rename
+    "/proc/self/fd/22/from-host/bin/pressure-vessel-unruntime.T4F903" ...: Invalid
+    cross-device link`.
+- Proton's Wine: every child process died at its first syscall (`SIGSYS ... si_syscall=
+  __NR_arch_prctl` in strace; Wine: `Couldn't start services.exe: error 731`). Proton's ntdll
+  installs a seccomp filter that allows syscalls from above 0x7000_0000_0000 only (and the
+  old preloader range); its `wine-preloader` is a static PIE (ET_DYN, vaddr 0, no
+  PT_INTERP), which Linux loads in the mmap area (high) but Hydra loaded at PIE_BASE
+  (0x5555_5555_4000). `src/task/exec.rs`: a PIE without an interpreter is mapped like an
+  interpreter (top-down mmap area); PIEs with PT_INTERP stay at PIE_BASE.
+- Proton's 32-bit programs (WoW64) then looped forever on `c0000005 at ntdll.so+0x49a8c`
+  (`mov %edx,%fs`, edx 0xfffb): a 64-bit program's `int $0x80` (Wine's
+  `set_thread_area(-1)` for the 32-bit %fs selector) was refused with ENOSYS for any task
+  with a seccomp filter, and Proton's children inherit its filter. `ldt::int80` now lets
+  the filters judge it as Linux does (AUDIT_ARCH_I386, the whole 64-bit IP:
+  `seccomp::check_ia32`/`ia32_data` take a u64 IP); the first failures are logged
+  (`[linux] int $0x80 call N ... of a 64-bit program at ...`). Host test
+  `int80_under_seccomp_filter` (host-t29). Touches `src/arch/idt.rs` (one call line).
+  Such a trapped call's SIGSYS reports `si_arch` AUDIT_ARCH_I386 (`SigSender::arch`,
+  `proc::force_seccomp_sigsys_i386`).
+- Review round 1:
+  - A thread killed (retired) while asleep in an ntsync wait was set dead where it sat: its
+    waiter entry stayed (the next set/unlock went to it and was lost, a mutex could end up
+    owned by it) and the descriptors its wait held leaked with the instance. The wait now
+    sleeps with `task::wait::wait_ns_unwinding` (marked `lx_wait` in the lock it blocks
+    in), `retire_task` wakes such a task (also from `Sleeping`), and the wait loop leaves
+    on `current_retired()`, cancelling its entry. `ntsync_test` `t_killed_waiter`.
+  - A static PIE's brk starts at PIE_BASE (Linux: ELF_ET_DYN_BASE), not just below the stack.
+  - magic2 redirects only when `/proc` at the caller's root is procfs (`statfs` f_type).
+  - tools/steam/proton-build: Proton commit and SDK manifest digest pinned, python3 -I,
+    whiteouts kept inside the root, meant for a disposable WSL instance; install-proton.sh
+    unpacks the runtime and copies Proton aside and moves them into place.
+- Review round 2: `t_killed_waiter` passed without the fix (SIGKILL of a single-threaded
+  process wakes the sleeper through its signal); `t_retired_thread_waiter` has the waiter a
+  second thread, ended by its process's exit_group and by an execve (de_thread), which only
+  the retire wakes. With `Sleeping` taken out of `retire_task`'s wake it fails (the event
+  lost, the mutex owned 7/1, the instance never closed); with it, it passes. The wake also
+  clears `event_wait`/`wake_ns`. pull-sdk.sh says plainly that GNU tar writes through
+  symbolic links already in the root (the whiteouts are confined, the extraction is not):
+  disposable instance only; its layer markers name the image digest; install-proton.sh
+  removes its temporary directory on failure.
+- Tools: `tools/steam/install-proton.sh` (SLR4 from repo.steampowered.com, SHA-256 checked;
+  Proton from a directory; `/usr/local/bin/hydra-proton`), `tools/steam/s4-test.sh`,
+  `tools/steam/wintests/` (our own GPL-3.0 D3D9/D3D11 demos and synctest, mingw-w64).

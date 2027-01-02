@@ -978,6 +978,13 @@ fn traps_faults_and_seccomp_sigsys() {
     assert_eq!(unsafe { (*((info + 4) as *const i32), *((info + 8) as *const i32), *((info + 24) as *const i32)) }, (7, 1, 59));
     assert_eq!(rd(info + 16), 0x40_1234, "si_call_addr");
     assert_eq!(unsafe { *((info + 28) as *const u32) }, 0xc000_003e, "si_arch");
+    // w31-q: a trapped int $0x80 of a 64-bit program reports AUDIT_ARCH_I386
+    force_seccomp_sigsys_i386(243, 0x7fff_0000_1002, 0);
+    let mut f = SyscallFrame { rsp: top, rip: 0x40_1236, ..Default::default() };
+    deliver_on_syscall_return(&mut f, &mut fpu, 59);
+    let info = f.rsi;
+    assert_eq!(unsafe { *((info + 24) as *const i32) }, 243, "si_syscall");
+    assert_eq!(unsafe { *((info + 28) as *const u32) }, 0x4000_0003, "si_arch i386");
 }
 
 #[test]

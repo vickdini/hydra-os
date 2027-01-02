@@ -1,0 +1,18 @@
+[package]
+name = "hydra_hosttests_w31_q"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Group 31-Q's host unit tests (Steam stage S4): the /dev/ntsync object state machine (semaphores, mutexes, events, wait-any, wait-all, alerts, abandonment), also under real threads"
+
+# Standalone workspace: never pulled into the kernel or driver builds.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+
+[profile.release]
+overflow-checks = true

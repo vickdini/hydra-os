@@ -234,7 +234,7 @@ pub fn int80(ctx: &mut ExceptionContext, fpu: *mut FpuState) {
     let tracing = super::TRACE_SYSCALLS.load(Ordering::Relaxed) && super::trace_matches_current();
     let ip = ctx.rip as u32;
     let mut call = Call { ctx, fpu, nr, a, used: 0, base: 0, regs_set: false };
-    let r = match super::seccomp::check_ia32(nr, a, ip) {
+    let r = match super::seccomp::check_ia32(nr, a, ip as u64) {
         super::seccomp::Verdict::Return(r) => r,
         // A tracer that asked for system-call stops would not see this call (32-bit
         // programs have none yet): refused, so a PTRACE_SYSCALL sandbox cannot be left by

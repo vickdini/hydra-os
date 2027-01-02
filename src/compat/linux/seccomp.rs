@@ -415,7 +415,9 @@ fn check_with(frame: &mut SyscallFrame, after_trace: bool) -> Verdict {
 /// compat call); strict mode allows i386 `read`, `write`, `exit` and `sigreturn` (Linux's
 /// `mode1_syscalls_32`: not `rt_sigreturn`).
 /// Ptrace's seccomp stops are part 2: a `TRACE` action fails the call with `ENOSYS`.
-pub fn check_ia32(nr: u32, a: [u32; 6], ip: u32) -> Verdict {
+/// (w31-q: `ip` is the whole instruction pointer: a 64-bit program's `int $0x80`, such as
+/// Wine's `set_thread_area`, is judged the same way, with its 64-bit address.)
+pub fn check_ia32(nr: u32, a: [u32; 6], ip: u64) -> Verdict {
     if !ANY_FILTER.load(Ordering::Relaxed) {
         return Verdict::Allow;
     }
@@ -450,7 +452,7 @@ pub fn check_ia32(nr: u32, a: [u32; 6], ip: u32) -> Verdict {
         RET_ALLOW | RET_LOG => Verdict::Allow,
         RET_ERRNO => Verdict::Return(-data.min(4095)),
         RET_TRAP => {
-            crate::compat::linux::proc::force_seccomp_sigsys(nr as i32, ip as u64, data as i32);
+            crate::compat::linux::proc::force_seccomp_sigsys_i386(nr as i32, ip, data as i32);
             Verdict::Return(nr as i64)
         }
         RET_TRACE | RET_USER_NOTIF => Verdict::Return(ENOSYS),
@@ -471,13 +473,14 @@ fn kill(action: u32) -> ! {
     crate::compat::linux::proc::die_by_signal(31)
 }
 
-/// `struct seccomp_data` for an i386 call: the number, `AUDIT_ARCH_I386`, the 32-bit
-/// instruction pointer and the arguments zero-extended (as Linux fills it for a compat task).
-pub fn ia32_data(nr: u32, a: [u32; 6], ip: u32) -> [u32; 16] {
+/// `struct seccomp_data` for an i386 call: the number, `AUDIT_ARCH_I386`, the instruction
+/// pointer and the arguments zero-extended (as Linux fills it for a compat call).
+pub fn ia32_data(nr: u32, a: [u32; 6], ip: u64) -> [u32; 16] {
     let mut data = [0u32; 16];
     data[0] = nr;
     data[1] = AUDIT_ARCH_I386;
-    data[2] = ip;
+    data[2] = ip as u32;
+    data[3] = (ip >> 32) as u32;
     for (i, v) in a.iter().enumerate() {
         data[4 + i * 2] = *v;
     }

@@ -222,6 +222,12 @@ pub trait CharDevice: Send + Sync {
         None
     }
 
+    /// w31-q: the `/dev/ntsync` object behind this descriptor, if it is one: (the
+    /// instance's id, the object's id in it).
+    fn ntsync_obj(&self) -> Option<(u64, u32)> {
+        None
+    }
+
     /// The linux-server object behind this descriptor, if it is one (wave 4, step 2: its
     /// calls are forwarded to the server).
     fn as_server(&self) -> Option<&crate::lx::obj::ServerObject> {
@@ -315,6 +321,7 @@ pub fn open(rdev: u64, flags: u32) -> Option<Result<Arc<dyn CharDevice>, i64>> {
         10 if minor == super::dm::CONTROL_MINOR => Some(super::dm::control_open(flags)), // w20-k
         10 if minor == super::rfkill::MINOR => Some(super::rfkill::open(flags)), // w24-t: /dev/rfkill
         10 if minor == super::uhid::MINOR => Some(super::uhid::open(flags)), // w25-t: /dev/uhid
+        10 if minor == super::ntsync::MINOR => Some(super::ntsync::open(flags)), // w31-q: /dev/ntsync
         _ => None,
     }
 }
